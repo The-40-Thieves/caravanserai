@@ -23,7 +23,16 @@ pub fn s(v: &str) -> Option<Value> {
     Some(Value::String(v.to_owned()))
 }
 
+/// An integer as a JSON number. Every integer the core emits (seq, dseq,
+/// cursor, generation, lease epoch, ms times) is a counter from 0 or comes
+/// from validated input, so it stays within plain JSON's 2^53 - 1; the
+/// assert catches a violation in tests. It is not a panic in release: a
+/// panic would trap the wasm instance mid-call.
 pub fn n(v: i64) -> Option<Value> {
+    debug_assert!(
+        v.unsigned_abs() <= jcs::MAX_SAFE_INTEGER as u64,
+        "integer {v} is outside plain JSON range"
+    );
     Some(Value::Number(v as f64))
 }
 
@@ -75,4 +84,21 @@ pub fn hash(v: &Value) -> String {
 pub fn parse_stored(text: &str) -> crate::Result<Value> {
     jcs::parse(text.as_bytes())
         .map_err(|e| crate::HostError(format!("stored JSON is corrupt: {}", e.as_str())).into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::jcs;
+    #[test]
+    fn n_keeps_safe_integers_exact() {
+        let max = jcs::MAX_SAFE_INTEGER as i64;
+        assert_eq!(super::n(max), Some(jcs::Value::Number(max as f64)));
+        assert_eq!(super::n(-max), Some(jcs::Value::Number(-max as f64)));
+    }
+
+    #[test]
+    #[should_panic(expected = "outside plain JSON range")]
+    fn n_rejects_an_integer_json_cannot_hold() {
+        let _ = super::n(jcs::MAX_SAFE_INTEGER as i64 + 1);
+    }
 }

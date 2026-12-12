@@ -1492,3 +1492,21 @@ fn link_on_a_held_card_names_its_state() {
         ("working", "working")
     );
 }
+
+#[test]
+fn a_lease_epoch_that_never_existed_is_not_an_ex_holder() {
+    let mut f = cards();
+    create(&mut f, A, "T1", r#"{"title":"t"}"#).receipt();
+    // The owner, who never held the card, sends a lease_epoch with an
+    // illegal move: the real refusal is the table, not not_holder.
+    let o = f.send(
+        A,
+        &card_env(
+            "t1",
+            "card.transition",
+            r#"{"id":"T1","generation":1,"lease_epoch":1}"#,
+            r#"{"to":"working"}"#,
+        ),
+    );
+    assert_eq!(o.code(), "illegal_transition");
+}

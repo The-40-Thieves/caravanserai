@@ -529,10 +529,16 @@ impl<S: Signer> Board<S> {
                     if !has(row.role) {
                         return Err(role_denied(row.role));
                     }
-                } else if env.lease_epoch.is_some() && !is_holder {
-                    // No row from this state, but the sender writes as a
-                    // holder: an ex-holder whose lease expired (section 6.2
-                    // expiry first). Role and holder come before the table.
+                } else if env
+                    .lease_epoch
+                    .is_some_and(|e| (1..=c.lease_epoch).contains(&e))
+                    && !is_holder
+                {
+                    // No row from this state, but the sender writes as the
+                    // holder of a lease that existed: an ex-holder whose
+                    // lease expired (section 6.2 expiry first). Role and
+                    // holder come before the table. Anyone else, an owner
+                    // included, falls through to illegal_transition.
                     return refuse("not_holder", "only the holder may do this");
                 }
             }
