@@ -564,7 +564,10 @@ fn an_ack_never_moves_the_cursor_back() {
     };
     assert_eq!(last, 3);
     match f.board.ack(&mut racing, B, &epoch, first) {
-        Err(Error::Refused(r)) => assert_eq!(r.code, "bad_request"),
+        Err(Error::Refused(r)) => {
+            assert_eq!(r.code, "bad_request");
+            assert!(r.message.contains("another ack"), "{}", r.message);
+        }
         other => panic!("{other:?}"),
     }
     let cursor = racing

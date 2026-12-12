@@ -186,9 +186,12 @@ impl<S: Signer> Board<S> {
             &[agent.into(), through.into()],
         )?;
         if moved.is_empty() {
+            // Passed the check above, so another ack moved the cursor past
+            // `through` in between. Same code (section 10 has no race code),
+            // but say what happened: the agent's reads are already ahead.
             return Err(bad_request(
                 "through",
-                "through must be from the current cursor to the highest delivered dseq",
+                "another ack already moved the cursor past through; read the inbox again",
             ));
         }
         Ok(Ack {
