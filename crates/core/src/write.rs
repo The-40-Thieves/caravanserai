@@ -103,6 +103,21 @@ fn invalid_reply<T>(reason: &str) -> Result<T> {
     )
 }
 
+/// Who held lease `epoch` of a card. Only `card.claim` raises the epoch, by
+/// one, so lease `epoch` came from the card's `epoch`-th committed claim.
+fn lease_holder(host: &mut dyn Host, card: &str, epoch: i64) -> Result<Option<String>> {
+    let rows = host.sql(
+        "SELECT sender FROM messages WHERE card = ? AND kind = 'card.claim' \
+         ORDER BY seq LIMIT 1 OFFSET ?",
+        &[card.into(), (epoch - 1).into()],
+    )?;
+    Ok(rows
+        .first()
+        .and_then(|r| r.first())
+        .and_then(Sql::text)
+        .map(str::to_owned))
+}
+
 /// A stored message, as the reply rules need it.
 struct Stored {
     seq: i64,
@@ -529,16 +544,17 @@ impl<S: Signer> Board<S> {
                     if !has(row.role) {
                         return Err(role_denied(row.role));
                     }
-                } else if env
-                    .lease_epoch
-                    .is_some_and(|e| (1..=c.lease_epoch).contains(&e))
+                } else if let Some(e) = env.lease_epoch
+                    && (1..=c.lease_epoch).contains(&e)
                     && !is_holder
+                    && lease_holder(host, &card_id, e)?.as_deref() == Some(sender)
                 {
-                    // No row from this state, but the sender writes as the
-                    // holder of a lease that existed: an ex-holder whose
-                    // lease expired (section 6.2 expiry first). Role and
-                    // holder come before the table. Anyone else, an owner
-                    // included, falls through to illegal_transition.
+                    // No row from this state, but the sender held lease `e`
+                    // and writes as its holder: an ex-holder whose lease
+                    // expired or was released (sections 6.2 and 6.5). Role
+                    // and holder come before the table. Anyone else, an
+                    // owner sending a lease_epoch included, falls through
+                    // to illegal_transition.
                     return refuse("not_holder", "only the holder may do this");
                 }
             }

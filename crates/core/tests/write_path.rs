@@ -1513,3 +1513,64 @@ fn a_lease_epoch_that_never_existed_is_not_an_ex_holder() {
     );
     assert_eq!(o.code(), "illegal_transition");
 }
+
+#[test]
+fn only_the_ex_holder_of_a_lease_gets_not_holder() {
+    let mut f = cards();
+    create(&mut f, A, "T1", r#"{"title":"t"}"#).receipt();
+    f.send(
+        B,
+        &card_env(
+            "c1",
+            "card.claim",
+            r#"{"id":"T1","generation":1}"#,
+            r#"{"lease_ms":1000}"#,
+        ),
+    )
+    .receipt();
+    f.host.now += 1_000;
+    // The lease passes and is expired first; the card is submitted again,
+    // so submitted -> completed has no row. Only Bob held lease 1.
+    let late = |id: &str| {
+        card_env(
+            id,
+            "card.transition",
+            r#"{"id":"T1","generation":3,"lease_epoch":1}"#,
+            r#"{"to":"completed"}"#,
+        )
+    };
+    assert_eq!(f.send(A, &late("owner")).code(), "illegal_transition");
+    assert_eq!(f.send(C, &late("other")).code(), "illegal_transition");
+    assert_eq!(f.send(B, &late("ex")).code(), "not_holder");
+}
+
+#[test]
+fn init_refuses_a_store_with_messages_but_no_marker() {
+    let mut f = messaging();
+    f.send(A, &env("m1", B, "message", "", "{}")).receipt();
+    let meta = |f: &mut Fixture, k: &str| {
+        f.query_one(&format!("SELECT v FROM meta WHERE k = '{k}'"))[0]
+            .text()
+            .unwrap()
+            .to_owned()
+    };
+    let (head, seq) = (meta(&mut f, "head"), meta(&mut f, "seq"));
+    f.host
+        .sql("DELETE FROM meta WHERE k = 'board'", &[])
+        .unwrap();
+    let err = f.board.init(&mut f.host, &[1; 16]).unwrap_err();
+    assert!(matches!(err, Error::Refused(ref r) if r.code == "bad_request"));
+    assert_eq!((meta(&mut f, "head"), meta(&mut f, "seq")), (head, seq));
+
+    // A half-done init with no messages is redone in full.
+    let mut g = TestHost::new();
+    f.board.init(&mut g, &[1; 16]).unwrap();
+    g.sql("DELETE FROM meta WHERE k = 'board'", &[]).unwrap();
+    f.board.init(&mut g, &[1; 16]).unwrap();
+    assert_eq!(
+        g.sql("SELECT v FROM meta WHERE k = 'board'", &[])
+            .unwrap()
+            .len(),
+        1
+    );
+}

@@ -197,6 +197,22 @@ describe.skipIf(!present)("wasm core under bun:sqlite", () => {
     expect(b.drain()).toEqual({ drained: 1 });
   });
 
+  test("an expire-first that never settles is a host_error, not a throw", async () => {
+    const { b } = await board([]);
+    // A core that keeps asking for the same expiry, as a bug would.
+    const write = b.write.bind(b);
+    let expiries = 0;
+    b.write = (req) => {
+      if (req.op === "send") return { expire_first: "T1" };
+      if (req.op === "expire") return (expiries++, { ok: null });
+      return write(req);
+    };
+    expect(b.send("alice", env("m", "message", { recipient: "bob" }, {}))).toEqual({
+      host_error: "expire-first did not settle after 8 expiries",
+    });
+    expect(expiries).toBe(8);
+  });
+
   test("a throwing onCommit does not turn a committed write into a failure", async () => {
     const core = await Core.load(readFileSync(WASM));
     const db = new Database(":memory:");

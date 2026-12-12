@@ -21,6 +21,8 @@ const DDL: &[&str] = &[
         closed_by INTEGER,
         UNIQUE (sender, message_id)
     )",
+    // A card's messages by kind, in board order: finds who held a past lease.
+    "CREATE INDEX IF NOT EXISTS messages_by_card ON messages (card, kind, seq)",
     // One receipt per message, same seq. `body` is the canonical receipt including sig.
     "CREATE TABLE IF NOT EXISTS receipts (seq INTEGER PRIMARY KEY, hash TEXT NOT NULL, body TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS deliveries (
@@ -60,13 +62,11 @@ const DDL: &[&str] = &[
 pub fn init(host: &mut dyn Host, board: &str, nonce: &[u8; 16]) -> Result<()> {
     // Check ownership before touching anything: a store that belongs to
     // another board is refused unchanged.
-    let has_meta = !host
-        .sql(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'",
-            &[],
-        )?
-        .is_empty();
-    let owner = if has_meta { meta(host, "board")? } else { None };
+    let owner = if has_table(host, "meta")? {
+        meta(host, "board")?
+    } else {
+        None
+    };
     if let Some(other) = owner.as_deref()
         && other != board
     {
@@ -74,6 +74,18 @@ pub fn init(host: &mut dyn Host, board: &str, nonce: &[u8; 16]) -> Result<()> {
             Refusal::new("bad_request", format!("store belongs to board {other}"))
                 .detail("path", "board"),
         ));
+    }
+    // No marker but committed messages: the store is not a fresh or half
+    // initialized one, and nothing says which board it belongs to. Resetting
+    // head and seq would reuse sequence numbers and fork the chain.
+    if owner.is_none() && has_table(host, "messages")? {
+        let any = !host.sql("SELECT 1 FROM messages LIMIT 1", &[])?.is_empty();
+        if any {
+            return Err(Error::Refused(
+                Refusal::new("bad_request", "store has messages but no board marker")
+                    .detail("path", "board"),
+            ));
+        }
     }
     for stmt in DDL {
         host.sql(stmt, &[])?;
@@ -87,10 +99,20 @@ pub fn init(host: &mut dyn Host, board: &str, nonce: &[u8; 16]) -> Result<()> {
         seed.extend_from_slice(nonce);
         set_meta(host, "epoch", &ulid(now, &sha_hex(&seed)))?;
         // The board marker goes last: an init that fails part way, outside
-        // a transaction, is redone in full on the next start.
+        // a transaction, is redone in full on the next start. No message
+        // can exist before the marker, so the redo never resets a chain.
         set_meta(host, "board", board)?;
     }
     Ok(())
+}
+
+fn has_table(host: &mut dyn Host, name: &str) -> Result<bool> {
+    Ok(!host
+        .sql(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            &[name.into()],
+        )?
+        .is_empty())
 }
 
 pub fn meta(host: &mut dyn Host, k: &str) -> Result<Option<String>> {

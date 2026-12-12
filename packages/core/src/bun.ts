@@ -136,7 +136,10 @@ export class BunBoard {
       const drained = this.drain();
       return drained.error ? { ...res, cascade_error: drained.error } : res;
     }
-    throw new Error("expire-first did not settle");
+    // The core only asks to expire the envelope's own card, and a committed
+    // expiry clears its lease, so this is reached only through a bug. It is
+    // reported like any other host failure, not thrown.
+    return { host_error: "expire-first did not settle after 8 expiries" };
   }
 
   /**
