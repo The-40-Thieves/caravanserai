@@ -74,7 +74,12 @@ export class BunBoard {
       try {
         this.#onCommit(ok as Committed);
       } catch (e) {
-        this.#onCommitError(e, ok as Committed);
+        try {
+          this.#onCommitError(e, ok as Committed);
+        } catch {
+          // The write has committed; a broken error handler must not make
+          // it look failed. Nothing is left to report to.
+        }
       }
     }
     return res;

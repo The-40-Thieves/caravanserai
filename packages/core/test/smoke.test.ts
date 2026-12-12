@@ -214,7 +214,10 @@ describe.skipIf(!present)("wasm core under bun:sqlite", () => {
         onCommit: () => {
           throw new Error("webhook down");
         },
-        onCommitError: (e) => seen.push(e),
+        onCommitError: (e) => {
+          seen.push(e);
+          throw new Error("logger down too");
+        },
       },
     );
     const seed = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("hex");
@@ -227,5 +230,27 @@ describe.skipIf(!present)("wasm core under bun:sqlite", () => {
     expect(b.send("alice", env("m1", "message", { recipient: "bob" }, {}))).toHaveProperty("ok");
     expect(seen).toHaveLength(1);
     expect(db.query("SELECT COUNT(*) FROM messages").values()[0]![0]).toBe(1);
+  });
+
+  test("a malformed admission reply fails the write instead of admitting it", async () => {
+    const core = await Core.load(readFileSync(WASM));
+    const db = new Database(":memory:");
+    const b = new BunBoard(core, db, {
+      now: () => T0,
+      edge: () => true,
+      admit: () => Number.NaN, // serializes as retry_after_ms: null
+      approve: () => ({ approval: "allow" }),
+    });
+    const seed = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("hex");
+    core.call({ sql: () => [], now: () => T0, edge: () => false, admit: () => undefined, approve: () => ({ approval: "deny" }) }, {
+      op: "open",
+      board: BOARD,
+      seed,
+    });
+    b.init();
+    expect(b.send("alice", env("m1", "message", { recipient: "bob" }, {}))).toEqual({
+      host_error: "host sent a malformed retry_after_ms",
+    });
+    expect(db.query("SELECT COUNT(*) FROM messages").values()[0]![0]).toBe(0);
   });
 });

@@ -174,9 +174,19 @@ impl<F: FnMut(&str) -> String> Host for JsonHost<F> {
         let v = self
             .ask(o(vec![("admit", Value::Array(vec![st(sender), st(kind)]))]))
             .map_err(|_| 1_000u64)?;
-        match field_int(&v, "retry_after_ms") {
-            Some(ms) => Err(ms.max(0) as u64),
+        // `{}` admits; `{"retry_after_ms": n}` limits. A retry_after_ms that
+        // is present but not a non-negative integer is a broken reply: the
+        // call fails (host_error) rather than letting the request through.
+        match field(&v, "retry_after_ms") {
             None => Ok(()),
+            Some(_) => match field_int(&v, "retry_after_ms") {
+                Some(ms) if ms >= 0 => Err(ms as u64),
+                _ => {
+                    self.failed
+                        .get_or_insert_with(|| "host sent a malformed retry_after_ms".to_owned());
+                    Err(1_000)
+                }
+            },
         }
     }
 
