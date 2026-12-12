@@ -1,0 +1,15 @@
+[package]
+name = "caravanserai-jcs"
+version = "0.1.0"
+description = "Plain JSON and RFC 8785 canonical bytes for caravanserai (spec/v1.md section 3)"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+
+[dev-dependencies]
+serde_json = "1"
+sha2 = "0.10"

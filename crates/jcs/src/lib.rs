@@ -1,0 +1,584 @@
+//! Plain JSON and RFC 8785 canonical bytes for caravanserai (spec/v1.md section 3).
+//!
+//! * [`parse`] reads raw bytes and refuses anything that is not plain JSON
+//!   except the integer range: bad syntax, invalid UTF-8, duplicate member
+//!   names, lone surrogates, nesting deeper than [`MAX_DEPTH`] and numbers
+//!   that overflow to infinity.
+//! * [`check_plain`] adds the integer range rule (and re-checks depth,
+//!   duplicates and finiteness for values built in code).
+//! * [`parse_plain`] is both, which is what a host runs on raw input.
+//! * [`canonicalize`] produces the RFC 8785 (JCS) serialization.
+//!
+//! No dependencies. Conformance is checked against the shared vectors in
+//! `spec/vectors` (THE-1932).
+
+#![forbid(unsafe_code)]
+
+use std::cmp::Ordering;
+use std::collections::HashSet;
+use std::fmt::Write as _;
+
+/// Deepest allowed nesting. The outermost object or array is depth 1.
+pub const MAX_DEPTH: usize = 32;
+
+/// 2^53 - 1. Numbers with no fractional part must lie within plus or minus this.
+pub const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+
+/// A JSON value. Objects keep members in input order; canonicalization sorts them.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    Null,
+    Bool(bool),
+    Number(f64),
+    String(String),
+    Array(Vec<Value>),
+    Object(Vec<(String, Value)>),
+}
+
+/// Why input is not plain JSON. Every reason is the wire error `not_plain_json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    Syntax,
+    InvalidUtf8,
+    DuplicateName,
+    LoneSurrogate,
+    TooDeep,
+    NotFinite,
+    IntegerOutOfRange,
+}
+
+impl Refusal {
+    /// The reason string used in `spec/vectors/plain.json`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Refusal::Syntax => "syntax",
+            Refusal::InvalidUtf8 => "invalid_utf8",
+            Refusal::DuplicateName => "duplicate_name",
+            Refusal::LoneSurrogate => "lone_surrogate",
+            Refusal::TooDeep => "too_deep",
+            Refusal::NotFinite => "not_finite",
+            Refusal::IntegerOutOfRange => "integer_out_of_range",
+        }
+    }
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+/// Parse raw JSON bytes, then apply [`check_plain`].
+pub fn parse_plain(bytes: &[u8]) -> Result<Value, Refusal> {
+    let v = parse(bytes)?;
+    check_plain(&v)?;
+    Ok(v)
+}
+
+/// Parse raw JSON bytes (RFC 8259 grammar, UTF-8, no byte order mark).
+/// Does not apply the integer range rule; see [`parse_plain`].
+pub fn parse(bytes: &[u8]) -> Result<Value, Refusal> {
+    let text = std::str::from_utf8(bytes).map_err(|_| Refusal::InvalidUtf8)?;
+    let mut p = Parser {
+        s: text.as_bytes(),
+        text,
+        i: 0,
+    };
+    p.ws();
+    let v = p.value(1)?;
+    p.ws();
+    if p.i != p.s.len() {
+        return Err(Refusal::Syntax);
+    }
+    Ok(v)
+}
+
+struct Parser<'a> {
+    s: &'a [u8],
+    text: &'a str,
+    i: usize,
+}
+
+impl Parser<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.s.get(self.i).copied()
+    }
+
+    fn ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.i += 1;
+        }
+    }
+
+    fn eat(&mut self, b: u8) -> Result<(), Refusal> {
+        if self.peek() == Some(b) {
+            self.i += 1;
+            Ok(())
+        } else {
+            Err(Refusal::Syntax)
+        }
+    }
+
+    fn lit(&mut self, word: &[u8], v: Value) -> Result<Value, Refusal> {
+        if self.s[self.i..].starts_with(word) {
+            self.i += word.len();
+            Ok(v)
+        } else {
+            Err(Refusal::Syntax)
+        }
+    }
+
+    /// `depth` is the depth a container starting here would have.
+    fn value(&mut self, depth: usize) -> Result<Value, Refusal> {
+        match self.peek().ok_or(Refusal::Syntax)? {
+            b'{' => self.object(depth),
+            b'[' => self.array(depth),
+            b'"' => Ok(Value::String(self.string()?)),
+            b't' => self.lit(b"true", Value::Bool(true)),
+            b'f' => self.lit(b"false", Value::Bool(false)),
+            b'n' => self.lit(b"null", Value::Null),
+            b'-' | b'0'..=b'9' => self.number(),
+            _ => Err(Refusal::Syntax),
+        }
+    }
+
+    fn array(&mut self, depth: usize) -> Result<Value, Refusal> {
+        if depth > MAX_DEPTH {
+            return Err(Refusal::TooDeep);
+        }
+        self.i += 1;
+        let mut items = Vec::new();
+        self.ws();
+        if self.peek() == Some(b']') {
+            self.i += 1;
+            return Ok(Value::Array(items));
+        }
+        loop {
+            self.ws();
+            items.push(self.value(depth + 1)?);
+            self.ws();
+            match self.peek() {
+                Some(b',') => self.i += 1,
+                Some(b']') => {
+                    self.i += 1;
+                    return Ok(Value::Array(items));
+                }
+                _ => return Err(Refusal::Syntax),
+            }
+        }
+    }
+
+    fn object(&mut self, depth: usize) -> Result<Value, Refusal> {
+        if depth > MAX_DEPTH {
+            return Err(Refusal::TooDeep);
+        }
+        self.i += 1;
+        let mut members = Vec::new();
+        let mut names = HashSet::new();
+        self.ws();
+        if self.peek() == Some(b'}') {
+            self.i += 1;
+            return Ok(Value::Object(members));
+        }
+        loop {
+            self.ws();
+            if self.peek() != Some(b'"') {
+                return Err(Refusal::Syntax);
+            }
+            let name = self.string()?;
+            if !names.insert(name.clone()) {
+                return Err(Refusal::DuplicateName);
+            }
+            self.ws();
+            self.eat(b':')?;
+            self.ws();
+            let v = self.value(depth + 1)?;
+            members.push((name, v));
+            self.ws();
+            match self.peek() {
+                Some(b',') => self.i += 1,
+                Some(b'}') => {
+                    self.i += 1;
+                    return Ok(Value::Object(members));
+                }
+                _ => return Err(Refusal::Syntax),
+            }
+        }
+    }
+
+    fn hex4(&mut self) -> Result<u32, Refusal> {
+        let h = self.s.get(self.i..self.i + 4).ok_or(Refusal::Syntax)?;
+        let mut n = 0u32;
+        for &c in h {
+            n = n * 16 + (c as char).to_digit(16).ok_or(Refusal::Syntax)?;
+        }
+        self.i += 4;
+        Ok(n)
+    }
+
+    fn string(&mut self) -> Result<String, Refusal> {
+        self.i += 1; // opening quote
+        let mut out = String::new();
+        loop {
+            let start = self.i;
+            while let Some(c) = self.peek() {
+                if c == b'"' || c == b'\\' || c < 0x20 {
+                    break;
+                }
+                self.i += 1;
+            }
+            out.push_str(&self.text[start..self.i]);
+            match self.peek().ok_or(Refusal::Syntax)? {
+                b'"' => {
+                    self.i += 1;
+                    return Ok(out);
+                }
+                b'\\' => {
+                    self.i += 1;
+                    let e = self.peek().ok_or(Refusal::Syntax)?;
+                    self.i += 1;
+                    match e {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{8}'),
+                        b'f' => out.push('\u{c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let u = self.hex4()?;
+                            let c = match u {
+                                0xD800..=0xDBFF => {
+                                    if !self.s[self.i..].starts_with(b"\\u") {
+                                        return Err(Refusal::LoneSurrogate);
+                                    }
+                                    self.i += 2;
+                                    let lo = self.hex4()?;
+                                    if !(0xDC00..=0xDFFF).contains(&lo) {
+                                        return Err(Refusal::LoneSurrogate);
+                                    }
+                                    0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00)
+                                }
+                                0xDC00..=0xDFFF => return Err(Refusal::LoneSurrogate),
+                                _ => u,
+                            };
+                            out.push(char::from_u32(c).ok_or(Refusal::LoneSurrogate)?);
+                        }
+                        _ => return Err(Refusal::Syntax),
+                    }
+                }
+                _ => return Err(Refusal::Syntax), // raw control character
+            }
+        }
+    }
+
+    fn digits(&mut self) -> usize {
+        let start = self.i;
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            self.i += 1;
+        }
+        self.i - start
+    }
+
+    fn number(&mut self) -> Result<Value, Refusal> {
+        let start = self.i;
+        if self.peek() == Some(b'-') {
+            self.i += 1;
+        }
+        match self.peek() {
+            Some(b'0') => {
+                self.i += 1;
+                if matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return Err(Refusal::Syntax);
+                }
+            }
+            Some(b'1'..=b'9') => {
+                self.digits();
+            }
+            _ => return Err(Refusal::Syntax),
+        }
+        if self.peek() == Some(b'.') {
+            self.i += 1;
+            if self.digits() == 0 {
+                return Err(Refusal::Syntax);
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.i += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.i += 1;
+            }
+            if self.digits() == 0 {
+                return Err(Refusal::Syntax);
+            }
+        }
+        // Rust's float parsing is correctly rounded, as RFC 8785 requires of the input side.
+        let x: f64 = self.text[start..self.i]
+            .parse()
+            .map_err(|_| Refusal::Syntax)?;
+        if !x.is_finite() {
+            return Err(Refusal::NotFinite);
+        }
+        Ok(Value::Number(x))
+    }
+}
+
+/// The rules of spec/v1.md section 3.1 that a parsed value can still break:
+/// integer range, finiteness, depth and duplicate names. Lone surrogates
+/// cannot occur in a Rust `String`.
+pub fn check_plain(v: &Value) -> Result<(), Refusal> {
+    check(v, 1)
+}
+
+fn check(v: &Value, depth: usize) -> Result<(), Refusal> {
+    match v {
+        Value::Number(x) => {
+            if !x.is_finite() {
+                Err(Refusal::NotFinite)
+            } else if x.fract() == 0.0 && x.abs() > MAX_SAFE_INTEGER {
+                Err(Refusal::IntegerOutOfRange)
+            } else {
+                Ok(())
+            }
+        }
+        Value::Array(items) => {
+            if depth > MAX_DEPTH {
+                return Err(Refusal::TooDeep);
+            }
+            items.iter().try_for_each(|i| check(i, depth + 1))
+        }
+        Value::Object(members) => {
+            if depth > MAX_DEPTH {
+                return Err(Refusal::TooDeep);
+            }
+            let mut names = HashSet::new();
+            for (k, v) in members {
+                if !names.insert(k.as_str()) {
+                    return Err(Refusal::DuplicateName);
+                }
+                check(v, depth + 1)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// RFC 8785 canonical serialization. Fails only on a non-finite number or a
+/// duplicate member name, neither of which [`parse`] can produce.
+pub fn canonicalize(v: &Value) -> Result<String, Refusal> {
+    let mut out = String::new();
+    write_value(v, &mut out)?;
+    Ok(out)
+}
+
+fn write_value(v: &Value, out: &mut String) -> Result<(), Refusal> {
+    match v {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(x) => out.push_str(&format_number(*x).ok_or(Refusal::NotFinite)?),
+        Value::String(s) => write_string(s, out),
+        Value::Array(items) => {
+            out.push('[');
+            for (n, item) in items.iter().enumerate() {
+                if n > 0 {
+                    out.push(',');
+                }
+                write_value(item, out)?;
+            }
+            out.push(']');
+        }
+        Value::Object(members) => {
+            let mut sorted: Vec<&(String, Value)> = members.iter().collect();
+            sorted.sort_by(|a, b| utf16_cmp(&a.0, &b.0));
+            if sorted.windows(2).any(|w| w[0].0 == w[1].0) {
+                return Err(Refusal::DuplicateName);
+            }
+            out.push('{');
+            for (n, (k, v)) in sorted.into_iter().enumerate() {
+                if n > 0 {
+                    out.push(',');
+                }
+                write_string(k, out);
+                out.push(':');
+                write_value(v, out)?;
+            }
+            out.push('}');
+        }
+    }
+    Ok(())
+}
+
+/// Member name order: UTF-16 code units, as RFC 8785 section 3.2.3 requires.
+pub fn utf16_cmp(a: &str, b: &str) -> Ordering {
+    a.encode_utf16().cmp(b.encode_utf16())
+}
+
+fn write_string(s: &str, out: &mut String) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{8}' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\u{c}' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// ECMAScript `Number.prototype.toString` for a finite double, which is the
+/// number form RFC 8785 requires. `-0` gives `"0"`. `None` for NaN or infinity.
+pub fn format_number(x: f64) -> Option<String> {
+    if !x.is_finite() {
+        return None;
+    }
+    if x == 0.0 {
+        return Some("0".to_owned());
+    }
+    // `{:e}` gives the shortest digits that round-trip, closest to the value:
+    // the digits ECMAScript's algorithm picks. Only the layout differs.
+    let sci = format!("{:e}", x.abs());
+    let (mantissa, exp) = sci.split_once('e')?;
+    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    let n = exp.parse::<i32>().ok()? + 1; // value = 0.digits * 10^n
+    let (digits, n) = even_on_tie(x.abs(), digits, n);
+    let k = digits.len() as i32;
+
+    let mut out = String::new();
+    if x < 0.0 {
+        out.push('-');
+    }
+    if k <= n && n <= 21 {
+        out.push_str(&digits);
+        out.extend(std::iter::repeat_n('0', (n - k) as usize));
+    } else if 0 < n && n <= 21 {
+        out.push_str(&digits[..n as usize]);
+        out.push('.');
+        out.push_str(&digits[n as usize..]);
+    } else if -6 < n && n <= 0 {
+        out.push_str("0.");
+        out.extend(std::iter::repeat_n('0', (-n) as usize));
+        out.push_str(&digits);
+    } else {
+        let e = n - 1;
+        out.push_str(&digits[..1]);
+        if k > 1 {
+            out.push('.');
+            out.push_str(&digits[1..]);
+        }
+        let _ = write!(out, "e{}{}", if e < 0 { '-' } else { '+' }, e.abs());
+    }
+    Some(out)
+}
+
+/// ECMAScript breaks an exact tie between two shortest digit strings by
+/// taking the one whose last digit is even; Rust's formatter rounds the tie
+/// up. A tie happens only when the double's exact decimal value has one more
+/// significant digit than the shortest form and that digit is 5.
+fn even_on_tie(a: f64, digits: String, n: i32) -> (String, i32) {
+    let exact = format!("{a:.1100e}"); // every finite double is exact within 1100 digits
+    let Some((m, e)) = exact.split_once('e') else {
+        return (digits, n);
+    };
+    let Ok(e) = e.parse::<i32>() else {
+        return (digits, n);
+    };
+    let exact_digits: String = m.chars().filter(|c| *c != '.').collect();
+    let exact_digits = exact_digits.trim_end_matches('0');
+    if exact_digits.len() < 2 || !exact_digits.ends_with('5') {
+        return (digits, n);
+    }
+    let lo = exact_digits[..exact_digits.len() - 1].to_owned();
+    let (lo, lo_n) = (lo.trim_end_matches('0').to_owned(), e + 1);
+    let (hi, hi_n) = increment(&exact_digits[..exact_digits.len() - 1], e + 1);
+    let is_ours = |d: &str, nn: i32| d == digits && nn == n;
+    if !is_ours(&lo, lo_n) && !is_ours(&hi, hi_n) {
+        return (digits, n);
+    }
+    let round_trips = |d: &str, nn: i32| format!("0.{d}e{nn}").parse::<f64>().ok() == Some(a);
+    let k = digits.len();
+    let candidates: Vec<(String, i32)> = [(lo, lo_n), (hi, hi_n)]
+        .into_iter()
+        .filter(|(d, nn)| d.len() == k && round_trips(d, *nn))
+        .collect();
+    if candidates.len() == 2 {
+        let even = |d: &str| (d.as_bytes()[d.len() - 1] - b'0') % 2 == 0;
+        if let Some(c) = candidates.into_iter().find(|(d, _)| even(d)) {
+            return c;
+        }
+    }
+    (digits, n)
+}
+
+/// Adds one unit in the last place to a digit string; returns trimmed digits and the new n.
+fn increment(d: &str, n: i32) -> (String, i32) {
+    let mut b = d.as_bytes().to_vec();
+    let mut i = b.len();
+    loop {
+        if i == 0 {
+            b.insert(0, b'1');
+            let s = String::from_utf8(b).unwrap_or_default();
+            return (s.trim_end_matches('0').to_owned(), n + 1);
+        }
+        i -= 1;
+        if b[i] == b'9' {
+            b[i] = b'0';
+        } else {
+            b[i] += 1;
+            break;
+        }
+    }
+    let s = String::from_utf8(b).unwrap_or_default();
+    (s.trim_end_matches('0').to_owned(), n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers() {
+        for (x, s) in [
+            (0.0, "0"),
+            (-0.0, "0"),
+            (1e21, "1e+21"),
+            (1e20, "100000000000000000000"),
+            (1e-7, "1e-7"),
+            (1e-6, "0.000001"),
+            (f64::from_bits(0x4314_3ff3_c1cb_0959), "1424953923781206.2"), // exact tie, 1424953923781206.25
+            (5e-324, "5e-324"),
+            (123.456, "123.456"),
+            (-1.5, "-1.5"),
+        ] {
+            assert_eq!(format_number(x).as_deref(), Some(s), "{x}");
+        }
+        assert_eq!(format_number(f64::NAN), None);
+    }
+
+    #[test]
+    fn constructed_values() {
+        let dup = Value::Object(vec![("a".into(), Value::Null), ("a".into(), Value::Null)]);
+        assert_eq!(check_plain(&dup), Err(Refusal::DuplicateName));
+        assert_eq!(canonicalize(&dup), Err(Refusal::DuplicateName));
+        assert_eq!(
+            canonicalize(&Value::Number(f64::INFINITY)),
+            Err(Refusal::NotFinite)
+        );
+        let mut deep = Value::Array(vec![]);
+        for _ in 0..MAX_DEPTH {
+            deep = Value::Array(vec![deep]);
+        }
+        assert_eq!(check_plain(&deep), Err(Refusal::TooDeep));
+    }
+}

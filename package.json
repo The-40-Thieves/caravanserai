@@ -1,0 +1,16 @@
+{
+  "name": "caravanserai",
+  "private": true,
+  "license": "Apache-2.0",
+  "workspaces": ["packages/*"],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "vectors": "bun spec/vectors/generate.ts",
+    "vectors:check": "bun spec/vectors/generate.ts --check"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "typescript": "^5"
+  }
+}
