@@ -26,23 +26,21 @@ pub struct Inbox {
 }
 
 impl Inbox {
-    pub fn to_value(&self) -> Value {
-        let items = self
-            .items
-            .iter()
-            .map(|i| {
-                obj([
-                    ("dseq", n(i.dseq)),
-                    ("envelope", Some(parse_stored(&i.envelope))),
-                    ("receipt", Some(parse_stored(&i.receipt))),
-                ])
-            })
-            .collect();
-        obj([
+    /// The wire form. Fails only when a stored envelope or receipt is corrupt.
+    pub fn to_value(&self) -> crate::Result<Value> {
+        let mut items = Vec::with_capacity(self.items.len());
+        for i in &self.items {
+            items.push(obj([
+                ("dseq", n(i.dseq)),
+                ("envelope", Some(parse_stored(&i.envelope)?)),
+                ("receipt", Some(parse_stored(&i.receipt)?)),
+            ]));
+        }
+        Ok(obj([
             ("epoch", s(&self.epoch)),
             ("cursor", n(self.cursor)),
             ("items", Some(Value::Array(items))),
-        ])
+        ]))
     }
 }
 

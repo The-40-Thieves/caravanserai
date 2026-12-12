@@ -180,7 +180,7 @@ impl Fixture {
     pub fn new() -> Self {
         let mut host = TestHost::new();
         let board = Board::new(BOARD_ID, Ed25519Signer::from_seed(&[7; 32])).unwrap();
-        tx(&mut host, |h| board.init(h)).unwrap();
+        tx(&mut host, |h| board.init(h, &[7; 16])).unwrap();
         Fixture {
             host,
             board,

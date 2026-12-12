@@ -27,14 +27,24 @@ cargo build -p caravanserai-core-wasm --target wasm32-unknown-unknown --release
 | `op` | Members | `ok` |
 | --- | --- | --- |
 | `open` | `board`, `seed` (64 hex digits, the Ed25519 seed) | `{"key": <key id>}` |
-| `init` | | `{}` |
-| `send` | `agent`, `envelope` | see below |
+| `init` | `nonce` (16 random bytes as 32 hex digits) | `{}` |
+| `send` | `agent`, `envelope` (the envelope's raw JSON text, as a string) | see below |
 | `expire` | `card` | committed or `null` |
 | `cascade_next` | | committed or `null` |
 | `next_expiry` | | ms or `null` |
 | `inbox` | `agent`, optional `limit` | `{epoch, cursor, items}` |
 | `ack` | `agent`, `epoch`, `through` | `{epoch, cursor}` |
 | `ready` | `agent`, optional `limit` | ready cards |
+
+The envelope travels as text so the core sees duplicate member names and
+applies the depth limit to the envelope alone, not to this request. A shell
+that holds a parsed value runs the plain-JSON checks on it first
+(`checkPlain` in `@caravanserai/jcs`), since `JSON.stringify` turns `NaN`
+into `null` and drops `undefined` members.
+
+`init` refuses a store that belongs to another board before changing it. The
+nonce makes the delivery epoch unique even when a store is rebuilt within one
+millisecond.
 
 `open` holds no host state and needs no transaction. Every other call can
 read or write SQL and must run inside one transaction the shell owns.
@@ -51,7 +61,9 @@ A response is one of:
 - `{"host_error": <text>}`: the host failed. Roll back.
 
 After a committed write with `cascades: true`, call `cascade_next` in its own
-transaction until it returns `null`.
+transaction until it returns `null`. Every committed write, the shell's own
+expiries and cascades included, carries `wake` events for the shell to send;
+`BunBoard` reports each one through its `onCommit` option.
 
 ## Host requests (`host`)
 

@@ -5,7 +5,7 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
-import { BunBoard } from "../src/bun";
+import { BunBoard, type Committed } from "../src/bun";
 import { Core } from "../src/index";
 
 const WASM = new URL(
@@ -27,12 +27,13 @@ async function board(edges: [string, string, string][], clock?: () => number) {
   const db = new Database(":memory:");
   let now = T0;
   const allowed = new Set(edges.map((e) => e.join("\u0000")));
+  const committed: Committed[] = [];
   const b = new BunBoard(core, db, {
     now: clock ?? (() => now),
     edge: (s, r, a) => allowed.has([s, r, a].join("\u0000")),
     admit: () => undefined,
     approve: () => ({ approval: "allow" }),
-  });
+  }, { onCommit: (c) => committed.push(c) });
   const seed = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("hex");
   const opened = core.call({ sql: () => [], now: () => now, edge: () => false, admit: () => undefined, approve: () => ({ approval: "deny" }) }, {
     op: "open",
@@ -40,8 +41,8 @@ async function board(edges: [string, string, string][], clock?: () => number) {
     seed,
   });
   expect(opened).toHaveProperty("ok.key");
-  expect(b.write({ op: "init" })).toEqual({ ok: {} });
-  return { b, db, advance: (ms: number) => (now += ms) };
+  expect(b.init()).toEqual({ ok: {} });
+  return { b, db, committed, advance: (ms: number) => (now += ms) };
 }
 
 describe.skipIf(!present)("wasm core under bun:sqlite", () => {
@@ -107,5 +108,49 @@ describe.skipIf(!present)("wasm core under bun:sqlite", () => {
     const res = b.send("alice", env("m1", "message", { recipient: "bob" }, {}));
     expect(res).toEqual({ host_error: "clock unavailable" });
     expect(db.query("SELECT COUNT(*) FROM messages").values()[0]![0]).toBe(0);
+  });
+
+  test("parsed envelopes are checked before serialization; raw text keeps its own depth", async () => {
+    const { b, db } = await board([["alice", "bob", "message"]]);
+    for (const bad of [{ x: Number.NaN }, { x: undefined }, { x: [1, , 2] }]) {
+      expect(b.send("alice", env("m1", "message", { recipient: "bob" }, bad))).toMatchObject({
+        error: "not_plain_json",
+        status: 400,
+      });
+    }
+    expect(db.query("SELECT COUNT(*) FROM messages").values()[0]![0]).toBe(0);
+
+    // Raw text: duplicate names are still caught by the core.
+    const dup = `{"v":1,"v":1,"board":"${BOARD}","message_id":"d","recipient":"bob","kind":"message","payload":{}}`;
+    expect(b.send("alice", dup)).toMatchObject({ error: "not_plain_json", details: { reason: "duplicate_name" } });
+
+    // An envelope at the depth limit (32: envelope, payload, 30 arrays) is
+    // accepted: the request wrapper does not count against it.
+    let deep: unknown = 0;
+    for (let i = 0; i < 30; i++) deep = [deep];
+    expect(b.send("alice", env("deep", "message", { recipient: "bob" }, { x: deep }))).toHaveProperty("ok");
+    // One level more is refused.
+    expect(b.send("alice", env("deeper", "message", { recipient: "bob" }, { x: [deep] }))).toMatchObject({
+      error: "not_plain_json",
+      details: { reason: "too_deep" },
+    });
+  });
+
+  test("onCommit sees the shell's own expiry writes", async () => {
+    const actions = ["card.create", "card.claim"];
+    const edges = ["alice", "bob"].flatMap((a) => actions.map((k) => [a, "@board", k] as [string, string, string]));
+    const { b, committed, advance } = await board(edges);
+    const card = (id: string, extra: Record<string, unknown> = {}) => ({ card: { id, ...extra }, recipient: "@board" });
+    b.send("alice", env("c", "card.create", card("T1"), { title: "t" }));
+    b.send("bob", env("k1", "card.claim", card("T1", { generation: 1 }), { lease_ms: 1000 }));
+    advance(1000);
+    committed.length = 0;
+    b.send("alice", env("k2", "card.claim", card("T1", { generation: 3 }), {}));
+    // The expiry and the claim each committed, and both reported.
+    const ids = committed.map((c) => JSON.parse(c.receipt).message_id as string);
+    expect(ids).toHaveLength(2);
+    expect(ids[0]).toStartWith("board.expire.");
+    expect(ids[1]).toBe("k2");
+    expect(committed[0]!.wake.length).toBeGreaterThan(0);
   });
 });

@@ -12,6 +12,9 @@
     "packages/core": {
       "name": "@caravanserai/core",
       "version": "0.1.0",
+      "dependencies": {
+        "@caravanserai/jcs": "workspace:*",
+      },
     },
     "packages/jcs": {
       "name": "@caravanserai/jcs",

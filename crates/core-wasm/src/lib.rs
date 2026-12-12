@@ -255,11 +255,35 @@ pub fn dispatch(host: &mut dyn Host, request: &str) -> String {
         let id = board.id().to_owned();
         let agent = field_str(&req, "agent").unwrap_or_default();
         let result: Result<Value, Error> = match op {
-            "init" => board.init(host).map(|_| o(vec![])),
-            "send" => {
-                let Some(envelope) = field(&req, "envelope") else {
-                    return to_text(&bad_request("envelope", "send needs an envelope"));
+            "init" => {
+                let Some(nonce) = field_str(&req, "nonce").and_then(hex16) else {
+                    return to_text(&bad_request(
+                        "nonce",
+                        "init needs 16 random bytes as 32 hex digits",
+                    ));
                 };
+                board.init(host, &nonce).map(|_| o(vec![]))
+            }
+            "send" => {
+                // The envelope travels as its raw JSON text, so duplicate
+                // names are still visible and its depth limit is its own,
+                // not shared with this request's wrapper.
+                let Some(text) = field_str(&req, "envelope") else {
+                    return to_text(&bad_request(
+                        "envelope",
+                        "send needs the envelope as JSON text",
+                    ));
+                };
+                let parsed = match jcs::parse(text.as_bytes()) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return to_text(&refused(
+                            &Refusal::new("not_plain_json", "envelope is not plain JSON")
+                                .detail("reason", e.as_str()),
+                        ));
+                    }
+                };
+                let envelope = &parsed;
                 return match board.send(host, agent, envelope) {
                     Ok(Sent::Committed(c)) => to_text(&ok(committed(c, &id))),
                     Ok(Sent::Duplicate(r)) => to_text(&o(vec![("duplicate", st(&r))])),
@@ -276,7 +300,7 @@ pub fn dispatch(host: &mut dyn Host, request: &str) -> String {
             "next_expiry" => board.next_expiry(host).map(|t| t.map_or(Value::Null, num)),
             "inbox" => board
                 .inbox(host, agent, field_int(&req, "limit"))
-                .map(|i| i.to_value()),
+                .and_then(|i| i.to_value()),
             "ack" => {
                 let (Some(epoch), Some(through)) =
                     (field_str(&req, "epoch"), field_int(&req, "through"))
@@ -302,6 +326,13 @@ fn error_text(e: Error) -> String {
         Error::Refused(r) => to_text(&refused(&r)),
         Error::Host(h) => to_text(&o(vec![("host_error", st(&h.0))])),
     }
+}
+
+fn hex16(s: &str) -> Option<[u8; 16]> {
+    let wide = hex32(&format!("{s}{}", "0".repeat(32)))?;
+    (s.len() == 32)
+        .then(|| wide[..16].try_into().ok())
+        .flatten()
 }
 
 fn hex32(s: &str) -> Option<[u8; 32]> {

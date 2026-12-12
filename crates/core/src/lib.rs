@@ -188,7 +188,10 @@ impl<S: Signer> Board<S> {
 
     /// Create the tables if they do not exist and record the board ID.
     /// Refuses a store that belongs to another board.
-    pub fn init(&self, host: &mut dyn Host) -> Result<()> {
-        schema::init(host, &self.id)
+    /// Create the store, or check that it belongs to this board. `nonce` is
+    /// 16 random bytes from the shell; it makes the delivery epoch unique
+    /// even when a store is rebuilt within the same millisecond.
+    pub fn init(&self, host: &mut dyn Host, nonce: &[u8; 16]) -> Result<()> {
+        schema::init(host, &self.id, nonce)
     }
 }

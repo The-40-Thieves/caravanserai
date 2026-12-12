@@ -3,7 +3,7 @@
 mod common;
 
 use caravanserai_core::jcs::Value;
-use caravanserai_core::{Approval, Board, Ed25519Signer, Error, Refusal, verify_chain};
+use caravanserai_core::{Approval, Board, Ed25519Signer, Error, Host, Refusal, verify_chain};
 use common::*;
 
 const A: &str = "alice";
@@ -1230,5 +1230,87 @@ fn agent_kind_receipts_have_no_card_member() {
         card_state(&mut f, "T1").1,
         1,
         "context does not bump the generation"
+    );
+}
+
+// ---------- init and stored data ----------
+
+#[test]
+fn init_refuses_a_foreign_store_unchanged_and_epochs_differ() {
+    let mut f = Fixture::new();
+    let tables = |f: &mut Fixture| {
+        f.query_one("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'")[0]
+            .int()
+            .unwrap()
+    };
+    let before = tables(&mut f);
+    let other = Board::new(
+        "01JF3Q2Z8X5V7W9Y0A1B2C3D4F",
+        Ed25519Signer::from_seed(&[8; 32]),
+    )
+    .unwrap();
+    let err = other.init(&mut f.host, &[1; 16]).unwrap_err();
+    assert!(matches!(err, caravanserai_core::Error::Refused(ref r) if r.code == "bad_request"));
+    assert_eq!(tables(&mut f), before);
+    // Re-init of the same board is a no-op.
+    let epoch = f.query_one("SELECT v FROM meta WHERE k = 'epoch'")[0]
+        .text()
+        .unwrap()
+        .to_owned();
+    f.board.init(&mut f.host, &[9; 16]).unwrap();
+    assert_eq!(
+        f.query_one("SELECT v FROM meta WHERE k = 'epoch'")[0]
+            .text()
+            .unwrap(),
+        epoch
+    );
+
+    // Two fresh stores built in the same millisecond get different epochs.
+    let mut g = TestHost::new();
+    f.board.init(&mut g, &[1; 16]).unwrap();
+    let e2 = g.sql("SELECT v FROM meta WHERE k = 'epoch'", &[]).unwrap()[0][0]
+        .text()
+        .unwrap()
+        .to_owned();
+    assert_ne!(e2, epoch);
+}
+
+#[test]
+fn corrupt_stored_envelope_is_a_host_error() {
+    let mut f = messaging();
+    f.send(A, &env("m1", B, "message", "", "{}")).receipt();
+    f.host
+        .sql("UPDATE messages SET envelope = '{broken'", &[])
+        .unwrap();
+    let inbox = f.board.inbox(&mut f.host, B, None).unwrap();
+    assert!(matches!(
+        inbox.to_value(),
+        Err(caravanserai_core::Error::Host(_))
+    ));
+}
+
+#[test]
+fn link_on_a_held_card_names_its_state() {
+    let mut f = cards();
+    create(&mut f, A, "T1", r#"{"title":"t"}"#).receipt();
+    create(&mut f, A, "P1", r#"{"title":"p"}"#).receipt();
+    f.send(
+        B,
+        &card_env("c1", "card.claim", r#"{"id":"T1","generation":1}"#, "{}"),
+    )
+    .receipt();
+    let o = f.send(
+        A,
+        &card_env(
+            "l1",
+            "card.link",
+            r#"{"id":"T1","generation":2}"#,
+            r#"{"prerequisite":"P1"}"#,
+        ),
+    );
+    assert_eq!(o.code(), "illegal_transition");
+    assert_eq!(
+        (text(&o.detail("from")), text(&o.detail("to"))),
+        ("working", "working")
     );
 }

@@ -70,7 +70,9 @@ pub fn hash(v: &Value) -> String {
     format!("sha256:{}", sha_hex(canonical(v).as_bytes()))
 }
 
-/// Parse JSON text the core itself stored.
-pub fn parse_stored(text: &str) -> Value {
-    jcs::parse(text.as_bytes()).unwrap_or(Value::Null)
+/// Parse JSON text the core itself stored. Text that does not parse means
+/// the store is corrupt: that is a host failure, never a silent null.
+pub fn parse_stored(text: &str) -> crate::Result<Value> {
+    jcs::parse(text.as_bytes())
+        .map_err(|e| crate::HostError(format!("stored JSON is corrupt: {}", e.as_str())).into())
 }

@@ -601,7 +601,18 @@ impl<S: Signer> Board<S> {
                 }
             },
             Kind::Link if c.state != "submitted" || c.holder.is_some() => {
-                return Err(illegal(&c.state));
+                // card.link changes no state, so `to` is the current state.
+                return Err(Refusal::new(
+                    "illegal_transition",
+                    format!(
+                        "card {card_id} takes card.link only while submitted with no holder (it is {}{})",
+                        c.state,
+                        if c.holder.is_some() { ", held" } else { "" }
+                    ),
+                )
+                .detail("from", c.state.as_str())
+                .detail("to", c.state.as_str())
+                .into());
             }
             _ => {}
         }

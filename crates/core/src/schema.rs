@@ -57,29 +57,40 @@ const DDL: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS cascade_queue (pos INTEGER PRIMARY KEY AUTOINCREMENT, dependent TEXT NOT NULL, cause TEXT NOT NULL)",
 ];
 
-pub fn init(host: &mut dyn Host, board: &str) -> Result<()> {
+pub fn init(host: &mut dyn Host, board: &str, nonce: &[u8; 16]) -> Result<()> {
+    // Check ownership before touching anything: a store that belongs to
+    // another board is refused unchanged.
+    let has_meta = !host
+        .sql(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'",
+            &[],
+        )?
+        .is_empty();
+    let owner = if has_meta { meta(host, "board")? } else { None };
+    if let Some(other) = owner.as_deref()
+        && other != board
+    {
+        return Err(Error::Refused(
+            Refusal::new("bad_request", format!("store belongs to board {other}"))
+                .detail("path", "board"),
+        ));
+    }
     for stmt in DDL {
         host.sql(stmt, &[])?;
     }
-    match meta(host, "board")? {
-        Some(b) if b == board => Ok(()),
-        Some(other) => Err(Error::Refused(
-            Refusal::new("bad_request", format!("store belongs to board {other}"))
-                .detail("path", "board"),
-        )),
-        None => {
-            set_meta(host, "board", board)?;
-            set_meta(host, "head", &format!("sha256:{}", "0".repeat(64)))?;
-            set_meta(host, "seq", "0")?;
-            let now = host.now();
-            set_meta(
-                host,
-                "epoch",
-                &ulid(now, &sha_hex(format!("{board}/{now}").as_bytes())),
-            )?;
-            Ok(())
-        }
+    if owner.is_none() {
+        set_meta(host, "head", &format!("sha256:{}", "0".repeat(64)))?;
+        set_meta(host, "seq", "0")?;
+        let now = host.now();
+        let mut seed = Vec::with_capacity(board.len() + 16);
+        seed.extend_from_slice(board.as_bytes());
+        seed.extend_from_slice(nonce);
+        set_meta(host, "epoch", &ulid(now, &sha_hex(&seed)))?;
+        // The board marker goes last: an init that fails part way, outside
+        // a transaction, is redone in full on the next start.
+        set_meta(host, "board", board)?;
     }
+    Ok(())
 }
 
 pub fn meta(host: &mut dyn Host, k: &str) -> Result<Option<String>> {
