@@ -1,0 +1,675 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/The-40-Thieves/caravanserai/spec/schemas/envelope.schema.json",
+  "title": "caravanserai v1 envelope",
+  "description": "Section 4 to 6. Shape only: reply, edge and card rules need board state. A client may omit sender; board-generated kinds are never accepted from a client (section 4).",
+  "oneOf": [
+    {
+      "title": "agent kinds",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "v",
+        "board",
+        "message_id",
+        "recipient",
+        "kind",
+        "payload"
+      ],
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "board": {
+          "$ref": "common.schema.json#/$defs/board_id"
+        },
+        "kind": {
+          "enum": [
+            "message",
+            "assign",
+            "progress",
+            "result",
+            "cancel"
+          ]
+        },
+        "message_id": {
+          "$ref": "common.schema.json#/$defs/agent_message_id"
+        },
+        "sender": {
+          "$ref": "common.schema.json#/$defs/agent_id"
+        },
+        "recipient": {
+          "$ref": "common.schema.json#/$defs/agent_id"
+        },
+        "reply_to": {
+          "$ref": "common.schema.json#/$defs/message_id"
+        },
+        "card": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id"
+          ],
+          "properties": {
+            "id": {
+              "$ref": "common.schema.json#/$defs/card_id"
+            }
+          }
+        },
+        "payload": {
+          "type": "object"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "result"
+              }
+            },
+            "type": "object"
+          },
+          "then": {
+            "properties": {
+              "payload": {
+                "required": [
+                  "status"
+                ],
+                "properties": {
+                  "status": {
+                    "$ref": "common.schema.json#/$defs/terminal_status"
+                  }
+                },
+                "type": "object"
+              }
+            },
+            "type": "object"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "assign",
+                  "cancel"
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "then": {
+            "not": {
+              "required": [
+                "reply_to"
+              ],
+              "type": "object"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "title": "card.create",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "v",
+        "board",
+        "message_id",
+        "recipient",
+        "kind",
+        "card",
+        "payload"
+      ],
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "board": {
+          "$ref": "common.schema.json#/$defs/board_id"
+        },
+        "kind": {
+          "const": "card.create"
+        },
+        "message_id": {
+          "$ref": "common.schema.json#/$defs/agent_message_id"
+        },
+        "sender": {
+          "$ref": "common.schema.json#/$defs/agent_id"
+        },
+        "recipient": {
+          "const": "@board"
+        },
+        "card": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id"
+          ],
+          "properties": {
+            "id": {
+              "$ref": "common.schema.json#/$defs/card_id"
+            }
+          }
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "title"
+          ],
+          "properties": {
+            "title": {
+              "type": "string",
+              "minLength": 1
+            },
+            "owner": {
+              "$ref": "common.schema.json#/$defs/agent_id"
+            },
+            "reviewer": {
+              "$ref": "common.schema.json#/$defs/agent_id"
+            },
+            "prerequisites": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "card",
+                  "on_failure"
+                ],
+                "properties": {
+                  "card": {
+                    "$ref": "common.schema.json#/$defs/card_id"
+                  },
+                  "on_failure": {
+                    "$ref": "common.schema.json#/$defs/on_failure"
+                  }
+                }
+              }
+            },
+            "body": {
+              "type": "object"
+            }
+          }
+        }
+      }
+    },
+    {
+      "title": "card.claim",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "v",
+        "board",
+        "message_id",
+        "recipient",
+        "kind",
+        "card",
+        "payload"
+      ],
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "board": {
+          "$ref": "common.schema.json#/$defs/board_id"
+        },
+        "kind": {
+          "const": "card.claim"
+        },
+        "message_id": {
+          "$ref": "common.schema.json#/$defs/agent_message_id"
+        },
+        "sender": {
+          "$ref": "common.schema.json#/$defs/agent_id"
+        },
+        "recipient": {
+          "const": "@board"
+        },
+        "card": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "generation"
+          ],
+          "properties": {
+            "id": {
+              "$ref": "common.schema.json#/$defs/card_id"
+            },
+            "generation": {
+              "$ref": "common.schema.json#/$defs/seq"
+            }
+          }
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [],
+          "properties": {
+            "lease_ms": {
+              "$ref": "common.schema.json#/$defs/lease_ms"
+            }
+          }
+        }
+      }
+    },
+    {
+      "title": "card.heartbeat",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "v",
+        "board",
+        "message_id",
+        "recipient",
+        "kind",
+        "card",
+        "payload"
+      ],
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "board": {
+          "$ref": "common.schema.json#/$defs/board_id"
+        },
+        "kind": {
+          "const": "card.heartbeat"
+        },
+        "message_id": {
+          "$ref": "common.schema.json#/$defs/agent_message_id"
+        },
+        "sender": {
+          "$ref": "common.schema.json#/$defs/agent_id"
+        },
+        "recipient": {
+          "const": "@board"
+        },
+        "card": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "lease_epoch"
+          ],
+          "properties": {
+            "id": {
+              "$ref": "common.schema.json#/$defs/card_id"
+            },
+            "lease_epoch": {
+              "$ref": "common.schema.json#/$defs/counter"
+            }
+          }
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [],
+          "properties": {
+            "lease_ms": {
+              "$ref": "common.schema.json#/$defs/lease_ms"
+            }
+          }
+        }
+      }
+    },
+    {
+      "title": "card.transition",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "v",
+        "board",
+        "message_id",
+        "recipient",
+        "kind",
+        "card",
+        "payload"
+      ],
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "board": {
+          "$ref": "common.schema.json#/$defs/board_id"
+        },
+        "kind": {
+          "const": "card.transition"
+        },
+        "message_id": {
+          "$ref": "common.schema.json#/$defs/agent_message_id"
+        },
+        "sender": {
+          "$ref": "common.schema.json#/$defs/agent_id"
+        },
+        "recipient": {
+          "const": "@board"
+        },
+        "card": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "generation"
+          ],
+          "properties": {
+            "id": {
+              "$ref": "common.schema.json#/$defs/card_id"
+            },
+            "generation": {
+              "$ref": "common.schema.json#/$defs/seq"
+            },
+            "lease_epoch": {
+              "$ref": "common.schema.json#/$defs/counter"
+            }
+          }
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "to"
+          ],
+          "properties": {
+            "to": {
+              "$ref": "common.schema.json#/$defs/card_state"
+            },
+            "awaiting": {
+              "enum": [
+                "input",
+                "review"
+              ]
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "if": {
+            "properties": {
+              "to": {
+                "const": "input-required"
+              }
+            },
+            "type": "object"
+          },
+          "then": {
+            "required": [
+              "awaiting"
+            ],
+            "type": "object"
+          },
+          "else": {
+            "not": {
+              "required": [
+                "awaiting"
+              ],
+              "type": "object"
+            }
+          }
+        }
+      }
+    },
+    {
+      "title": "card.link",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "v",
+        "board",
+        "message_id",
+        "recipient",
+        "kind",
+        "card",
+        "payload"
+      ],
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "board": {
+          "$ref": "common.schema.json#/$defs/board_id"
+        },
+        "kind": {
+          "const": "card.link"
+        },
+        "message_id": {
+          "$ref": "common.schema.json#/$defs/agent_message_id"
+        },
+        "sender": {
+          "$ref": "common.schema.json#/$defs/agent_id"
+        },
+        "recipient": {
+          "const": "@board"
+        },
+        "card": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "generation"
+          ],
+          "properties": {
+            "id": {
+              "$ref": "common.schema.json#/$defs/card_id"
+            },
+            "generation": {
+              "$ref": "common.schema.json#/$defs/seq"
+            },
+            "lease_epoch": {
+              "$ref": "common.schema.json#/$defs/counter"
+            }
+          }
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "prerequisite"
+          ],
+          "properties": {
+            "prerequisite": {
+              "$ref": "common.schema.json#/$defs/card_id"
+            },
+            "on_failure": {
+              "$ref": "common.schema.json#/$defs/on_failure"
+            }
+          }
+        }
+      }
+    },
+    {
+      "title": "card.handoff",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "v",
+        "board",
+        "message_id",
+        "recipient",
+        "kind",
+        "card",
+        "payload"
+      ],
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "board": {
+          "$ref": "common.schema.json#/$defs/board_id"
+        },
+        "kind": {
+          "const": "card.handoff"
+        },
+        "message_id": {
+          "$ref": "common.schema.json#/$defs/agent_message_id"
+        },
+        "sender": {
+          "$ref": "common.schema.json#/$defs/agent_id"
+        },
+        "recipient": {
+          "const": "@board"
+        },
+        "card": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "generation"
+          ],
+          "properties": {
+            "id": {
+              "$ref": "common.schema.json#/$defs/card_id"
+            },
+            "generation": {
+              "$ref": "common.schema.json#/$defs/seq"
+            },
+            "lease_epoch": {
+              "$ref": "common.schema.json#/$defs/counter"
+            }
+          }
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "to"
+          ],
+          "properties": {
+            "to": {
+              "$ref": "common.schema.json#/$defs/agent_id"
+            }
+          }
+        }
+      }
+    },
+    {
+      "title": "card.expire",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "v",
+        "board",
+        "message_id",
+        "sender",
+        "recipient",
+        "kind",
+        "card",
+        "payload"
+      ],
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "board": {
+          "$ref": "common.schema.json#/$defs/board_id"
+        },
+        "kind": {
+          "const": "card.expire"
+        },
+        "message_id": {
+          "type": "string",
+          "pattern": "^board\\.expire\\.[0-9a-f]{64}\\.(0|[1-9][0-9]{0,15})$"
+        },
+        "sender": {
+          "const": "@board"
+        },
+        "recipient": {
+          "const": "@board"
+        },
+        "card": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id"
+          ],
+          "properties": {
+            "id": {
+              "$ref": "common.schema.json#/$defs/card_id"
+            }
+          }
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "lease_epoch"
+          ],
+          "properties": {
+            "lease_epoch": {
+              "$ref": "common.schema.json#/$defs/counter"
+            }
+          }
+        }
+      }
+    },
+    {
+      "title": "card.cascade",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "v",
+        "board",
+        "message_id",
+        "sender",
+        "recipient",
+        "kind",
+        "card",
+        "payload"
+      ],
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "board": {
+          "$ref": "common.schema.json#/$defs/board_id"
+        },
+        "kind": {
+          "const": "card.cascade"
+        },
+        "message_id": {
+          "type": "string",
+          "pattern": "^board\\.cascade\\.[0-9a-f]{64}$"
+        },
+        "sender": {
+          "const": "@board"
+        },
+        "recipient": {
+          "const": "@board"
+        },
+        "card": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id"
+          ],
+          "properties": {
+            "id": {
+              "$ref": "common.schema.json#/$defs/card_id"
+            }
+          }
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "cause",
+            "reason"
+          ],
+          "properties": {
+            "cause": {
+              "$ref": "common.schema.json#/$defs/card_id"
+            },
+            "reason": {
+              "const": "prerequisite_failed"
+            }
+          }
+        }
+      }
+    }
+  ]
+}

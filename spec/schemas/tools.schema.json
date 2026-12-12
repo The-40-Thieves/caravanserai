@@ -1,0 +1,306 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/The-40-Thieves/caravanserai/spec/schemas/tools.schema.json",
+  "title": "caravanserai v1 MCP tools",
+  "description": "Section 11. Input and output schemas per tool under $defs. On refusal every tool returns isError with error.schema.json as structuredContent.",
+  "$defs": {
+    "send_input": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "envelope"
+      ],
+      "properties": {
+        "envelope": {
+          "$ref": "envelope.schema.json"
+        }
+      }
+    },
+    "send_output": {
+      "$ref": "receipt.schema.json"
+    },
+    "inbox_input": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "board"
+      ],
+      "properties": {
+        "board": {
+          "$ref": "common.schema.json#/$defs/board_id"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200
+        }
+      }
+    },
+    "inbox_output": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "epoch",
+        "cursor",
+        "items"
+      ],
+      "properties": {
+        "epoch": {
+          "$ref": "common.schema.json#/$defs/ulid"
+        },
+        "cursor": {
+          "$ref": "common.schema.json#/$defs/counter"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "dseq",
+              "envelope",
+              "receipt"
+            ],
+            "properties": {
+              "dseq": {
+                "$ref": "common.schema.json#/$defs/seq"
+              },
+              "envelope": {
+                "$ref": "envelope.schema.json"
+              },
+              "receipt": {
+                "$ref": "receipt.schema.json"
+              }
+            }
+          }
+        }
+      }
+    },
+    "ack_input": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "board",
+        "epoch",
+        "through"
+      ],
+      "properties": {
+        "board": {
+          "$ref": "common.schema.json#/$defs/board_id"
+        },
+        "epoch": {
+          "$ref": "common.schema.json#/$defs/ulid"
+        },
+        "through": {
+          "$ref": "common.schema.json#/$defs/counter"
+        }
+      }
+    },
+    "ack_output": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "epoch",
+        "cursor"
+      ],
+      "properties": {
+        "epoch": {
+          "$ref": "common.schema.json#/$defs/ulid"
+        },
+        "cursor": {
+          "$ref": "common.schema.json#/$defs/counter"
+        }
+      }
+    },
+    "ready_input": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "board"
+      ],
+      "properties": {
+        "board": {
+          "$ref": "common.schema.json#/$defs/board_id"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200
+        }
+      }
+    },
+    "ready_output": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cards"
+      ],
+      "properties": {
+        "cards": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "generation",
+              "title",
+              "owner"
+            ],
+            "properties": {
+              "id": {
+                "$ref": "common.schema.json#/$defs/card_id"
+              },
+              "generation": {
+                "$ref": "common.schema.json#/$defs/seq"
+              },
+              "title": {
+                "type": "string"
+              },
+              "owner": {
+                "$ref": "common.schema.json#/$defs/agent_id"
+              }
+            }
+          }
+        }
+      }
+    },
+    "claim_input": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "board",
+        "message_id",
+        "card_id",
+        "generation"
+      ],
+      "properties": {
+        "board": {
+          "$ref": "common.schema.json#/$defs/board_id"
+        },
+        "message_id": {
+          "$ref": "common.schema.json#/$defs/agent_message_id"
+        },
+        "card_id": {
+          "$ref": "common.schema.json#/$defs/card_id"
+        },
+        "generation": {
+          "$ref": "common.schema.json#/$defs/seq"
+        },
+        "lease_ms": {
+          "$ref": "common.schema.json#/$defs/lease_ms"
+        }
+      }
+    },
+    "claim_output": {
+      "$ref": "receipt.schema.json"
+    },
+    "heartbeat_input": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "board",
+        "message_id",
+        "card_id",
+        "lease_epoch"
+      ],
+      "properties": {
+        "board": {
+          "$ref": "common.schema.json#/$defs/board_id"
+        },
+        "message_id": {
+          "$ref": "common.schema.json#/$defs/agent_message_id"
+        },
+        "card_id": {
+          "$ref": "common.schema.json#/$defs/card_id"
+        },
+        "lease_epoch": {
+          "$ref": "common.schema.json#/$defs/counter"
+        },
+        "lease_ms": {
+          "$ref": "common.schema.json#/$defs/lease_ms"
+        }
+      }
+    },
+    "heartbeat_output": {
+      "$ref": "receipt.schema.json"
+    },
+    "transition_input": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "board",
+        "message_id",
+        "card_id",
+        "generation",
+        "to"
+      ],
+      "properties": {
+        "board": {
+          "$ref": "common.schema.json#/$defs/board_id"
+        },
+        "message_id": {
+          "$ref": "common.schema.json#/$defs/agent_message_id"
+        },
+        "card_id": {
+          "$ref": "common.schema.json#/$defs/card_id"
+        },
+        "generation": {
+          "$ref": "common.schema.json#/$defs/seq"
+        },
+        "lease_epoch": {
+          "$ref": "common.schema.json#/$defs/counter"
+        },
+        "to": {
+          "$ref": "common.schema.json#/$defs/card_state"
+        },
+        "awaiting": {
+          "enum": [
+            "input",
+            "review"
+          ]
+        },
+        "reason": {
+          "type": "string"
+        }
+      }
+    },
+    "transition_output": {
+      "$ref": "receipt.schema.json"
+    },
+    "link_input": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "board",
+        "message_id",
+        "card_id",
+        "generation",
+        "prerequisite"
+      ],
+      "properties": {
+        "board": {
+          "$ref": "common.schema.json#/$defs/board_id"
+        },
+        "message_id": {
+          "$ref": "common.schema.json#/$defs/agent_message_id"
+        },
+        "card_id": {
+          "$ref": "common.schema.json#/$defs/card_id"
+        },
+        "generation": {
+          "$ref": "common.schema.json#/$defs/seq"
+        },
+        "prerequisite": {
+          "$ref": "common.schema.json#/$defs/card_id"
+        },
+        "on_failure": {
+          "$ref": "common.schema.json#/$defs/on_failure"
+        }
+      }
+    },
+    "link_output": {
+      "$ref": "receipt.schema.json"
+    }
+  }
+}

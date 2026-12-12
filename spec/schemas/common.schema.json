@@ -1,0 +1,100 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/The-40-Thieves/caravanserai/spec/schemas/common.schema.json",
+  "title": "caravanserai v1 shared definitions",
+  "$defs": {
+    "agent_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._:/+-][A-Za-z0-9._:@/+-]{0,255}$"
+    },
+    "agent_or_board": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/agent_id"
+        },
+        {
+          "const": "@board"
+        }
+      ]
+    },
+    "board_id": {
+      "type": "string",
+      "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$"
+    },
+    "ulid": {
+      "type": "string",
+      "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$"
+    },
+    "message_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+    },
+    "agent_message_id": {
+      "type": "string",
+      "pattern": "^(?!board\\.)[A-Za-z0-9._:-]{1,128}$"
+    },
+    "card_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+    },
+    "key_id": {
+      "type": "string",
+      "description": "Canonical base64url of 32 bytes: last char carries 2 zero bits.",
+      "pattern": "^ed25519:[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$"
+    },
+    "sig": {
+      "type": "string",
+      "description": "Canonical base64url of 64 bytes: last char carries 4 zero bits.",
+      "pattern": "^[A-Za-z0-9_-]{85}[AQgw]$"
+    },
+    "hash": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "seq": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "counter": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "time_ms": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "card_state": {
+      "enum": [
+        "submitted",
+        "working",
+        "input-required",
+        "completed",
+        "failed",
+        "canceled",
+        "rejected"
+      ]
+    },
+    "terminal_status": {
+      "enum": [
+        "completed",
+        "failed",
+        "canceled",
+        "rejected"
+      ]
+    },
+    "on_failure": {
+      "enum": [
+        "block",
+        "cancel"
+      ]
+    },
+    "lease_ms": {
+      "type": "integer",
+      "minimum": 1000,
+      "maximum": 3600000
+    }
+  }
+}

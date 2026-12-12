@@ -1,0 +1,146 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/The-40-Thieves/caravanserai/spec/schemas/federation.schema.json",
+  "title": "caravanserai v1 federation envelope",
+  "description": "Section 12. sig is Ed25519 over 'caravanserai/1 federation\\n' followed by JCS(frame without sig). Receiver checks in section 12 need connection state and are not expressible here.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "v",
+    "type",
+    "from",
+    "to",
+    "board",
+    "id",
+    "body",
+    "sig"
+  ],
+  "properties": {
+    "v": {
+      "const": 1
+    },
+    "type": {
+      "enum": [
+        "forward",
+        "result",
+        "event"
+      ]
+    },
+    "from": {
+      "$ref": "common.schema.json#/$defs/key_id"
+    },
+    "to": {
+      "$ref": "common.schema.json#/$defs/key_id"
+    },
+    "board": {
+      "$ref": "common.schema.json#/$defs/board_id"
+    },
+    "id": {
+      "$ref": "common.schema.json#/$defs/ulid"
+    },
+    "body": {
+      "type": "object"
+    },
+    "sig": {
+      "$ref": "common.schema.json#/$defs/sig"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "forward"
+          }
+        },
+        "type": "object"
+      },
+      "then": {
+        "properties": {
+          "body": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "agent",
+              "envelope"
+            ],
+            "properties": {
+              "agent": {
+                "$ref": "common.schema.json#/$defs/agent_id"
+              },
+              "envelope": {
+                "$ref": "envelope.schema.json"
+              }
+            }
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "result"
+          }
+        },
+        "type": "object"
+      },
+      "then": {
+        "properties": {
+          "body": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "re"
+            ],
+            "properties": {
+              "re": {
+                "$ref": "common.schema.json#/$defs/ulid"
+              },
+              "receipt": {
+                "$ref": "receipt.schema.json"
+              },
+              "error": {
+                "$ref": "error.schema.json"
+              }
+            },
+            "oneOf": [
+              {
+                "required": [
+                  "receipt"
+                ],
+                "type": "object"
+              },
+              {
+                "required": [
+                  "error"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "event"
+          }
+        },
+        "type": "object"
+      },
+      "then": {
+        "properties": {
+          "body": {
+            "$ref": "wake-event.schema.json"
+          }
+        },
+        "type": "object"
+      }
+    }
+  ]
+}
