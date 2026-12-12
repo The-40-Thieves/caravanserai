@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/The-40-Thieves/caravanserai/spec/schemas/wake-event.schema.json",
+  "title": "caravanserai v1 wake event",
+  "description": "Section 9.3. No payload.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "v",
+    "board",
+    "recipient",
+    "epoch",
+    "dseq",
+    "seq",
+    "kind"
+  ],
+  "properties": {
+    "v": {
+      "const": 1
+    },
+    "board": {
+      "$ref": "common.schema.json#/$defs/board_id"
+    },
+    "recipient": {
+      "$ref": "common.schema.json#/$defs/agent_id"
+    },
+    "epoch": {
+      "$ref": "common.schema.json#/$defs/ulid"
+    },
+    "dseq": {
+      "$ref": "common.schema.json#/$defs/seq"
+    },
+    "seq": {
+      "$ref": "common.schema.json#/$defs/seq"
+    },
+    "kind": {
+      "type": "string"
+    },
+    "card": {
+      "$ref": "common.schema.json#/$defs/card_id"
+    }
+  }
+}
