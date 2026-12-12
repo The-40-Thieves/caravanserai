@@ -487,15 +487,21 @@ pub fn format_number(x: f64) -> Option<String> {
 /// up. A tie happens only when the double's exact decimal value has one more
 /// significant digit than the shortest form and that digit is 5.
 fn even_on_tie(a: f64, digits: String, n: i32) -> (String, i32) {
-    // Cheap filter first: rounded to one digit more than the shortest form,
-    // a tie must end in 5. Only those few numbers pay for the exact expansion.
-    let one_more = format!("{a:.prec$e}", prec = digits.len());
-    if !one_more
-        .split_once('e')
-        .is_some_and(|(m, _)| m.ends_with('5'))
-    {
+    // Cheap filter first. A tie's exact value is the k shortest digits, a 5,
+    // then zeros forever, so printed to 17 more digits it still shows a 5
+    // followed by 17 zeros. A double that merely rounds to a 5 at that place
+    // shows nonzero digits there, so it skips the exact expansion below.
+    let k = digits.len();
+    let wider = format!("{a:.prec$e}", prec = k + 17);
+    let tail_is_tie = wider.split_once('e').is_some_and(|(m, _)| {
+        let sig: Vec<u8> = m.bytes().filter(|b| *b != b'.').collect();
+        sig.get(k) == Some(&b'5') && sig[k + 1..].iter().all(|b| *b == b'0')
+    });
+    if !tail_is_tie {
         return (digits, n);
     }
+    #[cfg(test)]
+    tests::EXACT_EXPANSIONS.with(|c| c.set(c.get() + 1));
     let exact = format!("{a:.1100e}"); // every finite double is exact within 1100 digits
     let Some((m, e)) = exact.split_once('e') else {
         return (digits, n);
@@ -516,7 +522,6 @@ fn even_on_tie(a: f64, digits: String, n: i32) -> (String, i32) {
         return (digits, n);
     }
     let round_trips = |d: &str, nn: i32| format!("0.{d}e{nn}").parse::<f64>().ok() == Some(a);
-    let k = digits.len();
     let candidates: Vec<(String, i32)> = [(lo, lo_n), (hi, hi_n)]
         .into_iter()
         .filter(|(d, nn)| d.len() == k && round_trips(d, *nn))
@@ -554,6 +559,34 @@ fn increment(d: &str, n: i32) -> (String, i32) {
 
 #[cfg(test)]
 mod tests {
+    thread_local! {
+        /// How many numbers reached the 1100-digit expansion in `even_on_tie`.
+        pub(super) static EXACT_EXPANSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Ordinary doubles must not pay for the exact expansion: only real ties
+    /// (and the rare double whose next 17 digits are 5 then zeros) may.
+    #[test]
+    fn exact_expansion_is_rare() {
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut tested = 0;
+        for _ in 0..20_000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let x = f64::from_bits(state);
+            if super::format_number(x).is_some() {
+                tested += 1;
+            }
+        }
+        let expansions = EXACT_EXPANSIONS.with(std::cell::Cell::get);
+        assert!(tested > 19_000);
+        assert!(
+            expansions < 20,
+            "{expansions} of {tested} numbers took the exact path"
+        );
+    }
+
     use super::*;
 
     #[test]
