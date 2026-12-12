@@ -60,8 +60,14 @@ impl Refusal {
         }
     }
 
+    /// Set a detail. A name already present is replaced, so the error
+    /// object never carries a duplicate member.
     pub fn detail(mut self, name: &str, value: impl IntoDetail) -> Self {
-        self.details.push((name.to_owned(), value.into_detail()));
+        let value = value.into_detail();
+        match self.details.iter_mut().find(|(n, _)| n == name) {
+            Some((_, v)) => *v = value,
+            None => self.details.push((name.to_owned(), value)),
+        }
         self
     }
 
@@ -138,6 +144,16 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), CODES.len());
+    }
+
+    #[test]
+    fn a_repeated_detail_replaces_the_first() {
+        let r = Refusal::bad_envelope("/a", "x").detail("path", "/b");
+        assert_eq!(r.details.len(), 1);
+        assert_eq!(
+            r.to_json(),
+            r#"{"details":{"path":"/b"},"error":"bad_envelope","message":"x"}"#
+        );
     }
 
     #[test]

@@ -426,6 +426,8 @@ fn a_write_to_another_board_may_nest() {
 /// A host whose card row moves between the core's read and its write.
 struct Racing {
     inner: TestHost,
+    /// Run just before the core's card UPDATE: another writer's change.
+    race: &'static str,
 }
 
 impl caravanserai_core::Host for Racing {
@@ -435,8 +437,7 @@ impl caravanserai_core::Host for Racing {
         p: &[caravanserai_core::Sql],
     ) -> Result<Vec<Vec<caravanserai_core::Sql>>, caravanserai_core::HostError> {
         if s.starts_with("UPDATE cards SET state") {
-            self.inner
-                .sql("UPDATE cards SET generation = generation + 1", &[])?;
+            self.inner.sql(self.race, &[])?;
         }
         self.inner.sql(s, p)
     }
@@ -458,7 +459,10 @@ impl caravanserai_core::Host for Racing {
 fn a_card_that_moved_underneath_is_not_overwritten() {
     let mut f = cards();
     create(&mut f, A, "T1", r#"{"title":"t"}"#).receipt();
-    let mut racing = Racing { inner: f.host };
+    let mut racing = Racing {
+        inner: f.host,
+        race: "UPDATE cards SET generation = generation + 1",
+    };
     let e = parse(&card_env(
         "c1",
         "card.claim",
@@ -469,6 +473,70 @@ fn a_card_that_moved_underneath_is_not_overwritten() {
         Err(Error::Host(h)) => assert!(h.0.contains("changed underneath"), "{h:?}"),
         other => panic!("{other:?}"),
     }
+}
+
+#[test]
+fn a_heartbeat_does_not_overwrite_a_newer_lease() {
+    let mut f = cards();
+    create(&mut f, A, "T1", r#"{"title":"t"}"#).receipt();
+    f.send(
+        B,
+        &card_env("c1", "card.claim", r#"{"id":"T1","generation":1}"#, "{}"),
+    )
+    .receipt();
+    // A heartbeat keeps the generation; another writer extends the lease
+    // in between. The older expiry must not win.
+    let mut racing = Racing {
+        inner: f.host,
+        race: "UPDATE cards SET lease_expires_at = lease_expires_at + 1",
+    };
+    let e = parse(&card_env(
+        "hb",
+        "card.heartbeat",
+        r#"{"id":"T1","lease_epoch":1}"#,
+        "{}",
+    ));
+    match f.board.send(&mut racing, B, &e) {
+        Err(Error::Host(h)) => assert!(h.0.contains("changed underneath"), "{h:?}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn an_input_required_card_with_a_passed_lease_is_ready_and_claimable() {
+    let mut f = cards();
+    create(&mut f, A, "T1", r#"{"title":"t"}"#).receipt();
+    f.send(
+        B,
+        &card_env(
+            "c1",
+            "card.claim",
+            r#"{"id":"T1","generation":1}"#,
+            r#"{"lease_ms":1000}"#,
+        ),
+    )
+    .receipt();
+    f.send(
+        B,
+        &card_env(
+            "t1",
+            "card.transition",
+            r#"{"id":"T1","generation":2,"lease_epoch":1}"#,
+            r#"{"to":"input-required","awaiting":"input"}"#,
+        ),
+    )
+    .receipt();
+    f.host.now += 1_000;
+    // Listed with the generation it will have once the expiry commits...
+    let ready = f.board.ready(&mut f.host, C, None).unwrap();
+    assert_eq!((ready[0].id.as_str(), ready[0].generation), ("T1", 4));
+    // ...and a claim built from that succeeds: expire-first moves it to
+    // submitted before the readiness check.
+    f.send(
+        C,
+        &card_env("c2", "card.claim", r#"{"id":"T1","generation":4}"#, "{}"),
+    )
+    .receipt();
 }
 
 // ---------- section 5.1 and 5.3: replies [8] ----------

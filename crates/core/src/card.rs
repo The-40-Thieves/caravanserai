@@ -85,24 +85,28 @@ impl Card {
         Ok(())
     }
 
-    /// Write the card back, but only over the row it was loaded from:
-    /// `expected` is the generation read at load time. A row that moved in
-    /// between (a host that does not serialize writers) is a host failure,
-    /// never a silent lost update.
-    pub fn save(&self, host: &mut dyn Host, expected: i64) -> Result<()> {
+    /// Write the card back, but only over the row it was loaded from.
+    /// `before` is the card as loaded; the update matches its generation,
+    /// lease epoch and lease expiry, so even a heartbeat (which keeps the
+    /// generation) cannot overwrite a row that moved in between. A moved row
+    /// is a host failure, never a silent lost update.
+    pub fn save(&self, host: &mut dyn Host, before: &Card) -> Result<()> {
         let mut p = self.params();
         let id = p.remove(0);
         p.push(id);
-        p.push(expected.into());
+        p.push(before.generation.into());
+        p.push(before.lease_epoch.into());
+        p.push(before.lease_expires_at.map_or(Sql::Null, Sql::Int));
         let rows = host.sql(
             "UPDATE cards SET state = ?, generation = ?, owner = ?, reviewer = ?, holder = ?, lease_epoch = ?, \
-             lease_expires_at = ?, awaiting = ?, title = ?, body = ? WHERE id = ? AND generation = ? RETURNING id",
+             lease_expires_at = ?, awaiting = ?, title = ?, body = ? \
+             WHERE id = ? AND generation = ? AND lease_epoch = ? AND lease_expires_at IS ? RETURNING id",
             &p,
         )?;
         if rows.is_empty() {
             return Err(crate::HostError(format!(
-                "card {} changed underneath this write (expected generation {expected})",
-                self.id
+                "card {} changed underneath this write (expected generation {})",
+                self.id, before.generation
             ))
             .into());
         }

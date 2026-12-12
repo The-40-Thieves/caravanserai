@@ -163,4 +163,37 @@ describe.skipIf(!present)("wasm core under bun:sqlite", () => {
     });
     expect(db.query("SELECT COUNT(*) FROM messages").values()[0]![0]).toBe(0);
   });
+
+  test("a failed expiry or cascade is reported, not swallowed", async () => {
+    const actions = ["card.create", "card.claim", "card.transition"];
+    const edges = ["alice", "bob"].flatMap((a) => actions.map((k) => [a, "@board", k] as [string, string, string]));
+    const { b, advance } = await board(edges);
+    const card = (id: string, extra: Record<string, unknown> = {}) => ({ card: { id, ...extra }, recipient: "@board" });
+    // Fail every write of one op, as a broken store would.
+    let failOp = "";
+    const write = b.write.bind(b);
+    b.write = (req) => (req.op === failOp ? { host_error: `${failOp} failed` } : write(req));
+
+    // Expiry: the claim meets a lapsed lease, the expiry fails, the send says so.
+    b.send("alice", env("c", "card.create", card("T1"), { title: "t" }));
+    b.send("bob", env("k1", "card.claim", card("T1", { generation: 1 }), { lease_ms: 1000 }));
+    advance(1000);
+    failOp = "expire";
+    expect(b.send("alice", env("k2", "card.claim", card("T1", { generation: 3 }), {}))).toEqual({
+      host_error: "expire failed",
+    });
+
+    // Cascade: P fails, D (cancel on failure) is queued; the cascade fails.
+    failOp = "";
+    b.send("alice", env("p", "card.create", card("P"), { title: "p" }));
+    b.send("alice", env("d", "card.create", card("D"), { title: "d", prerequisites: [{ card: "P", on_failure: "cancel" }] }));
+    b.send("bob", env("kp", "card.claim", card("P", { generation: 1 }), {}));
+    failOp = "cascade_next";
+    const failed = b.send("bob", env("fp", "card.transition", card("P", { generation: 2, lease_epoch: 1 }), { to: "failed" }));
+    expect(failed).toHaveProperty("ok");
+    expect(failed).toMatchObject({ cascade_error: { host_error: "cascade_next failed" } });
+    // It stayed queued: the next drain cancels D.
+    failOp = "";
+    expect(b.drain()).toEqual({ drained: 1 });
+  });
 });

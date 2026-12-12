@@ -106,21 +106,32 @@ export class BunBoard {
     for (let attempt = 0; attempt < 8; attempt++) {
       const res = this.write({ op: "send", agent, envelope: text });
       if (typeof res.expire_first === "string") {
-        this.write({ op: "expire", card: res.expire_first });
+        // A failed expiry rolled back: report it instead of retrying a
+        // write that would meet the same lapsed lease.
+        const expired = this.write({ op: "expire", card: res.expire_first });
+        if (!("ok" in expired)) return expired;
         continue;
       }
-      this.drain();
-      return res;
+      if (!("ok" in res)) return res;
+      // The send itself committed. A cascade that then fails stays queued
+      // (the next drain retries it); the caller learns of it here.
+      const drained = this.drain();
+      return drained.error ? { ...res, cascade_error: drained.error } : res;
     }
     throw new Error("expire-first did not settle");
   }
 
-  drain(): number {
-    let n = 0;
+  /**
+   * Run queued cascades, one transaction each, until the queue is empty or
+   * one fails. A failed cascade stays queued and is returned as `error`.
+   */
+  drain(): { drained: number; error?: Json } {
+    let drained = 0;
     while (true) {
       const res = this.write({ op: "cascade_next" });
-      if (!("ok" in res) || res.ok === null) return n;
-      n++;
+      if (!("ok" in res)) return { drained, error: res };
+      if (res.ok === null) return { drained };
+      drained++;
     }
   }
 }

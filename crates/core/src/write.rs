@@ -890,7 +890,7 @@ impl<S: Signer> Board<S> {
                     _ => {}
                 }
                 debug_assert!(!TERMINAL.contains(&c.state.as_str()) || c.holder.is_none());
-                c.save(host, b.generation)?;
+                c.save(host, b)?;
                 c
             }
             (_, None) => return Ok(None),
