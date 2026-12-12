@@ -150,7 +150,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::Refused(r) => write!(f, "{}: {}", r.code, r.message),
-            Error::Host(e) => e.fmt(f),
+            Error::Host(e) => std::fmt::Display::fmt(e, f),
         }
     }
 }
@@ -193,5 +193,17 @@ impl<S: Signer> Board<S> {
     /// even when a store is rebuilt within the same millisecond.
     pub fn init(&self, host: &mut dyn Host, nonce: &[u8; 16]) -> Result<()> {
         schema::init(host, &self.id, nonce)
+    }
+}
+
+#[cfg(test)]
+mod display_tests {
+    use super::{Error, HostError};
+
+    #[test]
+    fn a_host_error_displays_its_message() {
+        let e: Error = HostError("disk full".to_owned()).into();
+        assert_eq!(e.to_string(), HostError("disk full".to_owned()).to_string());
+        assert!(!e.to_string().contains("HostError("), "{e}");
     }
 }
