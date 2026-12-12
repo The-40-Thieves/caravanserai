@@ -1,0 +1,17 @@
+[package]
+name = "caravanserai-core"
+version = "0.1.0"
+description = "The caravanserai board core: spec/v1.md write path, cards, receipts and deliveries"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+caravanserai-jcs = { path = "../jcs" }
+ed25519-dalek = { version = "3", default-features = false, features = ["fast"] }
+sha2 = "0.10"
+
+[dev-dependencies]
+rusqlite = { version = "0.37", features = ["bundled"] }

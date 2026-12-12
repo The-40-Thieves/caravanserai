@@ -1,0 +1,15 @@
+[package]
+name = "caravanserai-core-wasm"
+version = "0.1.0"
+description = "The caravanserai board core as one wasm module with a JSON ABI (THE-1919)"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+caravanserai-core = { path = "../core" }

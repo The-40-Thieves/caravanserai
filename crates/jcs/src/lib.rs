@@ -527,7 +527,7 @@ fn even_on_tie(a: f64, digits: String, n: i32) -> (String, i32) {
         .filter(|(d, nn)| d.len() == k && round_trips(d, *nn))
         .collect();
     if candidates.len() == 2 {
-        let even = |d: &str| (d.as_bytes()[d.len() - 1] - b'0') % 2 == 0;
+        let even = |d: &str| (d.as_bytes()[d.len() - 1] - b'0').is_multiple_of(2);
         if let Some(c) = candidates.into_iter().find(|(d, _)| even(d)) {
             return c;
         }
