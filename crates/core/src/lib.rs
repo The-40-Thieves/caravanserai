@@ -1,0 +1,194 @@
+//! The caravanserai board core (THE-1919): spec/v1.md sections 4 to 11, host-independent.
+//!
+//! The core owns the rules; the host owns I/O. A host gives the core one
+//! [`Host`] (SQL, clock and the three in-transaction policies of section 14)
+//! and one [`Signer`] (the board key). The host also owns transactions:
+//! every call that writes runs inside one host transaction, committed when
+//! the call returns `Ok` and rolled back when it returns `Err`.
+//!
+//! Two writes in section 7 need their own transactions, so they are separate
+//! calls rather than hidden steps:
+//!
+//! * **Expire first.** [`Board::send`] returns [`Sent::ExpireFirst`] without
+//!   writing when the envelope names a card whose lease has passed. The host
+//!   commits that transaction (nothing was written), runs [`Board::expire`]
+//!   in a new one, then retries the send in a third.
+//! * **Cascades.** A commit that moves a card to `failed`, `canceled` or
+//!   `rejected` queues its `cancel` dependents in a table. After commit the
+//!   host calls [`Board::cascade_next`], one transaction per call, until it
+//!   returns `None`. The queue survives a crash, and the bytes are fixed, so
+//!   a replay after a crash is absorbed by the duplicate check.
+
+#![forbid(unsafe_code)]
+
+mod card;
+mod envelope;
+mod error;
+mod json;
+mod read;
+mod receipt;
+mod schema;
+mod write;
+
+pub use caravanserai_jcs as jcs;
+pub use envelope::{BOARD, Envelope, Kind, is_agent_id, is_board_id, is_id};
+pub use error::Refusal;
+pub use json::{Obj, obj};
+pub use read::{Ack, Inbox, InboxItem, ReadyCard, ready_value};
+pub use receipt::{Ed25519Signer, RECEIPT_DOMAIN, Signer, b64url, b64url_decode, verify_chain};
+pub use write::{Committed, Sent, WakeEvent};
+
+use jcs::Value;
+
+/// The board's only spec version.
+pub const VERSION: i64 = 1;
+
+/// A value bound to or read from SQL.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Sql {
+    Null,
+    Int(i64),
+    Text(String),
+}
+
+impl Sql {
+    pub fn int(&self) -> Option<i64> {
+        match self {
+            Sql::Int(n) => Some(*n),
+            _ => None,
+        }
+    }
+    pub fn text(&self) -> Option<&str> {
+        match self {
+            Sql::Text(s) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+impl From<i64> for Sql {
+    fn from(n: i64) -> Self {
+        Sql::Int(n)
+    }
+}
+impl From<&str> for Sql {
+    fn from(s: &str) -> Self {
+        Sql::Text(s.to_owned())
+    }
+}
+impl From<String> for Sql {
+    fn from(s: String) -> Self {
+        Sql::Text(s)
+    }
+}
+impl From<Option<&str>> for Sql {
+    fn from(s: Option<&str>) -> Self {
+        s.map_or(Sql::Null, Sql::from)
+    }
+}
+impl From<Option<i64>> for Sql {
+    fn from(n: Option<i64>) -> Self {
+        n.map_or(Sql::Null, Sql::Int)
+    }
+}
+
+/// What the approval gate (section 14) decided.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Approval {
+    Allow,
+    Deny,
+    Hold { approval: String },
+}
+
+/// A host failure that is not a refusal (SQL error, broken import). The host
+/// MUST roll back the transaction.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HostError(pub String);
+
+impl std::fmt::Display for HostError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "host error: {}", self.0)
+    }
+}
+impl std::error::Error for HostError {}
+
+/// Everything the core needs from its host. All calls are synchronous and
+/// MUST NOT yield (section 14).
+pub trait Host {
+    /// Run one SQL statement with positional `?` parameters, returning rows.
+    fn sql(&mut self, statement: &str, params: &[Sql]) -> Result<Vec<Vec<Sql>>, HostError>;
+    /// Board time, integer milliseconds since the Unix epoch.
+    fn now(&mut self) -> i64;
+    /// Edge-kind policy: may `sender` perform `action` toward `recipient`?
+    /// `action` is a kind or `card.notify`. The core adds implied edges.
+    fn edge(&mut self, sender: &str, recipient: &str, action: &str) -> bool;
+    /// Admission policy: `Err(retry_after_ms)` to refuse with `rate_limited`.
+    fn admit(&mut self, sender: &str, kind: &str) -> Result<(), u64>;
+    /// Approval gate over the stored envelope.
+    fn approve(&mut self, stored: &Value) -> Approval;
+}
+
+/// Why a call failed: a protocol refusal, or a host failure.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Error {
+    Refused(Refusal),
+    Host(HostError),
+}
+
+impl From<Refusal> for Error {
+    fn from(r: Refusal) -> Self {
+        Error::Refused(r)
+    }
+}
+impl From<HostError> for Error {
+    fn from(e: HostError) -> Self {
+        Error::Host(e)
+    }
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Refused(r) => write!(f, "{}: {}", r.code, r.message),
+            Error::Host(e) => e.fmt(f),
+        }
+    }
+}
+impl std::error::Error for Error {}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// One board, as its home sees it.
+pub struct Board<S: Signer> {
+    id: String,
+    signer: S,
+}
+
+impl<S: Signer> Board<S> {
+    /// `id` MUST be a `board_id` (section 2). Call [`Board::init`] once per store.
+    pub fn new(id: &str, signer: S) -> std::result::Result<Self, Refusal> {
+        if !envelope::is_board_id(id) {
+            return Err(
+                Refusal::new("bad_request", "board id is not a ULID").detail("path", "board")
+            );
+        }
+        Ok(Board {
+            id: id.to_owned(),
+            signer,
+        })
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn signer(&self) -> &S {
+        &self.signer
+    }
+
+    /// Create the tables if they do not exist and record the board ID.
+    /// Refuses a store that belongs to another board.
+    pub fn init(&self, host: &mut dyn Host) -> Result<()> {
+        schema::init(host, &self.id)
+    }
+}

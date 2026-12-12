@@ -1,0 +1,70 @@
+# caravanserai-core-wasm
+
+The board core (`crates/core`) as one wasm module, for the TypeScript shells
+(a Durable Object and Bun). The ABI is hand-rolled JSON; there is no
+wasm-bindgen.
+
+```sh
+cargo build -p caravanserai-core-wasm --target wasm32-unknown-unknown --release
+```
+
+## Memory
+
+| Export | Meaning |
+| --- | --- |
+| `alloc(len) -> ptr` | A buffer of `len` bytes in the module's memory. |
+| `dealloc(ptr, len)` | Free a buffer from `alloc` or from a response. |
+| `call(ptr, len) -> u64` | One UTF-8 JSON request in (ownership passes to the core), one response out as `ptr << 32 \| len`. The shell reads it, then frees it with `dealloc`. |
+
+| Import (`env`) | Meaning |
+| --- | --- |
+| `host(ptr, len) -> u64` | One host request in (the core keeps and frees it), one host response out, written by the shell into a buffer from `alloc`. The core frees it. |
+
+`alloc` may grow memory: take `memory.buffer` again after calling it.
+
+## Requests (`call`)
+
+| `op` | Members | `ok` |
+| --- | --- | --- |
+| `open` | `board`, `seed` (64 hex digits, the Ed25519 seed) | `{"key": <key id>}` |
+| `init` | | `{}` |
+| `send` | `agent`, `envelope` | see below |
+| `expire` | `card` | committed or `null` |
+| `cascade_next` | | committed or `null` |
+| `next_expiry` | | ms or `null` |
+| `inbox` | `agent`, optional `limit` | `{epoch, cursor, items}` |
+| `ack` | `agent`, `epoch`, `through` | `{epoch, cursor}` |
+| `ready` | `agent`, optional `limit` | ready cards |
+
+`open` holds no host state and needs no transaction. Every other call can
+read or write SQL and must run inside one transaction the shell owns.
+
+A response is one of:
+
+- `{"ok": ...}`: commit. For a write, *committed* is
+  `{receipt, seq, wake, cascades}`; `receipt` is the canonical receipt text.
+- `{"duplicate": <receipt>}`: a replay; nothing was written.
+- `{"expire_first": <card>}`: commit nothing, run `expire` for that card in its
+  own transaction, then send again (section 7 step 3).
+- `{"error": <code>, "message", "details"?, "status"}`: the spec's error body
+  plus the HTTP status. Roll back.
+- `{"host_error": <text>}`: the host failed. Roll back.
+
+After a committed write with `cascades: true`, call `cascade_next` in its own
+transaction until it returns `null`.
+
+## Host requests (`host`)
+
+| Request | Response |
+| --- | --- |
+| `{"sql", "params"}` | `{"rows": [[...], ...]}`; values are `null`, integers or strings |
+| `{"now": true}` | `{"now": <ms>}` |
+| `{"edge": [sender, recipient, action]}` | `{"allow": bool}` |
+| `{"admit": [sender, kind]}` | `{}` to admit, `{"retry_after_ms": n}` to rate-limit |
+| `{"approve": <stored envelope>}` | `{"approval": "allow" \| "deny"}` or `{"approval": "hold", "ref": ...}` |
+
+Any request may be answered `{"error": <text>}`. A failed `approve` denies and
+a failed `admit` rate-limits: the gates fail closed.
+
+`packages/core` is the TypeScript loader; `packages/core/src/bun.ts` is a
+shell on `bun:sqlite`.

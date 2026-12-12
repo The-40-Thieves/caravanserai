@@ -1,0 +1,1234 @@
+//! The write path against spec/v1.md, item by item (section 16 numbers in brackets).
+
+mod common;
+
+use caravanserai_core::jcs::Value;
+use caravanserai_core::{Approval, Board, Ed25519Signer, Error, Refusal, verify_chain};
+use common::*;
+
+const A: &str = "alice";
+const B: &str = "bob";
+const C: &str = "carol";
+
+fn messaging() -> Fixture {
+    let mut f = Fixture::new();
+    for (s, r) in [(A, B), (B, A)] {
+        f.host.allow(s, r, "message");
+    }
+    f.host.allow(A, B, "assign");
+    f
+}
+
+fn cards() -> Fixture {
+    let mut f = Fixture::new();
+    for a in [A, B, C] {
+        for k in [
+            "card.create",
+            "card.claim",
+            "card.heartbeat",
+            "card.transition",
+            "card.link",
+            "card.handoff",
+        ] {
+            f.host.allow(a, "@board", k);
+        }
+    }
+    f
+}
+
+fn create(f: &mut Fixture, agent: &str, id: &str, payload: &str) -> Outcome {
+    f.send(
+        agent,
+        &card_env(
+            &format!("create-{id}"),
+            "card.create",
+            &format!(r#"{{"id":"{id}"}}"#),
+            payload,
+        ),
+    )
+}
+
+fn card_state(f: &mut Fixture, id: &str) -> (String, i64, Option<String>, i64) {
+    let r = f.query_one(&format!(
+        "SELECT state, generation, holder, lease_epoch FROM cards WHERE id = '{id}'"
+    ));
+    (
+        r[0].text().unwrap().to_owned(),
+        r[1].int().unwrap(),
+        r[2].text().map(str::to_owned),
+        r[3].int().unwrap(),
+    )
+}
+
+// ---------- section 2 and 4: parse and shape [1] ----------
+
+#[test]
+fn parse_refusals_in_order() {
+    let mut f = messaging();
+    let ok = env("m1", B, "message", "", "{}");
+    assert_eq!(
+        f.send(A, &ok.replace(r#""v":1"#, r#""v":2"#)).code(),
+        "unsupported_version"
+    );
+    assert_eq!(
+        f.send(A, &ok.replace(BOARD_ID, "01JF3Q2Z8X5V7W9Y0A1B2C3D4F"))
+            .code(),
+        "wrong_board"
+    );
+    assert_eq!(
+        f.send(A, &env("m1", B, "message", r#""sender":"bob""#, "{}"))
+            .code(),
+        "sender_mismatch"
+    );
+    assert_eq!(
+        f.send(A, &env("m1", B, "message", r#""sender":"@board""#, "{}"))
+            .code(),
+        "sender_mismatch"
+    );
+    assert_eq!(f.send("@board", &ok).code(), "unauthenticated");
+    assert_eq!(f.send("not an agent", &ok).code(), "unauthenticated");
+
+    let bad = [
+        (
+            env("m1", B, "message", r#""reply_to":null"#, "{}"),
+            "/reply_to",
+        ),
+        (env("m1", B, "message", r#""extra":1"#, "{}"), "/extra"),
+        (env("board.x", B, "message", "", "{}"), "/message_id"),
+        (
+            env(
+                "m1",
+                B,
+                "card.expire",
+                r#""card":{"id":"x"}"#,
+                r#"{"lease_epoch":1}"#,
+            ),
+            "/kind",
+        ),
+        (env("m1", "@board", "message", "", "{}"), "/recipient"),
+        (
+            card_env("m1", "card.claim", r#"{"id":"x"}"#, "{}").replace("@board", B),
+            "/recipient",
+        ),
+        (
+            env("m1", B, "assign", r#""reply_to":"m0""#, "{}"),
+            "/reply_to",
+        ),
+        (
+            env("m1", B, "result", "", r#"{"status":"done"}"#),
+            "/payload/status",
+        ),
+        (
+            env(
+                "m1",
+                B,
+                "message",
+                r#""card":{"id":"x","generation":1}"#,
+                "{}",
+            ),
+            "/card/generation",
+        ),
+        (env("m1", B, "nope", "", "{}"), "/kind"),
+        (
+            card_env("m1", "card.claim", r#"{"id":"x"}"#, "{}"),
+            "/card/generation",
+        ),
+        (
+            card_env(
+                "m1",
+                "card.claim",
+                r#"{"id":"x","generation":1,"lease_epoch":0}"#,
+                "{}",
+            ),
+            "/card/lease_epoch",
+        ),
+        (
+            card_env(
+                "m1",
+                "card.heartbeat",
+                r#"{"id":"x","lease_epoch":1}"#,
+                r#"{"lease_ms":999}"#,
+            ),
+            "/payload/lease_ms",
+        ),
+        (
+            card_env(
+                "m1",
+                "card.transition",
+                r#"{"id":"x","generation":1}"#,
+                r#"{"to":"input-required"}"#,
+            ),
+            "/payload/awaiting",
+        ),
+        (
+            card_env(
+                "m1",
+                "card.transition",
+                r#"{"id":"x","generation":1}"#,
+                r#"{"to":"working","awaiting":"input"}"#,
+            ),
+            "/payload/awaiting",
+        ),
+        (
+            card_env("m1", "card.create", r#"{"id":"x"}"#, r#"{"title":""}"#),
+            "/payload/title",
+        ),
+        (
+            card_env(
+                "m1",
+                "card.create",
+                r#"{"id":"x"}"#,
+                r#"{"title":"t","extra":1}"#,
+            ),
+            "/payload/extra",
+        ),
+    ];
+    for (e, path) in bad {
+        let o = f.send(A, &e);
+        assert_eq!(o.code(), "bad_envelope", "{e}");
+        assert_eq!(o.detail("path"), Value::String(path.into()), "{e}");
+    }
+    assert!(
+        f.receipts.is_empty(),
+        "refusals consume no sequence numbers"
+    );
+}
+
+#[test]
+fn not_plain_json_and_too_large() {
+    let mut f = messaging();
+    // Parsed values (the MCP path) are still checked for the integer range.
+    let o = f.send(A, &env("m1", B, "message", "", r#"{"n":1e300}"#));
+    assert_eq!(o.code(), "not_plain_json");
+    assert_eq!(
+        o.detail("reason"),
+        Value::String("integer_out_of_range".into())
+    );
+    let big = "x".repeat(262_144);
+    assert_eq!(
+        f.send(
+            A,
+            &env("m1", B, "message", "", &format!(r#"{{"t":"{big}"}}"#))
+        )
+        .code(),
+        "too_large"
+    );
+}
+
+// ---------- section 5.4 and 7 step 6: edges [2] [3] ----------
+
+#[test]
+fn edges_are_direct_or_implied_only() {
+    let mut f = messaging();
+    f.host.allow(B, C, "message");
+    // Reachable through bob, but no direct edge.
+    assert_eq!(
+        f.send(A, &env("m1", C, "message", "", "{}")).code(),
+        "no_edge"
+    );
+    f.send(A, &env("m2", B, "message", "", "{}")).receipt();
+
+    // assign implies progress and result back, and cancel forward.
+    f.send(A, &env("job", B, "assign", "", r#"{"task":"t"}"#))
+        .receipt();
+    f.send(B, &env("p1", A, "progress", r#""reply_to":"job""#, "{}"))
+        .receipt();
+    f.send(A, &env("c1", B, "cancel", "", r#"{"target":"job"}"#))
+        .receipt();
+    f.send(
+        B,
+        &env(
+            "r1",
+            A,
+            "result",
+            r#""reply_to":"job""#,
+            r#"{"status":"canceled"}"#,
+        ),
+    )
+    .receipt();
+    // No assign edge from bob to alice, so no implied progress from alice.
+    assert_eq!(
+        f.send(A, &env("p2", B, "progress", r#""reply_to":"x""#, "{}"))
+            .code(),
+        "no_edge"
+    );
+}
+
+#[test]
+fn naming_another_agent_needs_card_notify() {
+    let mut f = cards();
+    let o = create(&mut f, A, "T1", r#"{"title":"t","owner":"bob"}"#);
+    assert_eq!(o.code(), "no_edge");
+    assert_eq!(o.detail("agent"), Value::String(B.into()));
+    f.host.allow(A, B, "card.notify");
+    create(&mut f, A, "T1", r#"{"title":"t","owner":"bob"}"#).receipt();
+    // Naming yourself needs nothing.
+    create(&mut f, A, "T2", r#"{"title":"t","owner":"alice"}"#).receipt();
+    // Handoff names the new owner.
+    let o = f.send(
+        B,
+        &card_env(
+            "h1",
+            "card.handoff",
+            r#"{"id":"T1","generation":1}"#,
+            r#"{"to":"carol"}"#,
+        ),
+    );
+    assert_eq!(o.code(), "no_edge");
+    f.host.allow(B, C, "card.notify");
+    f.send(
+        B,
+        &card_env(
+            "h1",
+            "card.handoff",
+            r#"{"id":"T1","generation":1}"#,
+            r#"{"to":"carol"}"#,
+        ),
+    )
+    .receipt();
+}
+
+// ---------- step 4: idempotency [4] [5] [6] ----------
+
+#[test]
+fn duplicates_return_the_stored_receipt_byte_for_byte() {
+    let mut f = messaging();
+    let e = env("m1", B, "message", "", r#"{"text":"hi"}"#);
+    let first = f.send(A, &e).receipt().to_owned();
+    // Same value, different bytes on the wire (member order, whitespace, explicit sender).
+    let again = format!(
+        r#" {{ "payload" : {{ "text":"hi" }}, "sender":"alice", "recipient":"bob", "kind":"message", "message_id":"m1", "board":"{BOARD_ID}", "v":1.0 }} "#
+    );
+    match f.send(A, &again) {
+        Outcome::Duplicate(r) => assert_eq!(r, first),
+        o => panic!("{o:?}"),
+    }
+    // Revoked edge, rate limit: still the original receipt.
+    f.host.revoke(A, B, "message");
+    f.host.rate_limited.insert(A.into(), 5_000);
+    assert_eq!(f.send(A, &e).receipt(), first);
+    // New envelopes are refused.
+    let o = f.send(A, &env("m2", B, "message", "", "{}"));
+    assert_eq!(o.code(), "rate_limited");
+    assert_eq!(num(&o.detail("retry_after_ms")), 5_000);
+    f.host.rate_limited.clear();
+    assert_eq!(
+        f.send(A, &env("m2", B, "message", "", "{}")).code(),
+        "no_edge"
+    );
+    assert_eq!(f.receipts.len(), 1);
+}
+
+#[test]
+fn same_message_id_different_bytes_is_conflict() {
+    let mut f = messaging();
+    f.send(A, &env("m1", B, "message", "", r#"{"text":"hi"}"#))
+        .receipt();
+    let o = f.send(A, &env("m1", B, "message", "", r#"{"text":"bye"}"#));
+    assert_eq!(o.code(), "conflict");
+    assert!(text(&o.detail("stored")).starts_with("sha256:"));
+    // Another sender may reuse the ID.
+    f.send(B, &env("m1", A, "message", "", "{}")).receipt();
+}
+
+#[test]
+fn tool_built_envelope_and_send_are_the_same_envelope() {
+    let mut f = cards();
+    create(&mut f, A, "T1", r#"{"title":"t"}"#).receipt();
+    // What the claim tool builds, and the same envelope sent through send with sender filled in.
+    let tool = card_env("c1", "card.claim", r#"{"id":"T1","generation":1}"#, "{}");
+    let first = f.send(A, &tool).receipt().to_owned();
+    let via_send = card_env("c1", "card.claim", r#"{"generation":1,"id":"T1"}"#, "{}")
+        .replace(r#""v":1"#, r#""v":1,"sender":"alice""#);
+    assert_eq!(f.send(A, &via_send).receipt(), first);
+}
+
+// ---------- reentrancy [7] ----------
+
+struct Nested<'a> {
+    inner: TestHost,
+    board: &'a Board<Ed25519Signer>,
+    seen: Option<Error>,
+}
+
+impl caravanserai_core::Host for Nested<'_> {
+    fn sql(
+        &mut self,
+        s: &str,
+        p: &[caravanserai_core::Sql],
+    ) -> Result<Vec<Vec<caravanserai_core::Sql>>, caravanserai_core::HostError> {
+        self.inner.sql(s, p)
+    }
+    fn now(&mut self) -> i64 {
+        self.inner.now()
+    }
+    fn edge(&mut self, _: &str, _: &str, _: &str) -> bool {
+        // A host that calls back into the board in the middle of a write.
+        let mut other = TestHost::new();
+        let e = parse(&env("x", B, "message", "", "{}"));
+        self.seen = self.board.send(&mut other, A, &e).err();
+        true
+    }
+    fn admit(&mut self, _: &str, _: &str) -> Result<(), u64> {
+        Ok(())
+    }
+    fn approve(&mut self, _: &Value) -> Approval {
+        Approval::Allow
+    }
+}
+
+#[test]
+fn reentrant_write_is_refused() {
+    let f = Fixture::new();
+    let mut nested = Nested {
+        inner: f.host,
+        board: &f.board,
+        seen: None,
+    };
+    let e = parse(&env("m1", B, "message", "", "{}"));
+    f.board.send(&mut nested, A, &e).unwrap();
+    match nested.seen {
+        Some(Error::Refused(Refusal {
+            code: "reentrant_write",
+            ..
+        })) => {}
+        other => panic!("{other:?}"),
+    }
+}
+
+// ---------- section 5.1 and 5.3: replies [8] ----------
+
+#[test]
+fn every_invalid_reply_reason() {
+    let mut f = messaging();
+    f.host.allow(C, A, "result");
+    f.host.allow(B, A, "result");
+    f.send(A, &env("job", B, "assign", "", "{}")).receipt();
+    f.send(A, &env("note", B, "message", "", "{}")).receipt();
+
+    let reason = |o: &Outcome| text(&o.detail("reason")).to_owned();
+    let r = |id: &str, reply_to: &str| {
+        env(
+            id,
+            A,
+            "result",
+            &format!(r#""reply_to":"{reply_to}""#),
+            r#"{"status":"completed"}"#,
+        )
+    };
+    assert_eq!(
+        reason(&f.send(B, &env("r0", A, "result", "", r#"{"status":"completed"}"#))),
+        "missing"
+    );
+    assert_eq!(reason(&f.send(B, &r("r1", "nope"))), "not_found");
+    assert_eq!(reason(&f.send(C, &r("r1", "job"))), "not_addressed");
+    assert_eq!(reason(&f.send(B, &r("r1", "note"))), "kind_mismatch");
+    f.send(B, &r("r1", "job")).receipt();
+    assert_eq!(reason(&f.send(B, &r("r2", "job"))), "closed");
+    let p = env("p1", A, "progress", r#""reply_to":"job""#, "{}");
+    assert_eq!(reason(&f.send(B, &p)), "closed");
+
+    // A plain message reply only needs to exist and be addressed to the sender.
+    f.send(B, &env("m9", A, "message", r#""reply_to":"note""#, "{}"))
+        .receipt();
+    assert_eq!(
+        reason(&f.send(B, &env("m10", A, "message", r#""reply_to":"zzz""#, "{}"))),
+        "not_found"
+    );
+
+    // cancel
+    f.send(A, &env("job2", B, "assign", "", "{}")).receipt();
+    let cancel = |id: &str, payload: &str| env(id, B, "cancel", "", payload);
+    assert_eq!(reason(&f.send(A, &cancel("k0", "{}"))), "cancel_target");
+    assert_eq!(
+        reason(&f.send(A, &cancel("k1", r#"{"target":"nope"}"#))),
+        "cancel_target"
+    );
+    assert_eq!(
+        reason(&f.send(A, &cancel("k1", r#"{"target":"note"}"#))),
+        "cancel_target"
+    );
+    assert_eq!(
+        reason(&f.send(A, &cancel("k1", r#"{"target":"job"}"#))),
+        "cancel_target",
+        "job is closed"
+    );
+    f.send(A, &cancel("k1", r#"{"target":"job2"}"#)).receipt();
+    f.send(A, &cancel("k2", r#"{"target":"job2"}"#)).receipt();
+}
+
+#[test]
+fn agent_kind_card_context_must_exist() {
+    let mut f = messaging();
+    let o = f.send(A, &env("m1", B, "message", r#""card":{"id":"T9"}"#, "{}"));
+    assert_eq!(o.code(), "unknown_card");
+}
+
+// ---------- section 6: cards ----------
+
+#[test]
+fn card_lifecycle_generations_and_receipts() {
+    let mut f = cards();
+    let r = parse(create(&mut f, A, "T1", r#"{"title":"build","body":{"x":1}}"#).receipt());
+    assert_eq!(text(get(&r, &["card", "id"])), "T1");
+    assert_eq!(num(get(&r, &["card", "generation"])), 1);
+    assert_eq!(num(get(&r, &["card", "lease_epoch"])), 0);
+    assert_eq!(
+        create(&mut f, B, "T1", r#"{"title":"again"}"#).code(),
+        "card_exists"
+    );
+
+    let r = parse(
+        f.send(
+            B,
+            &card_env(
+                "c1",
+                "card.claim",
+                r#"{"id":"T1","generation":1}"#,
+                r#"{"lease_ms":60000}"#,
+            ),
+        )
+        .receipt(),
+    );
+    assert_eq!(
+        (
+            num(get(&r, &["card", "generation"])),
+            num(get(&r, &["card", "lease_epoch"]))
+        ),
+        (2, 1)
+    );
+    let r = parse(
+        f.send(
+            B,
+            &card_env(
+                "hb1",
+                "card.heartbeat",
+                r#"{"id":"T1","lease_epoch":1}"#,
+                "{}",
+            ),
+        )
+        .receipt(),
+    );
+    assert_eq!(
+        num(get(&r, &["card", "generation"])),
+        2,
+        "heartbeat does not bump generation"
+    );
+    f.send(
+        B,
+        &card_env(
+            "t1",
+            "card.transition",
+            r#"{"id":"T1","generation":2,"lease_epoch":1}"#,
+            r#"{"to":"completed"}"#,
+        ),
+    )
+    .receipt();
+    let (state, generation, holder, _) = card_state(&mut f, "T1");
+    assert_eq!((state.as_str(), generation, holder), ("completed", 3, None));
+    // Terminal: any card kind is illegal_transition, checked before generation.
+    let o = f.send(
+        A,
+        &card_env(
+            "h1",
+            "card.handoff",
+            r#"{"id":"T1","generation":1}"#,
+            r#"{"to":"alice"}"#,
+        ),
+    );
+    assert_eq!(o.code(), "illegal_transition");
+    assert_eq!(
+        f.send(
+            A,
+            &card_env("x", "card.claim", r#"{"id":"T0","generation":1}"#, "{}")
+        )
+        .code(),
+        "unknown_card"
+    );
+    assert_eq!(
+        f.query_one("SELECT lease_expires_at FROM cards WHERE id = 'T1'")[0],
+        caravanserai_core::Sql::Null
+    );
+}
+
+#[test]
+fn stale_generation_stale_lease_and_reclaim() {
+    let mut f = cards();
+    create(&mut f, A, "T1", r#"{"title":"t"}"#).receipt();
+    let o = f.send(
+        B,
+        &card_env("c0", "card.claim", r#"{"id":"T1","generation":5}"#, "{}"),
+    );
+    assert_eq!(o.code(), "stale_generation");
+    assert_eq!(num(&o.detail("current")), 1);
+    f.send(
+        B,
+        &card_env(
+            "c1",
+            "card.claim",
+            r#"{"id":"T1","generation":1}"#,
+            r#"{"lease_ms":1000}"#,
+        ),
+    )
+    .receipt();
+    let o = f.send(
+        B,
+        &card_env(
+            "hb",
+            "card.heartbeat",
+            r#"{"id":"T1","lease_epoch":0}"#,
+            "{}",
+        ),
+    );
+    assert_eq!(o.code(), "stale_lease");
+    assert_eq!(num(&o.detail("current")), 1);
+    // The holder must send lease_epoch on transitions.
+    let o = f.send(
+        B,
+        &card_env(
+            "t0",
+            "card.transition",
+            r#"{"id":"T1","generation":2}"#,
+            r#"{"to":"failed"}"#,
+        ),
+    );
+    assert_eq!(o.code(), "bad_envelope");
+
+    // The lease passes. ready shows the generation the card will have once
+    // the expiry commits, so a claim built from it succeeds first time.
+    f.host.now += 1_000;
+    let ready = f.board.ready(&mut f.host, C, None).unwrap();
+    assert_eq!((ready[0].id.as_str(), ready[0].generation), ("T1", 3));
+    // The ex-holder writes as holder: the lease is expired first, then he
+    // gets not_holder (role and holder come before generation).
+    let o = f.send(
+        B,
+        &card_env(
+            "t-late",
+            "card.transition",
+            r#"{"id":"T1","generation":2,"lease_epoch":1}"#,
+            r#"{"to":"completed"}"#,
+        ),
+    );
+    assert_eq!(o.code(), "not_holder");
+    // Bob reclaims; his writes on the old epoch fail.
+    f.send(
+        B,
+        &card_env("c2", "card.claim", r#"{"id":"T1","generation":3}"#, "{}"),
+    )
+    .receipt();
+    let (_, _, holder, epoch) = card_state(&mut f, "T1");
+    assert_eq!((holder.as_deref(), epoch), (Some(B), 2));
+    let o = f.send(
+        B,
+        &card_env(
+            "t1",
+            "card.transition",
+            r#"{"id":"T1","generation":4,"lease_epoch":1}"#,
+            r#"{"to":"failed"}"#,
+        ),
+    );
+    assert_eq!(o.code(), "stale_lease");
+}
+
+#[test]
+fn expire_first_replay_and_stale_epoch() {
+    let mut f = cards();
+    create(&mut f, A, "T1", r#"{"title":"t"}"#).receipt();
+    f.send(
+        B,
+        &card_env(
+            "c1",
+            "card.claim",
+            r#"{"id":"T1","generation":1}"#,
+            r#"{"lease_ms":1000}"#,
+        ),
+    )
+    .receipt();
+    assert!(!f.expire("T1"), "lease has not passed");
+    f.host.now += 1_000; // at lease_expires_at counts as passed
+    let next = {
+        let b = &f.board;
+        b.next_expiry(&mut f.host).unwrap()
+    };
+    assert_eq!(next, Some(T0 + 1_000));
+    // bob's heartbeat names the card: the board expires it first, then refuses.
+    let before = f.receipts.len();
+    assert_eq!(
+        f.send(
+            B,
+            &card_env(
+                "hb",
+                "card.heartbeat",
+                r#"{"id":"T1","lease_epoch":1}"#,
+                "{}"
+            )
+        )
+        .code(),
+        "not_holder"
+    );
+    assert_eq!(
+        f.receipts.len(),
+        before + 1,
+        "the expiry committed even though the heartbeat was refused"
+    );
+    let expire = parse(&f.receipts[before]);
+    assert_eq!(text(get(&expire, &["sender"])), "@board");
+    let mid = text(get(&expire, &["message_id"])).to_owned();
+    assert!(
+        mid.starts_with("board.expire.") && mid.ends_with(".1"),
+        "{mid}"
+    );
+    let (state, generation, holder, _) = card_state(&mut f, "T1");
+    assert_eq!((state.as_str(), generation, holder), ("submitted", 3, None));
+    // Replays write nothing.
+    assert!(!f.expire("T1"));
+    // The stored expiry envelope has the exact section 6.6 bytes.
+    let stored = f.query_one(&format!(
+        "SELECT envelope FROM messages WHERE message_id = '{mid}'"
+    ));
+    let want = format!(
+        r#"{{"board":"{BOARD_ID}","card":{{"id":"T1"}},"kind":"card.expire","message_id":"{mid}","payload":{{"lease_epoch":1}},"recipient":"@board","sender":"@board","v":1}}"#
+    );
+    assert_eq!(stored[0].text().unwrap(), want);
+}
+
+#[test]
+fn readiness_prerequisites_and_cycles() {
+    let mut f = cards();
+    create(&mut f, A, "P", r#"{"title":"p"}"#).receipt();
+    assert_eq!(
+        create(
+            &mut f,
+            A,
+            "Q",
+            r#"{"title":"q","prerequisites":[{"card":"none"}]}"#
+        )
+        .code(),
+        "undeclared_prerequisite"
+    );
+    assert_eq!(
+        create(
+            &mut f,
+            A,
+            "Q",
+            r#"{"title":"q","prerequisites":[{"card":"P"},{"card":"P","on_failure":"cancel"}]}"#
+        )
+        .code(),
+        "duplicate_prerequisite"
+    );
+    create(
+        &mut f,
+        A,
+        "Q",
+        r#"{"title":"q","prerequisites":[{"card":"P"}]}"#,
+    )
+    .receipt();
+    let o = f.send(
+        B,
+        &card_env("cq", "card.claim", r#"{"id":"Q","generation":1}"#, "{}"),
+    );
+    assert_eq!(o.code(), "not_ready");
+    assert_eq!(
+        o.detail("blocked_by"),
+        Value::Array(vec![Value::String("P".into())])
+    );
+
+    // Link: duplicate, cycle (with path), wrong role, then a valid link.
+    let link = |id: &str, card: &str, g: i64, p: &str| {
+        card_env(
+            id,
+            "card.link",
+            &format!(r#"{{"id":"{card}","generation":{g}}}"#),
+            &format!(r#"{{"prerequisite":"{p}"}}"#),
+        )
+    };
+    assert_eq!(
+        f.send(A, &link("l0", "Q", 1, "P")).code(),
+        "duplicate_prerequisite"
+    );
+    let o = f.send(A, &link("l1", "P", 1, "Q"));
+    assert_eq!(o.code(), "cycle");
+    assert_eq!(
+        o.detail("path"),
+        Value::Array(["P", "Q", "P"].map(|s| Value::String(s.into())).to_vec())
+    );
+    assert_eq!(f.send(A, &link("l2", "P", 1, "P")).code(), "cycle");
+    create(&mut f, A, "R", r#"{"title":"r"}"#).receipt();
+    assert_eq!(f.send(B, &link("l3", "Q", 1, "R")).code(), "role_denied");
+    f.send(A, &link("l3", "Q", 1, "R")).receipt();
+
+    // Complete P and R: Q becomes ready.
+    for (c, m) in [("P", "p"), ("R", "r")] {
+        f.send(
+            B,
+            &card_env(
+                &format!("claim-{m}"),
+                "card.claim",
+                &format!(r#"{{"id":"{c}","generation":1}}"#),
+                "{}",
+            ),
+        )
+        .receipt();
+        f.send(
+            B,
+            &card_env(
+                &format!("done-{m}"),
+                "card.transition",
+                &format!(r#"{{"id":"{c}","generation":2,"lease_epoch":1}}"#),
+                r#"{"to":"completed"}"#,
+            ),
+        )
+        .receipt();
+    }
+    let ready = {
+        let b = &f.board;
+        b.ready(&mut f.host, B, None).unwrap()
+    };
+    assert_eq!(
+        ready.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+        ["Q"]
+    );
+    // Linking a failed prerequisite is refused.
+    create(&mut f, A, "F", r#"{"title":"f"}"#).receipt();
+    f.send(
+        A,
+        &card_env(
+            "rej",
+            "card.transition",
+            r#"{"id":"F","generation":1}"#,
+            r#"{"to":"rejected"}"#,
+        ),
+    )
+    .receipt();
+    assert_eq!(
+        f.send(A, &link("l4", "Q", 2, "F")).code(),
+        "prerequisite_failed"
+    );
+}
+
+#[test]
+fn cascades_are_breadth_first_in_byte_order() {
+    let mut f = cards();
+    create(&mut f, A, "root", r#"{"title":"root"}"#).receipt();
+    create(
+        &mut f,
+        A,
+        "c2",
+        r#"{"title":"c2","prerequisites":[{"card":"root","on_failure":"cancel"}]}"#,
+    )
+    .receipt();
+    create(
+        &mut f,
+        A,
+        "c1",
+        r#"{"title":"c1","prerequisites":[{"card":"root","on_failure":"cancel"}]}"#,
+    )
+    .receipt();
+    create(
+        &mut f,
+        A,
+        "a9",
+        r#"{"title":"a9","prerequisites":[{"card":"c1","on_failure":"cancel"}]}"#,
+    )
+    .receipt();
+    create(
+        &mut f,
+        A,
+        "blk",
+        r#"{"title":"blk","prerequisites":[{"card":"root"}]}"#,
+    )
+    .receipt();
+    let before = f.receipts.len();
+    f.send(
+        B,
+        &card_env("cl", "card.claim", r#"{"id":"root","generation":1}"#, "{}"),
+    )
+    .receipt();
+    f.send(
+        B,
+        &card_env(
+            "fail",
+            "card.transition",
+            r#"{"id":"root","generation":2,"lease_epoch":1}"#,
+            r#"{"to":"failed"}"#,
+        ),
+    )
+    .receipt();
+    let cascaded: Vec<(String, String)> = f.receipt_values()[before + 2..]
+        .iter()
+        .map(|r| {
+            (
+                text(get(r, &["card", "id"])).to_owned(),
+                text(get(r, &["message_id"])).to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        cascaded.iter().map(|(c, _)| c.as_str()).collect::<Vec<_>>(),
+        ["c1", "c2", "a9"]
+    );
+    assert!(
+        cascaded
+            .iter()
+            .all(|(_, m)| m.starts_with("board.cascade."))
+    );
+    for c in ["c1", "c2", "a9"] {
+        assert_eq!(card_state(&mut f, c).0, "canceled");
+    }
+    // A block dependent stays submitted and is not ready.
+    assert_eq!(card_state(&mut f, "blk").0, "submitted");
+    let ready = {
+        let b = &f.board;
+        b.ready(&mut f.host, B, None).unwrap()
+    };
+    assert!(ready.is_empty());
+    // Draining again writes nothing.
+    let n = f.receipts.len();
+    f.drain_cascades();
+    assert_eq!(f.receipts.len(), n);
+}
+
+#[test]
+fn reviewer_rules_and_transition_table() {
+    let mut f = cards();
+    f.host.allow(A, C, "card.notify");
+    create(&mut f, A, "T1", r#"{"title":"t","reviewer":"carol"}"#).receipt();
+    let o = f.send(
+        C,
+        &card_env("c0", "card.claim", r#"{"id":"T1","generation":1}"#, "{}"),
+    );
+    assert_eq!(
+        (o.code(), text(&o.detail("role"))),
+        ("role_denied", "reviewer")
+    );
+    let tr = |id: &str, g: i64, e: Option<i64>, payload: &str| {
+        let e = e
+            .map(|e| format!(r#","lease_epoch":{e}"#))
+            .unwrap_or_default();
+        card_env(
+            id,
+            "card.transition",
+            &format!(r#"{{"id":"T1","generation":{g}{e}}}"#),
+            payload,
+        )
+    };
+    assert_eq!(
+        f.send(B, &tr("t0", 1, None, r#"{"to":"working"}"#)).code(),
+        "illegal_transition"
+    );
+    f.send(
+        B,
+        &card_env("c1", "card.claim", r#"{"id":"T1","generation":1}"#, "{}"),
+    )
+    .receipt();
+    // Holder cannot complete a reviewed card.
+    let o = f.send(B, &tr("t1", 2, Some(1), r#"{"to":"completed"}"#));
+    assert_eq!(o.code(), "illegal_transition");
+    // Non-holder transition: role_denied.
+    assert_eq!(
+        f.send(A, &tr("t2", 2, None, r#"{"to":"failed"}"#)).code(),
+        "role_denied"
+    );
+    f.send(
+        B,
+        &tr(
+            "t3",
+            2,
+            Some(1),
+            r#"{"to":"input-required","awaiting":"review"}"#,
+        ),
+    )
+    .receipt();
+    let (_, _, holder, _) = card_state(&mut f, "T1");
+    assert_eq!(holder, None, "review clears the lease");
+    assert_eq!(
+        f.send(B, &tr("t4", 3, None, r#"{"to":"completed"}"#))
+            .code(),
+        "role_denied"
+    );
+    f.send(C, &tr("t5", 3, None, r#"{"to":"completed"}"#))
+        .receipt();
+    assert_eq!(card_state(&mut f, "T1").0, "completed");
+
+    // Review with no reviewer is illegal.
+    create(&mut f, A, "T2", r#"{"title":"t"}"#).receipt();
+    f.send(
+        B,
+        &card_env("c2", "card.claim", r#"{"id":"T2","generation":1}"#, "{}"),
+    )
+    .receipt();
+    let o = f.send(
+        B,
+        &card_env(
+            "t6",
+            "card.transition",
+            r#"{"id":"T2","generation":2,"lease_epoch":1}"#,
+            r#"{"to":"input-required","awaiting":"review"}"#,
+        ),
+    );
+    assert_eq!(o.code(), "illegal_transition");
+}
+
+// ---------- section 9: deliveries, inbox, ack, ready [16] ----------
+
+#[test]
+fn deliveries_inbox_and_ack() {
+    let mut f = cards();
+    f.host.allow(A, B, "message");
+    f.host.allow(A, B, "card.notify");
+    f.send(A, &env("m1", B, "message", "", r#"{"n":1}"#))
+        .receipt();
+    assert_eq!(
+        f.send(A, &env("m2", C, "message", "", "{}")).code(),
+        "no_edge"
+    );
+    create(&mut f, A, "T1", r#"{"title":"t","owner":"bob"}"#).receipt();
+    f.send(
+        C,
+        &card_env("c1", "card.claim", r#"{"id":"T1","generation":1}"#, "{}"),
+    )
+    .receipt();
+    let wake_before = f.wake.len();
+    f.send(
+        C,
+        &card_env(
+            "hb",
+            "card.heartbeat",
+            r#"{"id":"T1","lease_epoch":1}"#,
+            "{}",
+        ),
+    )
+    .receipt();
+    assert_eq!(f.wake.len(), wake_before, "heartbeats deliver nothing");
+
+    // bob: the message, the create (he is owner), the claim (owner) = dseq 1..3.
+    let dseqs: Vec<i64> = f
+        .wake
+        .iter()
+        .filter(|w| w.recipient == B)
+        .map(|w| w.dseq)
+        .collect();
+    assert_eq!(dseqs, [1, 2, 3]);
+    assert!(
+        f.wake
+            .iter()
+            .all(|w| w.recipient != C || w.kind != "card.claim"),
+        "the sender gets no delivery"
+    );
+
+    let inbox = {
+        let b = &f.board;
+        b.inbox(&mut f.host, B, Some(2)).unwrap()
+    };
+    assert_eq!((inbox.cursor, inbox.items.len()), (0, 2));
+    assert!(inbox.items[0].envelope.contains(r#""message_id":"m1""#));
+    let epoch = inbox.epoch.clone();
+    assert!(caravanserai_core::is_board_id(&epoch));
+    let board = &f.board;
+    let ack = board.ack(&mut f.host, B, &epoch, 2).unwrap();
+    assert_eq!(ack.cursor, 2);
+    let inbox = board.inbox(&mut f.host, B, None).unwrap();
+    assert_eq!(inbox.items.iter().map(|i| i.dseq).collect::<Vec<_>>(), [3]);
+    let code = |r: Result<caravanserai_core::Ack, Error>| match r {
+        Err(Error::Refused(r)) => r.code,
+        o => panic!("{o:?}"),
+    };
+    assert_eq!(
+        code(board.ack(&mut f.host, B, "01JF3Q2Z8X5V7W9Y0A1B2C3D4E", 3)),
+        "stale_epoch"
+    );
+    assert_eq!(code(board.ack(&mut f.host, B, &epoch, 1)), "bad_request");
+    assert_eq!(code(board.ack(&mut f.host, B, &epoch, 4)), "bad_request");
+    assert_eq!(
+        code(
+            board
+                .inbox(&mut f.host, B, Some(0))
+                .map(|_| board.ack(&mut f.host, B, &epoch, 3).unwrap())
+        ),
+        "bad_request"
+    );
+}
+
+#[test]
+fn ready_needs_a_claim_edge_and_skips_reviewed_cards() {
+    let mut f = cards();
+    f.host.allow(A, C, "card.notify");
+    create(&mut f, A, "T1", r#"{"title":"one"}"#).receipt();
+    create(&mut f, A, "T2", r#"{"title":"two","reviewer":"carol"}"#).receipt();
+    let board = &f.board;
+    assert_eq!(
+        board
+            .ready(&mut f.host, C, None)
+            .unwrap()
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect::<Vec<_>>(),
+        ["T1"]
+    );
+    f.host.revoke(B, "@board", "card.claim");
+    assert!(board.ready(&mut f.host, B, None).unwrap().is_empty());
+    // A passed lease counts as released.
+    f.send(
+        A,
+        &card_env(
+            "c1",
+            "card.claim",
+            r#"{"id":"T1","generation":1}"#,
+            r#"{"lease_ms":1000}"#,
+        ),
+    )
+    .receipt();
+    assert!(f.board.ready(&mut f.host, C, None).unwrap().is_empty());
+    f.host.now += 1_000;
+    assert_eq!(f.board.ready(&mut f.host, C, None).unwrap()[0].id, "T1");
+}
+
+// ---------- section 7 step 7: approval [15] ----------
+
+#[test]
+fn approval_hold_deny_then_identical_retry() {
+    let mut f = messaging();
+    f.host.approvals.insert(
+        "m1".into(),
+        Approval::Hold {
+            approval: "apr-1".into(),
+        },
+    );
+    f.host.approvals.insert("m2".into(), Approval::Deny);
+    let e = env("m1", B, "message", "", "{}");
+    let o = f.send(A, &e);
+    assert_eq!(
+        (o.code(), text(&o.detail("approval"))),
+        ("approval_pending", "apr-1")
+    );
+    assert_eq!(
+        f.send(A, &env("m2", B, "message", "", "{}")).code(),
+        "approval_denied"
+    );
+    f.host.approvals.remove("m1");
+    f.send(A, &e).receipt();
+    assert!(
+        f.wake.iter().all(|w| w.seq == 1),
+        "refused writes emit no wake events"
+    );
+}
+
+// ---------- section 8: receipt chain [14] ----------
+
+#[test]
+fn receipt_chain_verifies_and_every_tamper_fails() {
+    let mut f = cards();
+    f.host.allow(A, B, "message");
+    f.send(A, &env("m1", B, "message", "", "{}")).receipt();
+    create(&mut f, A, "T1", r#"{"title":"t"}"#).receipt();
+    f.send(
+        B,
+        &card_env("c1", "card.claim", r#"{"id":"T1","generation":1}"#, "{}"),
+    )
+    .receipt();
+    let key = f.key();
+    let receipts = f.receipt_values();
+    let envelopes: Vec<Value> = (1..=3)
+        .map(|seq| {
+            parse(
+                f.query_one(&format!("SELECT envelope FROM messages WHERE seq = {seq}"))[0]
+                    .text()
+                    .unwrap(),
+            )
+        })
+        .collect();
+    verify_chain(&receipts, &key, Some(&envelopes)).unwrap();
+
+    let set = |rs: &[Value], i: usize, k: &str, v: Value| -> Vec<Value> {
+        let mut rs = rs.to_vec();
+        if let Value::Object(m) = &mut rs[i] {
+            m.iter_mut().find(|(n, _)| n == k).unwrap().1 = v;
+        }
+        rs
+    };
+    let other = Ed25519Signer::from_seed(&[9; 32]);
+    let cases = [
+        (
+            verify_chain(&receipts, &caravanserai_core::Signer::key_id(&other), None),
+            1,
+        ),
+        (
+            verify_chain(
+                &set(
+                    &receipts,
+                    1,
+                    "board",
+                    Value::String("01JF3Q2Z8X5V7W9Y0A1B2C3D4F".into()),
+                ),
+                &key,
+                None,
+            ),
+            2,
+        ),
+        (
+            verify_chain(&set(&receipts, 0, "seq", Value::Number(2.0)), &key, None),
+            3,
+        ),
+        (
+            verify_chain(&set(&receipts, 1, "seq", Value::Number(3.0)), &key, None),
+            4,
+        ),
+        (
+            verify_chain(&set(&receipts, 2, "prev", receipts[0].clone()), &key, None),
+            5,
+        ),
+        (
+            verify_chain(
+                &set(&receipts, 2, "committed_at", Value::Number(1.0)),
+                &key,
+                None,
+            ),
+            6,
+        ),
+        (
+            verify_chain(
+                &receipts,
+                &key,
+                Some(&[
+                    envelopes[1].clone(),
+                    envelopes[0].clone(),
+                    envelopes[2].clone(),
+                ]),
+            ),
+            7,
+        ),
+    ];
+    for (i, (result, want)) in cases.into_iter().enumerate() {
+        assert_eq!(result.map_err(|(n, _)| n), Err(want), "case {i}");
+    }
+
+    // Checks run in section 8.5 order across the whole chain: a bad signature
+    // on receipt 1 and a foreign key on receipt 3 report check 1.
+    let bad_sig = set(&receipts, 0, "sig", get(&receipts[1], &["sig"]).clone());
+    let both = set(&bad_sig, 2, "key", Value::String("ed25519:x".into()));
+    assert_eq!(
+        verify_chain(&bad_sig, &key, None).map_err(|(n, _)| n),
+        Err(6)
+    );
+    assert_eq!(verify_chain(&both, &key, None).map_err(|(n, _)| n), Err(1));
+}
+
+// ---------- receipts carry exactly the right card member ----------
+
+#[test]
+fn agent_kind_receipts_have_no_card_member() {
+    let mut f = cards();
+    f.host.allow(A, B, "message");
+    create(&mut f, A, "T1", r#"{"title":"t"}"#).receipt();
+    let r = parse(
+        f.send(A, &env("m1", B, "message", r#""card":{"id":"T1"}"#, "{}"))
+            .receipt(),
+    );
+    assert_eq!(*get(&r, &["card"]), Value::Null);
+    assert_eq!(
+        card_state(&mut f, "T1").1,
+        1,
+        "context does not bump the generation"
+    );
+}

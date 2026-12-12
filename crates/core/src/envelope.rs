@@ -1,0 +1,519 @@
+//! Step 2 of the write path: parse and shape-check an envelope (spec/v1.md
+//! sections 2, 3, 4, 5 and 6.2/6.4), then compute the stored envelope and its hash.
+
+use crate::error::Refusal;
+use crate::json::{as_int, canonical, get, sha_hex};
+use caravanserai_jcs::{self as jcs, Value};
+
+/// Stored envelopes larger than this are `too_large` (section 3.1).
+pub const MAX_ENVELOPE_BYTES: usize = 262_144;
+
+pub const BOARD: &str = "@board";
+
+pub const LEASE_MS_MIN: i64 = 1_000;
+pub const LEASE_MS_MAX: i64 = 3_600_000;
+pub const LEASE_MS_DEFAULT: i64 = 300_000;
+
+pub const STATES: [&str; 7] = [
+    "submitted",
+    "working",
+    "input-required",
+    "completed",
+    "failed",
+    "canceled",
+    "rejected",
+];
+pub const TERMINAL: [&str; 4] = ["completed", "failed", "canceled", "rejected"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Message,
+    Assign,
+    Progress,
+    Result,
+    Cancel,
+    Create,
+    Claim,
+    Heartbeat,
+    Transition,
+    Link,
+    Handoff,
+    Expire,
+    Cascade,
+}
+
+impl Kind {
+    pub const ALL: [Kind; 13] = [
+        Kind::Message,
+        Kind::Assign,
+        Kind::Progress,
+        Kind::Result,
+        Kind::Cancel,
+        Kind::Create,
+        Kind::Claim,
+        Kind::Heartbeat,
+        Kind::Transition,
+        Kind::Link,
+        Kind::Handoff,
+        Kind::Expire,
+        Kind::Cascade,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Message => "message",
+            Kind::Assign => "assign",
+            Kind::Progress => "progress",
+            Kind::Result => "result",
+            Kind::Cancel => "cancel",
+            Kind::Create => "card.create",
+            Kind::Claim => "card.claim",
+            Kind::Heartbeat => "card.heartbeat",
+            Kind::Transition => "card.transition",
+            Kind::Link => "card.link",
+            Kind::Handoff => "card.handoff",
+            Kind::Expire => "card.expire",
+            Kind::Cascade => "card.cascade",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Kind> {
+        Kind::ALL.into_iter().find(|k| k.as_str() == s)
+    }
+
+    /// Kinds between agents (section 5.1).
+    pub fn is_agent(self) -> bool {
+        matches!(
+            self,
+            Kind::Message | Kind::Assign | Kind::Progress | Kind::Result | Kind::Cancel
+        )
+    }
+
+    /// Kinds the board writes itself (section 6.6).
+    pub fn is_board(self) -> bool {
+        matches!(self, Kind::Expire | Kind::Cascade)
+    }
+
+    /// Kinds that change a card: client card kinds and board-generated kinds.
+    pub fn changes_card(self) -> bool {
+        !self.is_agent()
+    }
+}
+
+/// A shape-checked envelope, ready for the transaction.
+#[derive(Debug, Clone)]
+pub struct Envelope {
+    /// The envelope with `sender` filled in (section 4).
+    pub stored: Value,
+    /// Canonical bytes of `stored`.
+    pub canonical: String,
+    /// `H(stored)`.
+    pub hash: String,
+    pub sender: String,
+    pub message_id: String,
+    pub recipient: String,
+    pub kind: Kind,
+    pub reply_to: Option<String>,
+    pub card_id: Option<String>,
+    pub generation: Option<i64>,
+    pub lease_epoch: Option<i64>,
+    pub payload: Value,
+}
+
+impl Envelope {
+    pub fn payload_str(&self, name: &str) -> Option<&str> {
+        crate::json::get_str(&self.payload, name)
+    }
+    pub fn payload_int(&self, name: &str) -> Option<i64> {
+        get(&self.payload, name).and_then(as_int)
+    }
+}
+
+fn chars_in(s: &str, extra: &str) -> bool {
+    s.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || extra.as_bytes().contains(&b))
+}
+
+/// `agent_id`: 1 to 256 chars from `[A-Za-z0-9._:@/+-]`, not starting with `@`.
+pub fn is_agent_id(s: &str) -> bool {
+    (1..=256).contains(&s.len()) && !s.starts_with('@') && chars_in(s, "._:@/+-")
+}
+
+/// `message_id` and `card_id`: 1 to 128 chars from `[A-Za-z0-9._:-]`.
+pub fn is_id(s: &str) -> bool {
+    (1..=128).contains(&s.len()) && chars_in(s, "._:-")
+}
+
+/// `board_id`: 26-char ULID, Crockford base32, upper case.
+pub fn is_board_id(s: &str) -> bool {
+    s.len() == 26
+        && s.as_bytes()[0] <= b'7'
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b.is_ascii_uppercase() && !b"ILOU".contains(&b)))
+}
+
+fn is_party(s: &str) -> bool {
+    s == BOARD || is_agent_id(s)
+}
+
+/// Check one envelope. `agent` is the authenticated sender (the token
+/// subject, or `@board` for board-generated envelopes).
+pub fn validate(board: &str, agent: &str, envelope: &Value) -> Result<Envelope, Refusal> {
+    // 2a. plain JSON
+    jcs::check_plain(envelope).map_err(|r| {
+        Refusal::new("not_plain_json", "envelope is not plain JSON").detail("reason", r.as_str())
+    })?;
+
+    // 2b. version, checked before anything else in the envelope
+    if get(envelope, "v").and_then(as_int) != Some(crate::VERSION) {
+        return Err(
+            Refusal::new("unsupported_version", "unsupported envelope version").detail(
+                "supported",
+                Value::Array(vec![Value::Number(crate::VERSION as f64)]),
+            ),
+        );
+    }
+    let Value::Object(members) = envelope else {
+        unreachable!("v was found, so this is an object")
+    };
+
+    // 2c. size of the stored envelope
+    let mut stored_members = members.clone();
+    if !members.iter().any(|(k, _)| k == "sender") {
+        stored_members.push(("sender".to_owned(), Value::String(agent.to_owned())));
+    }
+    let stored = Value::Object(stored_members);
+    let canonical = canonical(&stored);
+    if canonical.len() > MAX_ENVELOPE_BYTES {
+        return Err(Refusal::new("too_large", "stored envelope is too large")
+            .detail("limit", MAX_ENVELOPE_BYTES as i64));
+    }
+
+    // 2d. shape
+    let env = shape(&stored, agent == BOARD)?;
+
+    // 2e. board, 2f. sender
+    if get_s(&stored, "board") != board {
+        return Err(Refusal::new("wrong_board", "envelope is for another board"));
+    }
+    if env.sender != agent {
+        return Err(Refusal::new(
+            "sender_mismatch",
+            "sender is not the authenticated agent",
+        ));
+    }
+
+    let hash = format!("sha256:{}", sha_hex(canonical.as_bytes()));
+    Ok(Envelope {
+        canonical,
+        hash,
+        ..env
+    })
+}
+
+fn get_s<'a>(v: &'a Value, name: &str) -> &'a str {
+    crate::json::get_str(v, name).unwrap_or_default()
+}
+
+fn members(v: &Value) -> &[(String, Value)] {
+    match v {
+        Value::Object(m) => m,
+        _ => &[],
+    }
+}
+
+/// Exactly these member names, no nulls.
+fn only(v: &Value, path: &str, allowed: &[&str]) -> Result<(), Refusal> {
+    for (k, val) in members(v) {
+        let p = format!("{path}/{k}");
+        if !allowed.contains(&k.as_str()) {
+            return Err(Refusal::bad_envelope(&p, format!("unknown member {k}")));
+        }
+        if *val == Value::Null {
+            return Err(Refusal::bad_envelope(
+                &p,
+                format!("{k} is null; omit it instead"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn string<'a>(
+    v: &'a Value,
+    path: &str,
+    name: &str,
+    ok: fn(&str) -> bool,
+) -> Result<Option<&'a str>, Refusal> {
+    match get(v, name) {
+        None => Ok(None),
+        Some(Value::String(s)) if ok(s) => Ok(Some(s)),
+        Some(_) => Err(Refusal::bad_envelope(
+            &format!("{path}/{name}"),
+            format!("{name} is not valid"),
+        )),
+    }
+}
+
+fn required<T>(v: Option<T>, path: &str) -> Result<T, Refusal> {
+    v.ok_or_else(|| Refusal::bad_envelope(path, format!("{path} is required")))
+}
+
+fn absent(v: &Value, path: &str, name: &str) -> Result<(), Refusal> {
+    match get(v, name) {
+        None => Ok(()),
+        Some(_) => Err(Refusal::bad_envelope(
+            &format!("{path}/{name}"),
+            format!("{name} must be absent"),
+        )),
+    }
+}
+
+fn integer(v: &Value, path: &str, name: &str, min: i64, max: i64) -> Result<Option<i64>, Refusal> {
+    match get(v, name) {
+        None => Ok(None),
+        Some(x) => match as_int(x) {
+            Some(n) if (min..=max).contains(&n) => Ok(Some(n)),
+            _ => Err(Refusal::bad_envelope(
+                &format!("{path}/{name}"),
+                format!("{name} must be an integer from {min} to {max}"),
+            )),
+        },
+    }
+}
+
+const MAX: i64 = 9_007_199_254_740_991;
+
+fn shape(stored: &Value, board_generated: bool) -> Result<Envelope, Refusal> {
+    only(
+        stored,
+        "",
+        &[
+            "v",
+            "board",
+            "message_id",
+            "sender",
+            "recipient",
+            "kind",
+            "reply_to",
+            "card",
+            "payload",
+        ],
+    )?;
+    required(string(stored, "", "board", is_board_id)?, "/board")?;
+    let message_id = required(string(stored, "", "message_id", is_id)?, "/message_id")?;
+    let sender = required(string(stored, "", "sender", is_party)?, "/sender")?;
+    let recipient = required(string(stored, "", "recipient", is_party)?, "/recipient")?;
+    let kind_s = required(string(stored, "", "kind", |_| true)?, "/kind")?;
+    let kind = Kind::parse(kind_s)
+        .ok_or_else(|| Refusal::bad_envelope("/kind", format!("unknown kind {kind_s}")))?;
+    let reply_to = string(stored, "", "reply_to", is_id)?;
+    let payload = required(get(stored, "payload"), "/payload")?;
+    if !matches!(payload, Value::Object(_)) {
+        return Err(Refusal::bad_envelope(
+            "/payload",
+            "payload must be an object",
+        ));
+    }
+
+    if kind.is_board() != board_generated {
+        return Err(Refusal::bad_envelope(
+            "/kind",
+            format!("{kind_s} is written by the board only"),
+        ));
+    }
+    if !board_generated && message_id.starts_with("board.") {
+        return Err(Refusal::bad_envelope(
+            "/message_id",
+            "message IDs starting with board. are reserved",
+        ));
+    }
+    if reply_to.is_some() && !matches!(kind, Kind::Message | Kind::Progress | Kind::Result) {
+        return Err(Refusal::bad_envelope(
+            "/reply_to",
+            format!("{kind_s} takes no reply_to"),
+        ));
+    }
+    if kind.is_agent() == (recipient == BOARD) {
+        let want = if kind.is_agent() {
+            "an agent"
+        } else {
+            "@board"
+        };
+        return Err(Refusal::bad_envelope(
+            "/recipient",
+            format!("{kind_s} goes to {want}"),
+        ));
+    }
+
+    // card
+    let card = get(stored, "card");
+    let (mut card_id, mut generation, mut lease_epoch) = (None, None, None);
+    if let Some(c) = card {
+        if !matches!(c, Value::Object(_)) {
+            return Err(Refusal::bad_envelope("/card", "card must be an object"));
+        }
+        let allowed: &[&str] = if kind.is_agent() {
+            &["id"]
+        } else {
+            &["id", "generation", "lease_epoch"]
+        };
+        only(c, "/card", allowed)?;
+        card_id = Some(required(string(c, "/card", "id", is_id)?, "/card/id")?.to_owned());
+        generation = integer(c, "/card", "generation", 1, MAX)?;
+        lease_epoch = integer(c, "/card", "lease_epoch", 0, MAX)?;
+    } else if kind.changes_card() {
+        return Err(Refusal::bad_envelope("/card", "card is required"));
+    }
+
+    // section 6.2: generation and lease epoch presence
+    let card = card.unwrap_or(&Value::Null);
+    match kind {
+        Kind::Create | Kind::Expire | Kind::Cascade => {
+            absent(card, "/card", "generation")?;
+            absent(card, "/card", "lease_epoch")?;
+        }
+        Kind::Claim => {
+            required(generation, "/card/generation")?;
+            absent(card, "/card", "lease_epoch")?;
+        }
+        Kind::Heartbeat => {
+            absent(card, "/card", "generation")?;
+            required(lease_epoch, "/card/lease_epoch")?;
+        }
+        Kind::Transition | Kind::Link | Kind::Handoff => {
+            required(generation, "/card/generation")?;
+        }
+        _ => {}
+    }
+
+    payload_shape(kind, payload)?;
+
+    Ok(Envelope {
+        stored: stored.clone(),
+        canonical: String::new(),
+        hash: String::new(),
+        sender: sender.to_owned(),
+        message_id: message_id.to_owned(),
+        recipient: recipient.to_owned(),
+        kind,
+        reply_to: reply_to.map(str::to_owned),
+        card_id,
+        generation,
+        lease_epoch,
+        payload: payload.clone(),
+    })
+}
+
+fn payload_shape(kind: Kind, p: &Value) -> Result<(), Refusal> {
+    const P: &str = "/payload";
+    let lease = |p: &Value| integer(p, P, "lease_ms", LEASE_MS_MIN, LEASE_MS_MAX).map(|_| ());
+    match kind {
+        Kind::Message | Kind::Assign | Kind::Progress => Ok(()),
+        Kind::Result => match crate::json::get_str(p, "status") {
+            Some(s) if TERMINAL.contains(&s) => Ok(()),
+            _ => Err(Refusal::bad_envelope(
+                "/payload/status",
+                "status must be completed, failed, canceled or rejected",
+            )),
+        },
+        // A missing target is invalid_reply / cancel_target (step 8), not a shape error.
+        Kind::Cancel => string(p, P, "target", is_id).map(|_| ()),
+        Kind::Create => {
+            only(
+                p,
+                P,
+                &["title", "owner", "reviewer", "prerequisites", "body"],
+            )?;
+            match get(p, "title") {
+                Some(Value::String(t)) if !t.is_empty() => {}
+                _ => {
+                    return Err(Refusal::bad_envelope(
+                        "/payload/title",
+                        "title must be a non-empty string",
+                    ));
+                }
+            }
+            string(p, P, "owner", is_agent_id)?;
+            string(p, P, "reviewer", is_agent_id)?;
+            if let Some(b) = get(p, "body")
+                && !matches!(b, Value::Object(_))
+            {
+                return Err(Refusal::bad_envelope(
+                    "/payload/body",
+                    "body must be an object",
+                ));
+            }
+            match get(p, "prerequisites") {
+                None => Ok(()),
+                Some(Value::Array(items)) => {
+                    for (i, item) in items.iter().enumerate() {
+                        let path = format!("/payload/prerequisites/{i}");
+                        if !matches!(item, Value::Object(_)) {
+                            return Err(Refusal::bad_envelope(
+                                &path,
+                                "prerequisite must be an object",
+                            ));
+                        }
+                        only(item, &path, &["card", "on_failure"])?;
+                        required(string(item, &path, "card", is_id)?, &format!("{path}/card"))?;
+                        string(item, &path, "on_failure", |s| s == "block" || s == "cancel")?;
+                    }
+                    Ok(())
+                }
+                Some(_) => Err(Refusal::bad_envelope(
+                    "/payload/prerequisites",
+                    "prerequisites must be an array",
+                )),
+            }
+        }
+        Kind::Claim | Kind::Heartbeat => {
+            only(p, P, &["lease_ms"])?;
+            lease(p)
+        }
+        Kind::Transition => {
+            only(p, P, &["to", "awaiting", "reason"])?;
+            let to = required(string(p, P, "to", |s| STATES.contains(&s))?, "/payload/to")?;
+            let awaiting = string(p, P, "awaiting", |s| s == "input" || s == "review")?;
+            if awaiting.is_some() != (to == "input-required") {
+                return Err(Refusal::bad_envelope(
+                    "/payload/awaiting",
+                    "awaiting is required exactly when to is input-required",
+                ));
+            }
+            string(p, P, "reason", |_| true)?;
+            Ok(())
+        }
+        Kind::Link => {
+            only(p, P, &["prerequisite", "on_failure"])?;
+            required(
+                string(p, P, "prerequisite", is_id)?,
+                "/payload/prerequisite",
+            )?;
+            string(p, P, "on_failure", |s| s == "block" || s == "cancel")?;
+            Ok(())
+        }
+        Kind::Handoff => {
+            only(p, P, &["to"])?;
+            required(string(p, P, "to", is_agent_id)?, "/payload/to")?;
+            Ok(())
+        }
+        Kind::Expire => {
+            only(p, P, &["lease_epoch"])?;
+            required(
+                integer(p, P, "lease_epoch", 0, MAX)?,
+                "/payload/lease_epoch",
+            )?;
+            Ok(())
+        }
+        Kind::Cascade => {
+            only(p, P, &["cause", "reason"])?;
+            required(string(p, P, "cause", is_id)?, "/payload/cause")?;
+            required(
+                string(p, P, "reason", |s| s == "prerequisite_failed")?,
+                "/payload/reason",
+            )?;
+            Ok(())
+        }
+    }
+}
