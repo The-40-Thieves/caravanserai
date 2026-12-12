@@ -176,10 +176,21 @@ impl<S: Signer> Board<S> {
                 "through must be from the current cursor to the highest delivered dseq",
             ));
         }
-        host.sql(
-            "INSERT INTO cursors (agent, cursor) VALUES (?, ?) ON CONFLICT (agent) DO UPDATE SET cursor = excluded.cursor",
+        // The check above and this write are one statement's worth of
+        // guarantee: the upsert only moves the cursor forward, so an ack that
+        // raced past this one can never be undone by it.
+        let moved = host.sql(
+            "INSERT INTO cursors (agent, cursor) VALUES (?, ?) \
+             ON CONFLICT (agent) DO UPDATE SET cursor = excluded.cursor \
+             WHERE excluded.cursor >= cursors.cursor RETURNING cursor",
             &[agent.into(), through.into()],
         )?;
+        if moved.is_empty() {
+            return Err(bad_request(
+                "through",
+                "through must be from the current cursor to the highest delivered dseq",
+            ));
+        }
         Ok(Ack {
             epoch: current,
             cursor: through,

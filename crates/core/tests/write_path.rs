@@ -426,7 +426,9 @@ fn a_write_to_another_board_may_nest() {
 /// A host whose card row moves between the core's read and its write.
 struct Racing {
     inner: TestHost,
-    /// Run just before the core's card UPDATE: another writer's change.
+    /// The statement prefix to race against.
+    on: &'static str,
+    /// Run just before that statement: another writer's change.
     race: &'static str,
 }
 
@@ -436,7 +438,7 @@ impl caravanserai_core::Host for Racing {
         s: &str,
         p: &[caravanserai_core::Sql],
     ) -> Result<Vec<Vec<caravanserai_core::Sql>>, caravanserai_core::HostError> {
-        if s.starts_with("UPDATE cards SET state") {
+        if s.starts_with(self.on) {
             self.inner.sql(self.race, &[])?;
         }
         self.inner.sql(s, p)
@@ -461,6 +463,7 @@ fn a_card_that_moved_underneath_is_not_overwritten() {
     create(&mut f, A, "T1", r#"{"title":"t"}"#).receipt();
     let mut racing = Racing {
         inner: f.host,
+        on: "UPDATE cards SET state",
         race: "UPDATE cards SET generation = generation + 1",
     };
     let e = parse(&card_env(
@@ -488,6 +491,7 @@ fn a_heartbeat_does_not_overwrite_a_newer_lease() {
     // in between. The older expiry must not win.
     let mut racing = Racing {
         inner: f.host,
+        on: "UPDATE cards SET state",
         race: "UPDATE cards SET lease_expires_at = lease_expires_at + 1",
     };
     let e = parse(&card_env(
@@ -537,6 +541,37 @@ fn an_input_required_card_with_a_passed_lease_is_ready_and_claimable() {
         &card_env("c2", "card.claim", r#"{"id":"T1","generation":4}"#, "{}"),
     )
     .receipt();
+}
+
+#[test]
+fn an_ack_never_moves_the_cursor_back() {
+    let mut f = messaging();
+    for i in 1..=3 {
+        f.send(A, &env(&format!("m{i}"), B, "message", "", "{}"))
+            .receipt();
+    }
+    let inbox = f.board.inbox(&mut f.host, B, None).unwrap();
+    let epoch = inbox.epoch.clone();
+    let first = inbox.items[0].dseq;
+    let last = inbox.items[2].dseq;
+    // Another ack to the last delivery lands between this ack's check and
+    // its write.
+    let mut racing = Racing {
+        inner: f.host,
+        on: "INSERT INTO cursors",
+        race: "INSERT INTO cursors (agent, cursor) VALUES ('bob', 3) \
+               ON CONFLICT (agent) DO UPDATE SET cursor = 3",
+    };
+    assert_eq!(last, 3);
+    match f.board.ack(&mut racing, B, &epoch, first) {
+        Err(Error::Refused(r)) => assert_eq!(r.code, "bad_request"),
+        other => panic!("{other:?}"),
+    }
+    let cursor = racing
+        .inner
+        .sql("SELECT cursor FROM cursors WHERE agent = 'bob'", &[])
+        .unwrap();
+    assert_eq!(cursor[0][0].int(), Some(3));
 }
 
 // ---------- section 5.1 and 5.3: replies [8] ----------
