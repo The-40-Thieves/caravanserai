@@ -153,4 +153,14 @@ describe.skipIf(!present)("wasm core under bun:sqlite", () => {
     expect(ids[1]).toBe("k2");
     expect(committed[0]!.wake.length).toBeGreaterThan(0);
   });
+
+  test("a clock reply without an integer now rolls the write back", async () => {
+    let bad = false;
+    const { b, db } = await board([["alice", "bob", "message"]], () => (bad ? (Number.NaN as number) : T0));
+    bad = true;
+    expect(b.send("alice", env("m1", "message", { recipient: "bob" }, {}))).toEqual({
+      host_error: "host sent no integer now",
+    });
+    expect(db.query("SELECT COUNT(*) FROM messages").values()[0]![0]).toBe(0);
+  });
 });

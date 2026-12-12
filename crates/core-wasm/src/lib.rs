@@ -147,10 +147,19 @@ impl<F: FnMut(&str) -> String> Host for JsonHost<F> {
     }
 
     fn now(&mut self) -> i64 {
-        self.ask(o(vec![("now", Value::Bool(true))]))
-            .ok()
-            .and_then(|v| field_int(&v, "now"))
-            .unwrap_or(0)
+        let Ok(v) = self.ask(o(vec![("now", Value::Bool(true))])) else {
+            return 0; // `ask` recorded the failure; the call ends in host_error
+        };
+        match field_int(&v, "now") {
+            Some(ms) if ms >= 0 => ms,
+            _ => {
+                // A reply without a usable time must not become 1970: record
+                // it so the whole call rolls back.
+                self.failed
+                    .get_or_insert_with(|| "host sent no integer now".to_owned());
+                0
+            }
+        }
     }
 
     fn edge(&mut self, sender: &str, recipient: &str, action: &str) -> bool {
