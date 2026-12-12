@@ -1,0 +1,9 @@
+{
+  "name": "@caravanserai/jcs",
+  "version": "0.1.0",
+  "description": "Plain JSON and RFC 8785 canonical bytes for caravanserai (spec/v1.md section 3)",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "exports": "./src/index.ts"
+}
