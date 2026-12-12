@@ -396,6 +396,81 @@ fn reentrant_write_is_refused() {
     }
 }
 
+#[test]
+fn a_write_to_another_board_may_nest() {
+    let f = Fixture::new();
+    let other = Board::new(
+        "01JF3Q2Z8X5V7W9Y0A1B2C3D4F",
+        Ed25519Signer::from_seed(&[8; 32]),
+    )
+    .unwrap();
+    let mut nested = Nested {
+        inner: f.host,
+        board: &other,
+        seen: None,
+    };
+    let e = parse(&env("m1", B, "message", "", "{}"));
+    f.board.send(&mut nested, A, &e).unwrap();
+    // The nested write reached the other board's write path (its store is
+    // empty, so it fails there), instead of being refused as reentrant.
+    match nested.seen {
+        Some(Error::Refused(Refusal {
+            code: "reentrant_write",
+            ..
+        })) => panic!("a different board was refused as reentrant"),
+        Some(_) => {}
+        None => panic!("the nested write did not run"),
+    }
+}
+
+/// A host whose card row moves between the core's read and its write.
+struct Racing {
+    inner: TestHost,
+}
+
+impl caravanserai_core::Host for Racing {
+    fn sql(
+        &mut self,
+        s: &str,
+        p: &[caravanserai_core::Sql],
+    ) -> Result<Vec<Vec<caravanserai_core::Sql>>, caravanserai_core::HostError> {
+        if s.starts_with("UPDATE cards SET state") {
+            self.inner
+                .sql("UPDATE cards SET generation = generation + 1", &[])?;
+        }
+        self.inner.sql(s, p)
+    }
+    fn now(&mut self) -> i64 {
+        self.inner.now()
+    }
+    fn edge(&mut self, s: &str, r: &str, a: &str) -> bool {
+        self.inner.edge(s, r, a)
+    }
+    fn admit(&mut self, s: &str, k: &str) -> Result<(), u64> {
+        self.inner.admit(s, k)
+    }
+    fn approve(&mut self, v: &Value) -> Approval {
+        self.inner.approve(v)
+    }
+}
+
+#[test]
+fn a_card_that_moved_underneath_is_not_overwritten() {
+    let mut f = cards();
+    create(&mut f, A, "T1", r#"{"title":"t"}"#).receipt();
+    let mut racing = Racing { inner: f.host };
+    let e = parse(&card_env(
+        "c1",
+        "card.claim",
+        r#"{"id":"T1","generation":1}"#,
+        "{}",
+    ));
+    match f.board.send(&mut racing, B, &e) {
+        Err(Error::Host(h)) => assert!(h.0.contains("changed underneath"), "{h:?}"),
+        other => panic!("{other:?}"),
+    }
+}
+
 // ---------- section 5.1 and 5.3: replies [8] ----------
 
 #[test]

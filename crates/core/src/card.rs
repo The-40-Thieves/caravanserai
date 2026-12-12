@@ -85,15 +85,27 @@ impl Card {
         Ok(())
     }
 
-    pub fn save(&self, host: &mut dyn Host) -> Result<()> {
+    /// Write the card back, but only over the row it was loaded from:
+    /// `expected` is the generation read at load time. A row that moved in
+    /// between (a host that does not serialize writers) is a host failure,
+    /// never a silent lost update.
+    pub fn save(&self, host: &mut dyn Host, expected: i64) -> Result<()> {
         let mut p = self.params();
         let id = p.remove(0);
         p.push(id);
-        host.sql(
+        p.push(expected.into());
+        let rows = host.sql(
             "UPDATE cards SET state = ?, generation = ?, owner = ?, reviewer = ?, holder = ?, lease_epoch = ?, \
-             lease_expires_at = ?, awaiting = ?, title = ?, body = ? WHERE id = ?",
+             lease_expires_at = ?, awaiting = ?, title = ?, body = ? WHERE id = ? AND generation = ? RETURNING id",
             &p,
         )?;
+        if rows.is_empty() {
+            return Err(crate::HostError(format!(
+                "card {} changed underneath this write (expected generation {expected})",
+                self.id
+            ))
+            .into());
+        }
         Ok(())
     }
 

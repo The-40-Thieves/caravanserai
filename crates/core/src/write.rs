@@ -57,30 +57,38 @@ pub enum Sent {
     ExpireFirst(String),
 }
 
-struct Guard<'a>(&'a std::cell::Cell<bool>);
-impl Drop for Guard<'_> {
+thread_local! {
+    /// Boards with a write in progress on this thread.
+    static BUSY: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct Guard(String);
+impl Drop for Guard {
     fn drop(&mut self) {
-        self.0.set(false);
+        BUSY.with(|b| b.borrow_mut().retain(|id| id != &self.0));
     }
 }
 
-thread_local! {
-    static BUSY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Refuse a write that starts while another is in progress (`reentrant_write`).
-fn enter<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
-    BUSY.with(|b| {
-        if b.replace(true) {
-            return Err(Refusal::new(
-                "reentrant_write",
-                "another write on this board is in progress",
-            )
-            .into());
+/// Refuse a write that starts while another write on the same board is in
+/// progress (`reentrant_write`). Writes to other boards may nest.
+fn enter<T>(board: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    let busy = BUSY.with(|b| {
+        let mut b = b.borrow_mut();
+        if b.iter().any(|id| id == board) {
+            return true;
         }
-        let _g = Guard(b);
-        f()
-    })
+        b.push(board.to_owned());
+        false
+    });
+    if busy {
+        return Err(Refusal::new(
+            "reentrant_write",
+            "another write on this board is in progress",
+        )
+        .into());
+    }
+    let _g = Guard(board.to_owned());
+    f()
 }
 
 fn refuse<T>(code: &'static str, message: impl Into<String>) -> Result<T> {
@@ -120,7 +128,7 @@ impl<S: Signer> Board<S> {
     /// Run a client envelope through the write path. `agent` is the token
     /// subject (step 1 is the host's). Call inside one host transaction.
     pub fn send(&self, host: &mut dyn Host, agent: &str, envelope: &Value) -> Result<Sent> {
-        enter(|| {
+        enter(&self.id, || {
             if !is_agent_id(agent) {
                 return refuse("unauthenticated", "token subject is not an agent_id");
             }
@@ -177,7 +185,7 @@ impl<S: Signer> Board<S> {
     /// Commit `card.expire` for a card whose lease has passed, in its own
     /// transaction. `None` when the lease has not passed (nothing written).
     pub fn expire(&self, host: &mut dyn Host, card_id: &str) -> Result<Option<Committed>> {
-        enter(|| {
+        enter(&self.id, || {
             let now = host.now();
             let Some(card) = Card::load(host, card_id)? else {
                 return Ok(None);
@@ -203,7 +211,7 @@ impl<S: Signer> Board<S> {
     /// Write the next queued cascade, in its own transaction. `None` when the
     /// queue is empty. Entries whose dependent is already terminal are dropped.
     pub fn cascade_next(&self, host: &mut dyn Host) -> Result<Option<Committed>> {
-        enter(|| {
+        enter(&self.id, || {
             let now = host.now();
             loop {
                 let rows = host.sql(
@@ -882,7 +890,7 @@ impl<S: Signer> Board<S> {
                     _ => {}
                 }
                 debug_assert!(!TERMINAL.contains(&c.state.as_str()) || c.holder.is_none());
-                c.save(host)?;
+                c.save(host, b.generation)?;
                 c
             }
             (_, None) => return Ok(None),
