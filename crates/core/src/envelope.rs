@@ -517,3 +517,27 @@ fn payload_shape(kind: Kind, p: &Value) -> Result<(), Refusal> {
         }
     }
 }
+
+#[cfg(test)]
+mod id_tests {
+    use super::is_board_id;
+
+    /// Crockford base32 is 0-9 and A-Z without I, L, O, U, so 8 and 9 are
+    /// ULID digits. The first character is at most 7 (48-bit time).
+    #[test]
+    fn board_ids_are_crockford_ulids() {
+        assert!(is_board_id("01JF3Q2Z8X5V7W9Y0A1B2C3D4E"));
+        assert!(is_board_id("7ZZZZZZZZZZZZZZZZZZZZZZZ89"));
+        for bad in [
+            "8ZZZZZZZZZZZZZZZZZZZZZZZZZ",
+            "01JF3Q2Z8X5V7W9Y0A1B2C3D4I",
+            "01JF3Q2Z8X5V7W9Y0A1B2C3D4L",
+            "01JF3Q2Z8X5V7W9Y0A1B2C3D4O",
+            "01JF3Q2Z8X5V7W9Y0A1B2C3D4U",
+            "01jf3q2z8x5v7w9y0a1b2c3d4e",
+            "01JF3Q2Z8X5V7W9Y0A1B2C3D4",
+        ] {
+            assert!(!is_board_id(bad), "{bad}");
+        }
+    }
+}

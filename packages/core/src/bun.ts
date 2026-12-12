@@ -24,6 +24,11 @@ export interface Options {
    * the shell runs on its own, so the caller can send every wake event.
    */
   onCommit?: (committed: Committed) => void;
+  /**
+   * Called when onCommit throws. The write has already committed, so the
+   * error never reaches the caller as a failed write. Default: console.error.
+   */
+  onCommitError?: (error: unknown, committed: Committed) => void;
 }
 
 class Rollback extends Error {
@@ -35,6 +40,7 @@ class Rollback extends Error {
 export class BunBoard {
   readonly #host: Host;
   readonly #onCommit: ((c: Committed) => void) | undefined;
+  readonly #onCommitError: (error: unknown, c: Committed) => void;
 
   constructor(
     readonly core: Core,
@@ -43,6 +49,7 @@ export class BunBoard {
     options: Options = {},
   ) {
     this.#onCommit = options.onCommit;
+    this.#onCommitError = options.onCommitError ?? ((e) => console.error("onCommit failed", e));
     this.#host = {
       ...policy,
       sql: (statement: string, params: SqlValue[]) => db.query(statement).values(...params) as SqlValue[][],
@@ -63,7 +70,13 @@ export class BunBoard {
       throw e;
     }
     const ok = res.ok;
-    if (ok !== null && typeof ok === "object" && "receipt" in ok) this.#onCommit?.(ok as Committed);
+    if (this.#onCommit && ok !== null && typeof ok === "object" && "receipt" in ok) {
+      try {
+        this.#onCommit(ok as Committed);
+      } catch (e) {
+        this.#onCommitError(e, ok as Committed);
+      }
+    }
     return res;
   }
 

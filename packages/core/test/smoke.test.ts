@@ -196,4 +196,36 @@ describe.skipIf(!present)("wasm core under bun:sqlite", () => {
     failOp = "";
     expect(b.drain()).toEqual({ drained: 1 });
   });
+
+  test("a throwing onCommit does not turn a committed write into a failure", async () => {
+    const core = await Core.load(readFileSync(WASM));
+    const db = new Database(":memory:");
+    const seen: unknown[] = [];
+    const b = new BunBoard(
+      core,
+      db,
+      {
+        now: () => T0,
+        edge: (s, r, a) => s === "alice" && r === "bob" && a === "message",
+        admit: () => undefined,
+        approve: () => ({ approval: "allow" }),
+      },
+      {
+        onCommit: () => {
+          throw new Error("webhook down");
+        },
+        onCommitError: (e) => seen.push(e),
+      },
+    );
+    const seed = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("hex");
+    core.call({ sql: () => [], now: () => T0, edge: () => false, admit: () => undefined, approve: () => ({ approval: "deny" }) }, {
+      op: "open",
+      board: BOARD,
+      seed,
+    });
+    b.init();
+    expect(b.send("alice", env("m1", "message", { recipient: "bob" }, {}))).toHaveProperty("ok");
+    expect(seen).toHaveLength(1);
+    expect(db.query("SELECT COUNT(*) FROM messages").values()[0]![0]).toBe(1);
+  });
 });
