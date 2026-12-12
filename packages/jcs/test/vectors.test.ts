@@ -67,6 +67,13 @@ describe("already-parsed values (MCP path)", () => {
       expect(reason(() => checkPlain(bad))).toBe("not_json");
     }
   });
+  test("canonicalize refuses holes and non-JSON values instead of writing invalid JSON", () => {
+    // eslint-disable-next-line no-sparse-arrays
+    expect(reason(() => canonicalize([, 1] as unknown as Value))).toBe("not_json");
+    expect(reason(() => canonicalize([undefined] as unknown as Value))).toBe("not_json");
+    expect(reason(() => canonicalize({ a: 1n } as unknown as Value))).toBe("not_json");
+    expect(reason(() => canonicalize(new Date(0) as unknown as Value))).toBe("not_json");
+  });
   test("numbers", () => {
     expect(reason(() => checkPlain(NaN))).toBe("not_finite");
     expect(reason(() => checkPlain(2 ** 53))).toBe("integer_out_of_range");

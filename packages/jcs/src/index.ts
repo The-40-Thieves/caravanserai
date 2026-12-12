@@ -166,7 +166,7 @@ class Parser {
     const h = this.s.slice(this.i, this.i + 4);
     if (!/^[0-9a-fA-F]{4}$/.test(h)) refuse("syntax");
     this.i += 4;
-    return parseInt(h, 16);
+    return Number.parseInt(h, 16);
   }
 
   private string(): string {
@@ -270,7 +270,17 @@ export function canonicalize(v: Value): string {
   if (typeof v === "boolean") return v ? "true" : "false";
   if (typeof v === "number") return formatNumber(v) ?? refuse("not_finite");
   if (typeof v === "string") return quote(v);
-  if (Array.isArray(v)) return "[" + v.map(canonicalize).join(",") + "]";
+  if (Array.isArray(v)) {
+    const parts: string[] = [];
+    for (let i = 0; i < v.length; i++) {
+      if (!(i in v)) refuse("not_json"); // a hole would serialize as invalid JSON
+      parts.push(canonicalize(v[i]!));
+    }
+    return "[" + parts.join(",") + "]";
+  }
+  if (typeof v !== "object") return refuse("not_json"); // undefined, bigint, function, symbol
+  const proto = Object.getPrototypeOf(v);
+  if (proto !== Object.prototype && proto !== null) refuse("not_json"); // Date, Map, class instances
   // JavaScript string comparison is by UTF-16 code units, as RFC 8785 requires.
   const keys = Object.keys(v).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   return "{" + keys.map((k) => quote(k) + ":" + canonicalize(v[k]!)).join(",") + "}";

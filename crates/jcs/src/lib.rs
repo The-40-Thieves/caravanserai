@@ -487,6 +487,15 @@ pub fn format_number(x: f64) -> Option<String> {
 /// up. A tie happens only when the double's exact decimal value has one more
 /// significant digit than the shortest form and that digit is 5.
 fn even_on_tie(a: f64, digits: String, n: i32) -> (String, i32) {
+    // Cheap filter first: rounded to one digit more than the shortest form,
+    // a tie must end in 5. Only those few numbers pay for the exact expansion.
+    let one_more = format!("{a:.prec$e}", prec = digits.len());
+    if !one_more
+        .split_once('e')
+        .is_some_and(|(m, _)| m.ends_with('5'))
+    {
+        return (digits, n);
+    }
     let exact = format!("{a:.1100e}"); // every finite double is exact within 1100 digits
     let Some((m, e)) = exact.split_once('e') else {
         return (digits, n);

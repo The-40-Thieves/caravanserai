@@ -116,7 +116,7 @@ const edgeBits = [
 const nonFinite = ["7ff0000000000000", "fff0000000000000", "7ff8000000000000", "7fffffffffffffff", "fff8000000000001"];
 
 const decimalEdges: number[] = [];
-for (let e = -9; e <= 23; e++) for (const m of [1, 1.5, 9.999999999999999, 123456789]) decimalEdges.push(m * 10 ** e, -m * 10 ** e);
+for (let e = -9; e <= 23; e++) for (const m of [1, 1.5, 10 - 2 ** -49, 123456789]) decimalEdges.push(m * 10 ** e, -m * 10 ** e);
 for (let i = 0; i <= 64; i++) decimalEdges.push(2 ** i, 2 ** i - 1, 2 ** -i);
 
 // Deterministic random bit patterns (xorshift64*), finite only.

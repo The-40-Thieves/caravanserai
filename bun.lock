@@ -5,8 +5,8 @@
     "": {
       "name": "caravanserai",
       "devDependencies": {
-        "@types/bun": "latest",
-        "typescript": "^5",
+        "@types/bun": "1.4.5",
+        "typescript": "5.9.3",
       },
     },
     "packages/jcs": {
