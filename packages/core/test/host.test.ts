@@ -327,15 +327,27 @@ describe.skipIf(!present)("Bun host", () => {
     expect((await start(dir)).boards()).toEqual([]);
   });
 
-  test("a store whose key is missing refuses to start instead of minting a new key", async () => {
+  test("a board whose key is missing is held back without stopping the others", async () => {
     const dir = tempDir();
     const first = await start(dir);
-    const { board } = await first.create();
+    const { board: broken } = await first.create();
+    const { board: fine } = await first.create();
     await stop(first);
-    rmSync(join(dir, `${board}.key`));
-    await expect(start(dir)).rejects.toThrow(/no signing key/);
-    // The failed start released the lock: a retry fails on the key again, not on the lock.
-    await expect(start(dir)).rejects.toThrow(/no signing key/);
+    rmSync(join(dir, `${broken}.key`));
+
+    const errors: unknown[] = [];
+    const second = await start(dir, fakeTime(), errors);
+    // No new key was minted for it, and it is not served.
+    expect(existsSync(join(dir, `${broken}.key`))).toBe(false);
+    expect(second.boards()).toEqual([fine]);
+    expect([...second.unavailable().keys()]).toEqual([broken]);
+    expect(errors).toEqual([new Error(`board ${broken} has no signing key`)]);
+    expect(await second.inbox(broken, "bob")).toEqual({
+      host_error: `board ${broken} is unavailable: board ${broken} has no signing key`,
+    });
+    await expect(second.create(broken)).rejects.toThrow(/already exists/);
+    // The healthy board works.
+    expect(await second.send("alice", env(fine, "m1", "message", { recipient: "bob" }, {}))).toHaveProperty("ok.seq", 1);
   });
 
   test("a failed expiry is reported and retried later, not spun on", async () => {

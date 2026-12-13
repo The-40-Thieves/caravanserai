@@ -260,12 +260,12 @@ impl<S: Signer> Board<S> {
         })
     }
 
-    /// The earliest `lease_expires_at` of any held card, for the host's timer.
     /// The earliest lease on the board, as `(lease_expires_at, card_id)`, so a
     /// host can arm one timer per board and expire that card when it fires.
     pub fn next_expiry(&self, host: &mut dyn Host) -> Result<Option<(i64, String)>> {
         let rows = host.sql(
-            "SELECT lease_expires_at, id FROM cards WHERE holder IS NOT NULL \
+            "SELECT lease_expires_at, id FROM cards \
+             WHERE holder IS NOT NULL AND lease_expires_at IS NOT NULL \
              ORDER BY lease_expires_at, id LIMIT 1",
             &[],
         )?;

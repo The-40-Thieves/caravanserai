@@ -50,14 +50,8 @@ export class Core {
   private constructor() {}
 
   static async load(wasm: ArrayBuffer | Uint8Array | WebAssembly.Module): Promise<Core> {
-    const core = new Core();
-    const imports = { env: { host: (ptr: number, len: number) => core.#onHost(ptr, len) } };
-    const instance =
-      wasm instanceof WebAssembly.Module
-        ? await WebAssembly.instantiate(wasm, imports)
-        : (await WebAssembly.instantiate(wasm, imports)).instance;
-    core.#exports = instance.exports as unknown as Exports;
-    return core;
+    const module = wasm instanceof WebAssembly.Module ? wasm : await WebAssembly.compile(wasm);
+    return Core.fromModule(module);
   }
 
   /**

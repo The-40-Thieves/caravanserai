@@ -190,6 +190,8 @@ export class BoardHost {
   /** Guards create() and the open map, so two callers never open one file twice. */
   readonly #registry = new Queue();
   readonly #listeners = new Set<(event: WakeEvent) => void>();
+  /** Boards in `dir` that failed to open at start-up, with the reason. */
+  readonly #failed = new Map<string, string>();
   #closed = false;
 
   private constructor(options: HostOptions, module: WebAssembly.Module, lockHeld: { path: string; db: Database }) {
@@ -208,6 +210,8 @@ export class BoardHost {
   /**
    * Start a host over `dir`: lock it, then open every board in it, so leases
    * on idle boards still expire and cascades a crash left queued still run.
+   * A board that fails to open is reported through `onError`, listed by
+   * `unavailable()`, and refused with a host error; the others still start.
    */
   static async start(options: HostOptions): Promise<BoardHost> {
     mkdirSync(options.dir, { recursive: true });
@@ -217,7 +221,15 @@ export class BoardHost {
     try {
       for (const name of readdirSync(options.dir)) {
         const m = /^([0-9A-HJKMNP-TV-Z]{26})\.sqlite$/.exec(name);
-        if (m) await host.#open(m[1]!);
+        if (!m) continue;
+        const board = m[1]!;
+        try {
+          await host.#open(board);
+        } catch (e) {
+          host.#boards.delete(board);
+          host.#failed.set(board, e instanceof Error ? e.message : String(e));
+          host.#onError(e, { board, during: "open" });
+        }
       }
     } catch (e) {
       await host.close();
@@ -232,13 +244,18 @@ export class BoardHost {
     return [...this.#boards.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   }
 
+  /** Boards in the directory that failed to open at start-up, with the reason. */
+  unavailable(): Map<string, string> {
+    return new Map(this.#failed);
+  }
+
   /** Create a board. Without an id, a new ULID is used. */
   create(id?: string): Promise<{ board: string; key: string }> {
     return this.#registry.run(async () => {
       this.#live();
       const board = id ?? ulid();
       if (!ULID.test(board)) throw new Error(`board id ${JSON.stringify(board)} is not a ULID`);
-      if (this.#boards.has(board) || existsSync(this.#path(board))) {
+      if (this.#boards.has(board) || this.#failed.has(board) || existsSync(this.#path(board))) {
         throw new Error(`board ${board} already exists`);
       }
       this.#keys.create(board, crypto.getRandomValues(new Uint8Array(32)));
@@ -332,6 +349,8 @@ export class BoardHost {
    */
   async #with(board: string, task: (o: Open) => Json): Promise<Json> {
     if (this.#closed) return { host_error: "host is closed" };
+    const failed = this.#failed.get(board);
+    if (failed !== undefined) return { host_error: `board ${board} is unavailable: ${failed}` };
     if (!ULID.test(board) || !this.#boards.has(board)) {
       return refusal("wrong_board", `board ${board} is not hosted here`, 400);
     }
