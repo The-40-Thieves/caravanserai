@@ -9,7 +9,6 @@
 // The MCP server is built per request by the agents SDK's createMcpHandler;
 // its tools call the board object over RPC with the authenticated agent id.
 
-import { callTool, HostFailure, TOOL_DEFINITIONS, type ToolHost } from "@caravanserai/core/tools";
 import { ULID } from "@caravanserai/core/ulid";
 import {
   OAuthResourceServer,
@@ -17,12 +16,14 @@ import {
   type OAuthResourceContext,
   type OAuthResourceTokenValidator,
 } from "@cloudflare/workers-oauth-provider";
-import { McpServer, type AuthInfo, type ListToolsResult } from "@modelcontextprotocol/server";
+import type { AuthInfo } from "@modelcontextprotocol/server";
 import { createMcpHandler } from "agents/mcp/server";
 import { CHANNEL, CLOSE } from "./hub";
 import { AGENT_HEADER, type BoardRpc, closedSocket } from "./object";
+import { toolServer } from "./mcp";
 import { boardTools } from "./tools";
 
+export { toolServer } from "./mcp";
 export { boardTools } from "./tools";
 
 type Json = Record<string, unknown>;
@@ -74,39 +75,6 @@ function unauthenticated(message: string): Response {
 
 function isUpgrade(request: Request): boolean {
   return request.headers.get("upgrade")?.toLowerCase() === "websocket";
-}
-
-/**
- * An SDK v2 MCP server with the eight tools, registered as raw handlers so
- * their JSON Schemas are the spec's own. The agent comes from the request's
- * authInfo, which the Worker filled in from the verified token.
- */
-export function toolServer(host: ToolHost, authInfo: AuthInfo | undefined, info: { name: string; version: string }): McpServer {
-  const agent = authInfo?.extra?.agent;
-  if (typeof agent !== "string") throw new Error("MCP request without an authenticated agent");
-  const mcp = new McpServer(info, { capabilities: { tools: {} } });
-  const server = mcp.server;
-  // The spec schemas are plain JSON Schema objects; the SDK types them narrower.
-  const tools = TOOL_DEFINITIONS.map((t) => ({ ...t })) as unknown as ListToolsResult["tools"];
-  server.setRequestHandler("tools/list", async () => ({ tools }));
-  server.setRequestHandler("tools/call", async (request) => {
-    const { name, arguments: args } = request.params;
-    let result;
-    try {
-      result = await callTool(host, agent, name, args);
-    } catch (e) {
-      // Not a refusal of the call: report it as an internal error so a
-      // client retries rather than treating it as final.
-      if (e instanceof HostFailure) throw new Error(`board host failed: ${e.message}`);
-      throw e;
-    }
-    const definition = TOOL_DEFINITIONS.find((t) => t.name === name);
-    return server.projectCallToolResult(
-      { ...result, content: [{ type: "text", text: JSON.stringify(result.structuredContent) }] },
-      definition?.outputSchema,
-    );
-  });
-  return mcp;
 }
 
 /** The Worker's fetch handler, serving every board behind its own resource. */

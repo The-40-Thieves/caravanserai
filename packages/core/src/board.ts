@@ -173,8 +173,10 @@ export class Board {
 
   /**
    * Run queued cascades, one transaction each, until the queue is empty,
-   * one fails, or `limit` have run (then `more` is set). A failed cascade
-   * stays queued and is returned as `error`.
+   * one fails, or `limit` have run. A failed cascade stays queued and is
+   * returned as `error`. At the limit the queue is checked without writing,
+   * and `more` is set only if a cascade is still queued (one whose dependent
+   * has since gone terminal counts, so the next drain may run none).
    */
   drain(limit = Number.POSITIVE_INFINITY): { drained: number; error?: Json; more?: true } {
     let drained = 0;
@@ -184,6 +186,8 @@ export class Board {
       if (res.ok === null) return { drained };
       drained++;
     }
-    return { drained, more: true };
+    const queued = this.read({ op: "cascades_queued" });
+    if (!("ok" in queued)) return { drained, error: queued };
+    return queued.ok === true ? { drained, more: true } : { drained };
   }
 }

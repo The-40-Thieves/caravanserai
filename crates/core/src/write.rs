@@ -260,6 +260,14 @@ impl<S: Signer> Board<S> {
         })
     }
 
+    /// Whether any cascade is queued, without writing one. A queued entry whose
+    /// dependent is already terminal still counts, though
+    /// [`Board::cascade_next`] will drop it and may return `None`.
+    pub fn cascades_queued(&self, host: &mut dyn Host) -> Result<bool> {
+        let rows = host.sql("SELECT 1 FROM cascade_queue LIMIT 1", &[])?;
+        Ok(!rows.is_empty())
+    }
+
     /// The earliest lease on the board, as `(lease_expires_at, card_id)`, so a
     /// host can arm one timer per board and expire that card when it fires.
     pub fn next_expiry(&self, host: &mut dyn Host) -> Result<Option<(i64, String)>> {
