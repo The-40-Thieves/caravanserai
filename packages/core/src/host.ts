@@ -16,6 +16,9 @@ import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, rea
 import { join, resolve } from "node:path";
 import { BunBoard, type Committed, type Policy } from "./bun";
 import { Core } from "./index";
+import { ULID, ulid } from "./ulid";
+
+export { ulid } from "./ulid";
 
 type Json = Record<string, unknown>;
 type Expiry = { at: number; card: string } | null;
@@ -66,8 +69,6 @@ export interface KeyStore {
   remove(board: string): void;
 }
 
-const ULID = /^[0-9A-HJKMNP-TV-Z]{26}$/;
-const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 /** setTimeout's ceiling; a later expiry is re-checked when this fires. */
 const MAX_DELAY = 2 ** 31 - 1;
 /** Delay before retrying a sweep that failed, so a broken board cannot spin. */
@@ -108,18 +109,6 @@ function refusal(error: string, message: string, status: number, details?: Json)
 
 function hex(bytes: Uint8Array): string {
   return Buffer.from(bytes).toString("hex");
-}
-
-/** A new ULID: 48-bit millisecond time, then 80 random bits. */
-export function ulid(now = Date.now()): string {
-  let out = "";
-  let t = now;
-  for (let i = 0; i < 10; i++) {
-    out = CROCKFORD[t % 32] + out;
-    t = Math.floor(t / 32);
-  }
-  for (const b of crypto.getRandomValues(new Uint8Array(16))) out += CROCKFORD[b % 32];
-  return out;
 }
 
 /** The default key store: one `<board>.key` file per board, mode 0600. */

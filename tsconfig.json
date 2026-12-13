@@ -3,12 +3,24 @@
     "target": "ES2022",
     "module": "ESNext",
     "moduleResolution": "bundler",
-    "lib": ["ES2022"],
-    "types": ["bun"],
+    "lib": [
+      "ES2022"
+    ],
+    "types": [
+      "bun"
+    ],
     "strict": true,
     "noUncheckedIndexedAccess": true,
     "noEmit": true,
     "skipLibCheck": true
   },
-  "include": ["packages/*/src", "packages/*/test", "spec/vectors/*.ts"]
+  "include": [
+    "packages/*/src",
+    "packages/*/test",
+    "spec/vectors/*.ts"
+  ],
+  "exclude": [
+    "packages/worker/src",
+    "packages/worker/test/fixture"
+  ]
 }

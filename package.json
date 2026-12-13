@@ -2,9 +2,11 @@
   "name": "caravanserai",
   "private": true,
   "license": "Apache-2.0",
-  "workspaces": ["packages/*"],
+  "workspaces": [
+    "packages/*"
+  ],
   "scripts": {
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p packages/worker",
     "test": "bun test",
     "vectors": "bun spec/vectors/generate.ts",
     "vectors:check": "bun spec/vectors/generate.ts --check"

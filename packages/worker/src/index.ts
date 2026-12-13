@@ -1,0 +1,21 @@
+// The Durable Object host for caravanserai boards (THE-1922). A deployment's
+// entry module exports the board object class and the Worker:
+//
+//   import wasm from "./caravanserai_core_wasm.wasm";
+//   export const Board = boardObject({ wasm, policy });
+//   export default boardWorker({ boards: (env) => env.BOARDS, ... });
+
+import { ulid } from "@caravanserai/core/ulid";
+import type { BoardRpc } from "./object";
+
+export { CHANNEL, CLOSE, Hub, parseCursor, type Cursor, type HubSocket } from "./hub";
+export { AGENT_HEADER, boardObject, closedSocket, type BoardObjectOptions, type BoardRpc } from "./object";
+export { boardTools, boardWorker, toolServer, type BoardWorkerOptions } from "./worker";
+
+/** Create a board: a new ULID unless one is given. Refused if it exists. */
+export function createBoard(
+  boards: DurableObjectNamespace<BoardRpc & Rpc.DurableObjectBranded>,
+  id: string = ulid(),
+): Promise<{ board: string; key: string }> {
+  return boards.getByName(id).create();
+}
