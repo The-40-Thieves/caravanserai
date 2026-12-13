@@ -1,0 +1,271 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/The-40-Thieves/caravanserai/spec/schemas/error.schema.json",
+  "title": "caravanserai v1 error",
+  "description": "Section 10.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "error",
+    "message"
+  ],
+  "properties": {
+    "error": {
+      "enum": [
+        "unauthenticated",
+        "not_plain_json",
+        "unsupported_version",
+        "too_large",
+        "bad_envelope",
+        "wrong_board",
+        "sender_mismatch",
+        "conflict",
+        "rate_limited",
+        "no_edge",
+        "approval_denied",
+        "approval_pending",
+        "invalid_reply",
+        "unknown_card",
+        "illegal_transition",
+        "card_exists",
+        "undeclared_prerequisite",
+        "prerequisite_failed",
+        "duplicate_prerequisite",
+        "role_denied",
+        "not_holder",
+        "stale_generation",
+        "stale_lease",
+        "not_ready",
+        "cycle",
+        "stale_epoch",
+        "bad_request",
+        "reentrant_write"
+      ]
+    },
+    "message": {
+      "type": "string"
+    },
+    "details": {
+      "type": "object"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "error": {
+            "const": "invalid_reply"
+          }
+        },
+        "type": "object"
+      },
+      "then": {
+        "required": [
+          "details"
+        ],
+        "properties": {
+          "details": {
+            "required": [
+              "reason"
+            ],
+            "properties": {
+              "reason": {
+                "enum": [
+                  "missing",
+                  "not_found",
+                  "not_addressed",
+                  "kind_mismatch",
+                  "closed",
+                  "cancel_target"
+                ]
+              }
+            },
+            "type": "object"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "error": {
+            "const": "stale_generation"
+          }
+        },
+        "type": "object"
+      },
+      "then": {
+        "required": [
+          "details"
+        ],
+        "properties": {
+          "details": {
+            "required": [
+              "current"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "error": {
+            "const": "stale_lease"
+          }
+        },
+        "type": "object"
+      },
+      "then": {
+        "required": [
+          "details"
+        ],
+        "properties": {
+          "details": {
+            "required": [
+              "current"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "error": {
+            "const": "stale_epoch"
+          }
+        },
+        "type": "object"
+      },
+      "then": {
+        "required": [
+          "details"
+        ],
+        "properties": {
+          "details": {
+            "required": [
+              "current"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "error": {
+            "const": "conflict"
+          }
+        },
+        "type": "object"
+      },
+      "then": {
+        "required": [
+          "details"
+        ],
+        "properties": {
+          "details": {
+            "required": [
+              "stored"
+            ],
+            "properties": {
+              "stored": {
+                "$ref": "common.schema.json#/$defs/hash"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "error": {
+            "const": "rate_limited"
+          }
+        },
+        "type": "object"
+      },
+      "then": {
+        "required": [
+          "details"
+        ],
+        "properties": {
+          "details": {
+            "required": [
+              "retry_after_ms"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "error": {
+            "const": "unsupported_version"
+          }
+        },
+        "type": "object"
+      },
+      "then": {
+        "required": [
+          "details"
+        ],
+        "properties": {
+          "details": {
+            "required": [
+              "supported"
+            ],
+            "properties": {
+              "supported": {
+                "type": "array",
+                "items": {
+                  "type": "integer"
+                }
+              }
+            },
+            "type": "object"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "error": {
+            "const": "approval_pending"
+          }
+        },
+        "type": "object"
+      },
+      "then": {
+        "required": [
+          "details"
+        ],
+        "properties": {
+          "details": {
+            "required": [
+              "approval"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "object"
+      }
+    }
+  ]
+}

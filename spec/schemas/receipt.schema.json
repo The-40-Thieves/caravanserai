@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/The-40-Thieves/caravanserai/spec/schemas/receipt.schema.json",
+  "title": "caravanserai v1 receipt",
+  "description": "Section 8. sig is Ed25519 over 'caravanserai/1 receipt\\n' followed by JCS(receipt without sig).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "v",
+    "board",
+    "seq",
+    "sender",
+    "message_id",
+    "envelope",
+    "prev",
+    "committed_at",
+    "key",
+    "sig"
+  ],
+  "properties": {
+    "v": {
+      "const": 1
+    },
+    "board": {
+      "$ref": "common.schema.json#/$defs/board_id"
+    },
+    "seq": {
+      "$ref": "common.schema.json#/$defs/seq"
+    },
+    "sender": {
+      "$ref": "common.schema.json#/$defs/agent_or_board"
+    },
+    "message_id": {
+      "$ref": "common.schema.json#/$defs/message_id"
+    },
+    "envelope": {
+      "$ref": "common.schema.json#/$defs/hash"
+    },
+    "prev": {
+      "$ref": "common.schema.json#/$defs/hash"
+    },
+    "card": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "generation",
+        "lease_epoch"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "common.schema.json#/$defs/card_id"
+        },
+        "generation": {
+          "$ref": "common.schema.json#/$defs/seq"
+        },
+        "lease_epoch": {
+          "$ref": "common.schema.json#/$defs/counter"
+        }
+      }
+    },
+    "committed_at": {
+      "$ref": "common.schema.json#/$defs/time_ms"
+    },
+    "key": {
+      "$ref": "common.schema.json#/$defs/key_id"
+    },
+    "sig": {
+      "$ref": "common.schema.json#/$defs/sig"
+    }
+  }
+}
