@@ -13,18 +13,19 @@ import { Lifecycle, type LifecycleJobContext, type LifecycleJobOutcome } from "a
 import { DurableObject } from "cloudflare:workers";
 import { CLOSE, Hub, parseCursor } from "./hub";
 import type { BoardRpc } from "./rpc";
+import { RETRY_MS, type Settled, settle } from "./settle";
 
 export type { BoardRpc } from "./rpc";
 
 type Json = Record<string, unknown>;
-type Expiry = { at: number; card: string } | null;
+
+interface Open {
+  board: Board;
+  now: () => number;
+}
 
 /** The one job that expires leases: re-timed to the next lease on every change. */
 const EXPIRY_JOB = "lease-expiry";
-/** Delay before retrying a sweep that failed, so a broken board cannot spin. */
-const RETRY_MS = 1_000;
-/** Expiries per sweep before yielding to other work. */
-const SWEEP_BATCH = 64;
 /** The header the Worker sets on a partyline upgrade, after authenticating it. */
 export const AGENT_HEADER = "x-caravanserai-agent";
 
@@ -35,18 +36,6 @@ export interface BoardObjectOptions<Env> {
   policy: (board: string, env: Env) => Policy;
   /** Called for every failure the object handles on its own (expiry, cascades, wake). */
   onError?: (error: unknown, context: { board: string; during: string }) => void;
-}
-
-
-interface Open {
-  board: Board;
-  now: () => number;
-}
-
-/** How a settle pass ended, and when the expiry job should next run (null: no lease). */
-interface Settled {
-  state: "done" | "more" | "failed";
-  at: number | null;
 }
 
 function refusal(error: string, message: string, status: number): Json {
@@ -262,7 +251,14 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
       return { ...open, key: opened.ok.key };
     }
 
-    /** Publish each wake event of a committed write to its recipient's channel. */
+    /**
+     * Publish each wake event of a committed write to its recipient's channel.
+     * This runs synchronously inside the write's call, with no await between
+     * the board's transaction and the hub's, so Durable Objects' write
+     * coalescing commits both together: an object that stops in between
+     * keeps neither. A publish that throws is reported and loses only the
+     * hint (spec 9.3); the agent still reads the write from its inbox.
+     */
     #wake(committed: Committed): void {
       for (const event of committed.wake) {
         const recipient = (event as { recipient?: unknown }).recipient;
@@ -304,39 +300,9 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
       }
     }
 
-    /**
-     * Expire passed leases (at most SWEEP_BATCH), drain cascades, and say
-     * when the expiry job should run next.
-     */
+    /** One settle pass (settle.ts), its failures reported as lease expiry. */
     #settle(open: Open): Settled {
-      const now = open.now;
-      let next: Expiry = null;
-      try {
-        const drained = open.board.drain(SWEEP_BATCH);
-        if (drained.error) throw new Error(`cascade failed: ${JSON.stringify(drained.error)}`);
-        // A long cascade queue: come back right away.
-        if (drained.more) return { state: "more", at: now() };
-        for (let i = 0; ; i++) {
-          const r = open.board.read({ op: "next_expiry" });
-          if (!("ok" in r)) throw new Error(`next_expiry failed: ${JSON.stringify(r)}`);
-          next = r.ok as Expiry;
-          if (!next || next.at > now()) break;
-          // More passed leases than one batch: come back right away.
-          if (i === SWEEP_BATCH) return { state: "more", at: now() };
-          const expired = open.board.write({ op: "expire", card: next.card });
-          if (!("ok" in expired)) throw new Error(`expire ${next.card} failed: ${JSON.stringify(expired)}`);
-          // The core saw no passed lease (the clock and the row disagree):
-          // do not spin on it; look again later.
-          if (expired.ok === null) return { state: "failed", at: now() + RETRY_MS };
-          const after = open.board.drain(SWEEP_BATCH);
-          if (after.error) throw new Error(`cascade failed: ${JSON.stringify(after.error)}`);
-          if (after.more) return { state: "more", at: now() };
-        }
-      } catch (e) {
-        report(e, { board: this.#name(), during: "lease expiry" });
-        return { state: "failed", at: now() + RETRY_MS };
-      }
-      return { state: "done", at: next ? next.at : null };
+      return settle(open, (e) => report(e, { board: this.#name(), during: "lease expiry" }));
     }
 
     /** Point the expiry job at `at`, or cancel it when no lease is held. */

@@ -1,0 +1,61 @@
+// One settle pass of a board object: drain cascades, expire passed leases,
+// and say when the expiry job should next run. No Workers imports, so it
+// runs (and is tested) anywhere.
+
+import type { Board } from "@caravanserai/core/board";
+
+type Expiry = { at: number; card: string } | null;
+
+/** Delay before retrying a sweep that failed, so a broken board cannot spin. */
+export const RETRY_MS = 1_000;
+/** Expiries per sweep before yielding to other work. */
+export const SWEEP_BATCH = 64;
+
+export interface Open {
+  board: Pick<Board, "drain" | "read" | "write">;
+  now: () => number;
+}
+
+/** How a settle pass ended, and when the expiry job should next run (null: no lease). */
+export interface Settled {
+  state: "done" | "more" | "failed";
+  at: number | null;
+}
+
+/**
+ * Expire passed leases (at most SWEEP_BATCH), drain cascades, and say when
+ * the expiry job should run next. Every failure goes to `onError` and ends
+ * the pass as "failed", retried after RETRY_MS.
+ */
+export function settle(open: Open, onError: (error: unknown) => void): Settled {
+  const now = open.now;
+  let next: Expiry = null;
+  try {
+    const drained = open.board.drain(SWEEP_BATCH);
+    if (drained.error) throw new Error(`cascade failed: ${JSON.stringify(drained.error)}`);
+    // A long cascade queue: come back right away.
+    if (drained.more) return { state: "more", at: now() };
+    for (let i = 0; ; i++) {
+      const r = open.board.read({ op: "next_expiry" });
+      if (!("ok" in r)) throw new Error(`next_expiry failed: ${JSON.stringify(r)}`);
+      next = r.ok as Expiry;
+      if (!next || next.at > now()) break;
+      // More passed leases than one batch: come back right away.
+      if (i === SWEEP_BATCH) return { state: "more", at: now() };
+      const expired = open.board.write({ op: "expire", card: next.card });
+      if (!("ok" in expired)) throw new Error(`expire ${next.card} failed: ${JSON.stringify(expired)}`);
+      // The core saw no passed lease (the clock and the row disagree): do
+      // not spin on it. It is a failure like any other, reported and retried.
+      if (expired.ok === null) {
+        throw new Error(`expire ${next.card} found no passed lease (lease at ${next.at}, clock at ${now()})`);
+      }
+      const after = open.board.drain(SWEEP_BATCH);
+      if (after.error) throw new Error(`cascade failed: ${JSON.stringify(after.error)}`);
+      if (after.more) return { state: "more", at: now() };
+    }
+  } catch (e) {
+    onError(e);
+    return { state: "failed", at: now() + RETRY_MS };
+  }
+  return { state: "done", at: next ? next.at : null };
+}
