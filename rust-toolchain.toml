@@ -1,0 +1,5 @@
+# One Rust for CI and local builds: a new stable release cannot fail
+# `clippy -D warnings` on unchanged code. Bump deliberately.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]

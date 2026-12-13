@@ -1,0 +1,369 @@
+{
+ "description": "Admission under spec/v1.md section 3.1. Input is `input` (JSON text, encode as UTF-8) or `input_hex` (raw bytes). With `refuse`, the parser must refuse with that reason (every reason maps to the wire error not_plain_json). Without it, the input is accepted and canonicalizes to `canonical`, whose hex SHA-256 is `sha256`.",
+ "reasons": [
+  "syntax",
+  "invalid_utf8",
+  "duplicate_name",
+  "lone_surrogate",
+  "too_deep",
+  "not_finite",
+  "integer_out_of_range"
+ ],
+ "vectors": [
+  {
+   "id": "accept-envelope-like",
+   "note": "an ordinary object",
+   "input": "{\"v\":1,\"kind\":\"message\",\"payload\":{\"text\":\"hi\",\"n\":[1,2.5,-3]}}",
+   "canonical": "{\"kind\":\"message\",\"payload\":{\"n\":[1,2.5,-3],\"text\":\"hi\"},\"v\":1}",
+   "sha256": "210d4f9881f6d3a36d94a57e106e14367bc6ad3c2195d69e147659c78f8becb9"
+  },
+  {
+   "id": "accept-max-safe",
+   "note": "2^53 - 1 and its negative are in range",
+   "input": "[9007199254740991,-9007199254740991]",
+   "canonical": "[9007199254740991,-9007199254740991]",
+   "sha256": "84bad60c1793654a7cdca854230af90af531ecc8f7656e2c7b2bd91890017b37"
+  },
+  {
+   "id": "accept-integer-spelled-as-float",
+   "note": "1.0e2 is the integer 100",
+   "input": "1.0e2",
+   "canonical": "100",
+   "sha256": "ad57366865126e55649ecb23ae1d48887544976efea46a48eb5d85a6eeb4d306"
+  },
+  {
+   "id": "accept-negative-zero",
+   "note": "-0 is accepted and canonicalizes to 0",
+   "input": "[-0,-0.0,-0e5]",
+   "canonical": "[0,0,0]",
+   "sha256": "2a08979e8002252124e861b2816490b04fe03b6b779f9287fb7c25652bbc4052"
+  },
+  {
+   "id": "accept-fractions",
+   "note": "non-integers of any magnitude are in range",
+   "input": "[0.5,1e-300,5e-324,123456.789,-2.5e-10]",
+   "canonical": "[0.5,1e-300,5e-324,123456.789,-2.5e-10]",
+   "sha256": "ce235e099241bc3c460100903b71d91bab4224035c9b413673e568887096c9a9"
+  },
+  {
+   "id": "accept-large-fraction",
+   "note": "a non-integer just under 2^52 keeps its fraction",
+   "input": "4503599627370495.5",
+   "canonical": "4503599627370495.5",
+   "sha256": "edb1ed9702eb0dadda431795de438e650871bb5f83aa1b7d52ae825ec4f26c5d"
+  },
+  {
+   "id": "accept-depth-32",
+   "note": "32 nested arrays: the outermost counts as depth 1",
+   "input": "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]",
+   "canonical": "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]",
+   "sha256": "0a1731009840e8e7ccd8b1af7a7c61381043f415ae20dfad21a86d7f9f317edb"
+  },
+  {
+   "id": "accept-depth-32-objects",
+   "note": "32 nested objects",
+   "input": "{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}",
+   "canonical": "{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}",
+   "sha256": "4ac972d35fda4363b5846a4b76711d9c78e293e9d304073d34b6c1b962db31da"
+  },
+  {
+   "id": "accept-surrogate-pair",
+   "note": "an escaped surrogate pair is one valid character",
+   "input": "{\"\\ud83d\\ude00\":\"\\ud83d\\ude00\"}",
+   "canonical": "{\"😀\":\"😀\"}",
+   "sha256": "e45e8aab3463250bfc2c1a098a3afb26c6bdc041831a1748a29bc07617cc404a"
+  },
+  {
+   "id": "accept-raw-astral",
+   "note": "a raw 4-byte UTF-8 character",
+   "input": "\"😀\"",
+   "canonical": "\"😀\"",
+   "sha256": "7a0c50b92434b015545fe93ab723db2d4b2cdd14a441405624a9ce8be29f1d5a"
+  },
+  {
+   "id": "accept-raw-del-and-separators",
+   "note": "raw U+007F, U+2028, U+2029 are legal in strings",
+   "input": "\"  \"",
+   "canonical": "\"  \"",
+   "sha256": "95df0b63167be5cce73c768a4dd6b0005aa196870fdc24ca85e0a03c1dd7a6c0"
+  },
+  {
+   "id": "accept-null-in-payload",
+   "note": "null is valid JSON; section 3.4 refuses it only for envelope members",
+   "input": "{\"a\":null}",
+   "canonical": "{\"a\":null}",
+   "sha256": "d091f9c83c091f79652fe8786375b3fe4ce0861a56f5bfbafedbe431877ff0e8"
+  },
+  {
+   "id": "accept-top-level-scalars",
+   "note": "the parser itself accepts any top-level value",
+   "input": "true",
+   "canonical": "true",
+   "sha256": "b5bea41b6c623f7c09f1bf24dcae58ebab3c0cdd90ad966bc43a45b44867e12b"
+  },
+  {
+   "id": "refuse-2^53",
+   "note": "2^53 has no fractional part and is out of range",
+   "input": "9007199254740992",
+   "refuse": "integer_out_of_range"
+  },
+  {
+   "id": "refuse-neg-2^53",
+   "note": "-(2^53) is out of range",
+   "input": "-9007199254740992",
+   "refuse": "integer_out_of_range"
+  },
+  {
+   "id": "refuse-1e21",
+   "note": "1e21 is an integer far out of range",
+   "input": "1e21",
+   "refuse": "integer_out_of_range"
+  },
+  {
+   "id": "refuse-1e300",
+   "note": "1e300 is an integer however it is written",
+   "input": "1e300",
+   "refuse": "integer_out_of_range"
+  },
+  {
+   "id": "refuse-rounds-to-2^53",
+   "note": "9007199254740991.5 rounds to 2^53",
+   "input": "9007199254740991.5",
+   "refuse": "integer_out_of_range"
+  },
+  {
+   "id": "refuse-nested-big-integer",
+   "note": "range applies at any depth",
+   "input": "{\"a\":[1,{\"b\":18446744073709551616}]}",
+   "refuse": "integer_out_of_range"
+  },
+  {
+   "id": "refuse-overflow",
+   "note": "1e400 overflows to infinity",
+   "input": "1e400",
+   "refuse": "not_finite"
+  },
+  {
+   "id": "refuse-negative-overflow",
+   "note": "-1e400 overflows to -infinity",
+   "input": "-1e400",
+   "refuse": "not_finite"
+  },
+  {
+   "id": "refuse-duplicate",
+   "note": "duplicate member name",
+   "input": "{\"a\":1,\"a\":1}",
+   "refuse": "duplicate_name"
+  },
+  {
+   "id": "refuse-duplicate-nested",
+   "note": "duplicate at depth 3",
+   "input": "{\"x\":{\"y\":{\"b\":1,\"b\":2}}}",
+   "refuse": "duplicate_name"
+  },
+  {
+   "id": "refuse-duplicate-after-unescape",
+   "note": "names compare after unescaping: a and \\u0061 are the same",
+   "input": "{\"a\":1,\"\\u0061\":2}",
+   "refuse": "duplicate_name"
+  },
+  {
+   "id": "refuse-duplicate-in-array",
+   "note": "duplicate inside an object inside an array",
+   "input": "[{\"k\":1},{\"k\":1,\"k\":1}]",
+   "refuse": "duplicate_name"
+  },
+  {
+   "id": "refuse-lone-high-surrogate",
+   "note": "lone high surrogate escape",
+   "input": "\"\\ud800\"",
+   "refuse": "lone_surrogate"
+  },
+  {
+   "id": "refuse-lone-low-surrogate",
+   "note": "lone low surrogate escape",
+   "input": "\"\\udc00\"",
+   "refuse": "lone_surrogate"
+  },
+  {
+   "id": "refuse-reversed-pair",
+   "note": "low then high is two lone surrogates",
+   "input": "\"\\ude00\\ud83d\"",
+   "refuse": "lone_surrogate"
+  },
+  {
+   "id": "refuse-high-then-letter",
+   "note": "high surrogate followed by a non-surrogate escape",
+   "input": "\"\\ud800\\u0041\"",
+   "refuse": "lone_surrogate"
+  },
+  {
+   "id": "refuse-lone-surrogate-in-name",
+   "note": "lone surrogate in a member name",
+   "input": "{\"\\udfff\":1}",
+   "refuse": "lone_surrogate"
+  },
+  {
+   "id": "refuse-invalid-utf8",
+   "note": "byte 0xFF inside a string",
+   "input_hex": "22ff22",
+   "refuse": "invalid_utf8"
+  },
+  {
+   "id": "refuse-overlong-utf8",
+   "note": "overlong encoding of /",
+   "input_hex": "22c0af22",
+   "refuse": "invalid_utf8"
+  },
+  {
+   "id": "refuse-utf8-encoded-surrogate",
+   "note": "CESU-style encoded surrogate ED A0 80",
+   "input_hex": "22eda08022",
+   "refuse": "invalid_utf8"
+  },
+  {
+   "id": "refuse-truncated-utf8",
+   "note": "truncated 3-byte sequence",
+   "input_hex": "22e282",
+   "refuse": "invalid_utf8"
+  },
+  {
+   "id": "refuse-depth-33",
+   "note": "33 nested arrays",
+   "input": "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]",
+   "refuse": "too_deep"
+  },
+  {
+   "id": "refuse-depth-33-mixed",
+   "note": "33 levels mixing objects and arrays",
+   "input": "{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}",
+   "refuse": "too_deep"
+  },
+  {
+   "id": "refuse-trailing-comma",
+   "note": "trailing comma",
+   "input": "[1,2,]",
+   "refuse": "syntax"
+  },
+  {
+   "id": "refuse-single-quotes",
+   "note": "single-quoted string",
+   "input": "['a']",
+   "refuse": "syntax"
+  },
+  {
+   "id": "refuse-nan-literal",
+   "note": "NaN is not JSON",
+   "input": "NaN",
+   "refuse": "syntax"
+  },
+  {
+   "id": "refuse-infinity-literal",
+   "note": "Infinity is not JSON",
+   "input": "[Infinity]",
+   "refuse": "syntax"
+  },
+  {
+   "id": "refuse-leading-zero",
+   "note": "leading zero",
+   "input": "01",
+   "refuse": "syntax"
+  },
+  {
+   "id": "refuse-plus-sign",
+   "note": "leading plus",
+   "input": "+1",
+   "refuse": "syntax"
+  },
+  {
+   "id": "refuse-bare-fraction",
+   "note": "missing integer part",
+   "input": ".5",
+   "refuse": "syntax"
+  },
+  {
+   "id": "refuse-bare-point",
+   "note": "missing fraction digits",
+   "input": "1.",
+   "refuse": "syntax"
+  },
+  {
+   "id": "refuse-bare-exponent",
+   "note": "missing exponent digits",
+   "input": "1e",
+   "refuse": "syntax"
+  },
+  {
+   "id": "refuse-hex",
+   "note": "hex number",
+   "input": "0x10",
+   "refuse": "syntax"
+  },
+  {
+   "id": "refuse-comment",
+   "note": "comments are not JSON",
+   "input": "[1 /* x */]",
+   "refuse": "syntax"
+  },
+  {
+   "id": "refuse-raw-control",
+   "note": "raw U+0001 in a string",
+   "input": "\"a\u0001b\"",
+   "refuse": "syntax"
+  },
+  {
+   "id": "refuse-raw-newline",
+   "note": "raw newline in a string",
+   "input": "\"a\nb\"",
+   "refuse": "syntax"
+  },
+  {
+   "id": "refuse-bad-escape",
+   "note": "unknown escape",
+   "input": "\"\\x41\"",
+   "refuse": "syntax"
+  },
+  {
+   "id": "refuse-short-unicode-escape",
+   "note": "\\u with three hex digits",
+   "input": "\"\\u004\"",
+   "refuse": "syntax"
+  },
+  {
+   "id": "refuse-trailing-garbage",
+   "note": "two top-level values",
+   "input": "1 2",
+   "refuse": "syntax"
+  },
+  {
+   "id": "refuse-empty",
+   "note": "empty input",
+   "input": "",
+   "refuse": "syntax"
+  },
+  {
+   "id": "refuse-unclosed",
+   "note": "unclosed object",
+   "input": "{\"a\":1",
+   "refuse": "syntax"
+  },
+  {
+   "id": "refuse-bom",
+   "note": "a leading byte order mark is not accepted",
+   "input_hex": "efbbbf7b7d",
+   "refuse": "syntax"
+  },
+  {
+   "id": "refuse-capital-literal",
+   "note": "literals are lower case",
+   "input": "True",
+   "refuse": "syntax"
+  },
+  {
+   "id": "refuse-non-json-whitespace",
+   "note": "only space, tab, CR and LF are whitespace",
+   "input": " []",
+   "refuse": "syntax"
+  }
+ ]
+}

@@ -1,0 +1,205 @@
+{
+ "description": "RFC 8785 canonical bytes. Parse `input` as JSON text (it has no duplicate names, lone surrogates or depth over 32), canonicalize, and compare with `canonical` (UTF-8) and `sha256` (hex SHA-256 of those bytes). `plain` says whether the value also passes spec/v1.md section 3.1; when false only its integer range fails.",
+ "vectors": [
+  {
+   "id": "rfc8785-3.2.2",
+   "note": "RFC 8785 section 3.2.2 example: numbers, escapes, literals",
+   "input": "{\n  \"numbers\": [333333333.33333329, 1E30, 4.50, 2e-3, 0.000000000000000000000000001],\n  \"string\": \"\\u20ac$\\u000F\\u000aA'\\u0042\\u0022\\u005c\\\\\\\"\\/\",\n  \"literals\": [null, true, false]\n}",
+   "plain": false,
+   "canonical": "{\"literals\":[null,true,false],\"numbers\":[333333333.3333333,1e+30,4.5,0.002,1e-27],\"string\":\"€$\\u000f\\nA'B\\\"\\\\\\\\\\\"/\"}",
+   "sha256": "2d5e01a318d0f0879ab568c4be289c8b1f64ef8921a53c6277d5e069978baacb"
+  },
+  {
+   "id": "rfc8785-3.2.3",
+   "note": "RFC 8785 section 3.2.3 sorting example: UTF-16 code unit order",
+   "input": "{\"\\u20ac\":\"Euro Sign\",\"\\r\":\"Carriage Return\",\"\\ufb33\":\"Hebrew Letter Dalet With Dagesh\",\"1\":\"One\",\"\\ud83d\\ude00\":\"Emoji: Grinning Face\",\"\\u0080\":\"Control\",\"\\u00f6\":\"Latin Small Letter O With Diaeresis\"}",
+   "plain": true,
+   "canonical": "{\"\\r\":\"Carriage Return\",\"1\":\"One\",\"\":\"Control\",\"ö\":\"Latin Small Letter O With Diaeresis\",\"€\":\"Euro Sign\",\"😀\":\"Emoji: Grinning Face\",\"דּ\":\"Hebrew Letter Dalet With Dagesh\"}",
+   "sha256": "5e321556d22018a9656991a9e94f77ec175fa193e52a2429d312f8419ec8b08c"
+  },
+  {
+   "id": "sort-astral-vs-private-use",
+   "note": "U+1F600 (D83D DE00) sorts before U+E000 in UTF-16 order, after it in code point and UTF-8 order",
+   "input": "{\"\\ue000\":1,\"\\ud83d\\ude00\":2}",
+   "plain": true,
+   "canonical": "{\"😀\":2,\"\":1}",
+   "sha256": "28c95d1bbb2209223307e62f489020e8f9e0cfa16adf2daf6d88127a1e8dd22a"
+  },
+  {
+   "id": "sort-astral-vs-ffff",
+   "note": "U+10000 sorts before U+FFFF in UTF-16 order",
+   "input": "{\"\\uffff\":1,\"\\ud800\\udc00\":2}",
+   "plain": true,
+   "canonical": "{\"𐀀\":2,\"￿\":1}",
+   "sha256": "72406deb9e8efdb3b2d8b80c26ebd8d609a5338250baa8308cab44bbe7506499"
+  },
+  {
+   "id": "sort-digits-as-strings",
+   "note": "numeric-looking names sort as strings",
+   "input": "{\"9\":1,\"10\":2,\"1\":3,\"01\":4}",
+   "plain": true,
+   "canonical": "{\"01\":4,\"1\":3,\"10\":2,\"9\":1}",
+   "sha256": "e485ed56513b8a8654a7e27d099bb67965c643cd82c0487eaba495894df6f48e"
+  },
+  {
+   "id": "sort-case",
+   "note": "upper case sorts before lower case",
+   "input": "{\"b\":1,\"a\":2,\"B\":3,\"A\":4}",
+   "plain": true,
+   "canonical": "{\"A\":4,\"B\":3,\"a\":2,\"b\":1}",
+   "sha256": "3c3ae3a6c4aca74b6c080aeef23cda9fa801ce5a19c8760c342590a63726a7f0"
+  },
+  {
+   "id": "sort-empty-name",
+   "note": "empty name sorts first",
+   "input": "{\"a\":1,\"\":2}",
+   "plain": true,
+   "canonical": "{\"\":2,\"a\":1}",
+   "sha256": "521339c3bd7ac04721bdad192e9ba038cb377bca61a0a24f08fe55c26ef61673"
+  },
+  {
+   "id": "sort-prefix",
+   "note": "a prefix sorts before its extensions",
+   "input": "{\"ab\":1,\"a\":2,\"abc\":3}",
+   "plain": true,
+   "canonical": "{\"a\":2,\"ab\":1,\"abc\":3}",
+   "sha256": "92f83c9bae17aa0d5d5b3b7252b58495e169797336d5449f0ff8a4ea79c61ebe"
+  },
+  {
+   "id": "sort-nested",
+   "note": "sorting applies at every depth; array order is kept",
+   "input": "{\"z\":{\"y\":[{\"b\":1,\"a\":2},{\"d\":3,\"c\":4}],\"x\":null},\"a\":[3,2,1]}",
+   "plain": true,
+   "canonical": "{\"a\":[3,2,1],\"z\":{\"x\":null,\"y\":[{\"a\":2,\"b\":1},{\"c\":4,\"d\":3}]}}",
+   "sha256": "c3c2ff872d75d893d4d1d27ed557796b0c4f37eeb06978c6e8505b176fcdaca9"
+  },
+  {
+   "id": "no-normalization",
+   "note": "names are not Unicode-normalized: precomposed and combining forms are distinct",
+   "input": "{\"e\\u0301\":1,\"\\u00e9\":2}",
+   "plain": true,
+   "canonical": "{\"é\":1,\"é\":2}",
+   "sha256": "c2635d7e15e25b90abc8b3543d92f0ffcee0644372d8b662a0775f88d43278e5"
+  },
+  {
+   "id": "escape-controls",
+   "note": "U+0000 to U+001F: short escapes for b t n f r, lower-case \\u00xx for the rest",
+   "input": "\"\\u0000\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007\\u0008\\u0009\\u000A\\u000B\\u000C\\u000D\\u000E\\u000F\\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017\\u0018\\u0019\\u001A\\u001B\\u001C\\u001D\\u001E\\u001F\"",
+   "plain": true,
+   "canonical": "\"\\u0000\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007\\b\\t\\n\\u000b\\f\\r\\u000e\\u000f\\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017\\u0018\\u0019\\u001a\\u001b\\u001c\\u001d\\u001e\\u001f\"",
+   "sha256": "f144bcffbdbaea0a670956fb0a3edd44ce6bc4dedc77c30cfc14f40034044739"
+  },
+  {
+   "id": "escape-quote-backslash",
+   "note": "only quote and backslash are escaped among printable ASCII",
+   "input": "\"\\\"\\\\\\/ a/b\"",
+   "plain": true,
+   "canonical": "\"\\\"\\\\/ a/b\"",
+   "sha256": "9c11953551c5134eb9664a72510aa08eb053ab2fd1fba604e0feb9846ae68c7a"
+  },
+  {
+   "id": "no-escape-del",
+   "note": "U+007F is not escaped",
+   "input": "\"\\u007f\"",
+   "plain": true,
+   "canonical": "\"\"",
+   "sha256": "6fe76740e12a93d5598fe685cb6ad3d3c94e44609065a56866b69647772026ec"
+  },
+  {
+   "id": "no-escape-line-separators",
+   "note": "U+2028 and U+2029 are written raw",
+   "input": "\"\\u2028\\u2029\"",
+   "plain": true,
+   "canonical": "\"  \"",
+   "sha256": "e3a0e2262ac7790f4df36b522a8fbdd4ee3370d568eb15dc25c5f1775f14ed6c"
+  },
+  {
+   "id": "no-escape-non-ascii",
+   "note": "non-ASCII is written as raw UTF-8",
+   "input": "\"\\u00e9\\u4e2d\\ud83d\\ude00\\uffff\"",
+   "plain": true,
+   "canonical": "\"é中😀￿\"",
+   "sha256": "1c61b07fae1a7e798ba76f9b410fb53554a9e049fc0ae1189517f1a83e7f12e7"
+  },
+  {
+   "id": "surrogate-pair-escape",
+   "note": "an escaped surrogate pair becomes one raw 4-byte character",
+   "input": "\"\\ud83d\\ude00\"",
+   "plain": true,
+   "canonical": "\"😀\"",
+   "sha256": "7a0c50b92434b015545fe93ab723db2d4b2cdd14a441405624a9ce8be29f1d5a"
+  },
+  {
+   "id": "whitespace",
+   "note": "insignificant whitespace is removed",
+   "input": " \t\r\n{ \"a\" : [ 1 , 2 ] , \"b\" : { } }\n ",
+   "plain": true,
+   "canonical": "{\"a\":[1,2],\"b\":{}}",
+   "sha256": "8c547cce7ccb1b89359479c0b71a0a4b62acfc54a2b2780fd34aaeb75f9e44b7"
+  },
+  {
+   "id": "empty-containers",
+   "note": "empty object and array",
+   "input": "{\"a\":{},\"b\":[],\"c\":[{}],\"d\":[[]]}",
+   "plain": true,
+   "canonical": "{\"a\":{},\"b\":[],\"c\":[{}],\"d\":[[]]}",
+   "sha256": "f9f9cf5643a2a3c4f70881160e391d99598bdbf9a1a1306960d36760bd1ec737"
+  },
+  {
+   "id": "literals",
+   "note": "true, false, null",
+   "input": "[true,false,null]",
+   "plain": true,
+   "canonical": "[true,false,null]",
+   "sha256": "4d0f18de2133118249c26acc481838d4f6bb6bc1de882d99abbd19ae9397e8df"
+  },
+  {
+   "id": "top-level-scalar",
+   "note": "a top-level string",
+   "input": "\"x\"",
+   "plain": true,
+   "canonical": "\"x\"",
+   "sha256": "ba2df4903a2c14e86dc3bcca58911b44ac1d2514b7227bf6eb08cfb978f55a1b"
+  },
+  {
+   "id": "number-forms",
+   "note": "different spellings of the same numbers",
+   "input": "[1E3,1e+2,1.0e2,100.000,-0,-0.0,0e10,4.50,2e-3,0.000001,1e-7,123.456,-1.5]",
+   "plain": true,
+   "canonical": "[1000,100,100,100,0,0,0,4.5,0.002,0.000001,1e-7,123.456,-1.5]",
+   "sha256": "addebde2d3188623bd52f61fbecc10db6c52911f74ab8b4684c5db9b6becf387"
+  },
+  {
+   "id": "number-exponent-threshold-small",
+   "note": "1e-6 is decimal, 1e-7 switches to exponent form",
+   "input": "[0.000001,0.0000001,0.0000012345,1.2345e-7]",
+   "plain": true,
+   "canonical": "[0.000001,1e-7,0.0000012345,1.2345e-7]",
+   "sha256": "457861825e845e75a5f516c8412138ecef9893e02ec06ce69eac1803388fd86d"
+  },
+  {
+   "id": "number-exponent-threshold-large",
+   "note": "1e20 is decimal, 1e21 switches to exponent form",
+   "input": "[1e20,1e21,123456789012345680000,1.5e21]",
+   "plain": false,
+   "canonical": "[100000000000000000000,1e+21,123456789012345680000,1.5e+21]",
+   "sha256": "4d82a48ea3cc39e0eff5e6d8fb8308194972395773b1160942e25333cb93e487"
+  },
+  {
+   "id": "number-extremes",
+   "note": "smallest subnormal, largest finite, around 2^53",
+   "input": "[5e-324,-5e-324,1.7976931348623157e308,9007199254740991,9007199254740992,9007199254740993,-9007199254740991]",
+   "plain": false,
+   "canonical": "[5e-324,-5e-324,1.7976931348623157e+308,9007199254740991,9007199254740992,9007199254740992,-9007199254740991]",
+   "sha256": "0feedabefae4b4208d1e8896d3e4d9ce8f8dd8b290b051c6fbf17e2cff7a4bca"
+  },
+  {
+   "id": "number-shortest",
+   "note": "shortest round-trip digits",
+   "input": "[0.1,0.2,0.30000000000000004,1.1,100.1,333333333.33333329,9.999999999999997e22,1e23]",
+   "plain": false,
+   "canonical": "[0.1,0.2,0.30000000000000004,1.1,100.1,333333333.3333333,9.999999999999997e+22,1e+23]",
+   "sha256": "d403d787707f11072e0731615525a24845eed415b72567994d9800628749c538"
+  }
+ ]
+}
