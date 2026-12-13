@@ -261,12 +261,19 @@ impl<S: Signer> Board<S> {
     }
 
     /// The earliest `lease_expires_at` of any held card, for the host's timer.
-    pub fn next_expiry(&self, host: &mut dyn Host) -> Result<Option<i64>> {
+    /// The earliest lease on the board, as `(lease_expires_at, card_id)`, so a
+    /// host can arm one timer per board and expire that card when it fires.
+    pub fn next_expiry(&self, host: &mut dyn Host) -> Result<Option<(i64, String)>> {
         let rows = host.sql(
-            "SELECT MIN(lease_expires_at) FROM cards WHERE holder IS NOT NULL",
+            "SELECT lease_expires_at, id FROM cards WHERE holder IS NOT NULL \
+             ORDER BY lease_expires_at, id LIMIT 1",
             &[],
         )?;
-        Ok(rows.first().and_then(|r| r.first()).and_then(Sql::int))
+        Ok(rows.first().and_then(|r| {
+            let at = r.first().and_then(Sql::int)?;
+            let id = r.get(1).and_then(Sql::text)?;
+            Some((at, id.to_owned()))
+        }))
     }
 
     fn board_envelope(

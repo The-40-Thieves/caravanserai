@@ -88,7 +88,7 @@ describe.skipIf(!present)("wasm core under bun:sqlite", () => {
       ok: { receipt: string };
     };
     expect(JSON.parse(claim.ok.receipt).card).toMatchObject({ id: "T1", generation: 2, lease_epoch: 1 });
-    expect(b.read({ op: "next_expiry" })).toEqual({ ok: T0 + 60_000 });
+    expect(b.read({ op: "next_expiry" })).toEqual({ ok: { at: T0 + 60_000, card: "T1" } });
 
     advance(60_001);
     // alice reclaims; the shell expires bob's lease in its own write first.

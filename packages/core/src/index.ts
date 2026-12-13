@@ -60,6 +60,17 @@ export class Core {
     return core;
   }
 
+  /**
+   * Instantiate synchronously from a module compiled once, so a host with
+   * many boards compiles the core a single time.
+   */
+  static fromModule(module: WebAssembly.Module): Core {
+    const core = new Core();
+    const imports = { env: { host: (ptr: number, len: number) => core.#onHost(ptr, len) } };
+    core.#exports = new WebAssembly.Instance(module, imports).exports as unknown as Exports;
+    return core;
+  }
+
   /** Send one request; `host` serves every callback made while it runs. */
   call(host: Host, request: Json): Json {
     this.#host = host;

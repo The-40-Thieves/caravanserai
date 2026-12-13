@@ -1,0 +1,348 @@
+// The Bun host: board files, per-board queues, wake events and lease expiry
+// across restarts. Needs the release wasm build (see smoke.test.ts).
+
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Policy } from "../src/bun";
+import { BoardHost, type Timers, type WakeEvent, ulid } from "../src/host";
+
+const WASM = new URL(
+  "../../../target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm",
+  import.meta.url,
+);
+const present = existsSync(WASM);
+if (!present && process.env.CI) throw new Error(`wasm module missing at ${WASM.pathname}`);
+
+const T0 = 1_797_000_000_000;
+const ACTIONS = ["card.create", "card.claim", "card.heartbeat", "card.transition"];
+
+/** A clock and timers the test advances by hand. */
+function fakeTime() {
+  let now = T0;
+  let id = 0;
+  const pending = new Map<number, { at: number; fn: () => void }>();
+  const timers: Timers = {
+    set(fn, ms) {
+      pending.set(++id, { at: now + ms, fn });
+      return id;
+    },
+    clear(h) {
+      pending.delete(h as number);
+    },
+  };
+  return {
+    now: () => now,
+    timers,
+    armed: () => [...pending.values()].map((p) => p.at).sort(),
+    /** Move the clock and fire every timer that has come due. */
+    async advance(ms: number) {
+      now += ms;
+      for (const [k, p] of [...pending]) {
+        if (p.at <= now) {
+          pending.delete(k);
+          p.fn();
+        }
+      }
+      // Let the queued sweeps run.
+      await new Promise((r) => setTimeout(r, 0));
+      await new Promise((r) => setTimeout(r, 0));
+    },
+  };
+}
+
+function policy(now: () => number, edges: [string, string, string][]): Policy {
+  const allowed = new Set(edges.map((e) => e.join("\u0000")));
+  return {
+    now,
+    edge: (s, r, a) => allowed.has([s, r, a].join("\u0000")),
+    admit: () => undefined,
+    approve: () => ({ approval: "allow" }),
+  };
+}
+
+const EDGES: [string, string, string][] = [
+  ["alice", "bob", "message"],
+  ...["alice", "bob"].flatMap((a) => ACTIONS.map((k) => [a, "@board", k] as [string, string, string])),
+];
+
+const dirs: string[] = [];
+const hosts: BoardHost[] = [];
+afterEach(async () => {
+  for (const h of hosts.splice(0)) await h.close();
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+
+function tempDir(): string {
+  const d = mkdtempSync(join(tmpdir(), "caravanserai-host-"));
+  dirs.push(d);
+  return d;
+}
+
+async function start(dir: string, time = fakeTime(), errors: unknown[] = []) {
+  const host = await BoardHost.start({
+    dir,
+    wasm: readFileSync(WASM),
+    policy: () => policy(time.now, EDGES),
+    timers: time.timers,
+    onError: (e) => errors.push(e),
+  });
+  hosts.push(host);
+  return host;
+}
+
+async function stop(host: BoardHost) {
+  hosts.splice(hosts.indexOf(host), 1);
+  await host.close();
+}
+
+const env = (board: string, messageId: string, kind: string, extra: Record<string, unknown>, payload: unknown) => ({
+  v: 1,
+  board,
+  message_id: messageId,
+  kind,
+  payload,
+  ...extra,
+});
+const card = (id: string, more: Record<string, unknown> = {}) => ({ card: { id, ...more }, recipient: "@board" });
+
+describe.skipIf(!present)("Bun host", () => {
+  test("ulid() makes 26 Crockford characters that sort by time", () => {
+    const a = ulid(T0);
+    const b = ulid(T0 + 1);
+    expect(a).toMatch(/^[0-9A-HJKMNP-TV-Z]{26}$/);
+    expect(a.slice(0, 10) < b.slice(0, 10)).toBe(true);
+  });
+
+  test("create writes one store and one 0600 key per board; boards stay apart", async () => {
+    const dir = tempDir();
+    const host = await start(dir);
+    const { board: a, key } = await host.create();
+    const { board: b } = await host.create();
+    expect(key).toMatch(/^ed25519:/);
+    expect(existsSync(join(dir, `${a}.sqlite`))).toBe(true);
+    expect(readFileSync(join(dir, `${a}.key`), "utf8")).toMatch(/^[0-9a-f]{64}\n$/);
+    if (process.platform !== "win32") expect(statSync(join(dir, `${a}.key`)).mode & 0o777).toBe(0o600);
+    expect(host.boards()).toEqual([a, b].sort());
+
+    const sent = await host.send("alice", env(a, "m1", "message", { recipient: "bob" }, { text: "hi" }));
+    expect(sent).toHaveProperty("ok.seq", 1);
+    // The same envelope on the other board is that board's first write.
+    expect(await host.send("alice", env(b, "m1", "message", { recipient: "bob" }, { text: "hi" }))).toHaveProperty("ok.seq", 1);
+    expect(await host.inbox(a, "bob")).toHaveProperty("ok.items.length", 1);
+
+    await expect(host.create(a)).rejects.toThrow(/already exists/);
+    await expect(host.create("../escape")).rejects.toThrow(/not a ULID/);
+  });
+
+  test("unknown or malformed boards are refused before any file is touched", async () => {
+    const dir = tempDir();
+    const host = await start(dir);
+    const stranger = ulid();
+    expect(await host.send("alice", env(stranger, "m", "message", { recipient: "bob" }, {}))).toMatchObject({
+      error: "wrong_board",
+      status: 400,
+    });
+    expect(await host.inbox("../../etc", "bob")).toMatchObject({ error: "wrong_board" });
+    expect(await host.send("alice", { v: 1 })).toMatchObject({ error: "bad_envelope", details: { path: "board" } });
+    expect(await host.send("alice", "{not json")).toMatchObject({ error: "not_plain_json" });
+    expect(existsSync(join(dir, `${stranger}.sqlite`))).toBe(false);
+  });
+
+  test("raw envelope text is routed by its board and reaches the core unchanged", async () => {
+    const host = await start(tempDir());
+    const { board } = await host.create();
+    const text = JSON.stringify(env(board, "m1", "message", { recipient: "bob" }, { text: "hi" }));
+    expect(await host.send("alice", text)).toHaveProperty("ok.seq", 1);
+    // Duplicate member names stay visible to the core, which refuses them.
+    const dup = `{"v":1,"board":"${board}","board":"${board}","message_id":"m2","kind":"message","recipient":"bob","payload":{}}`;
+    expect(await host.send("alice", dup)).toMatchObject({ error: "not_plain_json" });
+  });
+
+  test("concurrent writes to one board serialize; a wake listener may write back without reentry", async () => {
+    const host = await start(tempDir());
+    const { board } = await host.create();
+    const events: WakeEvent[] = [];
+    const replies: Promise<unknown>[] = [];
+    host.subscribe((e) => {
+      events.push(e);
+      // Writing from inside a wake listener must queue, not reenter the core.
+      if (e.recipient === "bob" && e.dseq === 1) {
+        replies.push(host.send("alice", env(board, "from-listener", "message", { recipient: "bob" }, {})));
+      }
+    });
+    const sends = Array.from({ length: 20 }, (_, i) =>
+      host.send("alice", env(board, `m${i}`, "message", { recipient: "bob" }, { i })),
+    );
+    const results = (await Promise.all(sends)) as { ok: { seq: number } }[];
+    expect(results.map((r) => r.ok.seq)).toEqual(Array.from({ length: 20 }, (_, i) => i + 1));
+    expect(await Promise.all(replies)).toEqual([expect.objectContaining({ ok: expect.objectContaining({ seq: 21 }) })]);
+    expect(events.map((e) => e.dseq)).toEqual(Array.from({ length: 21 }, (_, i) => i + 1));
+    expect(events[0]).toEqual({
+      v: 1,
+      board,
+      recipient: "bob",
+      epoch: expect.any(String),
+      dseq: 1,
+      seq: 1,
+      kind: "message",
+    });
+  });
+
+  test("a throwing wake listener is reported and does not fail the write", async () => {
+    const errors: unknown[] = [];
+    const host = await start(tempDir(), fakeTime(), errors);
+    const { board } = await host.create();
+    host.subscribe(() => {
+      throw new Error("listener broke");
+    });
+    expect(await host.send("alice", env(board, "m1", "message", { recipient: "bob" }, {}))).toHaveProperty("ok");
+    expect(errors).toEqual([new Error("listener broke")]);
+  });
+
+  test("ack moves the cursor; ready lists claimable cards", async () => {
+    const host = await start(tempDir());
+    const { board } = await host.create();
+    await host.send("alice", env(board, "m1", "message", { recipient: "bob" }, {}));
+    const inbox = (await host.inbox(board, "bob")) as { ok: { epoch: string } };
+    expect(await host.ack(board, "bob", inbox.ok.epoch, 1)).toEqual({ ok: { epoch: inbox.ok.epoch, cursor: 1 } });
+    expect(await host.inbox(board, "bob")).toHaveProperty("ok.items.length", 0);
+
+    await host.send("alice", env(board, "c", "card.create", card("T1"), { title: "build" }));
+    expect(await host.ready(board, "bob")).toMatchObject({ ok: { cards: [{ id: "T1", generation: 1 }] } });
+  });
+
+  test("a lease expires on its timer with no other traffic, and wakes the holder", async () => {
+    const time = fakeTime();
+    const host = await start(tempDir(), time);
+    const { board } = await host.create();
+    const events: WakeEvent[] = [];
+    host.subscribe((e) => events.push(e));
+    await host.send("alice", env(board, "c", "card.create", card("T1"), { title: "build" }));
+    expect(time.armed()).toEqual([]);
+    expect(
+      await host.send("bob", env(board, "k1", "card.claim", card("T1", { generation: 1 }), { lease_ms: 60_000 })),
+    ).toHaveProperty("ok");
+    expect(time.armed()).toEqual([T0 + 60_000]);
+
+    await time.advance(59_999);
+    expect(await host.ready(board, "alice")).toMatchObject({ ok: { cards: [] } });
+
+    events.length = 0;
+    await time.advance(1);
+    expect(events.map((e) => e.kind)).toContain("card.expire");
+    expect(time.armed()).toEqual([]);
+    expect(await host.ready(board, "alice")).toMatchObject({ ok: { cards: [{ id: "T1" }] } });
+  });
+
+  test("a heartbeat pushes the timer out", async () => {
+    const time = fakeTime();
+    const host = await start(tempDir(), time);
+    const { board } = await host.create();
+    await host.send("alice", env(board, "c", "card.create", card("T1"), { title: "build" }));
+    await host.send("bob", env(board, "k1", "card.claim", card("T1", { generation: 1 }), { lease_ms: 60_000 }));
+    await time.advance(30_000);
+    expect(await host.send("bob", env(board, "h1", "card.heartbeat", card("T1", { lease_epoch: 1 }), { lease_ms: 60_000 }))).toHaveProperty("ok");
+    expect(time.armed()).toEqual([T0 + 90_000]);
+  });
+
+  test("a lease that passed while the host was down expires at start-up", async () => {
+    const dir = tempDir();
+    const time = fakeTime();
+    const first = await start(dir, time);
+    const { board } = await first.create();
+    await first.send("alice", env(board, "c", "card.create", card("T1"), { title: "build" }));
+    await first.send("bob", env(board, "k1", "card.claim", card("T1", { generation: 1 }), { lease_ms: 60_000 }));
+    const receipts = (await first.inbox(board, "alice")) as { ok: { items: unknown[] } };
+    await stop(first);
+
+    // Down for two minutes; no timer fired.
+    await time.advance(120_000);
+    const second = await start(dir, time);
+    expect(second.boards()).toEqual([board]);
+    // The expiry ran during start-up: alice can claim again, and history is intact.
+    expect(await second.ready(board, "alice")).toMatchObject({ ok: { cards: [{ id: "T1" }] } });
+    const after = (await second.inbox(board, "alice")) as { ok: { items: unknown[] } };
+    expect(after.ok.items.length).toBeGreaterThan(receipts.ok.items.length);
+    // And the chain continues on the same key.
+    const next = (await second.send("alice", env(board, "m9", "message", { recipient: "bob" }, {}))) as {
+      ok: { receipt: string };
+    };
+    expect(JSON.parse(next.ok.receipt).prev).not.toBe(`sha256:${"0".repeat(64)}`);
+  });
+
+  test("a lease still running at restart is re-armed from the store", async () => {
+    const dir = tempDir();
+    const time = fakeTime();
+    const first = await start(dir, time);
+    const { board } = await first.create();
+    await first.send("alice", env(board, "c", "card.create", card("T1"), { title: "build" }));
+    await first.send("bob", env(board, "k1", "card.claim", card("T1", { generation: 1 }), { lease_ms: 60_000 }));
+    await stop(first);
+    const second = await start(dir, time);
+    expect(time.armed()).toEqual([T0 + 60_000]);
+    await time.advance(60_000);
+    expect(await second.ready(board, "alice")).toMatchObject({ ok: { cards: [{ id: "T1" }] } });
+  });
+
+  test("a second live host on the same directory is refused; a stale lock is taken over", async () => {
+    const dir = tempDir();
+    await start(dir);
+    await expect(start(dir)).rejects.toThrow(/in use by process/);
+    // A lock left by a dead process.
+    const other = tempDir();
+    writeFileSync(join(other, "host.lock"), "999999999");
+    const host = await start(other);
+    expect(host.boards()).toEqual([]);
+  });
+
+  test("a store whose key is missing refuses to start instead of minting a new key", async () => {
+    const dir = tempDir();
+    const first = await start(dir);
+    const { board } = await first.create();
+    await stop(first);
+    rmSync(join(dir, `${board}.key`));
+    await expect(start(dir)).rejects.toThrow(/no signing key/);
+    // The failed start released the lock.
+    expect(existsSync(join(dir, "host.lock"))).toBe(false);
+  });
+
+  test("a failed expiry is reported and retried later, not spun on", async () => {
+    const time = fakeTime();
+    const errors: unknown[] = [];
+    let failNow = false;
+    const host = await BoardHost.start({
+      dir: tempDir(),
+      wasm: readFileSync(WASM),
+      policy: () => ({
+        ...policy(time.now, EDGES),
+        now: () => {
+          if (failNow) throw new Error("clock gone");
+          return time.now();
+        },
+      }),
+      timers: time.timers,
+      onError: (e) => errors.push(e),
+    });
+    hosts.push(host);
+    const { board } = await host.create();
+    await host.send("alice", env(board, "c", "card.create", card("T1"), { title: "build" }));
+    await host.send("bob", env(board, "k1", "card.claim", card("T1", { generation: 1 }), { lease_ms: 60_000 }));
+    failNow = true;
+    await time.advance(60_000);
+    expect(errors.length).toBe(1);
+    expect(time.armed()).toEqual([T0 + 61_000]);
+    failNow = false;
+    await time.advance(1_000);
+    expect(await host.ready(board, "alice")).toMatchObject({ ok: { cards: [{ id: "T1" }] } });
+  });
+
+  test("calls after close are refused", async () => {
+    const host = await start(tempDir());
+    const { board } = await host.create();
+    await stop(host);
+    expect(await host.inbox(board, "bob")).toEqual({ host_error: "host is closed" });
+    await expect(host.create()).rejects.toThrow(/closed/);
+  });
+});
