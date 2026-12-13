@@ -23,6 +23,8 @@ export interface McpOptions {
   version?: string;
 }
 
+const DEFAULT_INFO = { name: "caravanserai", version: "1" } as const;
+
 function unauthenticated(message: string): Response {
   return Response.json(
     { error: "unauthenticated", message },
@@ -34,7 +36,7 @@ function unauthenticated(message: string): Response {
  * The MCP server for one authenticated agent. The tools are registered as raw
  * handlers so their JSON Schemas are the spec's own, not converted from zod.
  */
-export function toolServer(host: ToolHost, agent: string, info = { name: "caravanserai", version: "1" }): McpServer {
+export function toolServer(host: ToolHost, agent: string, info: { name: string; version: string } = DEFAULT_INFO): McpServer {
   const mcp = new McpServer(info, { capabilities: { tools: {} } });
   const server = mcp.server;
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [...TOOL_DEFINITIONS] }));
@@ -55,7 +57,7 @@ export function toolServer(host: ToolHost, agent: string, info = { name: "carava
 
 /** A fetch handler serving the MCP endpoint. Mount it at your MCP path. */
 export function mcpHandler(options: McpOptions): (req: Request) => Promise<Response> {
-  const info = { name: options.name ?? "caravanserai", version: options.version ?? "1" };
+  const info = { name: options.name ?? DEFAULT_INFO.name, version: options.version ?? DEFAULT_INFO.version };
   return async (req) => {
     const header = req.headers.get("authorization") ?? "";
     const match = /^Bearer[ \t]+(\S+)[ \t]*$/i.exec(header);
