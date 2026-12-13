@@ -31,7 +31,7 @@ cargo build -p caravanserai-core-wasm --target wasm32-unknown-unknown --release
 | `send` | `agent`, `envelope` (the envelope's raw JSON text, as a string) | see below |
 | `expire` | `card` | committed or `null` |
 | `cascade_next` | | committed or `null` |
-| `next_expiry` | | ms or `null` |
+| `next_expiry` | | `{"at": <ms>, "card": <id>}` for the earliest lease, or `null` |
 | `inbox` | `agent`, optional `limit` | `{epoch, cursor, items}` |
 | `ack` | `agent`, `epoch`, `through` | `{epoch, cursor}` |
 | `ready` | `agent`, optional `limit` | ready cards |

@@ -832,7 +832,7 @@ fn expire_first_replay_and_stale_epoch() {
         let b = &f.board;
         b.next_expiry(&mut f.host).unwrap()
     };
-    assert_eq!(next, Some(T0 + 1_000));
+    assert_eq!(next, Some((T0 + 1_000, "T1".to_owned())));
     // bob's heartbeat names the card: the board expires it first, then refuses.
     let before = f.receipts.len();
     assert_eq!(

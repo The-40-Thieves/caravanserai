@@ -316,7 +316,11 @@ pub fn dispatch(host: &mut dyn Host, request: &str) -> String {
             "cascade_next" => board
                 .cascade_next(host)
                 .map(|c| c.map_or(Value::Null, |c| committed(c, &id))),
-            "next_expiry" => board.next_expiry(host).map(|t| t.map_or(Value::Null, num)),
+            "next_expiry" => board.next_expiry(host).map(|t| {
+                t.map_or(Value::Null, |(at, card)| {
+                    o(vec![("at", num(at)), ("card", st(&card))])
+                })
+            }),
             "inbox" => board
                 .inbox(host, agent, field_int(&req, "limit"))
                 .and_then(|i| i.to_value()),
