@@ -209,9 +209,31 @@ describe.skipIf(!present)("wasm core under bun:sqlite", () => {
       b.send("alice", env(`d${i}`, "card.create", card(`D${i}`), { title: "d", prerequisites: [{ card: "P", on_failure: "cancel" }] }));
     }
     b.send("bob", env("kp", "card.claim", card("P", { generation: 1 }), {}));
-    expect(b.send("bob", env("fp", "card.transition", card("P", { generation: 2, lease_epoch: 1 }), { to: "failed" }))).toHaveProperty("ok");
+    const failed = b.send("bob", env("fp", "card.transition", card("P", { generation: 2, lease_epoch: 1 }), { to: "failed" }));
+    expect(failed).toMatchObject({ ok: expect.anything(), cascades_pending: true });
     expect(b.drain(10)).toEqual({ drained: 10, more: true });
     expect(b.drain()).toEqual({ drained: 200 - DRAIN_BATCH - 10 });
+  });
+
+  test("a cascade that throws after a committed send still returns the receipt", async () => {
+    const actions = ["card.create", "card.claim", "card.transition"];
+    const edges = ["alice", "bob"].flatMap((a) => actions.map((k) => [a, "@board", k] as [string, string, string]));
+    const { b } = await board(edges);
+    const card = (id: string, extra: Record<string, unknown> = {}) => ({ card: { id, ...extra }, recipient: "@board" });
+    b.send("alice", env("p", "card.create", card("P"), { title: "p" }));
+    b.send("alice", env("d", "card.create", card("D"), { title: "d", prerequisites: [{ card: "P", on_failure: "cancel" }] }));
+    b.send("bob", env("kp", "card.claim", card("P", { generation: 1 }), {}));
+    // A store or core fault that throws rather than answering host_error.
+    const write = b.write.bind(b);
+    b.write = (req) => {
+      if (req.op === "cascade_next") throw new Error("store went away");
+      return write(req);
+    };
+    const failed = b.send("bob", env("fp", "card.transition", card("P", { generation: 2, lease_epoch: 1 }), { to: "failed" }));
+    expect(failed).toMatchObject({ ok: { receipt: expect.any(String) }, cascade_error: { host_error: "store went away" } });
+    // The cascade stayed queued: once the store is back, D is canceled.
+    b.write = write;
+    expect(b.drain()).toEqual({ drained: 1 });
   });
 
   test("an expire-first that never settles is a host_error, not a throw", async () => {

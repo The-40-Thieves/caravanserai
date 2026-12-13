@@ -49,6 +49,12 @@ export class Core {
 
   private constructor() {}
 
+  /**
+   * Compile (if given bytes) and instantiate. Bytes need run-time
+   * compilation, which Workers refuse: there, import the module (wrangler
+   * compiles it at build time) and use `fromModule`. Passing a compiled
+   * module works everywhere.
+   */
   static async load(wasm: ArrayBuffer | Uint8Array | WebAssembly.Module): Promise<Core> {
     // Workers refuse to compile at run time (they import a compiled module),
     // so their types omit compile; Bun and browsers have it.

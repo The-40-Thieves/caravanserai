@@ -151,11 +151,19 @@ export class Board {
         continue;
       }
       if (!("ok" in res)) return res;
-      // The send itself committed. A cascade that then fails stays queued
-      // (the next drain retries it); the caller learns of it here. Cascades
-      // past the first batch are left to the host's settle pass.
-      const drained = this.drain(DRAIN_BATCH);
-      return drained.error ? { ...res, cascade_error: drained.error } : res;
+      // The send itself committed, so its receipt is returned whatever the
+      // cascades do. A cascade that fails, or throws, stays queued (the next
+      // drain retries it); the caller learns of it here. Cascades past the
+      // first batch are left for the next drain (the hosts' settle pass),
+      // and `cascades_pending` says so to a caller driving the board directly.
+      let drained: ReturnType<Board["drain"]>;
+      try {
+        drained = this.drain(DRAIN_BATCH);
+      } catch (e) {
+        return { ...res, cascade_error: { host_error: e instanceof Error ? e.message : String(e) } };
+      }
+      if (drained.error) return { ...res, cascade_error: drained.error };
+      return drained.more ? { ...res, cascades_pending: true } : res;
     }
     // The core only asks to expire the envelope's own card, and a committed
     // expiry clears its lease, so this is reached only through a bug. It is
