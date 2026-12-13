@@ -1,0 +1,15 @@
+{
+  "name": "@caravanserai/core",
+  "version": "0.1.0",
+  "description": "TypeScript loader for the caravanserai board core (wasm, hand-rolled JSON ABI)",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./bun": "./src/bun.ts"
+  },
+  "dependencies": {
+    "@caravanserai/jcs": "workspace:*"
+  }
+}

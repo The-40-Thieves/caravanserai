@@ -1,0 +1,103 @@
+// Loader for the board core: one wasm module, a JSON request in and a JSON
+// response out. See crates/core-wasm/src/lib.rs for the ABI.
+
+/** A value bound to or read from SQLite through the host. */
+export type SqlValue = null | number | string;
+
+/** What the core asks the shell for. The shell answers every call synchronously. */
+export interface Host {
+  sql(statement: string, params: SqlValue[]): SqlValue[][];
+  now(): number;
+  edge(sender: string, recipient: string, action: string): boolean;
+  /** Return a retry delay in ms to rate-limit, or undefined to admit. */
+  admit(sender: string, kind: string): number | undefined;
+  approve(stored: unknown): { approval: "allow" | "deny" } | { approval: "hold"; ref: string };
+}
+
+type Json = Record<string, unknown>;
+
+interface Exports {
+  memory: WebAssembly.Memory;
+  alloc(len: number): number;
+  dealloc(ptr: number, len: number): void;
+  call(ptr: number, len: number): bigint;
+}
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder("utf-8", { fatal: true });
+
+function hostAnswer(host: Host, req: Json): Json {
+  if ("sql" in req) return { rows: host.sql(req.sql as string, req.params as SqlValue[]) };
+  if ("now" in req) return { now: host.now() };
+  if ("edge" in req) {
+    const [s, r, a] = req.edge as [string, string, string];
+    return { allow: host.edge(s, r, a) };
+  }
+  if ("admit" in req) {
+    const [s, k] = req.admit as [string, string];
+    const ms = host.admit(s, k);
+    return ms === undefined ? {} : { retry_after_ms: ms };
+  }
+  if ("approve" in req) return host.approve(req.approve);
+  return { error: "unknown host request" };
+}
+
+/** One instance of the core. Not reentrant: one call at a time. */
+export class Core {
+  #exports!: Exports;
+  #host: Host | undefined;
+
+  private constructor() {}
+
+  static async load(wasm: ArrayBuffer | Uint8Array | WebAssembly.Module): Promise<Core> {
+    const core = new Core();
+    const imports = { env: { host: (ptr: number, len: number) => core.#onHost(ptr, len) } };
+    const instance =
+      wasm instanceof WebAssembly.Module
+        ? await WebAssembly.instantiate(wasm, imports)
+        : (await WebAssembly.instantiate(wasm, imports)).instance;
+    core.#exports = instance.exports as unknown as Exports;
+    return core;
+  }
+
+  /** Send one request; `host` serves every callback made while it runs. */
+  call(host: Host, request: Json): Json {
+    this.#host = host;
+    try {
+      const out = this.#exports.call(...this.#write(JSON.stringify(request)));
+      return JSON.parse(this.#take(out)) as Json;
+    } finally {
+      this.#host = undefined;
+    }
+  }
+
+  #write(text: string): [number, number] {
+    const bytes = encoder.encode(text);
+    const ptr = this.#exports.alloc(bytes.length);
+    // alloc may grow memory, so take the buffer after it.
+    new Uint8Array(this.#exports.memory.buffer, ptr, bytes.length).set(bytes);
+    return [ptr, bytes.length];
+  }
+
+  #take(packed: bigint): string {
+    const ptr = Number(packed >> 32n);
+    const len = Number(packed & 0xffffffffn);
+    const text = decoder.decode(new Uint8Array(this.#exports.memory.buffer, ptr, len).slice());
+    this.#exports.dealloc(ptr, len);
+    return text;
+  }
+
+  #onHost(ptr: number, len: number): bigint {
+    // The core owns the request buffer and frees it; we own the response until it takes it.
+    const req = decoder.decode(new Uint8Array(this.#exports.memory.buffer, ptr, len).slice());
+    let answer: Json;
+    try {
+      if (!this.#host) throw new Error("host called outside a call");
+      answer = hostAnswer(this.#host, JSON.parse(req) as Json);
+    } catch (e) {
+      answer = { error: e instanceof Error ? e.message : String(e) };
+    }
+    const [p, l] = this.#write(JSON.stringify(answer));
+    return (BigInt(p) << 32n) | BigInt(l);
+  }
+}
