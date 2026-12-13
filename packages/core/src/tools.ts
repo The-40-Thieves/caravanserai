@@ -1,0 +1,239 @@
+// The eight MCP tools of spec section 11, independent of any transport: the
+// tool list (names, descriptions, JSON Schemas from spec/schemas) and one
+// call function that turns tool arguments into board calls. A transport
+// (mcp.ts for Bun, the Durable Object host for Workers) authenticates the
+// caller and passes the agent id in.
+
+import common from "../../../spec/schemas/common.schema.json";
+import envelope from "../../../spec/schemas/envelope.schema.json";
+import error from "../../../spec/schemas/error.schema.json";
+import receipt from "../../../spec/schemas/receipt.schema.json";
+import tools from "../../../spec/schemas/tools.schema.json";
+
+type Json = Record<string, unknown>;
+
+/** What the tools need from a host. BoardHost implements it. */
+export interface ToolHost {
+  send(agent: string, envelope: unknown): Promise<Json>;
+  inbox(board: string, agent: string, limit?: number): Promise<Json>;
+  ack(board: string, agent: string, epoch: string, through: number): Promise<Json>;
+  ready(board: string, agent: string, limit?: number): Promise<Json>;
+}
+
+/** An MCP tool result: the output or the error object as structuredContent. */
+export interface ToolResult {
+  structuredContent: Json;
+  isError?: true;
+}
+
+export interface ToolDefinition {
+  name: ToolName;
+  description: string;
+  inputSchema: Json;
+  outputSchema: Json;
+}
+
+export const TOOL_NAMES = ["send", "inbox", "ack", "ready", "claim", "heartbeat", "transition", "link"] as const;
+export type ToolName = (typeof TOOL_NAMES)[number];
+
+/** Thrown for a host failure, which is not a protocol refusal: transports report it as an internal error. */
+export class HostFailure extends Error {}
+
+const FILES: Record<string, Json> = {
+  "common.schema.json": common,
+  "envelope.schema.json": envelope,
+  "error.schema.json": error,
+  "receipt.schema.json": receipt,
+  "tools.schema.json": tools,
+};
+
+function pointer(doc: Json, path: string): Json {
+  let node: unknown = doc;
+  for (const part of path.split("/").filter(Boolean)) {
+    node = (node as Json | undefined)?.[part.replace(/~1/g, "/").replace(/~0/g, "~")];
+  }
+  if (node === undefined || node === null || typeof node !== "object") throw new Error(`unresolved $ref ${path}`);
+  return node as Json;
+}
+
+/**
+ * Inline every $ref, so each tool schema stands alone: MCP clients get one
+ * schema per tool and cannot fetch the spec's other files.
+ */
+function inline(node: unknown, file: string, seen: string[] = []): unknown {
+  if (Array.isArray(node)) return node.map((n) => inline(n, file, seen));
+  if (node === null || typeof node !== "object") return node;
+  const obj = node as Json;
+  if (typeof obj.$ref === "string") {
+    const [target = "", frag = ""] = obj.$ref.split("#");
+    const nextFile = target || file;
+    const key = `${nextFile}#${frag}`;
+    if (seen.includes(key)) throw new Error(`recursive $ref ${key}`);
+    const doc = FILES[nextFile];
+    if (!doc) throw new Error(`unknown schema file ${nextFile}`);
+    const resolved = inline(frag ? pointer(doc, frag) : doc, nextFile, [...seen, key]) as Json;
+    const { $ref: _, ...siblings } = obj;
+    return { ...resolved, ...(inline(siblings, file, seen) as Json) };
+  }
+  const out: Json = {};
+  for (const [k, v] of Object.entries(obj)) {
+    // Per-file identifiers make no sense once inlined.
+    if (k === "$id" || k === "$schema" || k === "$defs") continue;
+    out[k] = inline(v, file, seen);
+  }
+  return out;
+}
+
+const DESCRIPTIONS: Record<ToolName, string> = {
+  send: "Send an envelope through the board's write path. The envelope names its own board. Returns the signed receipt; resending the same envelope returns the same receipt.",
+  inbox: "Read your deliveries after your stored cursor, without moving it. Call it when a wake event arrives.",
+  ack: "Move your cursor to `through`, the highest dseq you have handled. `epoch` must be the current one.",
+  ready: "List ready cards you may claim, sorted by card id.",
+  claim: "Claim a ready card at its current generation. Returns a receipt with your lease epoch.",
+  heartbeat: "Extend your lease on a card you hold. Send one about every third of lease_ms.",
+  transition: "Move a card to another state, at its current generation (and your lease epoch if you hold it).",
+  link: "Make a card depend on a prerequisite card, at the card's current generation.",
+};
+
+const ERROR_SCHEMA = inline(error, "error.schema.json") as Json;
+
+/**
+ * The eight tools, with their spec schemas inlined. A refusal also comes back
+ * as structuredContent (the error object), and MCP clients check every
+ * structuredContent against outputSchema, so the advertised outputSchema is
+ * the tool's output or the error object.
+ */
+export const TOOL_DEFINITIONS: readonly ToolDefinition[] = TOOL_NAMES.map((name) => {
+  const defs = tools.$defs as Record<string, Json>;
+  return {
+    name,
+    description: DESCRIPTIONS[name],
+    inputSchema: inline(defs[`${name}_input`], "tools.schema.json") as Json,
+    outputSchema: { type: "object", anyOf: [inline(defs[`${name}_output`], "tools.schema.json") as Json, ERROR_SCHEMA] },
+  };
+});
+
+const KEYS: Record<ToolName, { required: string[]; optional: string[] }> = {
+  send: { required: ["envelope"], optional: [] },
+  inbox: { required: ["board"], optional: ["limit"] },
+  ack: { required: ["board", "epoch", "through"], optional: [] },
+  ready: { required: ["board"], optional: ["limit"] },
+  claim: { required: ["board", "message_id", "card_id", "generation"], optional: ["lease_ms"] },
+  heartbeat: { required: ["board", "message_id", "card_id", "lease_epoch"], optional: ["lease_ms"] },
+  transition: { required: ["board", "message_id", "card_id", "generation", "to"], optional: ["lease_epoch", "awaiting", "reason"] },
+  link: { required: ["board", "message_id", "card_id", "generation", "prerequisite"], optional: ["on_failure"] },
+};
+
+function badRequest(path: string, message: string): ToolResult {
+  return { isError: true, structuredContent: { error: "bad_request", message, details: { path } } };
+}
+
+/** A refusal from the board: the spec error object (section 10), without the shell's HTTP status. */
+function refused(res: Json): ToolResult {
+  const { error: code, message, details } = res;
+  const body: Json = { error: code, message };
+  if (details !== undefined) body.details = details;
+  return { isError: true, structuredContent: body };
+}
+
+function isInt(v: unknown): v is number {
+  return typeof v === "number" && Number.isSafeInteger(v);
+}
+
+/** Map a core response whose success is a committed write (or a replay) to the receipt output. */
+function receiptResult(res: Json): ToolResult {
+  if (typeof res.duplicate === "string") return { structuredContent: JSON.parse(res.duplicate) as Json };
+  const ok = res.ok as { receipt?: unknown } | undefined;
+  if (ok && typeof ok.receipt === "string") return { structuredContent: JSON.parse(ok.receipt) as Json };
+  return plain(res);
+}
+
+/** Map a core response whose success is already the tool output. */
+function plain(res: Json): ToolResult {
+  if (typeof res.error === "string") return refused(res);
+  if ("ok" in res && res.ok !== null && typeof res.ok === "object") return { structuredContent: res.ok as Json };
+  throw new HostFailure(typeof res.host_error === "string" ? res.host_error : `unexpected board response: ${JSON.stringify(res)}`);
+}
+
+/** Copy only the members that were given: the spec never fills a default. */
+function pick(args: Json, names: string[]): Json {
+  const out: Json = {};
+  for (const n of names) if (args[n] !== undefined) out[n] = args[n];
+  return out;
+}
+
+/**
+ * Run one tool call for an authenticated agent. Refusals come back as
+ * `isError` results; a host failure throws HostFailure.
+ */
+export async function callTool(host: ToolHost, agent: string, name: string, rawArgs: unknown): Promise<ToolResult> {
+  if (!(TOOL_NAMES as readonly string[]).includes(name)) return badRequest("name", `unknown tool ${name}`);
+  const tool = name as ToolName;
+  const args = (rawArgs ?? {}) as Json;
+  if (typeof args !== "object" || Array.isArray(args)) return badRequest("", "tool arguments must be an object");
+
+  // Only what is needed to build a call is checked here. Members that end up
+  // in an envelope are checked by the core, which reports bad_envelope with
+  // the envelope path, exactly as it would for the same envelope via send.
+  const { required, optional } = KEYS[tool];
+  for (const key of Object.keys(args)) {
+    if (!required.includes(key) && !optional.includes(key)) return badRequest(key, `unknown argument ${key}`);
+  }
+  for (const key of required) {
+    if (args[key] === undefined) return badRequest(key, `missing argument ${key}`);
+  }
+  if (tool !== "send" && typeof args.board !== "string") return badRequest("board", "board must be a string");
+  if (args.limit !== undefined && !(isInt(args.limit) && args.limit >= 1 && args.limit <= 200)) {
+    return badRequest("limit", "limit must be an integer from 1 to 200");
+  }
+
+  const board = args.board as string;
+  const build = (kind: string, card: Json, payload: Json) =>
+    host.send(agent, {
+      v: 1,
+      board,
+      message_id: args.message_id,
+      recipient: "@board",
+      kind,
+      card,
+      payload,
+    });
+
+  switch (tool) {
+    case "send":
+      return receiptResult(await host.send(agent, args.envelope));
+    case "inbox":
+      return plain(await host.inbox(board, agent, args.limit as number | undefined));
+    case "ready":
+      return plain(await host.ready(board, agent, args.limit as number | undefined));
+    case "ack": {
+      if (typeof args.epoch !== "string") return badRequest("epoch", "epoch must be a string");
+      if (!isInt(args.through) || args.through < 0) return badRequest("through", "through must be a non-negative integer");
+      return plain(await host.ack(board, agent, args.epoch, args.through));
+    }
+    case "claim":
+      return receiptResult(
+        await build("card.claim", { id: args.card_id, generation: args.generation }, pick(args, ["lease_ms"])),
+      );
+    case "heartbeat":
+      return receiptResult(
+        await build("card.heartbeat", { id: args.card_id, lease_epoch: args.lease_epoch }, pick(args, ["lease_ms"])),
+      );
+    case "transition":
+      return receiptResult(
+        await build(
+          "card.transition",
+          { id: args.card_id, generation: args.generation, ...pick(args, ["lease_epoch"]) },
+          pick(args, ["to", "awaiting", "reason"]),
+        ),
+      );
+    case "link":
+      return receiptResult(
+        await build(
+          "card.link",
+          { id: args.card_id, generation: args.generation },
+          pick(args, ["prerequisite", "on_failure"]),
+        ),
+      );
+  }
+}

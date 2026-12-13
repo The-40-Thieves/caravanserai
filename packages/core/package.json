@@ -8,9 +8,12 @@
   "exports": {
     ".": "./src/index.ts",
     "./bun": "./src/bun.ts",
-    "./host": "./src/host.ts"
+    "./host": "./src/host.ts",
+    "./tools": "./src/tools.ts",
+    "./mcp": "./src/mcp.ts"
   },
   "dependencies": {
-    "@caravanserai/jcs": "workspace:*"
+    "@caravanserai/jcs": "workspace:*",
+    "@modelcontextprotocol/sdk": "1.32.2"
   }
 }
