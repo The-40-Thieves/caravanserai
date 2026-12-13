@@ -36,6 +36,10 @@ function fakeTime() {
     now: () => now,
     timers,
     armed: () => [...pending.values()].map((p) => p.at).sort(),
+    /** Move the clock without firing any timer (a host stalled or busy). */
+    jump(ms: number) {
+      now += ms;
+    },
     /** Move the clock and fire every timer that has come due. */
     async advance(ms: number) {
       now += ms;
@@ -234,6 +238,27 @@ describe.skipIf(!present)("Bun host", () => {
     expect(events.map((e) => e.kind)).toContain("card.expire");
     expect(time.armed()).toEqual([]);
     expect(await host.ready(board, "alice")).toMatchObject({ ok: { cards: [{ id: "T1" }] } });
+  });
+
+  test("sweep() expires every passed lease, past one batch, before it resolves", async () => {
+    const time = fakeTime();
+    const host = await start(tempDir(), time);
+    const { board } = await host.create();
+    const ids = Array.from({ length: 70 }, (_, i) => `T${String(i).padStart(2, "0")}`);
+    for (const id of ids) {
+      await host.send("alice", env(board, `c-${id}`, "card.create", card(id), { title: id }));
+      await host.send("bob", env(board, `k-${id}`, "card.claim", card(id, { generation: 1 }), { lease_ms: 1_000 }));
+    }
+    const expired = new Set<string>();
+    host.subscribe((e) => {
+      if (e.kind === "card.expire" && e.card) expired.add(e.card);
+    });
+    // All 70 leases pass, and no timer gets to fire before the sweep.
+    time.jump(1_000);
+    expect(await host.sweep(board)).toEqual({ ok: {} });
+    // Every expiry has committed by the time sweep() resolves.
+    expect(expired.size).toBe(70);
+    expect(time.armed()).toEqual([]);
   });
 
   test("a heartbeat pushes the timer out", async () => {

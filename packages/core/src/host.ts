@@ -12,13 +12,15 @@
 // subscribe to wake events.
 
 import { Database } from "bun:sqlite";
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { BunBoard, type Committed, type Policy } from "./bun";
 import { Core } from "./index";
 
 type Json = Record<string, unknown>;
 type Expiry = { at: number; card: string } | null;
+/** How a settle pass ended: all passed leases handled, a batch limit hit, or a failure. */
+type Settled = "done" | "more" | "failed";
 
 /** One wake event (spec section 9.3). Carries no payload. */
 export interface WakeEvent {
@@ -129,10 +131,16 @@ export function fileKeys(dir: string): KeyStore {
       // its earlier receipts would stop verifying.
       const fd = openSync(path(board), "wx", 0o600);
       try {
-        writeSync(fd, `${hex(seed)}\n`);
-      } finally {
+        writeFileSync(fd, `${hex(seed)}\n`);
+        fsyncSync(fd);
+      } catch (e) {
+        // This call created the file: remove the partial key so the board
+        // can be created again, instead of leaving a key no store matches.
         closeSync(fd);
+        rmSync(path(board), { force: true });
+        throw e;
       }
+      closeSync(fd);
     },
     load(board) {
       if (!existsSync(path(board))) return undefined;
@@ -312,9 +320,18 @@ export class BoardHost {
     return this.#with(board, (o) => o.board.read(limit === undefined ? { op: "ready", agent } : { op: "ready", agent, limit }));
   }
 
-  /** Expire every passed lease on a board now. Timers call this; so may tests and operators. */
+  /**
+   * Expire every passed lease on a board now, in as many batches as it
+   * takes, and drain the cascades they queue. Resolves once none is left,
+   * or with a host error if an expiry failed (also reported to onError).
+   */
   sweep(board: string): Promise<Json> {
-    return this.#with(board, () => ({ ok: {} }));
+    return this.#with(board, (open) => {
+      let state: Settled;
+      do state = this.#settle(open);
+      while (state === "more");
+      return state === "done" ? { ok: {} } : { host_error: "lease expiry failed; see onError" };
+    });
   }
 
   /** Stop timers, wait for queued work, close every store and release the lock. */
@@ -424,8 +441,8 @@ export class BoardHost {
    * Expire passed leases (at most SWEEP_BATCH, then yield), drain cascades,
    * and arm the timer for the next lease. Runs inside the board's queue.
    */
-  #settle(open: Open): void {
-    if (this.#closed) return;
+  #settle(open: Open): Settled {
+    if (this.#closed) return "done";
     const now = open.now;
     let next: Expiry = null;
     try {
@@ -440,7 +457,7 @@ export class BoardHost {
           // More passed leases than one batch: come back right away, after
           // anything else already waiting on this board.
           this.#arm(open, 0);
-          return;
+          return "more";
         }
         const expired = open.board.write({ op: "expire", card: next.card });
         if (!("ok" in expired)) throw new Error(`expire ${next.card} failed: ${JSON.stringify(expired)}`);
@@ -448,7 +465,7 @@ export class BoardHost {
           // The core saw no passed lease (the clock and the row disagree):
           // do not spin on it; look again later.
           this.#arm(open, RETRY_MS);
-          return;
+          return "failed";
         }
         const after = open.board.drain();
         if (after.error) throw new Error(`cascade failed: ${JSON.stringify(after.error)}`);
@@ -456,10 +473,11 @@ export class BoardHost {
     } catch (e) {
       this.#onError(e, { board: open.id, during: "lease expiry" });
       this.#arm(open, RETRY_MS);
-      return;
+      return "failed";
     }
     if (next) this.#arm(open, Math.max(0, next.at - now()));
     else this.#disarm(open);
+    return "done";
   }
 
   #rearm(open: Open): void {
