@@ -119,6 +119,11 @@ export class Board {
   /**
    * Send an envelope the way section 7 asks: expire a lapsed lease first (its
    * own write), retry, then drain cascades one transaction each.
+   *
+   * A store that throws before the send commits throws out of here, as it
+   * does from `write` and `read`: nothing was written, so the caller sees the
+   * failure and may retry. Only after the commit are failures returned
+   * instead (`cascade_error`), because a throw would hide the receipt.
    */
   send(agent: string, envelope: unknown): Json {
     // Raw JSON text (an HTTP body) goes to the core as is, so it sees

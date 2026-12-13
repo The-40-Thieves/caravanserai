@@ -102,7 +102,9 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
       try {
         ({ key } = this.#load(seed));
       } catch (e) {
-        // Leave nothing behind, so the board can be created again.
+        // Leave nothing behind, so the board can be created again. The seed
+        // is the only row to remove: #load fails before init, or init fails
+        // and its transaction rolls back, and nothing after a good init throws.
         this.#open = undefined;
         this.#store.transaction(() => this.#store.sql("DELETE FROM _cv_host WHERE name = 'seed'", []));
         throw e;
