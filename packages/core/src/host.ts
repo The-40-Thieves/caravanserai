@@ -5,7 +5,7 @@
 // Layout of `dir`:
 //   <board>.sqlite   the board's store (WAL)
 //   <board>.key      the board's Ed25519 seed, 64 hex digits, mode 0600
-//   host.lock        the pid of the process that owns the directory
+//   host.lock        held under an exclusive SQLite lock by the owning host
 //
 // Transports (the MCP tool surface, THE-1923, and the partyline stream,
 // THE-1926) sit on top of this: they call send/inbox/ack/ready and
@@ -146,46 +146,36 @@ export function fileKeys(dir: string): KeyStore {
   };
 }
 
-function alive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    // EPERM: the process exists but belongs to someone else.
-    return (e as NodeJS.ErrnoException).code === "EPERM";
-  }
-}
-
-/** Lock files this process holds, so a second host here is refused too. */
+/** Lock files this process holds, so a second host here is refused without touching the file. */
 const held = new Set<string>();
 
 /**
- * Take `host.lock`, or throw if a live process (this one included) holds it.
- * A lock left by a dead process is taken over.
+ * Hold an exclusive SQLite lock on `host.lock` for the host's lifetime, or
+ * throw if another host holds it. The operating system takes the lock
+ * atomically and drops it when the holding process exits or crashes, so
+ * there is no stale lock to detect and no takeover to race on.
  */
-function lock(dir: string): string {
+function lock(dir: string): { path: string; db: Database } {
   const path = resolve(dir, "host.lock");
-  if (held.has(path)) throw new Error(`${dir} is in use by process ${process.pid}`);
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const fd = openSync(path, "wx");
-      writeSync(fd, String(process.pid));
-      closeSync(fd);
-      held.add(path);
-      return path;
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-      const pid = Number.parseInt(readFileSync(path, "utf8"), 10);
-      // Our own pid here (not in `held`) is a lock from an earlier process
-      // that happened to have the same pid: stale.
-      if (Number.isInteger(pid) && pid !== process.pid && alive(pid)) {
-        throw new Error(`${dir} is in use by process ${pid}`);
-      }
-      // Left behind by a crash (or by this process): take it over.
-      rmSync(path, { force: true });
+  if (held.has(path)) throw new Error(`${dir} is in use by another host in this process`);
+  const db = new Database(path, { create: true, readwrite: true });
+  try {
+    db.run("PRAGMA busy_timeout = 0");
+    db.run("PRAGMA locking_mode = EXCLUSIVE");
+    // The first write under EXCLUSIVE locking mode takes the lock, and the
+    // connection keeps it until it closes.
+    db.run("CREATE TABLE IF NOT EXISTS host (pid INTEGER)");
+    db.run("DELETE FROM host");
+    db.run("INSERT INTO host (pid) VALUES (?)", [process.pid]);
+  } catch (e) {
+    db.close();
+    if (/locked|busy/i.test(String((e as Error).message))) {
+      throw new Error(`${dir} is in use by another host`);
     }
+    throw e;
   }
-  throw new Error(`could not lock ${dir}`);
+  held.add(path);
+  return { path, db };
 }
 
 export class BoardHost {
@@ -195,14 +185,14 @@ export class BoardHost {
   readonly #keys: KeyStore;
   readonly #timers: Timers;
   readonly #onError: (error: unknown, context: { board: string; during: string }) => void;
-  readonly #lock: string;
+  readonly #lock: { path: string; db: Database };
   readonly #boards = new Map<string, Promise<Open>>();
   /** Guards create() and the open map, so two callers never open one file twice. */
   readonly #registry = new Queue();
   readonly #listeners = new Set<(event: WakeEvent) => void>();
   #closed = false;
 
-  private constructor(options: HostOptions, module: WebAssembly.Module, lockPath: string) {
+  private constructor(options: HostOptions, module: WebAssembly.Module, lockHeld: { path: string; db: Database }) {
     this.#dir = options.dir;
     this.#module = module;
     this.#policy = options.policy;
@@ -212,7 +202,7 @@ export class BoardHost {
       clear: (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
     };
     this.#onError = options.onError ?? ((e, c) => console.error(`board ${c.board}: ${c.during} failed`, e));
-    this.#lock = lockPath;
+    this.#lock = lockHeld;
   }
 
   /**
@@ -238,7 +228,8 @@ export class BoardHost {
 
   /** Every board this host serves. */
   boards(): string[] {
-    return [...this.#boards.keys()].sort();
+    // Board ids are ASCII ULIDs: plain code-unit order is byte order.
+    return [...this.#boards.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   }
 
   /** Create a board. Without an id, a new ULID is used. */
@@ -323,8 +314,8 @@ export class BoardHost {
       open.db.close();
     }
     this.#boards.clear();
-    rmSync(this.#lock, { force: true });
-    held.delete(this.#lock);
+    this.#lock.db.close();
+    held.delete(this.#lock.path);
   }
 
   #live(): void {

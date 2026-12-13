@@ -2,7 +2,7 @@
 // across restarts. Needs the release wasm build (see smoke.test.ts).
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Policy } from "../src/bun";
@@ -286,15 +286,45 @@ describe.skipIf(!present)("Bun host", () => {
     expect(await second.ready(board, "alice")).toMatchObject({ ok: { cards: [{ id: "T1" }] } });
   });
 
-  test("a second live host on the same directory is refused; a stale lock is taken over", async () => {
+  test("a second host on the same directory is refused, and the lock frees on close", async () => {
+    const dir = tempDir();
+    const first = await start(dir);
+    await expect(start(dir)).rejects.toThrow(/in use by another host/);
+    await stop(first);
+    expect((await start(dir)).boards()).toEqual([]);
+  });
+
+  test("the lock is held by the OS, not by file contents: another process is refused", async () => {
     const dir = tempDir();
     await start(dir);
-    await expect(start(dir)).rejects.toThrow(/in use by process/);
-    // A lock left by a dead process.
-    const other = tempDir();
-    writeFileSync(join(other, "host.lock"), "999999999");
-    const host = await start(other);
-    expect(host.boards()).toEqual([]);
+    // A separate process cannot take the lock while this host holds it.
+    const child = Bun.spawnSync(
+      [process.execPath, "-e", `
+        const { Database } = require("bun:sqlite");
+        const db = new Database(${JSON.stringify(join(dir, "host.lock"))});
+        db.run("PRAGMA busy_timeout = 0");
+        db.run("PRAGMA locking_mode = EXCLUSIVE");
+        try { db.run("DELETE FROM host"); console.log("took"); } catch (e) { console.log("refused"); }
+      `],
+      { stdout: "pipe" },
+    );
+    expect(child.stdout.toString().trim()).toBe("refused");
+  });
+
+  test("a lock file left by a process that died does not block start-up", async () => {
+    const dir = tempDir();
+    // A crash leaves the file but the OS has dropped the lock with the process.
+    const child = Bun.spawnSync([process.execPath, "-e", `
+      const { Database } = require("bun:sqlite");
+      const db = new Database(${JSON.stringify(join(dir, "host.lock"))}, { create: true });
+      db.run("PRAGMA locking_mode = EXCLUSIVE");
+      db.run("CREATE TABLE host (pid INTEGER)");
+      db.run("INSERT INTO host VALUES (1)");
+      process.exit(0);
+    `]);
+    expect(child.exitCode).toBe(0);
+    expect(existsSync(join(dir, "host.lock"))).toBe(true);
+    expect((await start(dir)).boards()).toEqual([]);
   });
 
   test("a store whose key is missing refuses to start instead of minting a new key", async () => {
@@ -304,8 +334,8 @@ describe.skipIf(!present)("Bun host", () => {
     await stop(first);
     rmSync(join(dir, `${board}.key`));
     await expect(start(dir)).rejects.toThrow(/no signing key/);
-    // The failed start released the lock.
-    expect(existsSync(join(dir, "host.lock"))).toBe(false);
+    // The failed start released the lock: a retry fails on the key again, not on the lock.
+    await expect(start(dir)).rejects.toThrow(/no signing key/);
   });
 
   test("a failed expiry is reported and retried later, not spun on", async () => {
