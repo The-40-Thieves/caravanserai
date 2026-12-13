@@ -1,0 +1,260 @@
+// The MCP tool surface: the eight tools over Streamable HTTP on a real
+// BoardHost, driven by the SDK's own client (which also checks every result
+// against the tool's outputSchema). Needs the release wasm build.
+
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { BoardHost } from "../src/host";
+import { mcpHandler } from "../src/mcp";
+import { callTool, TOOL_DEFINITIONS, TOOL_NAMES, type ToolHost } from "../src/tools";
+
+const WASM = new URL(
+  "../../../target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm",
+  import.meta.url,
+);
+const present = existsSync(WASM);
+if (!present && process.env.CI) throw new Error(`wasm module missing at ${WASM.pathname}`);
+
+const TOKENS: Record<string, string> = { "tok-alice": "alice", "tok-bob": "bob", "tok-board": "@board" };
+const ACTIONS = ["card.create", "card.claim", "card.heartbeat", "card.transition", "card.link"];
+const EDGES = new Set(
+  [
+    ["alice", "bob", "message"],
+    ...["alice", "bob"].flatMap((a) => ACTIONS.map((k) => [a, "@board", k])),
+  ].map((e) => e.join("\u0000")),
+);
+
+type Structured = Record<string, any>;
+
+describe.skipIf(!present)("MCP tools over HTTP", () => {
+  let dir: string;
+  let host: BoardHost;
+  let server: ReturnType<typeof Bun.serve>;
+  let board: string;
+  let url: URL;
+
+  beforeAll(async () => {
+    dir = mkdtempSync(join(tmpdir(), "caravanserai-mcp-"));
+    host = await BoardHost.start({
+      dir,
+      wasm: readFileSync(WASM),
+      policy: () => ({
+        now: () => Date.now(),
+        edge: (s, r, a) => EDGES.has([s, r, a].join("\u0000")),
+        admit: () => undefined,
+        approve: () => ({ approval: "allow" }),
+      }),
+    });
+    board = (await host.create()).board;
+    const handle = mcpHandler({ host, authenticate: (t) => TOKENS[t] });
+    server = Bun.serve({ port: 0, fetch: handle });
+    url = new URL(`http://localhost:${server.port}/mcp`);
+  });
+
+  afterAll(async () => {
+    server?.stop(true);
+    await host?.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  async function client(token: string) {
+    const c = new Client({ name: "test", version: "1" });
+    await c.connect(new StreamableHTTPClientTransport(url, { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
+    // Listing first makes the client check every result against its outputSchema.
+    await c.listTools();
+    return {
+      async call(name: string, args: Record<string, unknown>) {
+        const r = await c.callTool({ name, arguments: args });
+        return { error: r.isError === true, out: r.structuredContent as Structured, text: r.content };
+      },
+      close: () => c.close(),
+    };
+  }
+
+  test("lists exactly the eight tools, each schema standing alone", async () => {
+    const c = new Client({ name: "test", version: "1" });
+    await c.connect(new StreamableHTTPClientTransport(url, { requestInit: { headers: { Authorization: "Bearer tok-alice" } } }));
+    const { tools } = await c.listTools();
+    expect(tools.map((t) => t.name)).toEqual([...TOOL_NAMES]);
+    for (const t of tools) {
+      expect(JSON.stringify(t.inputSchema)).not.toContain("$ref");
+      expect(JSON.stringify(t.outputSchema)).not.toContain("$ref");
+      expect(t.inputSchema.type).toBe("object");
+    }
+    await c.close();
+  });
+
+  test("send, inbox and ack: a message end to end", async () => {
+    const alice = await client("tok-alice");
+    const bob = await client("tok-bob");
+    const env = { v: 1, board, message_id: "m1", recipient: "bob", kind: "message", payload: { text: "hi" } };
+    const sent = await alice.call("send", { envelope: env });
+    expect(sent.error).toBe(false);
+    expect(sent.out).toMatchObject({ board, seq: expect.any(Number) });
+    // The same envelope again is the same receipt.
+    expect((await alice.call("send", { envelope: env })).out).toEqual(sent.out);
+
+    const inbox = await bob.call("inbox", { board });
+    expect(inbox.out.items).toHaveLength(1);
+    expect(inbox.out.items[0].envelope).toMatchObject({ sender: "alice", payload: { text: "hi" } });
+    // Text content mirrors structuredContent for clients that ignore the latter.
+    expect(JSON.parse((inbox.text as { text: string }[])[0]!.text)).toEqual(inbox.out);
+
+    const acked = await bob.call("ack", { board, epoch: inbox.out.epoch, through: inbox.out.items[0].dseq });
+    expect(acked.out).toEqual({ epoch: inbox.out.epoch, cursor: inbox.out.items[0].dseq });
+    expect((await bob.call("inbox", { board })).out.items).toHaveLength(0);
+    await alice.close();
+    await bob.close();
+  });
+
+  test("the sender is the token's agent, never the envelope's claim", async () => {
+    const alice = await client("tok-alice");
+    const env = { v: 1, board, message_id: "spoof", sender: "bob", recipient: "bob", kind: "message", payload: {} };
+    const r = await alice.call("send", { envelope: env });
+    expect(r).toMatchObject({ error: true, out: { error: "sender_mismatch" } });
+    expect(r.out).not.toHaveProperty("status");
+    await alice.close();
+  });
+
+  test("card tools: ready, claim, heartbeat, link, transition, with replays and refusals", async () => {
+    const alice = await client("tok-alice");
+    const bob = await client("tok-bob");
+    const create = (id: string) =>
+      alice.call("send", {
+        envelope: { v: 1, board, message_id: `create-${id}`, recipient: "@board", kind: "card.create", card: { id }, payload: { title: id } },
+      });
+    expect((await create("A")).error).toBe(false);
+    expect((await create("B")).error).toBe(false);
+
+    // link: owner alice makes A wait on B.
+    const linked = await alice.call("link", { board, message_id: "l1", card_id: "A", generation: 1, prerequisite: "B" });
+    expect(linked.error).toBe(false);
+    expect(linked.out.card).toMatchObject({ id: "A", generation: 2 });
+
+    // Only B is ready now.
+    const ready = await bob.call("ready", { board });
+    expect(ready.out.cards.map((c: Structured) => c.id)).toEqual(["B"]);
+    expect(await bob.call("claim", { board, message_id: "k0", card_id: "A", generation: 2 })).toMatchObject({
+      error: true,
+      out: { error: "not_ready" },
+    });
+
+    const claim = await bob.call("claim", { board, message_id: "k1", card_id: "B", generation: 1, lease_ms: 60_000 });
+    expect(claim.out.card).toMatchObject({ id: "B", lease_epoch: 1 });
+    // A retried claim is the same envelope: the same receipt, not a second claim.
+    expect((await bob.call("claim", { board, message_id: "k1", card_id: "B", generation: 1, lease_ms: 60_000 })).out).toEqual(claim.out);
+    // Same message_id, different bytes: conflict.
+    expect(await bob.call("claim", { board, message_id: "k1", card_id: "B", generation: 1 })).toMatchObject({
+      error: true,
+      out: { error: "conflict" },
+    });
+
+    expect((await bob.call("heartbeat", { board, message_id: "h1", card_id: "B", lease_epoch: 1 })).error).toBe(false);
+    expect(await bob.call("heartbeat", { board, message_id: "h2", card_id: "B", lease_epoch: 0 })).toMatchObject({
+      error: true,
+      out: { error: "stale_lease", details: { current: 1 } },
+    });
+
+    const generation = claim.out.card.generation;
+    expect(
+      await bob.call("transition", { board, message_id: "t0", card_id: "B", generation: generation - 1, lease_epoch: 1, to: "completed" }),
+    ).toMatchObject({ error: true, out: { error: "stale_generation" } });
+    const done = await bob.call("transition", { board, message_id: "t1", card_id: "B", generation, lease_epoch: 1, to: "completed" });
+    expect(done.error).toBe(false);
+    // B completed, so A is ready.
+    expect((await bob.call("ready", { board })).out.cards.map((c: Structured) => c.id)).toEqual(["A"]);
+    await alice.close();
+    await bob.close();
+  });
+
+  test("bad inputs: bad_request for calls that never become an envelope, bad_envelope for ones that do", async () => {
+    const alice = await client("tok-alice");
+    expect(await alice.call("inbox", { board, limit: 0 })).toMatchObject({ error: true, out: { error: "bad_request", details: { path: "limit" } } });
+    expect(await alice.call("inbox", { board, cursor: 3 })).toMatchObject({ error: true, out: { error: "bad_request", details: { path: "cursor" } } });
+    expect(await alice.call("claim", { board, card_id: "A", generation: 1 })).toMatchObject({
+      error: true,
+      out: { error: "bad_request", details: { path: "message_id" } },
+    });
+    expect(await alice.call("ack", { board, epoch: "x", through: -1 })).toMatchObject({ error: true, out: { error: "bad_request", details: { path: "through" } } });
+    // A built envelope with a bad card id is the core's call, with the envelope path.
+    expect(await alice.call("claim", { board, message_id: "bad", card_id: "has space", generation: 1 })).toMatchObject({
+      error: true,
+      out: { error: "bad_envelope" },
+    });
+    expect(await alice.call("inbox", { board: "01JF3Q2Z8X5V7W9Y0A1B2C3D4E" })).toMatchObject({ error: true, out: { error: "wrong_board" } });
+    await alice.close();
+  });
+
+  test("no token, a refused token, or a token for a non-agent: 401 before any MCP message", async () => {
+    const post = (auth?: string) =>
+      fetch(url, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+          ...(auth ? { authorization: auth } : {}),
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      });
+    for (const auth of [undefined, "Bearer nope", "Bearer tok-board", "Basic tok-alice"]) {
+      const res = await post(auth);
+      expect(res.status).toBe(401);
+      expect(res.headers.get("www-authenticate")).toContain("Bearer");
+      expect(await res.json()).toMatchObject({ error: "unauthenticated" });
+    }
+  });
+});
+
+describe("tool layer", () => {
+  function recorder() {
+    const sent: unknown[] = [];
+    const host: ToolHost = {
+      async send(_agent, envelope) {
+        sent.push(envelope);
+        return { ok: { receipt: JSON.stringify({ seq: 1 }) } };
+      },
+      inbox: async () => ({ ok: {} }),
+      ack: async () => ({ ok: {} }),
+      ready: async () => ({ ok: {} }),
+    };
+    return { host, sent };
+  }
+
+  test("built envelopes carry exactly the given members, never defaults or a sender", async () => {
+    const { host, sent } = recorder();
+    await callTool(host, "bob", "claim", { board: "B", message_id: "m", card_id: "C", generation: 2 });
+    await callTool(host, "bob", "heartbeat", { board: "B", message_id: "m", card_id: "C", lease_epoch: 1, lease_ms: 5000 });
+    await callTool(host, "bob", "transition", { board: "B", message_id: "m", card_id: "C", generation: 3, to: "failed" });
+    await callTool(host, "bob", "link", { board: "B", message_id: "m", card_id: "C", generation: 1, prerequisite: "D" });
+    const base = { v: 1, board: "B", message_id: "m", recipient: "@board" };
+    expect(sent).toEqual([
+      { ...base, kind: "card.claim", card: { id: "C", generation: 2 }, payload: {} },
+      { ...base, kind: "card.heartbeat", card: { id: "C", lease_epoch: 1 }, payload: { lease_ms: 5000 } },
+      { ...base, kind: "card.transition", card: { id: "C", generation: 3 }, payload: { to: "failed" } },
+      { ...base, kind: "card.link", card: { id: "C", generation: 1 }, payload: { prerequisite: "D" } },
+    ]);
+  });
+
+  test("a host failure throws instead of posing as a refusal", async () => {
+    const host: ToolHost = {
+      send: async () => ({ host_error: "disk full" }),
+      inbox: async () => ({ host_error: "disk full" }),
+      ack: async () => ({}),
+      ready: async () => ({}),
+    };
+    await expect(callTool(host, "a", "inbox", { board: "B" })).rejects.toThrow("disk full");
+    await expect(callTool(host, "a", "claim", { board: "B", message_id: "m", card_id: "C", generation: 1 })).rejects.toThrow("disk full");
+  });
+
+  test("an unknown tool is a bad_request", async () => {
+    expect(await callTool(recorder().host, "a", "drop_table", {})).toMatchObject({ isError: true, structuredContent: { error: "bad_request" } });
+  });
+
+  test("tool definitions match the spec's tool list", () => {
+    expect(TOOL_DEFINITIONS.map((t) => t.name)).toEqual(["send", "inbox", "ack", "ready", "claim", "heartbeat", "transition", "link"]);
+  });
+});

@@ -1,0 +1,85 @@
+// The MCP endpoint for the Bun host: Streamable HTTP, stateless (a server and
+// transport per request), the eight tools from tools.ts and nothing else.
+// Authentication is the token check of spec section 14: it runs before any
+// MCP message is read, and its agent id is the sender of every call.
+
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
+import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { callTool, HostFailure, TOOL_DEFINITIONS, type ToolHost } from "./tools";
+
+/** The spec's agent_id grammar (section 2). `@board` and other board names never match. */
+const AGENT_ID = /^[A-Za-z0-9._:/+-][A-Za-z0-9._:@/+-]{0,255}$/;
+
+export interface McpOptions {
+  host: ToolHost;
+  /**
+   * The token check (section 14): the agent id for a bearer token, or
+   * undefined to refuse. THE-1924 supplies the standalone implementation.
+   */
+  authenticate: (token: string) => string | undefined | Promise<string | undefined>;
+  /** Server name and version reported in the MCP handshake. */
+  name?: string;
+  version?: string;
+}
+
+function unauthenticated(message: string): Response {
+  return Response.json(
+    { error: "unauthenticated", message },
+    { status: 401, headers: { "WWW-Authenticate": 'Bearer realm="caravanserai"' } },
+  );
+}
+
+/**
+ * The MCP server for one authenticated agent. The tools are registered as raw
+ * handlers so their JSON Schemas are the spec's own, not converted from zod.
+ */
+export function toolServer(host: ToolHost, agent: string, info = { name: "caravanserai", version: "1" }): McpServer {
+  const mcp = new McpServer(info, { capabilities: { tools: {} } });
+  const server = mcp.server;
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [...TOOL_DEFINITIONS] }));
+  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    try {
+      const result = await callTool(host, agent, request.params.name, request.params.arguments);
+      // structuredContent for clients that read it; the same JSON as text for those that do not.
+      return { ...result, content: [{ type: "text" as const, text: JSON.stringify(result.structuredContent) }] };
+    } catch (e) {
+      // A host failure is not a refusal of the call: report it as an
+      // internal error so a client retries rather than treating it as final.
+      if (e instanceof HostFailure) throw new Error(`board host failed: ${e.message}`);
+      throw e;
+    }
+  });
+  return mcp;
+}
+
+/** A fetch handler serving the MCP endpoint. Mount it at your MCP path. */
+export function mcpHandler(options: McpOptions): (req: Request) => Promise<Response> {
+  const info = { name: options.name ?? "caravanserai", version: options.version ?? "1" };
+  return async (req) => {
+    const header = req.headers.get("authorization") ?? "";
+    const match = /^Bearer[ \t]+(\S+)[ \t]*$/i.exec(header);
+    if (!match) return unauthenticated("a bearer token is required");
+    let agent: string | undefined;
+    try {
+      agent = await options.authenticate(match[1]!);
+    } catch {
+      agent = undefined;
+    }
+    if (agent === undefined || !AGENT_ID.test(agent)) return unauthenticated("token refused");
+
+    const server = toolServer(options.host, agent, info);
+    const transport = new WebStandardStreamableHTTPServerTransport({
+      sessionIdGenerator: undefined,
+      // Answer with plain JSON: no call streams progress.
+      enableJsonResponse: true,
+    });
+    await server.connect(transport);
+    try {
+      return await transport.handleRequest(req);
+    } finally {
+      // Stateless: this pair served its one request.
+      void server.close();
+    }
+  };
+}
