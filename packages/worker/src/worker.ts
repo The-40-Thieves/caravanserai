@@ -1,0 +1,196 @@
+// The Worker in front of the board objects. Each board is one OAuth
+// protected resource, `https://{host}/boards/{board}`: a token is bound to
+// one board (its audience), checked by workers-oauth-provider's
+// OAuthResourceServer before anything else runs. Under the resource:
+//
+//   /boards/{board}/mcp                   the eight tools (MCP, Streamable HTTP)
+//   /boards/{board}/partyline/wake/{agent} the agent's wake events (partyline v1)
+//
+// The MCP server is built per request by the agents SDK's createMcpHandler;
+// its tools call the board object over RPC with the authenticated agent id.
+
+import { ULID } from "@caravanserai/core/ulid";
+import {
+  OAuthResourceServer,
+  type OAuthResourceAuth,
+  type OAuthResourceContext,
+  type OAuthResourceTokenValidator,
+} from "@cloudflare/workers-oauth-provider";
+import type { AuthInfo } from "@modelcontextprotocol/server";
+import { createMcpHandler } from "agents/mcp/server";
+import { CHANNEL, CLOSE } from "./hub";
+import { AGENT_HEADER, type BoardRpc, closedSocket } from "./object";
+import { toolServer } from "./mcp";
+import { boardTools } from "./tools";
+
+export { toolServer } from "./mcp";
+export { boardTools } from "./tools";
+
+type Json = Record<string, unknown>;
+
+/** The spec's agent_id grammar (section 2). `@board` and other board names never match. */
+const AGENT_ID = /^[A-Za-z0-9._:/+-][A-Za-z0-9._:@/+-]{0,255}$/;
+const BOARD_PATH = /^\/boards\/([0-9A-HJKMNP-TV-Z]{26})(\/.*)?$/;
+const METADATA_PATH = /^\/\.well-known\/oauth-protected-resource\/boards\/([0-9A-HJKMNP-TV-Z]{26})$/;
+
+export interface BoardWorkerOptions<Env, Props> {
+  /** The Durable Object namespace of the board objects. */
+  boards: (env: Env) => DurableObjectNamespace<BoardRpc & Rpc.DurableObjectBranded>;
+  /** Issuers of tokens for the boards, published in each board's resource metadata. */
+  authorizationServers: (env: Env) => string[];
+  /**
+   * The token check (spec section 14): validates a bearer token for one
+   * board's resource. See OAuthResourceServerOptions.validateToken.
+   */
+  validateToken: (env: Env, request: Request) => OAuthResourceTokenValidator<Props>;
+  /**
+   * The agent id a validated token speaks for. Default: the token's subject
+   * (`userId`). A result outside the agent_id grammar is refused.
+   */
+  identify?: (auth: OAuthResourceAuth, props: Props) => string | undefined;
+  /**
+   * Browser Origins the MCP endpoint accepts. Requests without an Origin
+   * are always accepted. Default: localhost-class Origins only.
+   */
+  allowedOriginHostnames?: string[];
+  /** Scopes a client asks for first (published, not enforced). */
+  requiredScopes?: string[];
+  /**
+   * Called for failures the Worker handles on its own: a board RPC that
+   * failed (the client gets a fixed message) or an `identify` that threw.
+   * Default: console.error.
+   */
+  onError?: (error: unknown, context: { board: string; during: string }) => void;
+  /** Server name and version reported in the MCP handshake. */
+  name?: string;
+  version?: string;
+}
+
+function unauthenticated(message: string): Response {
+  return Response.json(
+    { error: "unauthenticated", message },
+    { status: 401, headers: { "WWW-Authenticate": 'Bearer error="invalid_token"' } },
+  );
+}
+
+function isUpgrade(request: Request): boolean {
+  return request.headers.get("upgrade")?.toLowerCase() === "websocket";
+}
+
+/** The Worker's fetch handler, serving every board behind its own resource. */
+export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown>(
+  options: BoardWorkerOptions<Env, Props>,
+): ExportedHandler<Env> {
+  const info = { name: options.name ?? "caravanserai", version: options.version ?? "1" };
+  const identify = options.identify ?? ((auth: OAuthResourceAuth) => auth.userId);
+  const report = options.onError ?? ((e, c) => console.error(`board ${c.board}: ${c.during} failed`, e));
+
+  const handler = {
+    async fetch(request: Request, env: Env, ctx: OAuthResourceContext<Props>): Promise<Response> {
+      const url = new URL(request.url);
+      const [, board, rest = ""] = BOARD_PATH.exec(url.pathname) ?? [];
+      if (!board) return new Response("Not Found", { status: 404 });
+      let agent: string | undefined;
+      try {
+        agent = identify(ctx.auth, ctx.props);
+      } catch (e) {
+        // A broken identify is the deployment's fault, not the token's:
+        // report it, and answer with a server error rather than a 401 that
+        // would send the client off to get a new token.
+        report(e, { board, during: "identify" });
+        return isUpgrade(request) ? closedSocket(1011, "server error") : new Response("identify failed", { status: 500 });
+      }
+      if (agent === undefined || !AGENT_ID.test(agent)) {
+        return isUpgrade(request) ? closedSocket(CLOSE.unauthorized, "token refused") : unauthenticated("token refused");
+      }
+      const stub = options.boards(env).getByName(board);
+
+      if (rest === "/mcp") {
+        const host = boardTools(board, stub, (e) => report(e, { board, during: "board rpc" }));
+        const mcp = createMcpHandler((mctx) => toolServer(host, mctx.authInfo, info), {
+          route: "/mcp",
+          responseMode: "json",
+          // Requests without an Origin (agents, daemons) always pass; browser
+          // Origins are checked against this list (default: localhost-class).
+          ...(options.allowedOriginHostnames && { allowedOriginHostnames: options.allowedOriginHostnames }),
+        });
+        const authInfo: AuthInfo = {
+          token: ctx.auth.token,
+          clientId: ctx.auth.clientId ?? agent,
+          scopes: ctx.auth.scope,
+          ...(ctx.auth.expiresAt !== undefined && { expiresAt: ctx.auth.expiresAt }),
+          resource: new URL(ctx.auth.audience),
+          extra: { agent, board },
+        };
+        // The handler serves one exact route; the board is already chosen.
+        const inner = new URL(request.url);
+        inner.pathname = "/mcp";
+        return mcp.fetch(new Request(inner, request), { authInfo });
+      }
+
+      const wake = /^\/partyline\/([^/]+)\/([^/]+)$/.exec(rest);
+      if (wake) {
+        if (!isUpgrade(request)) return new Response("expected a WebSocket upgrade", { status: 426 });
+        let channel: string;
+        let id: string;
+        try {
+          channel = decodeURIComponent(wake[1]!);
+          id = decodeURIComponent(wake[2]!);
+        } catch {
+          return closedSocket(CLOSE.malformed, "malformed path");
+        }
+        if (channel !== CHANNEL) return closedSocket(CLOSE.malformed, "unknown channel");
+        // An agent reads only its own wake events.
+        if (id !== agent) return closedSocket(CLOSE.forbidden, "not this agent's channel");
+        // A fresh request: only what the object needs, nothing the client sent
+        // besides the connect parameters.
+        const forward = new URL(request.url);
+        forward.searchParams.delete("token");
+        return stub.fetch(new Request(forward, { headers: { upgrade: "websocket", [AGENT_HEADER]: agent } }));
+      }
+
+      return new Response("Not Found", { status: 404 });
+    },
+  };
+
+  function resourceServer(origin: string, board: string, issuers: string[]): OAuthResourceServer<Env, Props> {
+    return new OAuthResourceServer<Env, Props>({
+      resourceMetadata: {
+        resource: `${origin}/boards/${board}`,
+        authorization_servers: issuers,
+        resource_name: `caravanserai board ${board}`,
+      },
+      ...(options.requiredScopes && { requiredScopes: options.requiredScopes }),
+      handler,
+      validateToken: options.validateToken,
+    });
+  }
+
+  return {
+    async fetch(request, env, ctx) {
+      const url = new URL(request.url);
+      const board = BOARD_PATH.exec(url.pathname)?.[1] ?? METADATA_PATH.exec(url.pathname)?.[1];
+      if (!board || !ULID.test(board)) return new Response("Not Found", { status: 404 });
+      const server = resourceServer(url.origin, board, options.authorizationServers(env));
+
+      let incoming = request;
+      if (isUpgrade(request) && !request.headers.has("authorization")) {
+        // Browsers cannot set headers on a WebSocket: partyline carries the
+        // token in the connect URL. Move it to the header the resource
+        // server reads, and keep it out of the URL from here on.
+        const token = url.searchParams.get("token");
+        if (token) {
+          const headers = new Headers(request.headers);
+          headers.set("authorization", `Bearer ${token}`);
+          url.searchParams.delete("token");
+          incoming = new Request(url, { headers });
+        }
+      }
+      const response = await server.fetch(incoming, env, ctx);
+      if (isUpgrade(request) && (response.status === 401 || response.status === 403)) {
+        return closedSocket(response.status === 401 ? CLOSE.unauthorized : CLOSE.forbidden, "token refused");
+      }
+      return response;
+    },
+  };
+}

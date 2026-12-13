@@ -7,10 +7,12 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./board": "./src/board.ts",
     "./bun": "./src/bun.ts",
     "./host": "./src/host.ts",
     "./tools": "./src/tools.ts",
-    "./mcp": "./src/mcp.ts"
+    "./mcp": "./src/mcp.ts",
+    "./ulid": "./src/ulid.ts"
   },
   "dependencies": {
     "@caravanserai/jcs": "workspace:*",

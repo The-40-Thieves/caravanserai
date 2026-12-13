@@ -24,7 +24,7 @@ interface Exports {
 }
 
 const encoder = new TextEncoder();
-const decoder = new TextDecoder("utf-8", { fatal: true });
+const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false });
 
 function hostAnswer(host: Host, req: Json): Json {
   if ("sql" in req) return { rows: host.sql(req.sql as string, req.params as SqlValue[]) };
@@ -49,8 +49,17 @@ export class Core {
 
   private constructor() {}
 
+  /**
+   * Compile (if given bytes) and instantiate. Bytes need run-time
+   * compilation, which Workers refuse: there, import the module (wrangler
+   * compiles it at build time) and use `fromModule`. Passing a compiled
+   * module works everywhere.
+   */
   static async load(wasm: ArrayBuffer | Uint8Array | WebAssembly.Module): Promise<Core> {
-    const module = wasm instanceof WebAssembly.Module ? wasm : await WebAssembly.compile(wasm);
+    // Workers refuse to compile at run time (they import a compiled module),
+    // so their types omit compile; Bun and browsers have it.
+    const compile = (WebAssembly as unknown as { compile(b: ArrayBuffer | Uint8Array): Promise<WebAssembly.Module> }).compile;
+    const module = wasm instanceof WebAssembly.Module ? wasm : await compile(wasm);
     return Core.fromModule(module);
   }
 

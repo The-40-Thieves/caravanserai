@@ -6,6 +6,7 @@ import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import { BunBoard, type Committed } from "../src/bun";
+import { DRAIN_BATCH } from "../src/board";
 import { Core } from "../src/index";
 
 const WASM = new URL(
@@ -194,6 +195,62 @@ describe.skipIf(!present)("wasm core under bun:sqlite", () => {
     expect(failed).toMatchObject({ cascade_error: { host_error: "cascade_next failed" } });
     // It stayed queued: the next drain cancels D.
     failOp = "";
+    expect(b.drain()).toEqual({ drained: 1 });
+  });
+
+  test("a send drains at most one batch of cascades; the rest wait for the next drain", async () => {
+    const actions = ["card.create", "card.claim", "card.transition"];
+    const edges = ["alice", "bob"].flatMap((a) => actions.map((k) => [a, "@board", k] as [string, string, string]));
+    const { b } = await board(edges);
+    const card = (id: string, extra: Record<string, unknown> = {}) => ({ card: { id, ...extra }, recipient: "@board" });
+    // P fails: each of its 200 dependents is canceled by its own cascade.
+    b.send("alice", env("p", "card.create", card("P"), { title: "p" }));
+    for (let i = 0; i < 200; i++) {
+      b.send("alice", env(`d${i}`, "card.create", card(`D${i}`), { title: "d", prerequisites: [{ card: "P", on_failure: "cancel" }] }));
+    }
+    b.send("bob", env("kp", "card.claim", card("P", { generation: 1 }), {}));
+    const failed = b.send("bob", env("fp", "card.transition", card("P", { generation: 2, lease_epoch: 1 }), { to: "failed" }));
+    expect(failed).toMatchObject({ ok: expect.anything(), cascades_pending: true });
+    expect(b.drain(10)).toEqual({ drained: 10, more: true });
+    // A drain that stops at its limit with the queue empty reports no more.
+    expect(b.drain(200 - DRAIN_BATCH - 10)).toEqual({ drained: 200 - DRAIN_BATCH - 10 });
+    expect(b.drain()).toEqual({ drained: 0 });
+  });
+
+  test("a send whose cascades fill exactly one batch reports none pending", async () => {
+    const actions = ["card.create", "card.claim", "card.transition"];
+    const edges = ["alice", "bob"].flatMap((a) => actions.map((k) => [a, "@board", k] as [string, string, string]));
+    const { b } = await board(edges);
+    const card = (id: string, extra: Record<string, unknown> = {}) => ({ card: { id, ...extra }, recipient: "@board" });
+    b.send("alice", env("p", "card.create", card("P"), { title: "p" }));
+    for (let i = 0; i < DRAIN_BATCH; i++) {
+      b.send("alice", env(`d${i}`, "card.create", card(`D${i}`), { title: "d", prerequisites: [{ card: "P", on_failure: "cancel" }] }));
+    }
+    b.send("bob", env("kp", "card.claim", card("P", { generation: 1 }), {}));
+    const failed = b.send("bob", env("fp", "card.transition", card("P", { generation: 2, lease_epoch: 1 }), { to: "failed" }));
+    expect(failed).toMatchObject({ ok: expect.anything() });
+    expect(failed).not.toHaveProperty("cascades_pending");
+    expect(b.drain()).toEqual({ drained: 0 });
+  });
+
+  test("a cascade that throws after a committed send still returns the receipt", async () => {
+    const actions = ["card.create", "card.claim", "card.transition"];
+    const edges = ["alice", "bob"].flatMap((a) => actions.map((k) => [a, "@board", k] as [string, string, string]));
+    const { b } = await board(edges);
+    const card = (id: string, extra: Record<string, unknown> = {}) => ({ card: { id, ...extra }, recipient: "@board" });
+    b.send("alice", env("p", "card.create", card("P"), { title: "p" }));
+    b.send("alice", env("d", "card.create", card("D"), { title: "d", prerequisites: [{ card: "P", on_failure: "cancel" }] }));
+    b.send("bob", env("kp", "card.claim", card("P", { generation: 1 }), {}));
+    // A store or core fault that throws rather than answering host_error.
+    const write = b.write.bind(b);
+    b.write = (req) => {
+      if (req.op === "cascade_next") throw new Error("store went away");
+      return write(req);
+    };
+    const failed = b.send("bob", env("fp", "card.transition", card("P", { generation: 2, lease_epoch: 1 }), { to: "failed" }));
+    expect(failed).toMatchObject({ ok: { receipt: expect.any(String) }, cascade_error: { host_error: "store went away" } });
+    // The cascade stayed queued: once the store is back, D is canceled.
+    b.write = write;
     expect(b.drain()).toEqual({ drained: 1 });
   });
 
