@@ -40,6 +40,13 @@ export interface Options {
   onCommitError?: (error: unknown, committed: Committed) => void;
 }
 
+/**
+ * Cascades one drain runs before handing back: a failure can queue one per
+ * dependent card, and the rest are left for the host's settle pass, so one
+ * request never holds the store for the whole queue.
+ */
+export const DRAIN_BATCH = 64;
+
 class Rollback extends Error {
   constructor(readonly response: Json) {
     super("rollback");
@@ -145,8 +152,9 @@ export class Board {
       }
       if (!("ok" in res)) return res;
       // The send itself committed. A cascade that then fails stays queued
-      // (the next drain retries it); the caller learns of it here.
-      const drained = this.drain();
+      // (the next drain retries it); the caller learns of it here. Cascades
+      // past the first batch are left to the host's settle pass.
+      const drained = this.drain(DRAIN_BATCH);
       return drained.error ? { ...res, cascade_error: drained.error } : res;
     }
     // The core only asks to expire the envelope's own card, and a committed
@@ -156,16 +164,18 @@ export class Board {
   }
 
   /**
-   * Run queued cascades, one transaction each, until the queue is empty or
-   * one fails. A failed cascade stays queued and is returned as `error`.
+   * Run queued cascades, one transaction each, until the queue is empty,
+   * one fails, or `limit` have run (then `more` is set). A failed cascade
+   * stays queued and is returned as `error`.
    */
-  drain(): { drained: number; error?: Json } {
+  drain(limit = Number.POSITIVE_INFINITY): { drained: number; error?: Json; more?: true } {
     let drained = 0;
-    while (true) {
+    while (drained < limit) {
       const res = this.write({ op: "cascade_next" });
       if (!("ok" in res)) return { drained, error: res };
       if (res.ok === null) return { drained };
       drained++;
     }
+    return { drained, more: true };
   }
 }

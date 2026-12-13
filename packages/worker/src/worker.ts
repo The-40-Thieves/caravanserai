@@ -21,6 +21,9 @@ import { McpServer, type AuthInfo, type ListToolsResult } from "@modelcontextpro
 import { createMcpHandler } from "agents/mcp/server";
 import { CHANNEL, CLOSE } from "./hub";
 import { AGENT_HEADER, type BoardRpc, closedSocket } from "./object";
+import { boardTools } from "./tools";
+
+export { boardTools } from "./tools";
 
 type Json = Record<string, unknown>;
 
@@ -51,6 +54,12 @@ export interface BoardWorkerOptions<Env, Props> {
   allowedOriginHostnames?: string[];
   /** Scopes a client asks for first (published, not enforced). */
   requiredScopes?: string[];
+  /**
+   * Called for failures the Worker handles on its own: a board RPC that
+   * failed (the client gets a fixed message) or an `identify` that threw.
+   * Default: console.error.
+   */
+  onError?: (error: unknown, context: { board: string; during: string }) => void;
   /** Server name and version reported in the MCP handshake. */
   name?: string;
   version?: string;
@@ -63,33 +72,8 @@ function unauthenticated(message: string): Response {
   );
 }
 
-function wrongBoard(board: string): Json {
-  return { error: "wrong_board", message: `board ${board} is not served at this resource`, status: 400 };
-}
-
 function isUpgrade(request: Request): boolean {
   return request.headers.get("upgrade")?.toLowerCase() === "websocket";
-}
-
-/**
- * The tools' view of one board object. The token is bound to this board, so
- * a call naming another board is refused, never routed. A failed RPC is a
- * host failure, which the transport reports as an internal error.
- */
-export function boardTools(board: string, stub: BoardRpc): ToolHost {
-  const rpc = async (call: () => Promise<Json>): Promise<Json> => {
-    try {
-      return await call();
-    } catch (e) {
-      throw new HostFailure(e instanceof Error ? e.message : String(e));
-    }
-  };
-  return {
-    send: (agent, envelope) => rpc(() => stub.send(agent, envelope)),
-    inbox: async (b, agent, limit) => (b === board ? rpc(() => stub.inbox(agent, limit)) : wrongBoard(b)),
-    ack: async (b, agent, epoch, through) => (b === board ? rpc(() => stub.ack(agent, epoch, through)) : wrongBoard(b)),
-    ready: async (b, agent, limit) => (b === board ? rpc(() => stub.ready(agent, limit)) : wrongBoard(b)),
-  };
 }
 
 /**
@@ -131,6 +115,7 @@ export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown
 ): ExportedHandler<Env> {
   const info = { name: options.name ?? "caravanserai", version: options.version ?? "1" };
   const identify = options.identify ?? ((auth: OAuthResourceAuth) => auth.userId);
+  const report = options.onError ?? ((e, c) => console.error(`board ${c.board}: ${c.during} failed`, e));
 
   const handler = {
     async fetch(request: Request, env: Env, ctx: OAuthResourceContext<Props>): Promise<Response> {
@@ -140,8 +125,12 @@ export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown
       let agent: string | undefined;
       try {
         agent = identify(ctx.auth, ctx.props);
-      } catch {
-        agent = undefined;
+      } catch (e) {
+        // A broken identify is the deployment's fault, not the token's:
+        // report it, and answer with a server error rather than a 401 that
+        // would send the client off to get a new token.
+        report(e, { board, during: "identify" });
+        return isUpgrade(request) ? closedSocket(1011, "server error") : new Response("identify failed", { status: 500 });
       }
       if (agent === undefined || !AGENT_ID.test(agent)) {
         return isUpgrade(request) ? closedSocket(CLOSE.unauthorized, "token refused") : unauthenticated("token refused");
@@ -149,7 +138,7 @@ export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown
       const stub = options.boards(env).getByName(board);
 
       if (rest === "/mcp") {
-        const host = boardTools(board, stub);
+        const host = boardTools(board, stub, (e) => report(e, { board, during: "board rpc" }));
         const mcp = createMcpHandler((mctx) => toolServer(host, mctx.authInfo, info), {
           route: "/mcp",
           responseMode: "json",

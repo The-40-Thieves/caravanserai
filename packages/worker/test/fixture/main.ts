@@ -32,10 +32,18 @@ export const Board = boardObject<Env>({
   }),
 });
 
-const app = boardWorker<Env, Record<string, never>>({
+const app = boardWorker<Env, { broken?: boolean }>({
   boards: (env) => env.BOARDS,
   authorizationServers: () => ["https://issuer.test"],
+  identify: (auth, props) => {
+    if (props.broken) throw new Error("identify is misconfigured");
+    return auth.userId;
+  },
   validateToken: () => async (resource, token) => {
+    // A valid token whose props make the fixture's identify throw.
+    if (token === "tok-broken") {
+      return { props: { broken: true }, audience: resource, userId: "alice", clientId: "test-client", scope: [] };
+    }
     // Issued for some other resource: the resource server must refuse it.
     if (token === "tok-elsewhere") {
       return { props: {}, audience: "https://elsewhere.test/boards/x", userId: "alice", clientId: "test-client", scope: [] };

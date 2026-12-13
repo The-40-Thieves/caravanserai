@@ -10,7 +10,8 @@ import type { BoardRpc } from "./object";
 
 export { CHANNEL, CLOSE, Hub, parseCursor, type Cursor, type HubSocket } from "./hub";
 export { AGENT_HEADER, boardObject, closedSocket, type BoardObjectOptions, type BoardRpc } from "./object";
-export { boardTools, boardWorker, toolServer, type BoardWorkerOptions } from "./worker";
+export { boardTools } from "./tools";
+export { boardWorker, toolServer, type BoardWorkerOptions } from "./worker";
 
 /** Create a board: a new ULID unless one is given. Refused if it exists. */
 export function createBoard(

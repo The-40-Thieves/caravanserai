@@ -12,6 +12,9 @@ import { ULID } from "@caravanserai/core/ulid";
 import { Lifecycle, type LifecycleJobContext, type LifecycleJobOutcome } from "agents/lifecycle";
 import { DurableObject } from "cloudflare:workers";
 import { CLOSE, Hub, parseCursor } from "./hub";
+import type { BoardRpc } from "./rpc";
+
+export type { BoardRpc } from "./rpc";
 
 type Json = Record<string, unknown>;
 type Expiry = { at: number; card: string } | null;
@@ -34,15 +37,6 @@ export interface BoardObjectOptions<Env> {
   onError?: (error: unknown, context: { board: string; during: string }) => void;
 }
 
-/** The RPC surface of a board object, as the Worker and deployments call it. */
-export interface BoardRpc {
-  create(): Promise<{ board: string; key: string }>;
-  send(agent: string, envelope: unknown): Promise<Json>;
-  inbox(agent: string, limit?: number): Promise<Json>;
-  ack(agent: string, epoch: string, through: number): Promise<Json>;
-  ready(agent: string, limit?: number): Promise<Json>;
-  sweep(): Promise<Json>;
-}
 
 interface Open {
   board: Board;
@@ -318,8 +312,10 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
       const now = open.now;
       let next: Expiry = null;
       try {
-        const drained = open.board.drain();
+        const drained = open.board.drain(SWEEP_BATCH);
         if (drained.error) throw new Error(`cascade failed: ${JSON.stringify(drained.error)}`);
+        // A long cascade queue: come back right away.
+        if (drained.more) return { state: "more", at: now() };
         for (let i = 0; ; i++) {
           const r = open.board.read({ op: "next_expiry" });
           if (!("ok" in r)) throw new Error(`next_expiry failed: ${JSON.stringify(r)}`);
@@ -332,8 +328,9 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
           // The core saw no passed lease (the clock and the row disagree):
           // do not spin on it; look again later.
           if (expired.ok === null) return { state: "failed", at: now() + RETRY_MS };
-          const after = open.board.drain();
+          const after = open.board.drain(SWEEP_BATCH);
           if (after.error) throw new Error(`cascade failed: ${JSON.stringify(after.error)}`);
+          if (after.more) return { state: "more", at: now() };
         }
       } catch (e) {
         report(e, { board: this.#name(), during: "lease expiry" });

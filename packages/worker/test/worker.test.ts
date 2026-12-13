@@ -153,6 +153,8 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
     expect((await post("tok-elsewhere")).status).toBe(401);
     // `@board` is a board name, never an agent: refused at the token check.
     expect((await post("tok-board")).status).toBe(401);
+    // A valid token whose identify throws: a server error, not a token refusal.
+    expect((await post("tok-broken")).status).toBe(500);
     // Not a board id: nothing is routed at all.
     expect((await fetch(new URL("/boards/not-a-board/mcp", base), { method: "POST" })).status).toBe(404);
   });
@@ -256,6 +258,7 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
     expect(await partyline(wakeUrl("bob", "token=tok-bob")).closedWith()).toMatchObject({ code: 4400 });
     expect(await partyline(wakeUrl("bob", "v=2&token=tok-bob")).closedWith()).toMatchObject({ code: 4426 });
     expect(await partyline(wakeUrl("bob", "v=1&token=tok-bob&cursor=junk")).closedWith()).toMatchObject({ code: 4400 });
+    expect(await partyline(wakeUrl("alice", "v=1&token=tok-broken")).closedWith()).toMatchObject({ code: 1011 });
     // The token also works in the Authorization header (native clients).
     const header = new WebSocket(wakeUrl("bob", "v=1"), { headers: { Authorization: "Bearer tok-bob" } } as unknown as string[]);
     const first = await new Promise<string>((resolve, reject) => {

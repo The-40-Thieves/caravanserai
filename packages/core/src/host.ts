@@ -435,8 +435,13 @@ export class BoardHost {
     const now = open.now;
     let next: Expiry = null;
     try {
-      const drained = open.board.drain();
+      const drained = open.board.drain(SWEEP_BATCH);
       if (drained.error) throw new Error(`cascade failed: ${JSON.stringify(drained.error)}`);
+      if (drained.more) {
+        // A long cascade queue: come back right away, after other work.
+        this.#arm(open, 0);
+        return "more";
+      }
       for (let i = 0; ; i++) {
         const r = open.board.read({ op: "next_expiry" });
         if (!("ok" in r)) throw new Error(`next_expiry failed: ${JSON.stringify(r)}`);
@@ -456,8 +461,12 @@ export class BoardHost {
           this.#arm(open, RETRY_MS);
           return "failed";
         }
-        const after = open.board.drain();
+        const after = open.board.drain(SWEEP_BATCH);
         if (after.error) throw new Error(`cascade failed: ${JSON.stringify(after.error)}`);
+        if (after.more) {
+          this.#arm(open, 0);
+          return "more";
+        }
       }
     } catch (e) {
       this.#onError(e, { board: open.id, during: "lease expiry" });
