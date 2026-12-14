@@ -190,6 +190,14 @@ export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown
       if (isUpgrade(request) && (response.status === 401 || response.status === 403)) {
         return closedSocket(response.status === 401 ? CLOSE.unauthorized : CLOSE.forbidden, "token refused");
       }
+      if (response.status === 401) {
+        // The resource server refuses a token it cannot validate with an empty
+        // body. Answer with the section 10 error object, keeping its
+        // WWW-Authenticate header (it names the resource metadata).
+        const headers = new Headers(response.headers);
+        headers.set("content-type", "application/json");
+        return Response.json({ error: "unauthenticated", message: "token refused" }, { status: 401, headers });
+      }
       return response;
     },
   };

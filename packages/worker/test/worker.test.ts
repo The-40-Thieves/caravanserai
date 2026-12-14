@@ -6,93 +6,14 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { type ChildProcess, spawn } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
-import { createServer } from "node:net";
-import { fileURLToPath } from "node:url";
+import { freePort, partyline, startWrangler, WASM } from "./wrangler";
 
-const WASM = new URL("../../../target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm", import.meta.url);
 const present = existsSync(WASM);
 if (!present && process.env.CI) throw new Error(`wasm module missing at ${WASM.pathname}`);
 
 type Structured = Record<string, any>;
-type Frame = { t: string; [k: string]: any };
-
-async function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const s = createServer();
-    s.on("error", reject);
-    s.listen(0, "127.0.0.1", () => {
-      const { port } = s.address() as { port: number };
-      s.close(() => resolve(port));
-    });
-  });
-}
-
-/** Start `wrangler dev` on the fixture and resolve once it serves. */
-async function startWrangler(port: number): Promise<{ child: ChildProcess; log: () => string }> {
-  const root = fileURLToPath(new URL("..", import.meta.url));
-  const bin = fileURLToPath(new URL("../node_modules/wrangler/bin/wrangler.js", import.meta.url));
-  const child = spawn(
-    "node",
-    [bin, "dev", "-c", "test/fixture/wrangler.jsonc", "--ip", "127.0.0.1", "--port", String(port), "--inspector-port", "0", "--show-interactive-dev-session=false"],
-    { cwd: root, env: { ...process.env, WRANGLER_SEND_METRICS: "false", CI: "1" } },
-  );
-  let out = "";
-  await new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`wrangler dev did not start:\n${out}`)), 120_000);
-    const onData = (d: Buffer) => {
-      out += d.toString();
-      if (/Ready on/.test(out)) {
-        clearTimeout(timer);
-        resolve();
-      }
-    };
-    child.stdout!.on("data", onData);
-    child.stderr!.on("data", onData);
-    child.on("exit", (code) => {
-      clearTimeout(timer);
-      reject(new Error(`wrangler dev exited (${code}):\n${out}`));
-    });
-  });
-  return { child, log: () => out };
-}
-
-/** A partyline client socket that collects frames. */
-function partyline(url: string) {
-  const frames: Frame[] = [];
-  const raw: string[] = [];
-  let closed: { code: number; reason: string } | undefined;
-  const ws = new WebSocket(url);
-  ws.onmessage = (e) => {
-    const text = String(e.data);
-    raw.push(text);
-    if (text !== "pong") frames.push(JSON.parse(text) as Frame);
-  };
-  ws.onclose = (e) => {
-    closed = { code: e.code, reason: e.reason };
-  };
-  const until = async (check: () => boolean, what: string, ms = 10_000) => {
-    const end = Date.now() + ms;
-    while (!check()) {
-      if (Date.now() > end) throw new Error(`timed out waiting for ${what}; frames ${JSON.stringify(frames)}; closed ${JSON.stringify(closed)}`);
-      await Bun.sleep(25);
-    }
-  };
-  return {
-    ws,
-    frames,
-    raw,
-    closed: () => closed,
-    until,
-    /** Wait for the close the server sends right after accepting. */
-    async closedWith() {
-      await until(() => closed !== undefined, "close");
-      return closed!;
-    },
-    close: () => ws.close(1000),
-  };
-}
 
 describe.skipIf(!present)("Durable Object host in workerd", () => {
   let wrangler: { child: ChildProcess; log: () => string };
@@ -149,8 +70,14 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
         headers: { Authorization: `Bearer ${token}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
       });
-    expect((await post("nope")).status).toBe(401);
-    expect((await post("tok-elsewhere")).status).toBe(401);
+    // Every refusal carries the section 10 error object, including the ones
+    // the OAuth resource server makes before the board's own token check.
+    for (const token of ["nope", "tok-elsewhere"]) {
+      const refused = await post(token);
+      expect(refused.status).toBe(401);
+      expect(refused.headers.get("www-authenticate")).toContain("Bearer");
+      expect(await refused.json()).toMatchObject({ error: "unauthenticated" });
+    }
     // `@board` is a board name, never an agent: refused at the token check.
     expect((await post("tok-board")).status).toBe(401);
     // A valid token whose identify throws: a server error, not a token refusal.
