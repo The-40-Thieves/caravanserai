@@ -423,7 +423,7 @@ export class BoardHost {
       });
       const init = bunBoard.init();
       if (!("ok" in init)) throw new Error(`board ${board} store refused: ${JSON.stringify(init)}`);
-      checkKey(board, opened.ok.key, db.query("SELECT body FROM receipts ORDER BY seq DESC LIMIT 1").values()[0]?.[0]);
+      checkKey(board, opened.ok.key, bunBoard.lastReceipt());
       // Record the board key on first open and hold it to that key on every
       // open after, so a board with no receipts yet cannot change key either.
       db.run("CREATE TABLE IF NOT EXISTS _cv_host (name TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID");

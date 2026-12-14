@@ -4,6 +4,7 @@
 // Workers APIs, so both hosts run this file unchanged.
 
 import type { Policy } from "@caravanserai/core/board";
+import { parse, PlainJsonError } from "@caravanserai/jcs";
 import { isAgentId } from "./tokens";
 
 /** Kinds an agent sends to another agent (section 5.1). */
@@ -125,13 +126,17 @@ export function parseConfig(value: unknown): StandaloneConfig {
   return { edges, approval: "deny" in a ? { deny: denyList(a.deny, "approval.deny") } : {} };
 }
 
-/** Parse config file text: JSON.parse, then parseConfig. */
+/**
+ * Parse config file text, then parseConfig. The parser refuses duplicate
+ * member names, where JSON.parse would silently keep the last one.
+ */
 export function loadConfig(text: string): StandaloneConfig {
   let value: unknown;
   try {
-    value = JSON.parse(text);
+    value = parse(text);
   } catch (e) {
-    throw new ConfigError("config", `not JSON: ${e instanceof Error ? e.message : String(e)}`);
+    const reason = e instanceof PlainJsonError ? e.reason : e instanceof Error ? e.message : String(e);
+    throw new ConfigError("config", `not JSON: ${reason}`);
   }
   return parseConfig(value);
 }

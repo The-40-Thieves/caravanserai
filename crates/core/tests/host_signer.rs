@@ -104,7 +104,7 @@ fn count(host: &mut SigningHost, table: &str) -> i64 {
 }
 
 fn assert_nothing_stored(host: &mut SigningHost) {
-    for table in ["receipts", "deliveries"] {
+    for table in ["receipts", "messages", "deliveries"] {
         assert_eq!(count(host, table), 0, "{table}");
     }
 }

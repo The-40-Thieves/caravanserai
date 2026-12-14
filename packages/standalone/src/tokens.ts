@@ -182,7 +182,6 @@ const TOKEN_ERRORS: ReadonlySet<string> = new Set([
   errors.JOSEAlgNotAllowed.code,
   errors.JOSENotSupported.code,
   errors.JWKSNoMatchingKey.code,
-  errors.JWKSMultipleMatchingKeys.code,
 ]);
 
 /**
@@ -194,7 +193,8 @@ const TOKEN_ERRORS: ReadonlySet<string> = new Set([
  */
 export function jwtTokens(options: JwtTokensOptions): TokenCheck {
   if (typeof options.issuer !== "string" || options.issuer.length === 0) throw new TypeError("issuer is required");
-  const algorithms = options.algorithms ?? DEFAULT_ALGORITHMS;
+  // A copy: the caller changing its array later must not let HS* in.
+  const algorithms = Object.freeze([...(options.algorithms ?? DEFAULT_ALGORITHMS)]);
   if (algorithms.length === 0) throw new TypeError("algorithms must not be empty");
   for (const alg of algorithms) {
     if (alg === "none" || /^HS/i.test(alg)) throw new TypeError(`algorithm ${alg} is not allowed`);
@@ -208,18 +208,35 @@ export function jwtTokens(options: JwtTokensOptions): TokenCheck {
     // Never skip the audience check.
     const audience = resource ?? options.audience;
     if (audience === undefined || (Array.isArray(audience) && audience.length === 0)) return undefined;
-    let payload: JWTPayload;
+    const verify = {
+      issuer: options.issuer,
+      audience,
+      algorithms: [...algorithms],
+      requiredClaims: ["exp"],
+      clockTolerance: options.clockTolerance,
+    };
+    let payload: JWTPayload | undefined;
     try {
-      ({ payload } = await jwtVerify(token, keys, {
-        issuer: options.issuer,
-        audience,
-        algorithms,
-        requiredClaims: ["exp"],
-        clockTolerance: options.clockTolerance,
-      }));
+      ({ payload } = await jwtVerify(token, keys, verify));
     } catch (e) {
-      if (e instanceof errors.JOSEError && TOKEN_ERRORS.has(e.code)) return undefined;
-      throw e;
+      if (!(e instanceof errors.JOSEError)) throw e;
+      if (e.code === errors.JWKSMultipleMatchingKeys.code) {
+        // A token without `kid` against a set with several candidate keys:
+        // try each, as jose documents. None verifying is a bad token.
+        for await (const key of e as unknown as AsyncIterable<CryptoKey>) {
+          try {
+            ({ payload } = await jwtVerify(token, key, verify));
+            break;
+          } catch (inner) {
+            if (!(inner instanceof errors.JOSEError && TOKEN_ERRORS.has(inner.code))) throw inner;
+          }
+        }
+        if (payload === undefined) return undefined;
+      } else if (TOKEN_ERRORS.has(e.code)) {
+        return undefined;
+      } else {
+        throw e;
+      }
     }
     const agent = payload[agentClaim];
     if (!isAgentId(agent)) return undefined;

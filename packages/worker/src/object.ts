@@ -276,7 +276,7 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
       });
       const init = shell.init();
       if (!("ok" in init)) throw new Error(`board ${board} store refused: ${JSON.stringify(init)}`);
-      checkKey(board, opened.ok.key, this.#store.sql("SELECT body FROM receipts ORDER BY seq DESC LIMIT 1", [])[0]?.[0]);
+      checkKey(board, opened.ok.key, shell.lastReceipt());
       const loaded = { board: shell, now: () => policy.now() };
       this.#open = loaded;
       return { ...loaded, key: opened.ok.key };

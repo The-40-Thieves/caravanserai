@@ -66,8 +66,11 @@ async function setup(boardKey: Signer, hostSign: Host["sign"]) {
       agent: "alice",
       envelope: JSON.stringify({ v: 1, board: BOARD, message_id: id, recipient: "bob", kind: "message", payload: {} }),
     });
-  const receipts = () => (db.query("SELECT count(*) AS n FROM receipts").get() as { n: number }).n;
-  return { core, host, send, receipts, signed };
+  const count = (table: string) => (db.query(`SELECT count(*) AS n FROM ${table}`).get() as { n: number }).n;
+  const receipts = () => count("receipts");
+  /** Rows a send writes before it signs: all must roll back with the receipt. */
+  const stored = () => ({ receipts: count("receipts"), messages: count("messages"), deliveries: count("deliveries") });
+  return { core, host, send, receipts, stored, signed };
 }
 
 describe.skipIf(!present)("host signer", () => {
@@ -89,31 +92,31 @@ describe.skipIf(!present)("host signer", () => {
   test("a signature by another key rolls back", async () => {
     const key = nodeSigner();
     const other = nodeSigner();
-    const { send, receipts } = await setup(key, other.sign);
+    const { send, stored } = await setup(key, other.sign);
     expect(send("m1")).toHaveProperty("host_error");
-    expect(receipts()).toBe(0);
+    expect(stored()).toEqual({ receipts: 0, messages: 0, deliveries: 0 });
   });
 
   test("a signature of the wrong length rolls back", async () => {
     const key = nodeSigner();
-    const { send, receipts } = await setup(key, (m) => key.sign(m).slice(0, 63));
+    const { send, stored } = await setup(key, (m) => key.sign(m).slice(0, 63));
     expect(send("m1")).toHaveProperty("host_error");
-    expect(receipts()).toBe(0);
+    expect(stored()).toEqual({ receipts: 0, messages: 0, deliveries: 0 });
   });
 
   test("a signer that throws rolls back", async () => {
     const key = nodeSigner();
-    const { send, receipts } = await setup(key, () => {
+    const { send, stored } = await setup(key, () => {
       throw new Error("hsm offline");
     });
     expect(send("m1")).toEqual({ host_error: "hsm offline" });
-    expect(receipts()).toBe(0);
+    expect(stored()).toEqual({ receipts: 0, messages: 0, deliveries: 0 });
   });
 
   test("a host without sign rolls back", async () => {
-    const { send, receipts } = await setup(nodeSigner(), undefined);
+    const { send, stored } = await setup(nodeSigner(), undefined);
     expect(send("m1")).toEqual({ host_error: "host has no receipt signer" });
-    expect(receipts()).toBe(0);
+    expect(stored()).toEqual({ receipts: 0, messages: 0, deliveries: 0 });
   });
 
   test("open refuses both seed and key, neither, or a malformed key", async () => {

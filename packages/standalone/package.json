@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "@caravanserai/core": "workspace:*",
+    "@caravanserai/jcs": "workspace:*",
     "jose": "6.3.1"
   },
   "devDependencies": {

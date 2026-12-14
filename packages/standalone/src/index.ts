@@ -17,13 +17,19 @@
 //   const tokens = staticTokens(JSON.parse(readFileSync("tokens.json", "utf8")));
 //   Bun.serve({ fetch: mcpHandler({ host, authenticate: authenticate(tokens) }) });
 //
+//   The Bun MCP handler does not know which board a request is for, so a
+//   token restricted with `boards` is refused unless the endpoint serves
+//   one board and says so: authenticate(tokens, boardResourceUrl).
+//
 // Durable Object host:
 //
 //   export const Board = boardObject({ wasm, policy: () => standalonePolicy(config) });
+//   // Built once at module scope, so the remote key set is fetched and cached once.
+//   const validate = resourceValidator(jwtTokens({ issuer: ISSUER, jwks: new URL(JWKS) }));
 //   export default boardWorker({
 //     boards: (env) => env.BOARDS,
 //     authorizationServers: () => [ISSUER],
-//     validateToken: () => resourceValidator(jwtTokens({ issuer: ISSUER, jwks: new URL(JWKS) })),
+//     validateToken: () => validate,
 //   });
 
 export * from "./policy";

@@ -82,6 +82,30 @@ async function sign(claims: JWTPayload, opts: { key?: CryptoKey; kid?: string; e
 }
 
 describe("jwtTokens", () => {
+  test("a token without kid is tried against every candidate key", async () => {
+    const second = await generateKeyPair("ES256");
+    const set: JSONWebKeySet = {
+      keys: [
+        { ...(await exportJWK(second.publicKey)), kid: "k2", alg: "ES256" },
+        ...jwks.keys,
+      ],
+    };
+    const noKid = (key: CryptoKey) =>
+      new SignJWT({ iss: ISSUER, sub: "alice", aud: RES_A }).setProtectedHeader({ alg: "ES256" }).setExpirationTime("5m").sign(key);
+    const check = jwtTokens({ issuer: ISSUER, jwks: set });
+    expect(await check(await noKid(priv), RES_A)).toBe("alice");
+    // No candidate verifies: a bad token, not a failed check.
+    expect(await check(await noKid(otherPriv), RES_A)).toBeUndefined();
+  });
+
+  test("changing the algorithms array afterwards changes nothing", async () => {
+    const algorithms = ["ES256"];
+    const check = jwtTokens({ issuer: ISSUER, jwks, algorithms });
+    algorithms.push("HS256");
+    algorithms.splice(0, 1);
+    expect(await check(await sign({}), RES_A)).toBe("alice");
+  });
+
   test("a valid token maps to its subject", async () => {
     const check = jwtTokens({ issuer: ISSUER, jwks });
     expect(await check(await sign({}), RES_A)).toBe("alice");

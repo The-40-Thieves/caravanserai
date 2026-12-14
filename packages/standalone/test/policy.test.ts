@@ -236,6 +236,10 @@ describe("approvalGate and admitAll", () => {
 });
 
 describe("standalonePolicy", () => {
+  test("loadConfig refuses duplicate member names", () => {
+    expect(() => loadConfig('{"edges":[],"approval":{"deny":["assign"]},"approval":{}}')).toThrow("not JSON: duplicate_name");
+  });
+
   test("an approval left undefined in code allows every kind", () => {
     const p = standalonePolicy({ edges: [], approval: undefined });
     expect(p.approve({ kind: "assign" })).toEqual({ approval: "allow" });
