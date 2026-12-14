@@ -4,7 +4,13 @@
   "compatibility_date": "2026-12-01",
   "compatibility_flags": ["nodejs_compat"],
   "durable_objects": {
-    "bindings": [{ "name": "BOARDS", "class_name": "Board" }]
+    "bindings": [
+      { "name": "BOARDS", "class_name": "Board" },
+      { "name": "SIGNED", "class_name": "SignedBoard" }
+    ]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Board"] }]
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["Board"] },
+    { "tag": "v2", "new_sqlite_classes": ["SignedBoard"] }
+  ]
 }

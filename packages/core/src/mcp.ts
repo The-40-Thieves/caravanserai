@@ -15,9 +15,12 @@ export interface McpOptions {
   host: ToolHost;
   /**
    * The token check (section 14): the agent id for a bearer token, or
-   * undefined to refuse. THE-1924 supplies the standalone implementation.
+   * undefined to refuse; throw when the check itself fails. Standalone
+   * defaults: `authenticate` in @caravanserai/standalone/tokens.
    */
   authenticate: (token: string) => string | undefined | Promise<string | undefined>;
+  /** Called when `authenticate` throws (the request gets a 503). Default: console.error. */
+  onError?: (error: unknown) => void;
   /** Server name and version reported in the MCP handshake. */
   name?: string;
   version?: string;
@@ -65,8 +68,12 @@ export function mcpHandler(options: McpOptions): (req: Request) => Promise<Respo
     let agent: string | undefined;
     try {
       agent = await options.authenticate(match[1]!);
-    } catch {
-      agent = undefined;
+    } catch (e) {
+      // A check that failed (an unreachable JWKS, say) says nothing about
+      // the token: fail closed with 503, not a 401 that would send the
+      // client off to get a new token.
+      (options.onError ?? ((err) => console.error("token check failed", err)))(e);
+      return Response.json({ error: "unavailable", message: "token check failed" }, { status: 503 });
     }
     if (agent === undefined || !AGENT_ID.test(agent)) return unauthenticated("token refused");
 

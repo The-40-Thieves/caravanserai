@@ -832,7 +832,8 @@ impl<S: Signer> Board<S> {
                 committed_at: now,
             },
             &self.signer,
-        );
+            host,
+        )?;
         host.sql(
             "INSERT INTO receipts (seq, hash, body) VALUES (?, ?, ?)",
             &[

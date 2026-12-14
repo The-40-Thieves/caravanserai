@@ -32,6 +32,17 @@
       "name": "@caravanserai/jcs",
       "version": "0.1.0",
     },
+    "packages/standalone": {
+      "name": "@caravanserai/standalone",
+      "version": "0.1.0",
+      "dependencies": {
+        "@caravanserai/core": "workspace:*",
+        "jose": "6.3.1",
+      },
+      "devDependencies": {
+        "@modelcontextprotocol/sdk": "1.32.2",
+      },
+    },
     "packages/worker": {
       "name": "@caravanserai/worker",
       "version": "0.1.0",
@@ -105,6 +116,8 @@
     "@caravanserai/core": ["@caravanserai/core@workspace:packages/core"],
 
     "@caravanserai/jcs": ["@caravanserai/jcs@workspace:packages/jcs"],
+
+    "@caravanserai/standalone": ["@caravanserai/standalone@workspace:packages/standalone"],
 
     "@caravanserai/worker": ["@caravanserai/worker@workspace:packages/worker"],
 

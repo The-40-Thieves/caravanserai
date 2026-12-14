@@ -1,15 +1,37 @@
 // A test deployment of the Durable Object host: a static token table in
 // place of a real authorization server, and a fixture-only route that
 // creates boards, plus the conformance hooks (policy knobs and a store
-// dump). Run by worker.test.ts and conformance.test.ts under local workerd.
+// dump), and a second board class whose receipts a host signer signs. Run
+// by worker.test.ts and conformance.test.ts under local workerd.
 
+import { createPrivateKey, sign } from "node:crypto";
 import wasm from "../../../../target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm";
 import { type Knobs, TOKENS, testPolicy } from "@caravanserai/conformance/policy";
 import { boardObject, boardWorker, createBoard, type BoardRpc } from "../../src";
 
 interface Env {
   BOARDS: DurableObjectNamespace<BoardRpc & Rpc.DurableObjectBranded>;
+  SIGNED: DurableObjectNamespace<BoardRpc & Rpc.DurableObjectBranded>;
 }
+
+/** A fixed, test-only board key, held by the "host" rather than the board object. */
+const TEST_KEY = {
+  kty: "OKP",
+  crv: "Ed25519",
+  x: "AOlcmcFTFRr5Dvz-x5EJLC46aqNloNVfdj4z_NMwsSY",
+  d: "i4dJGxWx8qTEmVREgnn37UFa8_JidkZK9Db6MzvlfUQ",
+};
+const signingKey = createPrivateKey({ key: TEST_KEY, format: "jwk" });
+
+/** Boards whose receipts the host signs (spec section 14, receipt signer). */
+export const SignedBoard = boardObject<Env>({
+  wasm,
+  policy: () => testPolicy(() => undefined),
+  signer: () => ({
+    keyId: `ed25519:${TEST_KEY.x}`,
+    sign: (message) => new Uint8Array(sign(null, message, signingKey)),
+  }),
+});
 
 /**
  * Per-board policy knobs for the conformance suite. Set only through the
@@ -62,6 +84,19 @@ export default {
     const url = new URL(request.url);
     if (request.method === "POST" && url.pathname === "/test/boards") {
       return Response.json(await createBoard(env.BOARDS));
+    }
+    // Create a host-signed board and send one message on it, over RPC.
+    if (request.method === "POST" && url.pathname === "/test/signed") {
+      const { board, key } = await createBoard(env.SIGNED);
+      const sent = await env.SIGNED.getByName(board).send("alice", {
+        v: 1,
+        board,
+        message_id: "m1",
+        recipient: "bob",
+        kind: "message",
+        payload: {},
+      });
+      return Response.json({ board, key, sent });
     }
     const hook = /^\/test\/boards\/([^/]+)\/(knobs|dump)$/.exec(url.pathname);
     if (hook) {

@@ -20,13 +20,35 @@
 
 use caravanserai_core::jcs::{self, Value};
 use caravanserai_core::{
-    Approval, Board, Committed, Ed25519Signer, Error, Host, HostError, Refusal, Sent, Signer, Sql,
-    ready_value,
+    Approval, Board, Committed, Ed25519Signer, Error, Host, HostError, HostSigner, Refusal, Sent,
+    Signer, Sql, b64url, b64url_decode, ready_value,
 };
 use std::cell::RefCell;
 
 thread_local! {
-    static BOARD: RefCell<Option<Board<Ed25519Signer>>> = const { RefCell::new(None) };
+    static BOARD: RefCell<Option<Board<BoardSigner>>> = const { RefCell::new(None) };
+}
+
+/// The board key: a seed given at `open` (the standalone default), or a key
+/// the host holds, reached through the `sign` host request.
+pub enum BoardSigner {
+    Seed(Ed25519Signer),
+    Host(HostSigner),
+}
+
+impl Signer for BoardSigner {
+    fn key_id(&self) -> String {
+        match self {
+            BoardSigner::Seed(s) => s.key_id(),
+            BoardSigner::Host(s) => s.key_id(),
+        }
+    }
+    fn sign(&self, host: &mut dyn Host, message: &[u8]) -> Result<[u8; 64], HostError> {
+        match self {
+            BoardSigner::Seed(s) => s.sign(host, message),
+            BoardSigner::Host(s) => s.sign(host, message),
+        }
+    }
 }
 
 // ---------- JSON helpers ----------
@@ -203,6 +225,18 @@ impl<F: FnMut(&str) -> String> Host for JsonHost<F> {
             Err(_) => Approval::Deny,
         }
     }
+
+    fn sign(&mut self, message: &[u8]) -> Result<[u8; 64], HostError> {
+        let v = self.ask(o(vec![("sign", st(&b64url(message)))]))?;
+        let sig = field_str(&v, "sig")
+            .and_then(b64url_decode)
+            .and_then(|b| <[u8; 64]>::try_from(b).ok());
+        sig.ok_or_else(|| {
+            let msg = "host sent no 64-byte base64url sig";
+            self.failed.get_or_insert_with(|| msg.to_owned());
+            HostError(msg.to_owned())
+        })
+    }
 }
 
 // ---------- requests ----------
@@ -250,13 +284,42 @@ pub fn dispatch(host: &mut dyn Host, request: &str) -> String {
     let op = field_str(&req, "op").unwrap_or_default();
 
     if op == "open" {
-        let (Some(board), Some(seed)) = (field_str(&req, "board"), field_str(&req, "seed")) else {
-            return to_text(&bad_request("open", "open needs board and seed"));
+        let Some(board) = field_str(&req, "board") else {
+            return to_text(&bad_request(
+                "open",
+                "open needs board and one of seed or key",
+            ));
         };
-        let Some(seed) = hex32(seed) else {
-            return to_text(&bad_request("seed", "seed must be 64 hex digits"));
+        let signer = match (field(&req, "seed"), field(&req, "key")) {
+            (Some(seed), None) => {
+                let Some(seed) = (match seed {
+                    Value::String(s) => hex32(s),
+                    _ => None,
+                }) else {
+                    return to_text(&bad_request("seed", "seed must be 64 hex digits"));
+                };
+                BoardSigner::Seed(Ed25519Signer::from_seed(&seed))
+            }
+            (None, Some(key)) => {
+                let Some(signer) = (match key {
+                    Value::String(s) => HostSigner::from_key_id(s),
+                    _ => None,
+                }) else {
+                    return to_text(&bad_request(
+                        "key",
+                        "key must be ed25519: and the base64url of a 32-byte public key",
+                    ));
+                };
+                BoardSigner::Host(signer)
+            }
+            _ => {
+                return to_text(&bad_request(
+                    "open",
+                    "open needs board and exactly one of seed or key",
+                ));
+            }
         };
-        return match Board::new(board, Ed25519Signer::from_seed(&seed)) {
+        return match Board::new(board, signer) {
             Ok(b) => {
                 let key = b.signer().key_id();
                 BOARD.with(|cell| *cell.borrow_mut() = Some(b));
@@ -420,5 +483,109 @@ mod abi {
             take((packed >> 32) as u32, packed as u32)
         });
         give(h.run(&request))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BOARD_ID: &str = "01JF3Q2Z8X5V7W9Y0A1B2C3D4E";
+    const SEED: &str = "0707070707070707070707070707070707070707070707070707070707070707";
+
+    fn no_host() -> JsonHost<impl FnMut(&str) -> String> {
+        JsonHost::new(|_: &str| r#"{"error":"no host"}"#.to_owned())
+    }
+
+    fn open(members: &str) -> Value {
+        let req = format!(r#"{{"op":"open","board":"{BOARD_ID}"{members}}}"#);
+        jcs::parse(no_host().run(&req).as_bytes()).unwrap()
+    }
+
+    fn seed_key() -> String {
+        Ed25519Signer::from_seed(&[7; 32]).key_id()
+    }
+
+    fn refusal_path(v: &Value) -> Option<&str> {
+        assert_eq!(field_str(v, "error"), Some("bad_request"), "{v:?}");
+        field(v, "details").and_then(|d| field_str(d, "path"))
+    }
+
+    #[test]
+    fn open_with_seed_or_key_reports_the_same_key() {
+        let by_seed = open(&format!(r#","seed":"{SEED}""#));
+        let key = seed_key();
+        assert_eq!(
+            field(&by_seed, "ok").and_then(|v| field_str(v, "key")),
+            Some(key.as_str())
+        );
+        let by_key = open(&format!(r#","key":"{key}""#));
+        assert_eq!(
+            field(&by_key, "ok").and_then(|v| field_str(v, "key")),
+            Some(key.as_str())
+        );
+    }
+
+    #[test]
+    fn open_needs_exactly_one_of_seed_or_key() {
+        let key = seed_key();
+        assert_eq!(refusal_path(&open("")), Some("open"));
+        assert_eq!(
+            refusal_path(&open(&format!(r#","seed":"{SEED}","key":"{key}""#))),
+            Some("open")
+        );
+        let no_board = jcs::parse(
+            no_host()
+                .run(&format!(r#"{{"op":"open","key":"{key}"}}"#))
+                .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(refusal_path(&no_board), Some("open"));
+    }
+
+    #[test]
+    fn open_refuses_a_malformed_seed_or_key() {
+        assert_eq!(refusal_path(&open(r#","seed":"07""#)), Some("seed"));
+        assert_eq!(refusal_path(&open(r#","seed":7"#)), Some("seed"));
+        let key = seed_key();
+        for bad in [
+            format!(r#","key":"{}""#, &key["ed25519:".len()..]),
+            format!(r#","key":"{key}A""#),
+            r#","key":"ed25519:AAAA""#.to_owned(),
+            r#","key":7"#.to_owned(),
+        ] {
+            assert_eq!(refusal_path(&open(&bad)), Some("key"), "{bad}");
+        }
+    }
+
+    #[test]
+    fn sign_sends_the_message_and_reads_the_signature() {
+        let mut seen = Vec::new();
+        let sig = b64url(&[3; 64]);
+        let mut h = JsonHost::new(|req: &str| {
+            seen.push(req.to_owned());
+            format!(r#"{{"sig":"{sig}"}}"#)
+        });
+        assert_eq!(Host::sign(&mut h, b"hello\n"), Ok([3; 64]));
+        assert!(h.failed.is_none());
+        drop(h);
+        assert_eq!(seen, [format!(r#"{{"sign":"{}"}}"#, b64url(b"hello\n"))]);
+    }
+
+    #[test]
+    fn a_bad_sign_answer_fails_the_call() {
+        for answer in [
+            r#"{"error":"hsm offline"}"#.to_owned(),
+            "{}".to_owned(),
+            r#"{"sig":7}"#.to_owned(),
+            format!(r#"{{"sig":"{}"}}"#, b64url(&[3; 63])),
+            format!(r#"{{"sig":"{}"}}"#, b64url(&[3; 65])),
+            format!(r#"{{"sig":"{}="}}"#, b64url(&[3; 64])),
+            "not json".to_owned(),
+        ] {
+            let mut h = JsonHost::new(|_: &str| answer.clone());
+            assert!(Host::sign(&mut h, b"m").is_err(), "{answer}");
+            assert!(h.failed.is_some(), "{answer}");
+        }
     }
 }

@@ -8,6 +8,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
+import { verifyChain } from "@caravanserai/conformance/verify";
 import { freePort, partyline, startWrangler, WASM } from "./wrangler";
 
 const present = existsSync(WASM);
@@ -50,6 +51,17 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
       close: () => c.close(),
     };
   }
+
+  test("a host signer signs the receipts of the boards created with it", async () => {
+    const res = await fetch(new URL("/test/signed", base), { method: "POST" });
+    expect(res.status).toBe(200);
+    const { key, sent } = (await res.json()) as { key: string; sent: { ok: { receipt: string } } };
+    expect(key).toBe("ed25519:AOlcmcFTFRr5Dvz-x5EJLC46aqNloNVfdj4z_NMwsSY");
+    const receipt = JSON.parse(sent.ok.receipt) as { key: string; sig: string };
+    expect(receipt.key).toBe(key);
+    const chain = await verifyChain([sent.ok.receipt], key);
+    expect(chain).toEqual({ ok: true });
+  });
 
   test("each board is its own protected resource, with RFC 9728 metadata", async () => {
     const meta = await fetch(new URL(`/.well-known/oauth-protected-resource/boards/${board}`, base));

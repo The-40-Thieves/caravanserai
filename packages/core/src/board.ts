@@ -59,6 +59,18 @@ function randomHex(bytes: number): string {
   return out;
 }
 
+/**
+ * Refuse a board whose key is not the one its last receipt was signed with:
+ * a swapped seed or signer would fork the receipt chain (section 8.5).
+ */
+export function checkKey(board: string, key: string, lastReceipt: unknown): void {
+  if (lastReceipt === undefined) return;
+  const signed = typeof lastReceipt === "string" ? (JSON.parse(lastReceipt) as Json).key : undefined;
+  if (signed !== key) {
+    throw new Error(`board ${board} key ${key} does not match its receipts (signed by ${String(signed)})`);
+  }
+}
+
 export class Board {
   readonly #host: Host;
   readonly #store: Store;

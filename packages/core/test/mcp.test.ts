@@ -207,6 +207,26 @@ describe.skipIf(!present)("MCP tools over HTTP", () => {
       expect(await res.json()).toMatchObject({ error: "unauthenticated" });
     }
   });
+
+  test("a token check that throws fails closed with 503, not 401", async () => {
+    const errors: unknown[] = [];
+    const handle = mcpHandler({
+      host: {} as ToolHost,
+      authenticate: () => Promise.reject(new Error("jwks down")),
+      onError: (e) => errors.push(e),
+    });
+    const res = await handle(
+      new Request("http://localhost/mcp", {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: "Bearer tok-alice" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      }),
+    );
+    expect(res.status).toBe(503);
+    expect(res.headers.get("www-authenticate")).toBeNull();
+    expect(await res.json()).toMatchObject({ error: "unavailable" });
+    expect(errors).toHaveLength(1);
+  });
 });
 
 describe("tool layer", () => {

@@ -6,8 +6,8 @@
 // The Worker (worker.ts) authenticates every caller and passes the agent id
 // in as an RPC argument; nothing here reads identity from a request.
 
-import { Board, type Committed, type Policy, type Store } from "@caravanserai/core/board";
-import { Core, type SqlValue } from "@caravanserai/core";
+import { Board, checkKey, type Committed, type Policy, type Store } from "@caravanserai/core/board";
+import { Core, type Signer, type SqlValue } from "@caravanserai/core";
 import { ULID } from "@caravanserai/core/ulid";
 import { Lifecycle, type LifecycleJobContext, type LifecycleJobOutcome } from "agents/lifecycle";
 import { DurableObject } from "cloudflare:workers";
@@ -32,11 +32,21 @@ export const AGENT_HEADER = "x-caravanserai-agent";
 export interface BoardObjectOptions<Env> {
   /** The compiled core (a wasm import under wrangler). Instantiated once per object. */
   wasm: WebAssembly.Module;
-  /** Host policy for a board (THE-1924 supplies the standalone defaults). */
+  /** Host policy for a board. Standalone defaults: `standalonePolicy` in @caravanserai/standalone. */
   policy: (board: string, env: Env) => Policy;
+  /**
+   * The receipt signer (spec section 14), when the deployment holds board
+   * keys itself instead of a seed in each object. Boards created with it
+   * record its key and refuse to open under any other; boards created
+   * without it keep their seed.
+   */
+  signer?: (board: string, env: Env) => Signer;
   /** Called for every failure the object handles on its own (expiry, cascades, wake). */
   onError?: (error: unknown, context: { board: string; during: string }) => void;
 }
+
+/** A board's key row in `_cv_host`. */
+type Identity = { name: "seed" | "key"; value: string };
 
 function refusal(error: string, message: string, status: number): Json {
   return { error, message, status };
@@ -82,31 +92,34 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
       });
       // partyline's heartbeat, answered without waking the object.
       ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
-      // The board's signing seed, written once by create() and never replaced.
+      // The board's key: its signing seed ('seed') or the key id of the
+      // host's signer ('key'). Written once by create() and never replaced.
       sql.exec("CREATE TABLE IF NOT EXISTS _cv_host (name TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID");
       // Lifecycle owns the alarm and its job queue; fetch and the socket
       // handlers below stay this class's own.
       this.#lifecycle = Lifecycle.install<Env>(this);
     }
 
-    /** Create this board: a new signing seed, then the store. Refused if it exists. */
+    /** Create this board: its key (a new seed, or the signer's), then the store. Refused if it exists. */
     async create(): Promise<{ board: string; key: string }> {
       await this.#lifecycle.start();
       const board = this.#name();
-      if (this.#seed() !== undefined) throw new Error(`board ${board} already exists`);
-      const seed = hex(crypto.getRandomValues(new Uint8Array(32)));
+      if (this.#identity() !== undefined) throw new Error(`board ${board} already exists`);
+      const identity: Identity = options.signer
+        ? { name: "key", value: options.signer(board, this.env).keyId }
+        : { name: "seed", value: hex(crypto.getRandomValues(new Uint8Array(32))) };
       this.#store.transaction(() => {
-        this.#store.sql("INSERT INTO _cv_host (name, value) VALUES ('seed', ?)", [seed]);
+        this.#store.sql("INSERT INTO _cv_host (name, value) VALUES (?, ?)", [identity.name, identity.value]);
       });
       let key: string;
       try {
-        ({ key } = this.#load(seed));
+        ({ key } = this.#load(identity));
       } catch (e) {
-        // Leave nothing behind, so the board can be created again. The seed
+        // Leave nothing behind, so the board can be created again. The key
         // is the only row to remove: #load fails before init, or init fails
         // and its transaction rolls back, and nothing after a good init throws.
         this.#open = undefined;
-        this.#store.transaction(() => this.#store.sql("DELETE FROM _cv_host WHERE name = 'seed'", []));
+        this.#store.transaction(() => this.#store.sql("DELETE FROM _cv_host WHERE name IN ('seed', 'key')", []));
         throw e;
       }
       return { board, key };
@@ -223,24 +236,38 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
       return name;
     }
 
-    #seed(): string | undefined {
-      const rows = this.#store.sql("SELECT value FROM _cv_host WHERE name = 'seed'", []);
-      return rows[0]?.[0] as string | undefined;
+    #identity(): Identity | undefined {
+      const rows = this.#store.sql("SELECT name, value FROM _cv_host WHERE name IN ('seed', 'key')", []);
+      if (rows.length > 1) throw new Error(`board ${this.#name()} has both a seed and a signer key`);
+      const row = rows[0];
+      return row === undefined ? undefined : ({ name: row[0], value: row[1] } as Identity);
     }
 
     /** The open board, loading it on first use after a wake; undefined if never created. */
     #current(): Open | undefined {
       if (this.#open) return this.#open;
-      const seed = this.#seed();
-      return seed === undefined ? undefined : this.#load(seed);
+      const identity = this.#identity();
+      return identity === undefined ? undefined : this.#load(identity);
     }
 
-    #load(seed: string): Open & { key: string } {
+    #load(identity: Identity): Open & { key: string } {
       const board = this.#name();
-      if (!/^[0-9a-f]{64}$/.test(seed)) throw new Error(`board ${board} has a malformed signing seed`);
+      let policy = options.policy(board, this.env);
+      let open: Record<string, string>;
+      if (identity.name === "seed") {
+        if (!/^[0-9a-f]{64}$/.test(identity.value)) throw new Error(`board ${board} has a malformed signing seed`);
+        open = { seed: identity.value };
+      } else {
+        const signer = options.signer?.(board, this.env);
+        if (!signer) throw new Error(`board ${board} was created with a signer, and none is configured`);
+        if (signer.keyId !== identity.value) {
+          throw new Error(`board ${board} signer key ${signer.keyId} is not the board key ${identity.value}`);
+        }
+        policy = { ...policy, sign: (m) => signer.sign(m) };
+        open = { key: identity.value };
+      }
       const core = Core.fromModule(options.wasm);
-      const policy = options.policy(board, this.env);
-      const opened = core.call({ ...policy, sql: () => [] }, { op: "open", board, seed }) as { ok?: { key: string } };
+      const opened = core.call({ ...policy, sql: () => [] }, { op: "open", board, ...open }) as { ok?: { key: string } };
       if (!opened.ok) throw new Error(`board ${board} did not open: ${JSON.stringify(opened)}`);
       const shell = new Board(core, this.#store, policy, {
         onCommit: (c) => this.#wake(c),
@@ -248,9 +275,10 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
       });
       const init = shell.init();
       if (!("ok" in init)) throw new Error(`board ${board} store refused: ${JSON.stringify(init)}`);
-      const open = { board: shell, now: () => policy.now() };
-      this.#open = open;
-      return { ...open, key: opened.ok.key };
+      checkKey(board, opened.ok.key, this.#store.sql("SELECT body FROM receipts ORDER BY seq DESC LIMIT 1", [])[0]?.[0]);
+      const loaded = { board: shell, now: () => policy.now() };
+      this.#open = loaded;
+      return { ...loaded, key: opened.ok.key };
     }
 
     /**
