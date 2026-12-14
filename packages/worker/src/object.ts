@@ -178,7 +178,7 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
       return this.#with((o) => o.board.read(limit === undefined ? { op: "ready", agent } : { op: "ready", agent, limit }));
     }
 
-    async cards(agent: string, query: { card?: string; state?: string; after?: string; limit?: number }): Promise<Json> {
+    async cards(agent: string, query: { card?: string; state?: string; after_updated?: number; after?: string; limit?: number }): Promise<Json> {
       return this.#with((o) => o.board.read({ op: "cards", agent, ...query }));
     }
 

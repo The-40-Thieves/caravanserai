@@ -135,13 +135,14 @@ describe("JSON-RPC", () => {
   });
 
   test("ListTasks passes filters and page size, and returns an opaque token for the next page", async () => {
-    const { host, queries } = fakeHost(() => page([card({ id: "A" }), card({ id: "B" })], true, 5));
+    const { host, queries } = fakeHost(() => page([card({ id: "A", updated: 9 }), card({ id: "B", updated: 7 })], true, 5));
     const first = (await call(host, rpc("ListTasks", { pageSize: 2, status: "TASK_STATE_WORKING" }))).body.result;
     expect(queries[0]).toEqual({ limit: 2, state: "working" });
     expect(first).toMatchObject({ pageSize: 2, totalSize: 5 });
     expect(first.nextPageToken).not.toBe("");
     await call(host, rpc("ListTasks", { pageToken: first.nextPageToken }));
-    expect(queries[1]).toEqual({ limit: 50, after: "B" });
+    // The token carries the last card's recency key and id.
+    expect(queries[1]).toEqual({ limit: 50, after_updated: 7, after: "B" });
     // UNSPECIFIED is no filter; a timestamp filter cannot be honored.
     await call(host, rpc("ListTasks", { status: "TASK_STATE_UNSPECIFIED" }));
     expect(queries[2]).toEqual({ limit: 50 });

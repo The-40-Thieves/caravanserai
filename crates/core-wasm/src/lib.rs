@@ -406,6 +406,7 @@ pub fn dispatch(host: &mut dyn Host, request: &str) -> String {
                     CardQuery {
                         card: field_str(&req, "card"),
                         state: field_str(&req, "state"),
+                        after_updated: field_int(&req, "after_updated"),
                         after: field_str(&req, "after"),
                         limit: field_int(&req, "limit"),
                     },

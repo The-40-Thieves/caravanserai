@@ -56,24 +56,24 @@ fn parties_see_the_record_and_ready_agents_see_only_ready_fields() {
     create(&mut f, "T1", r#"{"title":"one"}"#);
     create(&mut f, "T2", r#"{"title":"two","reviewer":"carol"}"#);
 
-    // The owner sees both, with the rest of the record.
+    // The owner sees both, newest first, with the rest of the record.
     let mine = cards(&mut f, A, CardQuery::default());
-    assert_eq!(ids(&mine), ["T1", "T2"]);
-    let t2 = mine[1].party.as_ref().unwrap();
+    assert_eq!(ids(&mine), ["T2", "T1"]);
+    let t2 = mine[0].party.as_ref().unwrap();
     assert_eq!(t2.reviewer.as_deref(), Some(C));
     assert_eq!(t2.lease_epoch, 0);
 
     // Bob is no party, but both are in his ready list: ready fields only.
     let bobs = cards(&mut f, B, CardQuery::default());
-    assert_eq!(ids(&bobs), ["T1", "T2"]);
+    assert_eq!(ids(&bobs), ["T2", "T1"]);
     assert!(bobs.iter().all(|c| c.party.is_none()));
-    assert_eq!((bobs[0].title.as_str(), bobs[0].owner.as_str()), ("one", A));
+    assert_eq!((bobs[1].title.as_str(), bobs[1].owner.as_str()), ("one", A));
 
     // Carol reviews T2: it is not in her ready list, but she is its party.
     let carols = cards(&mut f, C, CardQuery::default());
-    assert_eq!(ids(&carols), ["T1", "T2"]);
-    assert!(carols[0].party.is_none());
-    assert!(carols[1].party.is_some());
+    assert_eq!(ids(&carols), ["T2", "T1"]);
+    assert!(carols[0].party.is_some());
+    assert!(carols[1].party.is_none());
 
     // Dave has no claim edge and is on no card: he sees nothing.
     assert!(cards(&mut f, D, CardQuery::default()).is_empty());
@@ -143,16 +143,20 @@ fn filters_and_pages() {
             },
         )
         .unwrap();
+    // Most recently updated first: T2 changed last, then T3 was created after T1.
     assert_eq!(
         (ids(&page.cards), page.total, page.more),
-        (vec!["T1", "T2"], 3, true)
+        (vec!["T2", "T3"], 3, true)
     );
+    assert!(page.cards[0].updated > page.cards[1].updated);
+    let last = &page.cards[1];
     let next = board
         .cards(
             &mut f.host,
             A,
             CardQuery {
-                after: Some("T2"),
+                after_updated: Some(last.updated),
+                after: Some(&last.id),
                 limit: Some(2),
                 ..CardQuery::default()
             },
@@ -160,8 +164,17 @@ fn filters_and_pages() {
         .unwrap();
     assert_eq!(
         (ids(&next.cards), next.total, next.more),
-        (vec!["T3"], 3, false)
+        (vec!["T1"], 3, false)
     );
+    let half = board.cards(
+        &mut f.host,
+        A,
+        CardQuery {
+            after: Some("T1"),
+            ..CardQuery::default()
+        },
+    );
+    assert!(matches!(half, Err(Error::Refused(r)) if r.code == "bad_request"));
     let canceled = board
         .cards(
             &mut f.host,

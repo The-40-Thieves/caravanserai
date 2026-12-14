@@ -139,7 +139,8 @@ export default function (driver: () => HostDriver): void {
       // bob is no party to T1 but has it in `ready`: ready's fields only.
       const ready = ok(await bob!.call("ready", { board: b.board })).cards as Out[];
       const bobs = await result(await rpc(b, token("bob"), "ListTasks"));
-      expect(bobs.tasks.map((t: Out) => t.id)).toEqual(ready.map((c) => c.id));
+      // Same cards as `ready`, which sorts by id; ListTasks sorts by recency.
+      expect(bobs.tasks.map((t: Out) => t.id)).toEqual(ready.map((c) => c.id).reverse());
       for (const t of bobs.tasks as Out[]) {
         const c = ready.find((r) => r.id === t.id)!;
         expect(t.metadata.caravanserai).toEqual({ board: b.board, generation: c.generation, title: c.title, owner: c.owner });
@@ -147,8 +148,8 @@ export default function (driver: () => HostDriver): void {
 
       // carol reviews T2: not in her ready list, but she is its party.
       const carols = await result(await rpc(b, token("carol"), "ListTasks"));
-      expect(carols.tasks.map((t: Out) => t.id)).toEqual(["T1", "T2"]);
-      expect(carols.tasks[1].metadata.caravanserai.reviewer).toBe("carol");
+      expect(carols.tasks.map((t: Out) => t.id)).toEqual(["T2", "T1"]);
+      expect(carols.tasks[0].metadata.caravanserai.reviewer).toBe("carol");
 
       // dave has no edges and is on no card: nothing, and GetTask cannot tell
       // a card he may not see from one that does not exist.
@@ -165,19 +166,20 @@ export default function (driver: () => HostDriver): void {
     });
   });
 
-  test("a2a: ListTasks pages by card id and filters by state and context", async () => {
+  test("a2a: ListTasks lists the most recently updated first, pages, and filters by state and context", async () => {
     const b = await driver().board();
     await withAgents(b, ["alice"], async ([alice]) => {
       for (const id of ["A", "B", "C"]) ok(await alice!.call("send", create(b, id)));
       ok(
         await alice!.call("transition", { board: b.board, message_id: "cancel-B", card_id: "B", generation: 1, to: "canceled" }),
       );
+      // B changed last, and C was created after A (A2A 1.0 section 3.1.4).
       const first = await result(await rpc(b, token("alice"), "ListTasks", { pageSize: 2 }));
-      expect(first.tasks.map((t: Out) => t.id)).toEqual(["A", "B"]);
+      expect(first.tasks.map((t: Out) => t.id)).toEqual(["B", "C"]);
       expect(first).toMatchObject({ pageSize: 2, totalSize: 3 });
       expect(first.nextPageToken).not.toBe("");
       const second = await result(await rpc(b, token("alice"), "ListTasks", { pageSize: 2, pageToken: first.nextPageToken }));
-      expect(second.tasks.map((t: Out) => t.id)).toEqual(["C"]);
+      expect(second.tasks.map((t: Out) => t.id)).toEqual(["A"]);
       expect(second.nextPageToken).toBe("");
 
       const canceled = await result(await rpc(b, token("alice"), "ListTasks", { status: "TASK_STATE_CANCELED" }));

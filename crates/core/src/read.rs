@@ -90,6 +90,9 @@ pub struct CardView {
     pub generation: i64,
     pub title: String,
     pub owner: String,
+    /// The board seq of the card's latest committed message: when it last
+    /// changed, in board order. `cards` lists the most recent first.
+    pub updated: i64,
     /// The rest of the record, for the card's parties only. `None` when the
     /// agent sees the card only because it is in the agent's `ready` list.
     pub party: Option<PartyView>,
@@ -111,7 +114,10 @@ pub struct CardQuery<'a> {
     pub card: Option<&'a str>,
     /// Only cards in this state (as shown, so a passed lease is `submitted`).
     pub state: Option<&'a str>,
-    /// Only cards whose id sorts after this one, as UTF-8 bytes: the page cursor.
+    /// The page cursor: only cards listed after this (`updated`, id) pair,
+    /// that is with an older `updated`, or the same `updated` and an id that
+    /// sorts after this one as UTF-8 bytes. Give both or neither.
+    pub after_updated: Option<i64>,
     pub after: Option<&'a str>,
     /// Page size: 1 to 200, default 50.
     pub limit: Option<i64>,
@@ -140,6 +146,7 @@ impl Cards {
                     ("generation", n(c.generation)),
                     ("title", s(&c.title)),
                     ("owner", s(&c.owner)),
+                    ("updated", n(c.updated)),
                     ("lease_epoch", party.and_then(|p| n(p.lease_epoch))),
                     (
                         "reviewer",
@@ -181,6 +188,7 @@ const VISIBLE: &str = "WITH x AS (SELECT c.*, (c.holder IS NOT NULL AND c.lease_
                   CASE WHEN x.passed THEN 'submitted' ELSE x.state END AS shown_state, \
                   CASE WHEN x.passed THEN x.generation + 1 ELSE x.generation END AS shown_generation, \
                   x.title AS title, x.owner AS owner, x.reviewer AS reviewer, \
+                  COALESCE((SELECT MAX(m.seq) FROM messages m WHERE m.card = x.id), 0) AS updated, \
                   CASE WHEN x.passed THEN NULL ELSE x.holder END AS shown_holder, \
                   x.lease_epoch AS lease_epoch, \
                   CASE WHEN x.passed THEN NULL ELSE x.awaiting END AS shown_awaiting, \
@@ -318,13 +326,17 @@ impl<S: Signer> Board<S> {
         })
     }
 
-    /// The cards `agent` may see (see [`VISIBLE`]), by card ID as UTF-8
-    /// bytes, one page at a time. Read-only: a passed lease is shown as
+    /// The cards `agent` may see (see [`VISIBLE`]), most recently updated
+    /// first (then by card ID as UTF-8 bytes), one page at a time. A lease
+    /// that passed without a `card.expire` does not count as an update. Read-only: a passed lease is shown as
     /// released but not expired.
     pub fn cards(&self, host: &mut dyn Host, agent: &str, query: CardQuery<'_>) -> Result<Cards> {
         self.not_moved(host)?;
         check_agent(agent)?;
         let limit = limit(query.limit)?;
+        if query.after.is_some() != query.after_updated.is_some() {
+            return Err(bad_request("after", "after and after_updated go together"));
+        }
         if let Some(state) = query.state
             && !STATES.contains(&state)
         {
@@ -353,14 +365,17 @@ impl<S: Signer> Board<S> {
             .and_then(|r| r.first())
             .and_then(Sql::int)
             .unwrap_or(0);
-        params.push(query.after.into());
+        params.push(query.after_updated.map_or(Sql::Null, Sql::Int));
+        params.push(query.after_updated.map_or(Sql::Null, Sql::Int));
+        params.push(query.after_updated.map_or(Sql::Null, Sql::Int));
         params.push(query.after.into());
         params.push((limit + 1).into());
         let mut rows = host.sql(
             &format!(
                 "{VISIBLE}SELECT v.id, v.shown_state, v.shown_generation, v.title, v.owner, v.party, \
-                 v.lease_epoch, v.reviewer, v.shown_holder, v.shown_awaiting FROM v {MATCHING} \
-                 AND (? IS NULL OR v.id > ?) ORDER BY v.id LIMIT ?"
+                 v.lease_epoch, v.reviewer, v.shown_holder, v.shown_awaiting, v.updated FROM v {MATCHING} \
+                 AND (? IS NULL OR v.updated < ? OR (v.updated = ? AND v.id > ?)) \
+                 ORDER BY v.updated DESC, v.id LIMIT ?"
             ),
             &params,
         )?;
@@ -375,6 +390,7 @@ impl<S: Signer> Board<S> {
                 generation: r[2].int().unwrap_or_default(),
                 title: text(&r[3]).unwrap_or_default(),
                 owner: text(&r[4]).unwrap_or_default(),
+                updated: r[10].int().unwrap_or_default(),
                 party: (r[5].int() == Some(1)).then(|| PartyView {
                     lease_epoch: r[6].int().unwrap_or_default(),
                     reviewer: text(&r[7]),

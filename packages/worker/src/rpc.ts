@@ -13,7 +13,7 @@ export interface BoardRpc {
    * The cards `agent` may see, for the A2A projection: its own cards as a
    * party and its `ready` list (`cards` in the core). Read-only.
    */
-  cards(agent: string, query: { card?: string; state?: string; after?: string; limit?: number }): Promise<Json>;
+  cards(agent: string, query: { card?: string; state?: string; after_updated?: number; after?: string; limit?: number }): Promise<Json>;
   /** Whether this board was created here (live or moved). Never loads the key. */
   hosted(): Promise<boolean>;
   sweep(): Promise<Json>;

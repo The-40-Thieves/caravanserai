@@ -53,6 +53,8 @@ export interface CardRecord {
   generation: number;
   title: string;
   owner: string;
+  /** Board seq of the card's latest message; `cards` lists the newest first. */
+  updated?: number;
   lease_epoch?: number;
   reviewer?: string;
   holder?: string;
@@ -268,6 +270,8 @@ export async function agentCardResponse(
 export interface CardQuery {
   card?: string;
   state?: CardState;
+  /** The page cursor: the last card's `updated` and id. Give both or neither. */
+  after_updated?: number;
   after?: string;
   limit?: number;
 }
@@ -361,15 +365,21 @@ function commonParams(params: Json): void {
   }
 }
 
-function encodeToken(id: string): string {
-  return b64url(encoder.encode(id));
+// A page token is the last card's (updated, id) pair: A2A 1.0 lists tasks
+// most recently updated first, so the cursor carries that key and the id
+// that breaks ties.
+function encodeToken(updated: number, id: string): string {
+  return b64url(encoder.encode(JSON.stringify([updated, id])));
 }
 
-function decodeToken(token: string): string {
+function decodeToken(token: string): { updated: number; id: string } {
   try {
-    const id = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(fromB64url(token));
-    if (id === "" || encodeToken(id) !== token) throw new Error("not canonical");
-    return id;
+    const pair: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(fromB64url(token)));
+    if (!Array.isArray(pair) || pair.length !== 2) throw new Error("not a pair");
+    const [updated, id] = pair as [unknown, unknown];
+    if (!isInt(updated) || updated < 0 || typeof id !== "string" || id === "") throw new Error("bad pair");
+    if (encodeToken(updated, id) !== token) throw new Error("not canonical");
+    return { updated, id };
   } catch {
     throw invalidParams("pageToken", "is not a token this endpoint issued");
   }
@@ -447,12 +457,15 @@ async function listTasks(host: TaskHost, board: string, agent: string, params: J
 
   const query: CardQuery = { limit: pageSize };
   if (state !== undefined) query.state = state;
-  if (after !== undefined) query.after = after;
+  if (after !== undefined) {
+    query.after_updated = after.updated;
+    query.after = after.id;
+  }
   const page = cardsOf(await host.cards(board, agent, query));
   const last = page.cards[page.cards.length - 1];
   return {
     tasks: page.cards.map((c) => toTask(board, c)),
-    nextPageToken: page.more && last ? encodeToken(last.id) : "",
+    nextPageToken: page.more && last ? encodeToken(last.updated ?? 0, last.id) : "",
     pageSize,
     totalSize: page.total,
   };
