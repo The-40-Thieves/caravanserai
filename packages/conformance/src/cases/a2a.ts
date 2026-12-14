@@ -164,7 +164,8 @@ export default function (driver: () => HostDriver): void {
       const hidden = (await answer(await rpc(b, token("dave"), "GetTask", { id: "T1" }))).error as Out;
       const missing = (await answer(await rpc(b, token("dave"), "GetTask", { id: "nope" }))).error as Out;
       expect(hidden.code).toBe(-32001);
-      expect({ ...hidden, data: undefined, message: undefined }).toEqual({ ...missing, data: undefined, message: undefined });
+      // Identical but for the id asked about, which the error data echoes.
+      expect(JSON.parse(JSON.stringify(hidden).replaceAll('"T1"', '"ID"'))).toEqual(JSON.parse(JSON.stringify(missing).replaceAll('"nope"', '"ID"')));
 
       // Once bob claims T1 it leaves carol's ready list, and she cannot see it.
       ok(await bob!.call("claim", { board: b.board, message_id: "claim-T1", card_id: "T1", generation: 1 }));

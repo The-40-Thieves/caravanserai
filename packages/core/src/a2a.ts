@@ -447,7 +447,8 @@ async function listTasks(host: TaskHost, board: string, agent: string, params: J
 
   const empty = { tasks: [], nextPageToken: "", pageSize, totalSize: 0 };
   // Every task's context is its board.
-  if (params.contextId && params.contextId !== board) return empty;
+  // Any given contextId other than the board, the empty string included, matches nothing.
+  if (params.contextId !== undefined && params.contextId !== board) return empty;
   let state: CardState | undefined;
   const status = params.status as string | undefined;
   if (status && status !== "TASK_STATE_UNSPECIFIED") {

@@ -160,6 +160,13 @@ describe("JSON-RPC", () => {
     expect(queries).toHaveLength(3);
   });
 
+  test("an empty contextId matches no task; only the board's own id matches", async () => {
+    const { host, queries } = fakeHost(() => page([card()]));
+    expect((await call(host, rpc("ListTasks", { contextId: "" }))).body.result).toEqual({ tasks: [], nextPageToken: "", pageSize: 50, totalSize: 0 });
+    expect(queries).toEqual([]);
+    expect((await call(host, rpc("ListTasks", { contextId: BOARD }))).body.result.tasks).toHaveLength(1);
+  });
+
   test("bad params never hide an unknown or unsupported method", async () => {
     const { host, queries } = fakeHost(() => page([]));
     expect((await call(host, rpc("SendMessage", []))).body.error.code).toBe(-32004);
