@@ -3,8 +3,8 @@
 
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import type { Store } from "@caravanserai/core/board";
-import type { SqlValue } from "@caravanserai/core";
+import type { Store } from "../src/board";
+import type { SqlValue } from "../src/index";
 import { Hub, parseCursor, REPLAY_BUDGET, RETAIN_EVENTS, RETAIN_MS, type HubSocket } from "../src/hub";
 
 type Frame = { t: string; [k: string]: unknown };

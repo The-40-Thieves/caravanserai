@@ -1,0 +1,40 @@
+[package]
+name = "caravanserai-daemon"
+version = "0.1.0"
+description = "The caravanserai machine daemon: wake events over partyline, board calls over MCP, and the pickup record"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+# partyline 0.5 needs 1.91, above the workspace floor.
+rust-version = "1.91"
+publish = false
+
+[[bin]]
+name = "caravanserai-daemon"
+path = "src/main.rs"
+
+[dependencies]
+caravanserai-core = { path = "../core" }
+clap = { version = "4", features = ["derive"] }
+futures = { version = "0.3", default-features = false, features = ["std"] }
+partyline-client = { version = "0.5", features = ["tracing"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+rmcp = { version = "3.14", default-features = false, features = [
+    "client",
+    "transport-streamable-http-client-reqwest",
+    "reqwest-tls-no-provider",
+] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "std"] }
+ulid = "1"
+
+[dev-dependencies]
+ed25519-dalek = { version = "3", default-features = false, features = ["fast"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }

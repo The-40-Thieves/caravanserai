@@ -7,10 +7,11 @@
 // SQLite, written in the same turn as the write that produced them, and the
 // output gate holds each frame until that storage write is confirmed.
 //
-// The hub knows nothing of Durable Objects: it takes a Store and a way to
-// find a channel's open sockets, so it runs under bun:sqlite in tests.
+// The hub knows nothing of its runtime: it takes a Store and a way to find a
+// channel's open sockets. Both hosts use it: the Durable Object host on
+// ctx.storage.sql, the Bun host (wake.ts) on each board's bun:sqlite file.
 
-import type { Store } from "@caravanserai/core/board";
+import type { Store } from "./board";
 
 /** The partyline channel name for wake events. */
 export const CHANNEL = "wake";
@@ -99,6 +100,19 @@ export class Hub {
    * Returns its sequence number.
    */
   publish(channel: string, event: unknown): number {
+    const { seq, frame } = this.append(channel, event);
+    this.deliver(channel, frame);
+    return seq;
+  }
+
+  /**
+   * The storage half of publish: append one event to a channel and return
+   * its sequence number and the frame to deliver. It runs in its own
+   * transaction, nested in the caller's if there is one, so a host can
+   * store the event with the write that produced it and deliver the frame
+   * only once that write has committed.
+   */
+  append(channel: string, event: unknown): { seq: number; frame: string } {
     const text = JSON.stringify(event);
     const seq = this.#store.transaction(() => {
       const head = this.#channel(channel);
@@ -113,7 +127,11 @@ export class Hub {
       ]);
       return seq;
     });
-    const frame = `{"t":"event","seq":${seq},"event":${text}}`;
+    return { seq, frame: `{"t":"event","seq":${seq},"event":${text}}` };
+  }
+
+  /** The delivery half of publish: send a frame from append() to every open socket on the channel. */
+  deliver(channel: string, frame: string): void {
     for (const socket of this.#sockets(channel)) {
       try {
         socket.send(frame);
@@ -123,7 +141,6 @@ export class Hub {
         this.#onError(e);
       }
     }
-    return seq;
   }
 
   /**

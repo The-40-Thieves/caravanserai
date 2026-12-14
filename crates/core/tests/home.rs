@@ -501,3 +501,23 @@ fn an_export_without_a_move_at_its_end_is_refused() {
         "bad_request"
     );
 }
+
+#[test]
+fn a_reader_follows_the_records_to_the_new_home() {
+    use caravanserai_core::{HomeChoice, choose_home, verify_home_record};
+    const ID: &str = "01JF3Q2Z8X5V7W9Y0A1B2C3D4E";
+    let mut f = messaging();
+    let key = f.board.signer().key_id();
+    let before = home(&mut f, OLD);
+    f.send(A, &msg("m1")).receipt();
+    let (_, after) = do_move(&mut f, NEW).unwrap();
+
+    // The records a home signs pass the client-side check (section 12.3).
+    assert_eq!(verify_home_record(&before, &key, ID).unwrap().home, OLD);
+    let r = verify_home_record(&after, &key, ID).unwrap();
+    assert_eq!((r.home.as_str(), r.since), (NEW, 3));
+    match choose_home([after.as_str(), before.as_str()], &key, ID) {
+        HomeChoice::Home(r) => assert_eq!(r.home, NEW),
+        other => panic!("{other:?}"),
+    }
+}

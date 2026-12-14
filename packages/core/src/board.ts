@@ -29,6 +29,13 @@ export interface Committed {
 
 export interface Options {
   /**
+   * Called inside each write's transaction, after the core accepted it and
+   * before it commits, for the same writes as onCommit. What it stores
+   * commits or rolls back with the write. A throw rolls the write back, so
+   * catch anything that must not.
+   */
+  beforeCommit?: (committed: Committed) => void;
+  /**
    * Called after each write commits, including the expiries and cascades
    * the shell runs on its own, so the caller can send every wake event.
    */
@@ -92,9 +99,15 @@ function metaValue(store: Store, k: string): string | undefined {
   return typeof v === "string" ? v : undefined;
 }
 
+/** Whether a write's `ok` is a committed write (it carries a receipt). */
+function committed(ok: unknown): ok is Committed {
+  return ok !== null && typeof ok === "object" && "receipt" in ok;
+}
+
 export class Board {
   readonly #host: Host;
   readonly #store: Store;
+  readonly #beforeCommit: ((c: Committed) => void) | undefined;
   readonly #onCommit: ((c: Committed) => void) | undefined;
   readonly #onCommitError: (error: unknown, c: Committed) => void;
 
@@ -105,6 +118,7 @@ export class Board {
     options: Options = {},
   ) {
     this.#store = store;
+    this.#beforeCommit = options.beforeCommit;
     this.#onCommit = options.onCommit;
     this.#onCommitError = options.onCommitError ?? ((e) => console.error("onCommit failed", e));
     this.#host = { ...policy, sql: (statement, params) => store.sql(statement, params) };
@@ -122,6 +136,7 @@ export class Board {
       res = this.#store.transaction(() => {
         const r = this.core.call(this.#host, request);
         if ("error" in r || "host_error" in r) throw new Rollback(r);
+        if (this.#beforeCommit && committed(r.ok)) this.#beforeCommit(r.ok);
         return r;
       });
     } catch (e) {
@@ -129,12 +144,12 @@ export class Board {
       throw e;
     }
     const ok = res.ok;
-    if (this.#onCommit && ok !== null && typeof ok === "object" && "receipt" in ok) {
+    if (this.#onCommit && committed(ok)) {
       try {
-        this.#onCommit(ok as Committed);
+        this.#onCommit(ok);
       } catch (e) {
         try {
-          this.#onCommitError(e, ok as Committed);
+          this.#onCommitError(e, ok);
         } catch {
           // The write has committed; a broken error handler must not make
           // it look failed. Nothing is left to report to.

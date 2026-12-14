@@ -1,0 +1,518 @@
+//! The runner: one supervisor per board, one wake subscription per local
+//! agent.
+//!
+//! A board supervisor finds the board's current home and starts one
+//! subscription per agent there. A subscription keeps a partyline socket
+//! open on the agent's `wake` channel, resumes from the stored cursor, and
+//! stores the cursor after each event and after a Reset. Each event or
+//! Reset asks for a sync; at most one sync runs at a time per agent, and at
+//! most one more waits behind it.
+//!
+//! How a subscription ends:
+//!
+//! * 4403: the board may have moved. The supervisor refreshes the home
+//!   (section 12.3). A new home restarts every subscription there, fresh,
+//!   with no cursor. Otherwise that subscription stops.
+//! * 4401: partyline retries with backoff; the token is read again on every
+//!   connect, so a rotated token is picked up.
+//! * 4400, 4426: the subscription stops.
+//! * A `moved` refusal from a board call also refreshes the home.
+//! * A fork (two homes with the same `since`) stops the board.
+
+use std::pin::pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::StreamExt;
+use partyline_client::partyline::close;
+use partyline_client::{
+    BaseUrl, ClientConfig, ClientEvent, ConnectOptions, Cursor, Handle, Status, StopReason,
+    connect_with,
+};
+use serde_json::value::RawValue;
+use tokio::sync::{Notify, mpsc, watch};
+use tokio::task::JoinSet;
+
+use crate::Endpoint;
+use crate::api::{BoardApi, RmcpBoardApi};
+use crate::config::{AgentConfig, BoardConfig};
+use crate::home::{HomeFetcher, HttpFetcher, Refresh, current_home, refresh_home};
+use crate::store::Store;
+use crate::sync::{Dispatcher, StdoutDispatcher, SyncError, sync};
+use crate::wake::{BearerSocket, Wake, read_event};
+
+/// Makes a [`BoardApi`] for one agent on one board at one home.
+pub trait ApiFactory: Send + Sync {
+    fn api(&self, home: &str, board: &str, agent: &AgentConfig) -> Arc<dyn BoardApi>;
+}
+
+/// [`ApiFactory`] for [`RmcpBoardApi`].
+#[derive(Debug, Clone, Default)]
+pub struct RmcpFactory {
+    pub endpoint: Endpoint,
+}
+
+impl ApiFactory for RmcpFactory {
+    fn api(&self, home: &str, board: &str, agent: &AgentConfig) -> Arc<dyn BoardApi> {
+        Arc::new(RmcpBoardApi::new(
+            &self.endpoint,
+            home,
+            board,
+            agent.token.clone(),
+        ))
+    }
+}
+
+/// Everything the runner uses. Clones share it.
+#[derive(Clone)]
+pub struct Daemon {
+    pub store: Store,
+    pub fetcher: Arc<dyn HomeFetcher>,
+    pub apis: Arc<dyn ApiFactory>,
+    pub dispatcher: Arc<dyn Dispatcher>,
+    pub endpoint: Endpoint,
+    /// partyline timing: backoff, heartbeat and timeouts.
+    pub partyline: ClientConfig,
+    /// The wait before reopening a socket the server closed normally.
+    pub restart_delay: Duration,
+}
+
+impl Daemon {
+    /// A daemon with the real parts: HTTPS home records, MCP over rmcp, and
+    /// the stdout dispatcher.
+    pub fn new(store: Store, endpoint: Endpoint) -> Result<Daemon, String> {
+        Ok(Daemon {
+            store,
+            fetcher: Arc::new(HttpFetcher::new(endpoint.clone())?),
+            apis: Arc::new(RmcpFactory {
+                endpoint: endpoint.clone(),
+            }),
+            dispatcher: Arc::new(StdoutDispatcher),
+            endpoint,
+            partyline: ClientConfig::default(),
+            restart_delay: Duration::from_secs(5),
+        })
+    }
+
+    /// Serve every board until `shutdown` turns true, then stop each
+    /// subscription and return how each board ended. A board that ends for
+    /// any reason but shutdown is in the list too, so the caller can exit
+    /// with a failure instead of looking healthy.
+    pub async fn run(
+        &self,
+        boards: Vec<BoardConfig>,
+        shutdown: watch::Receiver<bool>,
+    ) -> Vec<(String, BoardEnd)> {
+        crate::install_crypto();
+        let mut tasks = JoinSet::new();
+        for board in boards {
+            let id = board.ticket.board.clone();
+            let run = self.clone().run_board(board, shutdown.clone());
+            tasks.spawn(async move { (id, run.await) });
+        }
+        let mut ends = Vec::new();
+        while let Some(result) = tasks.join_next().await {
+            match result {
+                Ok(end) => ends.push(end),
+                Err(e) => {
+                    tracing::error!(error = %e, "a board supervisor failed");
+                    ends.push((String::new(), BoardEnd::Failed(e.to_string())));
+                }
+            }
+        }
+        ends
+    }
+
+    /// Serve one board until `shutdown` turns true or the board cannot be
+    /// served.
+    pub async fn run_board(
+        self,
+        board: BoardConfig,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> BoardEnd {
+        let ticket = board.ticket.clone();
+        let id = ticket.board.clone();
+        loop {
+            if *shutdown.borrow() {
+                return BoardEnd::Shutdown;
+            }
+            let t = ticket.clone();
+            let home = match self.store.call(move |s| current_home(s, &t)).await {
+                Ok(home) => home,
+                Err(e) => {
+                    tracing::error!(board = %id, error = %e, "cannot read the board's home");
+                    return BoardEnd::Failed(e.to_string());
+                }
+            };
+            if home.starts_with("iroh:") {
+                tracing::warn!(board = %id, %home, "the board's home is an iroh home, which this daemon does not reach yet");
+                return BoardEnd::Unsupported(home);
+            }
+            tracing::info!(board = %id, %home, agents = board.agents.len(), "serving board");
+
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let (signal_tx, mut signals) = mpsc::unbounded_channel();
+            let mut agents = JoinSet::new();
+            for agent in board.agents.iter().cloned() {
+                agents.spawn(self.clone().run_agent(
+                    id.clone(),
+                    home.clone(),
+                    agent,
+                    stop_rx.clone(),
+                    signal_tx.clone(),
+                ));
+            }
+            drop(signal_tx);
+
+            let next = loop {
+                tokio::select! {
+                    () = stopped(&mut shutdown) => break Next::Shutdown,
+                    signal = signals.recv() => {
+                        let Some(Signal::CheckHome { agent, closed }) = signal else {
+                            break Next::Idle;
+                        };
+                        match refresh_home(&self.store, self.fetcher.as_ref(), &ticket).await {
+                            Ok(Refresh::Changed { from, to }) => {
+                                tracing::info!(board = %id, %from, %to, "the board moved; following it");
+                                break Next::Restart;
+                            }
+                            Ok(Refresh::Same(home)) if closed => tracing::error!(
+                                board = %id, %agent, %home,
+                                "the wake socket was closed with 4403 and the board has not moved; retrying with backoff"
+                            ),
+                            Ok(Refresh::Same(home)) => tracing::warn!(
+                                board = %id, %agent, %home,
+                                "the board refused a call as moved, but its newest home record still names this home"
+                            ),
+                            Ok(Refresh::Unverified { home, reason }) => tracing::error!(
+                                board = %id, %agent, %home, %reason,
+                                "could not check whether the board moved"
+                            ),
+                            Ok(Refresh::Fork { a, b }) => {
+                                tracing::error!(
+                                    board = %id, %a, %b,
+                                    "two homes hold this board's key with the same since; routing to neither"
+                                );
+                                break Next::Fork;
+                            }
+                            Err(e) => tracing::error!(board = %id, error = %e, "cannot refresh the board's home"),
+                        }
+                    }
+                }
+            };
+
+            let _ = stop_tx.send(true);
+            while agents.join_next().await.is_some() {}
+            match next {
+                Next::Restart => continue,
+                Next::Shutdown => return BoardEnd::Shutdown,
+                Next::Fork => return BoardEnd::Fork,
+                Next::Idle => {
+                    tracing::error!(board = %id, "every subscription on this board has stopped");
+                    return BoardEnd::Stopped;
+                }
+            }
+        }
+    }
+
+    async fn run_agent(
+        self,
+        board: String,
+        home: String,
+        agent: AgentConfig,
+        mut stop: watch::Receiver<bool>,
+        signals: mpsc::UnboundedSender<Signal>,
+    ) {
+        let api = self.apis.api(&home, &board, &agent);
+        let wake = Arc::new(Notify::new());
+        let (done_tx, done_rx) = watch::channel(false);
+        let mut syncer = tokio::spawn(self.clone().syncer(
+            board.clone(),
+            agent.id.clone(),
+            api,
+            wake.clone(),
+            done_rx,
+            signals.clone(),
+        ));
+        // Sync once when the subscription starts.
+        wake.notify_one();
+
+        // 4403 closes in a row. A 4403 can be passing (a board not open yet,
+        // a move still under way, a home record that cannot be fetched), so
+        // the subscription retries with a growing wait, up to a minute. If
+        // the board did move, the supervisor stops this task and restarts
+        // the board at its new home.
+        let mut forbidden: u32 = 0;
+        loop {
+            match self.session(&board, &home, &agent, &wake, &mut stop).await {
+                SessionEnd::Shutdown => break,
+                SessionEnd::Forbidden => {
+                    forbidden = forbidden.saturating_add(1);
+                    let wait = self
+                        .restart_delay
+                        .saturating_mul(1 << (forbidden - 1).min(4))
+                        .min(Duration::from_secs(60));
+                    tracing::warn!(%board, agent = %agent.id, retry_in = ?wait, "the wake socket was closed with 4403; checking whether the board moved");
+                    let _ = signals.send(Signal::CheckHome {
+                        agent: agent.id.clone(),
+                        closed: true,
+                    });
+                    tokio::select! {
+                        () = tokio::time::sleep(wait) => {}
+                        () = stopped(&mut stop) => break,
+                    }
+                }
+                SessionEnd::Fatal(why) => {
+                    tracing::error!(%board, agent = %agent.id, %why, "the wake subscription stopped");
+                    break;
+                }
+                SessionEnd::Retry(why) => {
+                    forbidden = 0;
+                    tracing::warn!(%board, agent = %agent.id, %why, "the wake stream ended; reconnecting");
+                    tokio::select! {
+                        () = tokio::time::sleep(self.restart_delay) => {}
+                        () = stopped(&mut stop) => break,
+                    }
+                }
+            }
+        }
+
+        let _ = done_tx.send(true);
+        if tokio::time::timeout(Duration::from_secs(30), &mut syncer)
+            .await
+            .is_err()
+        {
+            syncer.abort();
+        }
+    }
+
+    /// Run syncs when asked, one at a time.
+    async fn syncer(
+        self,
+        board: String,
+        agent: String,
+        api: Arc<dyn BoardApi>,
+        wake: Arc<Notify>,
+        mut done: watch::Receiver<bool>,
+        signals: mpsc::UnboundedSender<Signal>,
+    ) {
+        let mut failures: u32 = 0;
+        loop {
+            tokio::select! {
+                biased;
+                () = stopped(&mut done) => return,
+                () = wake.notified() => {}
+            }
+            match sync(
+                &self.store,
+                api.as_ref(),
+                self.dispatcher.as_ref(),
+                &board,
+                &agent,
+            )
+            .await
+            {
+                Ok(report) => {
+                    failures = 0;
+                    if report.dispatched > 0 {
+                        tracing::info!(%board, %agent, dispatched = report.dispatched, highest = report.highest, "dispatched new deliveries");
+                    } else {
+                        tracing::debug!(%board, %agent, highest = report.highest, "nothing new in the inbox");
+                    }
+                }
+                Err(SyncError::Api(e)) if e.is_moved() => {
+                    tracing::warn!(%board, %agent, error = %e, "the board refused the inbox read as moved");
+                    let _ = signals.send(Signal::CheckHome {
+                        agent: agent.clone(),
+                        closed: false,
+                    });
+                }
+                Err(e) => {
+                    failures = failures.saturating_add(1);
+                    let wait = Duration::from_secs(1u64 << failures.min(6));
+                    tracing::warn!(%board, %agent, error = %e, retry_in = ?wait, "sync failed");
+                    tokio::select! {
+                        () = stopped(&mut done) => return,
+                        () = tokio::time::sleep(wait) => wake.notify_one(),
+                    }
+                }
+            }
+        }
+    }
+
+    /// One partyline connection lifetime, through its reconnects, until the
+    /// driver stops.
+    async fn session(
+        &self,
+        board: &str,
+        home: &str,
+        agent: &AgentConfig,
+        wake: &Notify,
+        stop: &mut watch::Receiver<bool>,
+    ) -> SessionEnd {
+        let (b, a, h) = (board.to_owned(), agent.id.clone(), home.to_owned());
+        let since = self
+            .store
+            .call(move |s| s.cursor(&b, &a, &h))
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(%board, agent = %agent.id, error = %e, "cannot read the stored cursor; starting live");
+                None
+            });
+        tracing::debug!(%board, agent = %agent.id, %home, cursor = ?since, "opening the wake stream");
+        let options = ConnectOptions {
+            since,
+            config: self.partyline.clone(),
+            ..ConnectOptions::new(BaseUrl::Explicit(self.endpoint.url(home)), agent.id.clone())
+        };
+        let (handle, mut events, driver) =
+            connect_with::<Wake, _>(BearerSocket::new(agent.token.clone()), options);
+        // The driver runs in this task, so by the time an event is read here
+        // the driver has finished handling the frame that produced it, and
+        // `handle.cursor()` is current.
+        let mut driver = pin!(driver);
+        let mut driver_done = false;
+        let mut stopping = false;
+        let mut end = None;
+        loop {
+            tokio::select! {
+                biased;
+                () = stopped(stop), if !stopping => {
+                    stopping = true;
+                    handle.stop();
+                }
+                event = events.next() => match event {
+                    None => break,
+                    Some(event) => {
+                        if let Some(e) = self.on_event(event, board, home, &agent.id, &handle, wake).await {
+                            end = Some(e);
+                        }
+                    }
+                },
+                () = &mut driver, if !driver_done => driver_done = true,
+            }
+        }
+        end.unwrap_or(if stopping {
+            SessionEnd::Shutdown
+        } else {
+            SessionEnd::Retry("the driver ended".into())
+        })
+    }
+
+    async fn on_event(
+        &self,
+        event: ClientEvent<Box<RawValue>>,
+        board: &str,
+        home: &str,
+        agent: &str,
+        handle: &Handle,
+        wake: &Notify,
+    ) -> Option<SessionEnd> {
+        match event {
+            ClientEvent::Event { epoch, seq, event } => {
+                self.save_cursor(board, agent, home, Cursor::new(epoch, seq))
+                    .await;
+                match read_event(&event, board, agent) {
+                    Some(e) => {
+                        tracing::debug!(%board, %agent, dseq = e.dseq, kind = %e.kind, "wake event");
+                        wake.notify_one();
+                    }
+                    None => {
+                        tracing::debug!(%board, %agent, seq, "dropped a wake event that is malformed or not for this agent")
+                    }
+                }
+                None
+            }
+            ClientEvent::Reset => {
+                tracing::info!(%board, %agent, "the wake log was reset; reading the inbox");
+                if let Some(cursor) = handle.cursor() {
+                    self.save_cursor(board, agent, home, cursor).await;
+                }
+                wake.notify_one();
+                None
+            }
+            ClientEvent::Status(status) => match status {
+                Status::Open => {
+                    tracing::info!(%board, %agent, "wake stream open");
+                    None
+                }
+                Status::Idle | Status::Connecting => None,
+                Status::Waiting {
+                    retry_in,
+                    attempt,
+                    last_code,
+                } => {
+                    tracing::debug!(%board, %agent, ?retry_in, attempt, ?last_code, "wake stream waiting to reconnect");
+                    None
+                }
+                Status::Unauthorized { retry_in, attempt } => {
+                    tracing::warn!(
+                        %board, %agent, ?retry_in, attempt,
+                        "the board refused the token (4401); reading it again before the next connect"
+                    );
+                    None
+                }
+                Status::Stopped { reason } => Some(match reason {
+                    StopReason::App => SessionEnd::Shutdown,
+                    StopReason::Closed(close::FORBIDDEN) => SessionEnd::Forbidden,
+                    StopReason::Closed(
+                        code @ (close::BAD_REQUEST | close::UNSUPPORTED_VERSION),
+                    ) => SessionEnd::Fatal(format!("closed with {code}")),
+                    StopReason::Closed(code) => SessionEnd::Retry(format!("closed with {code}")),
+                    other => SessionEnd::Fatal(format!("{other:?}")),
+                }),
+            },
+        }
+    }
+
+    async fn save_cursor(&self, board: &str, agent: &str, home: &str, cursor: Cursor) {
+        let (b, a, h) = (board.to_owned(), agent.to_owned(), home.to_owned());
+        if let Err(e) = self
+            .store
+            .call(move |s| s.set_cursor(&b, &a, &h, cursor))
+            .await
+        {
+            tracing::warn!(%board, %agent, error = %e, "cannot store the wake cursor");
+        }
+    }
+}
+
+/// Resolves once the flag is true, or once its sender is gone.
+async fn stopped(flag: &mut watch::Receiver<bool>) {
+    let _ = flag.wait_for(|s| *s).await;
+}
+
+/// Why a board supervisor returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoardEnd {
+    /// Shutdown was asked for.
+    Shutdown,
+    /// Two homes claim the board (section 12.3).
+    Fork,
+    /// The home is of a kind this daemon does not reach yet.
+    Unsupported(String),
+    /// Every subscription stopped.
+    Stopped,
+    /// The store failed.
+    Failed(String),
+}
+
+enum Signal {
+    /// Check whether the board moved. `closed` is true for a 4403 close,
+    /// false for a `moved` refusal.
+    CheckHome { agent: String, closed: bool },
+}
+
+enum Next {
+    Restart,
+    Shutdown,
+    Fork,
+    Idle,
+}
+
+enum SessionEnd {
+    Shutdown,
+    Forbidden,
+    Fatal(String),
+    Retry(String),
+}

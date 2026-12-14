@@ -1,0 +1,228 @@
+mod common;
+
+use std::path::Path;
+
+use caravanserai_daemon::config::{Config, TokenSource};
+use common::{B, board_key};
+
+fn ticket(home: &str) -> String {
+    let (_, key) = board_key(7);
+    format!("caravanserai:1/{B}?key={key}&home={home}")
+}
+
+fn https() -> String {
+    format!("https://a.example/boards/{B}")
+}
+
+#[test]
+fn a_good_config_parses_with_paths_resolved() {
+    let text = format!(
+        r#"
+state = "state/daemon.sqlite"
+
+[[boards]]
+ticket = "{}"
+
+[[boards.agents]]
+id = "codex@cave"
+token_file = "tokens/codex"
+
+[[boards.agents]]
+id = "claude-code@cave"
+token_env = "CLAUDE_TOKEN"
+"#,
+        ticket(&https())
+    );
+    let loaded = Config::parse(&text, Path::new("/etc/cv")).unwrap();
+    assert!(loaded.warnings.is_empty());
+    let c = loaded.config;
+    assert_eq!(c.state, Path::new("/etc/cv").join("state/daemon.sqlite"));
+    assert_eq!(c.boards.len(), 1);
+    let b = &c.boards[0];
+    assert_eq!(b.ticket.board, B);
+    assert_eq!(b.ticket.home, https());
+    assert_eq!(b.agents[0].id, "codex@cave");
+    assert_eq!(
+        b.agents[0].token,
+        TokenSource::File(Path::new("/etc/cv").join("tokens/codex"))
+    );
+    assert_eq!(b.agents[1].token, TokenSource::Env("CLAUDE_TOKEN".into()));
+    assert!(c.agent(B, "codex@cave").is_some());
+    assert!(c.agent(B, "nobody@cave").is_none());
+}
+
+fn one_agent(agent: &str) -> String {
+    format!(
+        "state = \"s.sqlite\"\n[[boards]]\nticket = \"{}\"\n[[boards.agents]]\n{agent}\n",
+        ticket(&https())
+    )
+}
+
+#[test]
+fn a_token_needs_exactly_one_source() {
+    let both = one_agent("id = \"codex@cave\"\ntoken_file = \"t\"\ntoken_env = \"T\"");
+    let err = Config::parse(&both, Path::new(".")).unwrap_err();
+    assert!(err.contains("not both"), "{err}");
+
+    let neither = one_agent("id = \"codex@cave\"");
+    let err = Config::parse(&neither, Path::new(".")).unwrap_err();
+    assert!(
+        err.contains("exactly one of token_file or token_env"),
+        "{err}"
+    );
+}
+
+#[test]
+fn an_inline_token_is_refused_without_echoing_it() {
+    let inline = one_agent("id = \"codex@cave\"\ntoken = \"s3cret-value\"");
+    let err = Config::parse(&inline, Path::new(".")).unwrap_err();
+    assert!(err.contains("never written in the config"), "{err}");
+    assert!(!err.contains("s3cret-value"), "{err}");
+}
+
+#[test]
+fn bad_tickets_agents_and_fields_are_refused() {
+    let bad_ticket = "state = \"s\"\n[[boards]]\nticket = \"caravanserai:1/nope\"\n";
+    let err = Config::parse(bad_ticket, Path::new(".")).unwrap_err();
+    assert!(err.contains("boards[0].ticket"), "{err}");
+
+    let http_home =
+        one_agent("id = \"codex@cave\"\ntoken_env = \"T\"").replace("https://", "http://");
+    assert!(Config::parse(&http_home, Path::new(".")).is_err());
+
+    let bad_agent = one_agent("id = \"@board\"\ntoken_env = \"T\"");
+    let err = Config::parse(&bad_agent, Path::new(".")).unwrap_err();
+    assert!(err.contains("not an agent id"), "{err}");
+
+    let twice = one_agent(
+        "id = \"a@b\"\ntoken_env = \"T\"\n[[boards.agents]]\nid = \"a@b\"\ntoken_env = \"U\"",
+    );
+    assert!(
+        Config::parse(&twice, Path::new("."))
+            .unwrap_err()
+            .contains("twice")
+    );
+
+    let unknown = format!(
+        "{}\nport = 1\n",
+        one_agent("id = \"a@b\"\ntoken_env = \"T\"")
+    );
+    assert!(Config::parse(&unknown, Path::new(".")).is_err());
+
+    let no_state = "[[boards]]\n";
+    assert!(Config::parse(no_state, Path::new(".")).is_err());
+
+    let no_agents = format!(
+        "state = \"s\"\n[[boards]]\nticket = \"{}\"\n",
+        ticket(&https())
+    );
+    assert!(
+        Config::parse(&no_agents, Path::new("."))
+            .unwrap_err()
+            .contains("no agents")
+    );
+}
+
+#[test]
+fn an_iroh_board_is_skipped_with_a_warning() {
+    let (_, key) = board_key(7);
+    let text = format!(
+        "state = \"s\"\n[[boards]]\nticket = \"{}\"\n[[boards.agents]]\nid = \"a@b\"\ntoken_env = \"T\"\n",
+        ticket(&format!("iroh:{key}"))
+    );
+    let loaded = Config::parse(&text, Path::new(".")).unwrap();
+    assert!(loaded.config.boards.is_empty());
+    assert_eq!(loaded.warnings.len(), 1);
+    assert!(loaded.warnings[0].contains("iroh"), "{:?}", loaded.warnings);
+}
+
+#[test]
+fn a_token_is_read_fresh_and_never_shown() {
+    let dir = common::temp_dir("token");
+    let path = dir.join("token");
+    std::fs::write(&path, "first-token\n").unwrap();
+    let source = TokenSource::File(path.clone());
+    let token = source.read().unwrap();
+    assert_eq!(token.secret(), "first-token");
+    assert!(!format!("{token:?}").contains("first-token"));
+
+    std::fs::write(&path, "second-token").unwrap();
+    assert_eq!(source.read().unwrap().secret(), "second-token");
+
+    std::fs::write(&path, "  \n").unwrap();
+    assert!(source.read().is_err());
+    std::fs::remove_file(&path).unwrap();
+    let err = source.read().unwrap_err();
+    assert!(err.contains("token file"), "{err}");
+    assert!(
+        TokenSource::Env("CARAVANSERAI_DAEMON_TEST_UNSET_VAR".into())
+            .read()
+            .is_err()
+    );
+}
+
+fn with_dial(dial: &str) -> Result<caravanserai_daemon::config::Loaded, String> {
+    let text = format!(
+        "state = \"s\"\n[[boards]]\nticket = \"{}\"\ndial = \"{dial}\"\n[[boards.agents]]\nid = \"a@b\"\ntoken_env = \"T\"\n",
+        ticket(&https())
+    );
+    Config::parse(&text, Path::new("."))
+}
+
+#[test]
+fn dial_takes_a_loopback_origin_only() {
+    for ok in [
+        "http://127.0.0.1:8787",
+        "http://127.0.0.1",
+        "http://localhost:3000/",
+        "http://[::1]:9000",
+        "https://localhost",
+    ] {
+        let loaded = with_dial(ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
+        assert_eq!(
+            loaded.config.boards[0].dial.as_deref(),
+            Some(ok.trim_end_matches('/'))
+        );
+    }
+    for bad in [
+        "http://10.0.0.5:8787",
+        "http://a.example",
+        "http://127.0.0.1:8787/boards",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:99999",
+        "http://127.0.0.1:x",
+        "http://user@127.0.0.1",
+        "ws://127.0.0.1",
+        "127.0.0.1:8787",
+        "http://[::1",
+        "http://localhost.example",
+    ] {
+        let err = with_dial(bad).unwrap_err();
+        assert!(err.contains("boards[0].dial"), "{bad}: {err}");
+    }
+}
+
+#[test]
+fn dial_maps_only_the_ticket_homes_authority() {
+    let loaded = with_dial("http://127.0.0.1:8787").unwrap();
+    let endpoint = loaded.config.endpoint();
+    assert_eq!(
+        endpoint.url(&https()),
+        format!("http://127.0.0.1:8787/boards/{B}")
+    );
+    // After a move to another authority, the home is dialed as written.
+    let moved = format!("https://b.example/boards/{B}");
+    assert_eq!(endpoint.url(&moved), moved);
+    // Same host name, another port: another authority.
+    let port = format!("https://a.example:444/boards/{B}");
+    assert_eq!(endpoint.url(&port), port);
+
+    let none = Config::parse(
+        &one_agent("id = \"a@b\"\ntoken_env = \"T\""),
+        Path::new("."),
+    )
+    .unwrap()
+    .config
+    .endpoint();
+    assert_eq!(none.url(&https()), https());
+}
