@@ -233,7 +233,7 @@ export function approvalGate(config: { deny?: string[] } = {}): Policy["approve"
 }
 
 /** The admission default: admit everything. Quotas are THE-1934. */
-export const admitAll: Policy["admit"] = () => undefined;
+export const admitAll: Policy["admit"] = (_sender: string, _kind: string) => undefined;
 
 /**
  * The standalone policy: config edges, the config approval gate, admit-all
