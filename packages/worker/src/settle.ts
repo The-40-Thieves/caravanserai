@@ -25,7 +25,9 @@ export interface Settled {
 /**
  * Expire passed leases (at most SWEEP_BATCH), drain cascades, and say when
  * the expiry job should run next. Every failure goes to `onError` and ends
- * the pass as "failed", retried after RETRY_MS.
+ * the pass as "failed", retried after RETRY_MS. An expiry refused with
+ * `moved` is no failure: the board has left, so the pass is done and no
+ * expiry is scheduled.
  */
 export function settle(open: Open, onError: (error: unknown) => void): Settled {
   const now = open.now;
@@ -43,6 +45,8 @@ export function settle(open: Open, onError: (error: unknown) => void): Settled {
       // More passed leases than one batch: come back right away.
       if (i === SWEEP_BATCH) return { state: "more", at: now() };
       const expired = open.board.write({ op: "expire", card: next.card });
+      // A board that has moved holds no leases here: nothing is left to do.
+      if (expired.error === "moved") return { state: "done", at: null };
       if (!("ok" in expired)) throw new Error(`expire ${next.card} failed: ${JSON.stringify(expired)}`);
       // The core saw no passed lease (the clock and the row disagree): do
       // not spin on it. It is a failure like any other, reported and retried.

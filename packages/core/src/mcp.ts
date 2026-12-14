@@ -1,7 +1,7 @@
 // The MCP endpoint for the Bun host: Streamable HTTP, stateless (a server and
 // transport per request), the eight tools from tools.ts and nothing else.
-// Authentication is the token check of spec section 14: it runs before any
-// MCP message is read, and its agent id is the sender of every call.
+// Authentication is the token check of spec section 14, and its agent id is
+// the sender of every call. Only the `moved` refusal comes before it.
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
@@ -58,10 +58,57 @@ export function toolServer(host: ToolHost, agent: string, info: { name: string; 
   return mcp;
 }
 
+/**
+ * The boards a request's tool calls name. The board is not in the URL (one
+ * endpoint serves every board), so it is read from the JSON-RPC body: each
+ * `tools/call` (a single message or any member of a batch) names it in
+ * `arguments.board`, or for `send` in `arguments.envelope.board`. Other
+ * messages (initialize, tools/list) name none.
+ */
+async function namedBoards(req: Request): Promise<string[]> {
+  let body: unknown;
+  try {
+    body = await req.clone().json();
+  } catch {
+    return [];
+  }
+  const boards: string[] = [];
+  for (const m of Array.isArray(body) ? body : [body]) {
+    if (m === null || typeof m !== "object" || (m as { method?: unknown }).method !== "tools/call") continue;
+    const params = (m as { params?: { name?: unknown; arguments?: unknown } }).params;
+    const args = params?.arguments as Record<string, unknown> | undefined;
+    if (args === null || typeof args !== "object") continue;
+    if (typeof args.board === "string") boards.push(args.board);
+    else if (params?.name === "send") {
+      let envelope = args.envelope;
+      if (typeof envelope === "string") {
+        try {
+          envelope = JSON.parse(envelope);
+        } catch {
+          continue;
+        }
+      }
+      const board = (envelope as { board?: unknown } | null)?.board;
+      if (typeof board === "string") boards.push(board);
+    }
+  }
+  return boards;
+}
+
 /** A fetch handler serving the MCP endpoint. Mount it at your MCP path. */
 export function mcpHandler(options: McpOptions): (req: Request) => Promise<Response> {
   const info = { name: options.name ?? DEFAULT_INFO.name, version: options.version ?? DEFAULT_INFO.version };
   return async (req) => {
+    // Section 10 step 1: a call to a moved board is answered with `moved`
+    // before the token check, so any caller learns where the board went.
+    if (options.host.moved && req.method === "POST") {
+      for (const board of await namedBoards(req)) {
+        const home = await options.host.moved(board);
+        if (home !== undefined) {
+          return Response.json({ error: "moved", message: `board ${board} has moved`, details: { home } }, { status: 409 });
+        }
+      }
+    }
     const header = req.headers.get("authorization") ?? "";
     const match = /^Bearer[ \t]+(\S+)[ \t]*$/i.exec(header);
     if (!match) return unauthenticated("a bearer token is required");

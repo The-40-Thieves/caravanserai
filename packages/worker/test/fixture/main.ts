@@ -3,15 +3,35 @@
 // creates boards, plus the conformance hooks (policy knobs and a store
 // dump), and a second board class whose receipts a host signer signs. Run
 // by worker.test.ts and conformance.test.ts under local workerd.
+//
+// It serves two homes of the same kind, for moving boards (section 12.4):
+// home A at the root, with its public origin `https://a.home.test`, and
+// home B under `/b`, at `https://b.home.test`. Each has its own board
+// class and namespace, since a board object is named by its board id.
+// Test-only routes, per home (prefixed with `/b` for home B):
+//
+//   POST /test/boards                 create a board
+//   POST /test/boards/{id}/knobs      set its policy knobs
+//   GET  /test/boards/{id}/dump       its receipts and envelopes (404: no store)
+//   POST /test/boards/{id}/move       move it: { locator } in, the move out
+//                                     (repeated for the same locator: the export again)
+//   POST /test/boards/{id}/import     { export, locator, seed? } in
+//   POST /test/boards/{id}/release    delete a moved board's seed
+//
+// An operator call the board object refuses answers 409
+// `{ refused: <refusal>, during }`; any other failure is thrown.
 
 import { createPrivateKey, sign } from "node:crypto";
 import wasm from "../../../../target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm";
 import { type Knobs, THROWING_TOKEN, TOKENS, testPolicy } from "@caravanserai/conformance/policy";
-import { boardObject, boardWorker, createBoard, type BoardRpc } from "../../src";
+import { boardObject, boardWorker, createBoard, parseRefusal, type BoardRpc } from "../../src";
+
+type Namespace = DurableObjectNamespace<BoardRpc & Rpc.DurableObjectBranded>;
 
 interface Env {
-  BOARDS: DurableObjectNamespace<BoardRpc & Rpc.DurableObjectBranded>;
-  SIGNED: DurableObjectNamespace<BoardRpc & Rpc.DurableObjectBranded>;
+  BOARDS: Namespace;
+  BOARDS_B: Namespace;
+  SIGNED: Namespace;
 }
 
 /** A fixed, test-only board key, held by the "host" rather than the board object. */
@@ -34,59 +54,72 @@ export const SignedBoard = boardObject<Env>({
 });
 
 /**
- * Per-board policy knobs for the conformance suite. Set only through the
- * board object's own `knobs` method, so the map read by a board's policy is
- * the one in that object's isolate.
+ * A home's board class, with test-only hooks: policy knobs and a store
+ * dump. Each home keeps its own knobs, set only through the board object's
+ * own `knobs` method, so the map read by a board's policy is the one in
+ * that object's isolate.
  */
-const KNOBS = new Map<string, Knobs>();
+function testBoard() {
+  const knobs = new Map<string, Knobs>();
+  const Base = boardObject<Env>({ wasm, policy: (board) => testPolicy(() => knobs.get(board)) });
+  return class extends Base {
+    async knobs(board: string, k: Knobs): Promise<void> {
+      knobs.set(board, k);
+    }
 
-const Base = boardObject<Env>({ wasm, policy: (board) => testPolicy(() => KNOBS.get(board)) });
-
-/** The board object with test-only hooks: policy knobs and a store dump. */
-export class Board extends Base {
-  async knobs(board: string, k: Knobs): Promise<void> {
-    KNOBS.set(board, k);
-  }
-
-  async dump(): Promise<{ receipts: string[]; envelopes: string[] }> {
-    const sql = this.ctx.storage.sql;
-    return {
-      receipts: [...sql.exec<{ body: string }>("SELECT body FROM receipts ORDER BY seq")].map((r) => r.body),
-      envelopes: [...sql.exec<{ envelope: string }>("SELECT envelope FROM messages ORDER BY seq")].map((r) => r.envelope),
-    };
-  }
+    /** The store's receipts and envelopes; null where no board was ever stored. */
+    async dump(): Promise<{ receipts: string[]; envelopes: string[] } | null> {
+      const sql = this.ctx.storage.sql;
+      if ([...sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'receipts'")].length === 0) return null;
+      return {
+        receipts: [...sql.exec<{ body: string }>("SELECT body FROM receipts ORDER BY seq")].map((r) => r.body),
+        envelopes: [...sql.exec<{ envelope: string }>("SELECT envelope FROM messages ORDER BY seq")].map((r) => r.envelope),
+      };
+    }
+  };
 }
 
-const app = boardWorker<Env, { broken?: boolean }>({
-  boards: (env) => env.BOARDS,
-  authorizationServers: () => ["https://issuer.test"],
-  identify: (auth, props) => {
-    if (props.broken) throw new Error("identify is misconfigured");
-    return auth.userId;
-  },
-  validateToken: () => async (resource, token) => {
-    // A check that cannot decide: the resource server must fail closed (503).
-    if (token === THROWING_TOKEN) throw new Error("token check unavailable");
-    // A valid token whose props make the fixture's identify throw.
-    if (token === "tok-broken") {
-      return { props: { broken: true }, audience: resource, userId: "alice", clientId: "test-client", scope: [] };
-    }
-    // Issued for some other resource: the resource server must refuse it.
-    if (token === "tok-elsewhere") {
-      return { props: {}, audience: "https://elsewhere.test/boards/x", userId: "alice", clientId: "test-client", scope: [] };
-    }
-    const agent = TOKENS[token];
-    if (agent === undefined) return null;
-    return { props: {}, audience: resource, userId: agent, clientId: "test-client", scope: [] };
-  },
-});
+/** Home A's boards. */
+export const Board = testBoard();
+/** Home B's boards: the same class, a second namespace. */
+export const BoardB = testBoard();
+type TestBoard = InstanceType<typeof Board>;
+
+const worker = (boards: (env: Env) => Namespace, origin: string) =>
+  boardWorker<Env, { broken?: boolean }>({
+    boards,
+    origin: () => origin,
+    authorizationServers: () => ["https://issuer.test"],
+    identify: (auth, props) => {
+      if (props.broken) throw new Error("identify is misconfigured");
+      return auth.userId;
+    },
+    validateToken: () => async (resource, token) => {
+      // A check that cannot decide: the resource server must fail closed (503).
+      if (token === THROWING_TOKEN) throw new Error("token check unavailable");
+      // A valid token whose props make the fixture's identify throw.
+      if (token === "tok-broken") {
+        return { props: { broken: true }, audience: resource, userId: "alice", clientId: "test-client", scope: [] };
+      }
+      // Issued for some other resource: the resource server must refuse it.
+      if (token === "tok-elsewhere") {
+        return { props: {}, audience: "https://elsewhere.test/boards/x", userId: "alice", clientId: "test-client", scope: [] };
+      }
+      const agent = TOKENS[token];
+      if (agent === undefined) return null;
+      return { props: {}, audience: resource, userId: agent, clientId: "test-client", scope: [] };
+    },
+  });
+
+const HOMES = {
+  a: { prefix: "", origin: "https://a.home.test", boards: (env: Env) => env.BOARDS },
+  b: { prefix: "/b", origin: "https://b.home.test", boards: (env: Env) => env.BOARDS_B },
+};
+const apps = { a: worker(HOMES.a.boards, HOMES.a.origin), b: worker(HOMES.b.boards, HOMES.b.origin) };
 
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
-    if (request.method === "POST" && url.pathname === "/test/boards") {
-      return Response.json(await createBoard(env.BOARDS));
-    }
     // Create a host-signed board and send one message on it, over RPC.
     if (request.method === "POST" && url.pathname === "/test/signed") {
       const { board, key } = await createBoard(env.SIGNED);
@@ -100,16 +133,49 @@ export default {
       });
       return Response.json({ board, key, sent });
     }
-    const hook = /^\/test\/boards\/([^/]+)\/(knobs|dump)$/.exec(url.pathname);
+    const name = url.pathname === "/b" || url.pathname.startsWith("/b/") ? "b" : "a";
+    const home = HOMES[name];
+    url.pathname = url.pathname.slice(home.prefix.length) || "/";
+    const boards = home.boards(env);
+    const locator = (board: string) => `${home.origin}/boards/${board}`;
+
+    if (request.method === "POST" && url.pathname === "/test/boards") {
+      const created = await createBoard(boards);
+      return Response.json({ ...created, locator: locator(created.board) });
+    }
+    const hook = /^\/test\/boards\/([^/]+)\/(knobs|dump|move|import|release)$/.exec(url.pathname);
     if (hook) {
       const [, board, what] = hook as unknown as [string, string, string];
-      const stub = env.BOARDS.getByName(board) as unknown as Board;
-      if (what === "knobs" && request.method === "POST") {
-        await stub.knobs(board, (await request.json()) as Knobs);
-        return new Response(null, { status: 204 });
+      const stub = boards.getByName(board) as unknown as TestBoard;
+      try {
+        if (what === "knobs" && request.method === "POST") {
+          await stub.knobs(board, (await request.json()) as Knobs);
+          return new Response(null, { status: 204 });
+        }
+        if (what === "dump" && request.method === "GET") {
+          const dump = await stub.dump();
+          return dump === null ? Response.json({ error: "no store" }, { status: 404 }) : Response.json(dump);
+        }
+        if (what === "move" && request.method === "POST") {
+          const { locator: to } = (await request.json()) as { locator: string };
+          return Response.json(await stub.move(to, locator(board)));
+        }
+        if (what === "import" && request.method === "POST") {
+          const body = (await request.json()) as { export: string; locator?: string; seed?: string };
+          return Response.json(await stub.import(board, body.export, body.locator ?? locator(board), body.seed));
+        }
+        if (what === "release" && request.method === "POST") {
+          await stub.releaseKey();
+          return new Response(null, { status: 204 });
+        }
+      } catch (e) {
+        // Only an operator call the object refused becomes a 409; anything
+        // else is a failure of the test deployment and is thrown.
+        const refusal = parseRefusal(e);
+        if (!refusal) throw e;
+        return Response.json({ refused: refusal.response, during: refusal.during }, { status: 409 });
       }
-      if (what === "dump" && request.method === "GET") return Response.json(await stub.dump());
     }
-    return app.fetch!(request, env, ctx);
+    return apps[name].fetch!(new Request(url, request), env, ctx);
   },
 } satisfies ExportedHandler<Env>;

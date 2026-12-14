@@ -399,6 +399,45 @@ pub fn dispatch(host: &mut dyn Host, request: &str) -> String {
             "ready" => board
                 .ready(host, agent, field_int(&req, "limit"))
                 .map(|c| ready_value(&c)),
+            "moved" => board.moved(host).map(|m| m.map_or(Value::Null, |h| st(&h))),
+            "home" => board
+                .home_record(host, field_str(&req, "locator").unwrap_or_default())
+                .map(|r| o(vec![("record", st(&r))])),
+            "move" => board
+                .move_to(
+                    host,
+                    field_str(&req, "locator").unwrap_or_default(),
+                    field_str(&req, "from"),
+                )
+                .map(|(c, record)| {
+                    let mut v = committed(c, &id);
+                    if let Value::Object(m) = &mut v {
+                        m.push(("record".to_owned(), st(&record)));
+                    }
+                    v
+                }),
+            "export" => board.export(host),
+            "import" => {
+                // The export travels as JSON text, like an envelope.
+                let Some(text) = field_str(&req, "export") else {
+                    return to_text(&bad_request(
+                        "export",
+                        "import needs the export as JSON text",
+                    ));
+                };
+                let dump = match jcs::parse(text.as_bytes()) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return to_text(&refused(
+                            &Refusal::new("not_plain_json", "export is not plain JSON")
+                                .detail("reason", e.as_str()),
+                        ));
+                    }
+                };
+                board
+                    .import(host, &dump, field_str(&req, "locator").unwrap_or_default())
+                    .map(|r| o(vec![("record", st(&r))]))
+            }
             other => return to_text(&bad_request("op", &format!("unknown op {other}"))),
         };
         match result {

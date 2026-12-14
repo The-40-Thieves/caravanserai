@@ -14,11 +14,13 @@
 //   14-16 cases/receipts.ts       chain verification, approval, heartbeats and wake
 //   17    shared vectors: packages/jcs/test/vectors.test.ts, crates/jcs/tests/vectors.rs
 //   18-19 federation and peer policy are not built yet (THE-1929): todo below
-//   20-22 moving a board, home records and query frames are not built yet
-//         (THE-1916): todo below
+//   20-21 cases/homes.ts          moving a board, home records (between two homes
+//         of one host kind; a move across host kinds is a todo below)
+//   22    query frames ride on federation (THE-1929): todo below
 
 import { describe, test } from "bun:test";
 import cards from "./cases/cards";
+import homes from "./cases/homes";
 import idempotency from "./cases/idempotency";
 import identity from "./cases/identity";
 import leases from "./cases/leases";
@@ -31,13 +33,12 @@ export type { BoardHandle, HostDriver } from "./driver";
 /** A case file: registers its tests; `driver` is valid once tests run. */
 export type Case = (driver: () => HostDriver) => void;
 
-export const CASES: Record<string, Case> = { identity, idempotency, replies, cards, leases, receipts };
+export const CASES: Record<string, Case> = { identity, idempotency, replies, cards, leases, receipts, homes };
 
 export function runConformance(driver: () => HostDriver): void {
   for (const [name, register] of Object.entries(CASES)) describe(name, () => register(driver));
   test.todo("18: federation frames failing any check of section 12.5 are dropped (THE-1929)");
   test.todo("19: a forward from a machine that peer policy does not allow for the named agent is refused (unauthenticated), before the duplicate check (THE-1929)");
-  test.todo("20: after board.move the old home refuses every write with moved; queued cascades commit before the move; the chain verifies across the move at the new home; a write sent before the move and retried at the new home returns its original receipt (THE-1916)");
-  test.todo("21: home records verify against the board key; the highest since wins; two valid records with the same since are refused as a fork (THE-1916)");
-  test.todo("22: inbox, ack and ready work through query frames, and an inbox answer stays within the federation limit (THE-1916)");
+  test.todo("20: a board moved from a Bun home to a Durable Object home (and back) verifies across the move and answers old retries (THE-1997 follow-up: needs both runtimes in one test)");
+  test.todo("22: inbox, ack and ready work through query frames, and an inbox answer stays within the federation limit (THE-1929)");
 }

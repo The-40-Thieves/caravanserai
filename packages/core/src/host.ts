@@ -11,11 +11,16 @@
 // Transports (the MCP tool surface, THE-1923, and the partyline stream,
 // THE-1926) sit on top of this: they call send/inbox/ack/ready and
 // subscribe to wake events.
+//
+// Moving a board (spec section 12.4) is an operator call, never a tool:
+// move() on the old home, import() on the new one, then releaseKey() on the
+// old home. A moved board keeps its store here, serves its home record and
+// refuses every call with `moved`, across restarts and without its key.
 
 import { Database } from "bun:sqlite";
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { checkKey } from "./board";
+import { checkKey, movedTo, type Store, storedHomeRecord } from "./board";
 import { BunBoard, type Committed, type Policy } from "./bun";
 import { Core, type Signer } from "./index";
 import { ULID, ulid } from "./ulid";
@@ -68,6 +73,43 @@ export interface HostOptions {
   /** Called for every failure the host handles on its own (expiry, cascades, wake listeners). */
   onError?: (error: unknown, context: { board: string; during: string }) => void;
   timers?: Timers;
+  /**
+   * This host's home locator for a board (section 12.2): an
+   * `https://<host>/boards/<board>` URL or an `iroh:<key_id>`. Needed to
+   * sign a board's first home record; see home().
+   */
+  locator?: (board: string) => string;
+}
+
+/** What move() hands the operator for the board's new home. */
+export interface Moved {
+  /** The board's tables as JSON text, for the new home's import(). */
+  export: string;
+  /** The home record naming the new home, canonical JSON. */
+  record: string;
+  /**
+   * The board's 32-byte signing seed as 64 lowercase hex digits (the same
+   * encoding the Durable Object host uses), when this host keeps one; absent
+   * with a host signer.
+   */
+  seed?: string;
+}
+
+/** Thrown by home() for a board this host does not have. */
+export class UnknownBoard extends Error {
+  constructor(readonly board: string) {
+    super(`board ${board} is not hosted here`);
+  }
+}
+
+/** A refusal from the board, thrown by the operator calls (move, import). */
+export class BoardRefused extends Error {
+  constructor(
+    message: string,
+    readonly response: Record<string, unknown>,
+  ) {
+    super(`${message}: ${JSON.stringify(response)}`);
+  }
 }
 
 /** Storage for board signing seeds. */
@@ -111,10 +153,27 @@ interface Open {
   timer: unknown;
   /** Bumped on every rearm, so a stale timer callback does nothing. */
   armed: number;
+  /** Set once the board has moved: its store is closed and nothing runs on it again. */
+  moved?: Gone;
+}
+
+/** A board that has moved away: where to, and the home record it serves. */
+interface Gone {
+  home: string;
+  record: string | undefined;
 }
 
 function refusal(error: string, message: string, status: number, details?: Json): Json {
   return details ? { error, message, details, status } : { error, message, status };
+}
+
+function movedRefusal(board: string, home: string): Json {
+  return refusal("moved", `board ${board} has moved`, 409, { home });
+}
+
+function goneRecord(board: string, gone: Gone): string {
+  if (gone.record === undefined) throw new Error(`board ${board} has moved to ${gone.home} but keeps no home record`);
+  return gone.record;
 }
 
 function hex(bytes: Uint8Array): string {
@@ -193,8 +252,11 @@ export class BoardHost {
   readonly #signer: ((board: string) => Signer) | undefined;
   readonly #timers: Timers;
   readonly #onError: (error: unknown, context: { board: string; during: string }) => void;
+  readonly #locator: ((board: string) => string) | undefined;
   readonly #lock: { path: string; db: Database };
   readonly #boards = new Map<string, Promise<Open>>();
+  /** Boards that moved away. Never in #boards: no core, no store held open, no timers. */
+  readonly #gone = new Map<string, Gone>();
   /** Guards create() and the open map, so two callers never open one file twice. */
   readonly #registry = new Queue();
   readonly #listeners = new Set<(event: WakeEvent) => void>();
@@ -213,6 +275,7 @@ export class BoardHost {
       clear: (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
     };
     this.#onError = options.onError ?? ((e, c) => console.error(`board ${c.board}: ${c.during} failed`, e));
+    this.#locator = options.locator;
     this.#lock = lockHeld;
   }
 
@@ -233,6 +296,12 @@ export class BoardHost {
         if (!m) continue;
         const board = m[1]!;
         try {
+          // A moved board is read from its store alone: its key may be gone.
+          const gone = host.#readGone(board);
+          if (gone) {
+            host.#gone.set(board, gone);
+            continue;
+          }
           await host.#open(board);
         } catch (e) {
           host.#boards.delete(board);
@@ -250,7 +319,7 @@ export class BoardHost {
   /** Every board this host serves. */
   boards(): string[] {
     // Board ids are ASCII ULIDs: plain code-unit order is byte order.
-    return [...this.#boards.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    return [...this.#boards.keys(), ...this.#gone.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   }
 
   /** Boards in the directory that failed to open at start-up, with the reason. */
@@ -264,9 +333,7 @@ export class BoardHost {
       this.#live();
       const board = id ?? ulid();
       if (!ULID.test(board)) throw new Error(`board id ${JSON.stringify(board)} is not a ULID`);
-      if (this.#boards.has(board) || this.#failed.has(board) || existsSync(this.#path(board))) {
-        throw new Error(`board ${board} already exists`);
-      }
+      this.#fresh(board);
       if (!this.#signer) this.#keys.create(board, crypto.getRandomValues(new Uint8Array(32)));
       try {
         const open = this.#load(board, true);
@@ -275,6 +342,152 @@ export class BoardHost {
         return { board, key: open.key };
       } catch (e) {
         // Leave nothing behind, so the id can be created again.
+        for (const suffix of ["", "-wal", "-shm"]) rmSync(this.#path(board) + suffix, { force: true });
+        if (!this.#signer) this.#keys.remove(board);
+        throw e;
+      }
+    });
+  }
+
+  /**
+   * The newest home record this host serves for a board (section 12.3), as
+   * canonical JSON. A live board signs its first record for the `locator`
+   * option on first call; a board that arrived by import() already has one;
+   * a moved board serves the record naming its new home.
+   */
+  async home(board: string): Promise<string> {
+    this.#live();
+    if (!this.has(board)) throw new UnknownBoard(board);
+    const gone = this.#gone.get(board);
+    if (gone) return goneRecord(board, gone);
+    const locator = this.#locator?.(board) ?? "";
+    const r = await this.#with(board, (o) => o.board.homeRecord(locator));
+    if (r.error === "moved") {
+      const now = this.#gone.get(board);
+      if (now) return goneRecord(board, now);
+    }
+    const record = (r.ok as { record?: unknown } | undefined)?.record;
+    if (typeof record === "string") return record;
+    if (!this.#locator && r.error !== undefined) {
+      throw new Error(`board ${board} has no home record yet and this host has no locator option to sign one`);
+    }
+    throw new BoardRefused(`board ${board} home record`, r);
+  }
+
+  /**
+   * Move a board to the home at `locator` (section 12.4 steps 1 to 3): run
+   * its queued cascades, commit `board.move` as its last write here, then
+   * stop its timers and close its store. From then on every call is refused
+   * with `moved`, and home() serves the record naming the new home.
+   *
+   * Returns what the new home's import() needs. Call releaseKey() once the
+   * new home has accepted the board (step 5). A refusal throws BoardRefused
+   * and leaves the board where it was.
+   *
+   * Repeating the move to the same locator (after an export that failed, or
+   * a crash) commits nothing: the board has already moved, and while its key
+   * is still here the export is made again from the store. A move to another
+   * locator is refused with `moved`; after releaseKey() there is no key to
+   * reopen the store with, so a repeat throws.
+   */
+  async move(board: string, locator: string): Promise<Moved> {
+    this.#live();
+    const gone = this.#gone.get(board);
+    if (gone) return this.#reexport(board, locator, gone);
+    const failed = this.#failed.get(board);
+    if (failed !== undefined) throw new Error(`board ${board} is unavailable: ${failed}`);
+    const pending = this.#boards.get(board);
+    if (!pending) throw new Error(`board ${board} is not hosted here`);
+    const open = await pending;
+    const moved = await open.queue.run((): Moved | Gone => {
+      if (this.#closed) throw new Error("host is closed");
+      // Moved while this call waited: answer as a repeat, outside the queue.
+      if (open.moved) return open.moved;
+      // This home's own locator lets the core refuse a move to where the
+      // board already is, even before any home record was signed.
+      const from = this.#locator?.(board);
+      const res = open.board.move(locator, from);
+      const ok = res.ok as { record?: unknown } | undefined;
+      if (!ok || typeof ok.record !== "string") {
+        // Nothing moved: carry on as before, timers included.
+        this.#settle(open);
+        throw new BoardRefused(`board ${board} did not move`, res);
+      }
+      const gone: Gone = { home: locator, record: ok.record };
+      try {
+        // Export first; whatever it does, the board has moved, so it is
+        // then refused, swept no more and closed. A failed export is made
+        // again by repeating the move (see #reexport).
+        return this.#exported(board, open.board.exportBoard(), gone);
+      } finally {
+        open.moved = gone;
+        this.#disarm(open);
+        open.db.close();
+        this.#boards.delete(board);
+        this.#gone.set(board, gone);
+      }
+    });
+    return "export" in moved ? moved : this.#reexport(board, locator, moved);
+  }
+
+  /** Whether this host has the board: live, moved away, or failed to open. */
+  has(board: string): boolean {
+    return this.#boards.has(board) || this.#gone.has(board) || this.#failed.has(board);
+  }
+
+  /** The new home's locator if the board has moved away from this host. */
+  moved(board: string): string | undefined {
+    return this.#gone.get(board)?.home;
+  }
+
+  /**
+   * Delete this host's copy of a moved board's key (section 12.4 step 5).
+   * Refused for a board that has not moved. With a host signer there is no
+   * local copy; retiring the signer's key for this board is the operator's.
+   */
+  async releaseKey(board: string): Promise<void> {
+    this.#live();
+    if (!this.#gone.has(board)) throw new Error(`board ${board} has not moved from this host; its key stays`);
+    if (!this.#signer) this.#keys.remove(board);
+  }
+
+  /**
+   * Take in a board moved here (section 12.4 step 4): create its store and
+   * key as create() does, then load `exportText` (from the old home's
+   * move()) after the core verifies the whole chain and that its last write
+   * is a `board.move` naming `locator`. `seed` is the board's seed from
+   * the old home, 64 lowercase hex digits as move() returns it; with a host signer it is not given (the signer must hold
+   * the same board key). A refused import throws BoardRefused and leaves
+   * nothing behind. After it, the board serves as any other: retried
+   * envelopes get their original receipts and new writes continue the chain.
+   */
+  import(board: string, exportText: string, locator: string, seed?: string): Promise<{ board: string; key: string; record: string }> {
+    return this.#registry.run(async () => {
+      this.#live();
+      if (!ULID.test(board)) throw new Error(`board id ${JSON.stringify(board)} is not a ULID`);
+      this.#fresh(board);
+      if (this.#signer) {
+        if (seed) throw new Error("this host signs with its own signer; it does not take a board seed");
+      } else {
+        if (seed === undefined || !/^[0-9a-f]{64}$/.test(seed)) {
+          throw new Error(`board ${board} needs its seed, 64 lowercase hex digits, to be imported here`);
+        }
+        this.#keys.create(board, Buffer.from(seed, "hex"));
+      }
+      let open: (Open & { key: string }) | undefined;
+      try {
+        // A fresh store, initialized and holding the board key in _cv_host,
+        // exactly as create() leaves it; the import then fills it.
+        open = this.#load(board, true);
+        const res = open.board.importBoard(exportText, locator);
+        const record = (res.ok as { record?: unknown } | undefined)?.record;
+        if (typeof record !== "string") throw new BoardRefused(`board ${board} import refused`, res);
+        checkKey(board, open.key, open.board.lastReceipt());
+        this.#boards.set(board, Promise.resolve(open));
+        this.#rearm(open);
+        return { board, key: open.key, record };
+      } catch (e) {
+        open?.db.close();
         for (const suffix of ["", "-wal", "-shm"]) rmSync(this.#path(board) + suffix, { force: true });
         if (!this.#signer) this.#keys.remove(board);
         throw e;
@@ -346,9 +559,11 @@ export class BoardHost {
       this.#timers.clear(open.timer);
       open.armed++;
       await open.queue.idle();
-      open.db.close();
+      // A board that moved while queued closed its own store.
+      if (!open.moved) open.db.close();
     }
     this.#boards.clear();
+    this.#gone.clear();
     this.#lock.db.close();
     held.delete(this.#lock.path);
   }
@@ -361,12 +576,75 @@ export class BoardHost {
     return join(this.#dir, `${board}.sqlite`);
   }
 
+  /** Refuse an id this host already has, in any state. */
+  #fresh(board: string): void {
+    if (this.#boards.has(board) || this.#gone.has(board) || this.#failed.has(board) || existsSync(this.#path(board))) {
+      throw new Error(`board ${board} already exists`);
+    }
+  }
+
+  /**
+   * Whether the board in `dir` has moved away, read from its store with
+   * plain SQL (no core, no key): a moved board's key may have been deleted.
+   */
+  #readGone(board: string): Gone | undefined {
+    const db = new Database(this.#path(board), { readwrite: true });
+    try {
+      const store: Store = {
+        sql: (statement, params) => db.query(statement).values(...params) as ReturnType<Store["sql"]>,
+        transaction: (fn) => db.transaction(fn)(),
+      };
+      const home = movedTo(store);
+      return home === undefined ? undefined : { home, record: storedHomeRecord(store) };
+    } finally {
+      db.close();
+    }
+  }
+
+  /** The operator's answer for a committed move: the export, the record and the seed. */
+  #exported(board: string, exported: Json, gone: Gone): Moved {
+    if (!("ok" in exported)) throw new BoardRefused(`board ${board} moved but did not export; repeat the move to export again`, exported);
+    if (gone.record === undefined) throw new Error(`board ${board} has moved but keeps no home record`);
+    const out: Moved = { export: JSON.stringify(exported.ok), record: gone.record };
+    const seed = this.#signer ? undefined : this.#keys.load(board);
+    if (seed) out.seed = hex(seed);
+    return out;
+  }
+
+  /**
+   * A repeated move of a board that has moved: to the same locator, reopen
+   * its store with its key (still here) and export it again; nothing is
+   * committed. Another locator is refused with `moved`.
+   */
+  #reexport(board: string, locator: string, gone: Gone): Promise<Moved> {
+    if (gone.home !== locator) {
+      return Promise.reject(new BoardRefused(`board ${board} has already moved elsewhere`, movedRefusal(board, gone.home)));
+    }
+    return this.#registry.run(() => {
+      this.#live();
+      if (!this.#signer && !this.#keys.load(board)) {
+        throw new Error(`board ${board} has moved to ${gone.home} and its key was released; it cannot be exported again`);
+      }
+      // The core only reads the moved store: no timers, nothing settled.
+      const open = this.#load(board, false);
+      try {
+        return this.#exported(board, open.board.exportBoard(), gone);
+      } finally {
+        open.db.close();
+      }
+    });
+  }
+
   /**
    * Run `task` on the board's queue, then expire passed leases, drain
    * cascades and rearm the board's timer before the next task starts.
    */
   async #with(board: string, task: (o: Open) => Json): Promise<Json> {
     if (this.#closed) return { host_error: "host is closed" };
+    // Section 12.4 step 2: a moved board refuses every call with `moved`.
+    // (The MCP endpoint answers it before the token check; see mcp.ts.)
+    const gone = this.#gone.get(board);
+    if (gone) return movedRefusal(board, gone.home);
     const failed = this.#failed.get(board);
     if (failed !== undefined) return { host_error: `board ${board} is unavailable: ${failed}` };
     if (!ULID.test(board) || !this.#boards.has(board)) {
@@ -375,6 +653,8 @@ export class BoardHost {
     const open = await this.#boards.get(board)!;
     return open.queue.run(() => {
       if (this.#closed) return { host_error: "host is closed" };
+      // Moved while this call waited in the queue.
+      if (open.moved) return movedRefusal(board, open.moved.home);
       try {
         return task(open);
       } finally {
@@ -457,7 +737,7 @@ export class BoardHost {
    * and arm the timer for the next lease. Runs inside the board's queue.
    */
   #settle(open: Open): Settled {
-    if (this.#closed) return "done";
+    if (this.#closed || open.moved) return "done";
     const now = open.now;
     let next: Expiry = null;
     try {
@@ -480,6 +760,12 @@ export class BoardHost {
           return "more";
         }
         const expired = open.board.write({ op: "expire", card: next.card });
+        // A moved store refuses expiry; a moved board is never settled, so
+        // this only guards against the store moving under an open board.
+        if (expired.error === "moved") {
+          this.#disarm(open);
+          return "done";
+        }
         if (!("ok" in expired)) throw new Error(`expire ${next.card} failed: ${JSON.stringify(expired)}`);
         if (expired.ok === null) {
           // The core saw no passed lease (the clock and the row disagree):
@@ -512,7 +798,7 @@ export class BoardHost {
     this.#disarm(open);
     const token = open.armed;
     open.timer = this.#timers.set(() => {
-      if (token !== open.armed || this.#closed) return;
+      if (token !== open.armed || this.#closed || open.moved) return;
       open.timer = undefined;
       this.#rearm(open);
     }, Math.min(ms, MAX_DELAY));

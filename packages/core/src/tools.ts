@@ -18,6 +18,12 @@ export interface ToolHost {
   inbox(board: string, agent: string, limit?: number): Promise<Json>;
   ack(board: string, agent: string, epoch: string, through: number): Promise<Json>;
   ready(board: string, agent: string, limit?: number): Promise<Json>;
+  /**
+   * The new home's locator if `board` has moved away from this host
+   * (section 12.4), else undefined. Optional: a transport that can ask
+   * refuses calls to a moved board before the token check (section 10).
+   */
+  moved?(board: string): string | undefined | Promise<string | undefined>;
 }
 
 /** An MCP tool result: the output or the error object as structuredContent. */

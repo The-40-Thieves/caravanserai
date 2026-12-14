@@ -71,7 +71,7 @@ impl Drop for Guard {
 
 /// Refuse a write that starts while another write on the same board is in
 /// progress (`reentrant_write`). Writes to other boards may nest.
-fn enter<T>(board: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+pub(crate) fn enter<T>(board: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
     let busy = BUSY.with(|b| {
         let mut b = b.borrow_mut();
         if b.iter().any(|id| id == board) {
@@ -144,6 +144,7 @@ impl<S: Signer> Board<S> {
     /// subject (step 1 is the host's). Call inside one host transaction.
     pub fn send(&self, host: &mut dyn Host, agent: &str, envelope: &Value) -> Result<Sent> {
         enter(&self.id, || {
+            self.not_moved(host)?;
             if !is_agent_id(agent) {
                 return refuse("unauthenticated", "token subject is not an agent_id");
             }
@@ -201,6 +202,9 @@ impl<S: Signer> Board<S> {
     /// transaction. `None` when the lease has not passed (nothing written).
     pub fn expire(&self, host: &mut dyn Host, card_id: &str) -> Result<Option<Committed>> {
         enter(&self.id, || {
+            // A lease timer that outlived the move gets the same answer as
+            // every other write at a former home.
+            self.not_moved(host)?;
             let now = host.now();
             let Some(card) = Card::load(host, card_id)? else {
                 return Ok(None);
@@ -216,7 +220,7 @@ impl<S: Signer> Board<S> {
             let env = self.board_envelope(
                 &message_id,
                 "card.expire",
-                card_id,
+                Some(card_id),
                 obj([("lease_epoch", n(card.lease_epoch))]),
             )?;
             self.board_write(host, &env, now)
@@ -250,7 +254,7 @@ impl<S: Signer> Board<S> {
                 let env = self.board_envelope(
                     &message_id,
                     "card.cascade",
-                    &dependent,
+                    Some(&dependent),
                     obj([("cause", s(&cause)), ("reason", s("prerequisite_failed"))]),
                 )?;
                 if let Some(c) = self.board_write(host, &env, now)? {
@@ -284,11 +288,11 @@ impl<S: Signer> Board<S> {
         }))
     }
 
-    fn board_envelope(
+    pub(crate) fn board_envelope(
         &self,
         message_id: &str,
         kind: &str,
-        card: &str,
+        card: Option<&str>,
         payload: Value,
     ) -> Result<Envelope> {
         let v = obj([
@@ -298,7 +302,7 @@ impl<S: Signer> Board<S> {
             ("recipient", s(BOARD)),
             ("message_id", s(message_id)),
             ("kind", s(kind)),
-            ("card", Some(obj([("id", s(card))]))),
+            ("card", card.map(|c| obj([("id", s(c))]))),
             ("payload", Some(payload)),
         ]);
         Ok(envelope::validate(&self.id, BOARD, &v)?)
@@ -705,7 +709,7 @@ impl<S: Signer> Board<S> {
 
     /// Step 9: store the envelope, apply the card change, write deliveries,
     /// assign `seq`, sign and store the receipt.
-    fn commit(
+    pub(crate) fn commit(
         &self,
         host: &mut dyn Host,
         env: &Envelope,

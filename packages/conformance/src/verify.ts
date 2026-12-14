@@ -106,3 +106,69 @@ export async function verifyChain(receipts: string[], key: string, envelopes?: s
   }
   return { ok: true };
 }
+
+const HOME_DOMAIN = new TextEncoder().encode("caravanserai/1 home\n");
+const RECORD_MEMBERS = ["board", "home", "issued_at", "key", "sig", "since", "v"];
+/** common.schema.json `home_locator` (section 12.2). */
+const HOME_LOCATOR = /^(https:\/\/[^\s/?#@]+\/boards\/[0-9A-HJKMNP-TV-Z]{26}|iroh:ed25519:[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048])$/;
+
+export type HomeVerdict = { ok: true } | { ok: false; message: string };
+
+/**
+ * Verify a home record (section 12.3) against the trusted board key, and
+ * against the board id when one is given: its members, then `sig` (strict).
+ */
+export async function verifyHomeRecord(record: string, key: string, board?: string): Promise<HomeVerdict> {
+  const fail = (message: string): HomeVerdict => ({ ok: false, message });
+  let r: Record<string, Value>;
+  try {
+    r = parse(record) as Record<string, Value>;
+  } catch {
+    return fail("not JSON");
+  }
+  if (r === null || typeof r !== "object" || Array.isArray(r)) return fail("not an object");
+  if (Object.keys(r).sort((a, b) => a.localeCompare(b)).join() !== RECORD_MEMBERS.join()) return fail("members");
+  if (r.v !== 1) return fail("v");
+  if (r.key !== key) return fail("key is not the trusted board key");
+  if (board !== undefined && r.board !== board) return fail("board");
+  if (typeof r.home !== "string" || !HOME_LOCATOR.test(r.home)) return fail("home");
+  if (!Number.isSafeInteger(r.since) || (r.since as number) < 1) return fail("since");
+  if (!Number.isSafeInteger(r.issued_at) || (r.issued_at as number) < 0) return fail("issued_at");
+  const raw = key.startsWith("ed25519:") ? b64url(key.slice(8), 32) : undefined;
+  if (!raw || !strictPoint(raw)) return fail("trusted key");
+  const sig = typeof r.sig === "string" ? b64url(r.sig, 64) : undefined;
+  if (!sig || !strictPoint(sig.subarray(0, 32))) return fail("sig");
+  const { sig: _, ...body } = r;
+  const bytes = new TextEncoder().encode(canonicalize(body));
+  const message = new Uint8Array(HOME_DOMAIN.length + bytes.length);
+  message.set(HOME_DOMAIN);
+  message.set(bytes, HOME_DOMAIN.length);
+  const pub = await crypto.subtle.importKey("raw", raw, { name: "Ed25519" }, false, ["verify"]);
+  if (!(await crypto.subtle.verify({ name: "Ed25519" }, pub, sig, message))) return fail("sig");
+  return { ok: true };
+}
+
+export type HomeChoice = { ok: true; record: string; home: string; since: number } | { ok: false; reason: "none" | "fork" };
+
+/**
+ * The home a reader routes to (section 12.3): among the records that
+ * verify, the one with the highest `since`. Two at that `since` naming
+ * different homes are a fork, and neither is chosen.
+ */
+export async function chooseHome(records: string[], key: string, board?: string): Promise<HomeChoice> {
+  let best: { record: string; home: string; since: number } | undefined;
+  let fork = false;
+  for (const record of records) {
+    if (!(await verifyHomeRecord(record, key, board)).ok) continue;
+    const r = parse(record) as { home: string; since: number };
+    if (!best || r.since > best.since) {
+      best = { record, home: r.home, since: r.since };
+      fork = false;
+    } else if (r.since === best.since && r.home !== best.home) {
+      fork = true;
+    }
+  }
+  if (!best) return { ok: false, reason: "none" };
+  if (fork) return { ok: false, reason: "fork" };
+  return { ok: true, ...best };
+}

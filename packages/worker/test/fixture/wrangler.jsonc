@@ -6,11 +6,13 @@
   "durable_objects": {
     "bindings": [
       { "name": "BOARDS", "class_name": "Board" },
+      { "name": "BOARDS_B", "class_name": "BoardB" },
       { "name": "SIGNED", "class_name": "SignedBoard" }
     ]
   },
   "migrations": [
     { "tag": "v1", "new_sqlite_classes": ["Board"] },
-    { "tag": "v2", "new_sqlite_classes": ["SignedBoard"] }
+    { "tag": "v2", "new_sqlite_classes": ["SignedBoard"] },
+    { "tag": "v3", "new_sqlite_classes": ["BoardB"] }
   ]
 }
