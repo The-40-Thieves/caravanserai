@@ -31,6 +31,8 @@ fn a_checkpoint_blocked_by_a_reader_is_an_error() {
     let dir = common::temp_dir("store-busy");
     let path = dir.join("daemon.sqlite");
     let s = Store::open(&path).unwrap();
+    // Fail at once instead of waiting out the five-second default.
+    s.set_busy_timeout(std::time::Duration::ZERO).unwrap();
     s.set_dispatched(B, "codex@cave", "E1", 1).unwrap();
 
     // Another process holds a read transaction open on the WAL.

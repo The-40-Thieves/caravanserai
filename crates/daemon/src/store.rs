@@ -146,6 +146,13 @@ impl Store {
         Store::init(conn)
     }
 
+    /// How long a statement waits on another connection's lock before it
+    /// fails. `open` sets five seconds.
+    pub fn set_busy_timeout(&self, wait: std::time::Duration) -> Result<()> {
+        self.lock().busy_timeout(wait)?;
+        Ok(())
+    }
+
     /// A store that lives in memory, for tests.
     pub fn open_in_memory() -> Result<Store> {
         Store::init(Connection::open_in_memory()?)

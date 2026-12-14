@@ -144,7 +144,14 @@ describe("partyline hub", () => {
     const hub = new Hub(store(db), () => [sock], { inTransaction: () => db.inTransaction });
     expect(() => db.transaction(() => hub.publish("bob", { i: 1 }))()).toThrow(/inside a transaction/);
     expect(sock.frames).toEqual([]);
-    expect(hub.publish("bob", { i: 2 })).toBe(1);
+    // The host's way: append inside the transaction, deliver after commit.
+    let frame = "";
+    db.transaction(() => {
+      frame = hub.append("bob", { i: 2 }).frame;
+      expect(sock.frames).toEqual([]);
+    })();
+    expect(sock.frames).toEqual([]);
+    hub.deliver("bob", frame);
     expect(sock.frames).toEqual([{ t: "event", seq: 1, event: { i: 2 } }]);
   });
 

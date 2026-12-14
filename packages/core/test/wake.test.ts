@@ -300,7 +300,7 @@ describe.skipIf(!present)("Bun host: partyline wake stream", () => {
   test("a stream that fails to open is closed with 1011 and reported", async () => {
     const { host } = await serve();
     const { board } = await host.create();
-    const errors: unknown[] = [];
+    const errors: [unknown, string][] = [];
     const failing = {
       moved: (b: string) => host.moved(b),
       has: (b: string) => host.has(b),
@@ -310,7 +310,7 @@ describe.skipIf(!present)("Bun host: partyline wake stream", () => {
       },
       closeWake: () => {},
     };
-    const wake = wakeHandler({ host: failing, authenticate: (t) => TOKENS[t], onError: (e) => errors.push(e) });
+    const wake = wakeHandler({ host: failing, authenticate: (t) => TOKENS[t], onError: (e, during) => errors.push([e, during]) });
     const server = Bun.serve({
       port: 0,
       websocket: wake.websocket,
@@ -321,7 +321,7 @@ describe.skipIf(!present)("Bun host: partyline wake stream", () => {
     cleanup.push(() => server.stop(true));
     const ws = partyline(`ws://127.0.0.1:${server.port}/boards/${board}/partyline/wake/bob?v=1&token=tok-bob`);
     expect(await ws.closedWith()).toMatchObject({ code: 1011 });
-    expect(errors).toHaveLength(1);
+    expect(errors.map(([, during]) => during)).toEqual(["open"]);
   });
 
   test("a delivery that throws does not cost the listeners their event", async () => {

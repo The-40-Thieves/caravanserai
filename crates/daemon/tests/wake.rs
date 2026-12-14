@@ -156,11 +156,16 @@ fn start(ticket_home: String, key: &str) -> Rig {
 
 /// A rig whose follow-up reads wait `follow_up` at first.
 fn start_with(ticket_home: String, key: &str, follow_up: Duration) -> Rig {
+    let board = FakeBoard::with_page(EPOCH, vec![item(1, "assign", Some("THE-1"))]);
+    start_on(ticket_home, key, follow_up, board)
+}
+
+/// A rig on `board`, set up before the daemon starts reading it.
+fn start_on(ticket_home: String, key: &str, follow_up: Duration, board: Arc<FakeBoard>) -> Rig {
     let dir = common::temp_dir("wake");
     let token = dir.join("token");
     std::fs::write(&token, "secret-token\n").unwrap();
     let store = Store::open(&dir.join("daemon.sqlite")).unwrap();
-    let board = FakeBoard::with_page(EPOCH, vec![item(1, "assign", Some("THE-1"))]);
     let factory = FakeFactory::new(board.clone());
     let fetcher = Arc::new(FakeFetcher::default());
     let recorder = Arc::new(Recorder::default());
@@ -412,15 +417,16 @@ async fn a_moved_inbox_read_is_retried_when_the_home_is_unchanged() {
     let (k, key) = board_key(7);
     let (port, mut conns) = server().await;
     let home1 = home(port);
-    let rig = start_with(home1.clone(), &key, Duration::from_secs(3600));
-
-    // The first read is refused as moved, but the newest home record still
-    // names this home.
-    *rig.board.inbox_error.lock().unwrap() = Some(ApiError::Refused(Refusal {
+    // The first read is refused as moved, set before the daemon starts so
+    // its first sync meets it, but the newest home record still names this
+    // home.
+    let board = FakeBoard::with_page(EPOCH, vec![item(1, "assign", Some("THE-1"))]);
+    *board.inbox_error.lock().unwrap() = Some(ApiError::Refused(Refusal {
         code: "moved".into(),
         message: "moved".into(),
         details: None,
     }));
+    let rig = start_on(home1.clone(), &key, Duration::from_secs(3600), board);
     rig.fetcher
         .serve(&home1, Ok(home_record(&k, &key, &home1, 1)));
     let _conn = next(&mut conns).await;

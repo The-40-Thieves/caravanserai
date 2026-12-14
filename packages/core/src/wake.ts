@@ -54,8 +54,13 @@ export interface WakeOptions {
    * the MCP endpoint uses fits; this one is also told the board.
    */
   authenticate: (token: string, board: string) => string | undefined | Promise<string | undefined>;
-  /** Called when `authenticate` throws (the socket closes with 1011). Default: console.error. */
-  onError?: (error: unknown) => void;
+  /**
+   * Called when the stream fails on the server side, and the socket closes
+   * with 1011 (or the request gets 503): `authenticate` throws (`during` is
+   * "token check") or the host fails to open the stream ("open").
+   * Default: console.error.
+   */
+  onError?: (error: unknown, during: "token check" | "open") => void;
 }
 
 /** What a wake socket carries: the close it was refused with, or the stream it serves. */
@@ -90,9 +95,9 @@ function unauthenticated(message: string): Response {
 /** The wake stream: a fetch handler for its path and the socket handler behind it. */
 export function wakeHandler(options: WakeOptions): WakeHandler {
   const { host } = options;
-  const report = (e: unknown) => {
+  const report = (e: unknown, during: "token check" | "open") => {
     try {
-      (options.onError ?? ((err) => console.error("token check failed", err)))(e);
+      (options.onError ?? ((err, what) => console.error(`wake stream: ${what} failed`, err)))(e, during);
     } catch {
       // A broken reporter must not turn the refusal into a failed request.
     }
@@ -134,7 +139,7 @@ export function wakeHandler(options: WakeOptions): WakeHandler {
     } catch (e) {
       // A check that failed says nothing about the token: a server error,
       // which a client retries, not a refusal that sends it for a new token.
-      report(e);
+      report(e, "token check");
       return refuse(1011, "server error", () => Response.json({ error: "unavailable", message: "token check failed" }, { status: 503 }));
     }
     if (agent === undefined || !AGENT_ID.test(agent)) {
@@ -181,7 +186,7 @@ export function wakeHandler(options: WakeOptions): WakeHandler {
         refused = await host.openWake(data.board, data.agent, ws, data.cursor);
       } catch (e) {
         // A server error: the client retries with backoff.
-        report(e);
+        report(e, "open");
         ws.close(1011, "server error");
         return;
       }
