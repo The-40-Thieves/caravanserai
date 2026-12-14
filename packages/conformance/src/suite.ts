@@ -17,8 +17,11 @@
 //   20-21 cases/homes.ts          moving a board, home records (between two homes
 //         of one host kind; a move across host kinds is a todo below)
 //   22    query frames ride on federation (THE-1929): todo below
+//
+// Beyond section 16: cases/a2a.ts, the outward A2A projection (section 13).
 
 import { describe, test } from "bun:test";
+import a2a from "./cases/a2a";
 import cards from "./cases/cards";
 import homes from "./cases/homes";
 import idempotency from "./cases/idempotency";
@@ -33,7 +36,7 @@ export type { BoardHandle, HostDriver } from "./driver";
 /** A case file: registers its tests; `driver` is valid once tests run. */
 export type Case = (driver: () => HostDriver) => void;
 
-export const CASES: Record<string, Case> = { identity, idempotency, replies, cards, leases, receipts, homes };
+export const CASES: Record<string, Case> = { identity, idempotency, replies, cards, leases, receipts, homes, a2a };
 
 export function runConformance(driver: () => HostDriver): void {
   for (const [name, register] of Object.entries(CASES)) describe(name, () => register(driver));

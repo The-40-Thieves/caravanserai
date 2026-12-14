@@ -64,6 +64,10 @@ export interface BoardHandle {
   readonly locator: string;
   /** The MCP endpoint agents of this board use at this home. */
   readonly mcp: URL;
+  /** The board's A2A JSON-RPC endpoint at this home: `/boards/{board}/a2a`. */
+  readonly a2a: URL;
+  /** The board's A2A Agent Card at this home: `/boards/{board}/.well-known/agent-card.json`. */
+  readonly agentCard: URL;
   /**
    * The newest home record this home serves (section 12.3), as canonical
    * JSON: over HTTPS at `/boards/{board}/home` without a token, or through

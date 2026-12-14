@@ -10,7 +10,7 @@ import type { BoardRpc } from "./object";
 
 export { CHANNEL, CLOSE, Hub, parseCursor, type Cursor, type HubSocket } from "@caravanserai/core/hub";
 export { AGENT_HEADER, boardObject, closedSocket, movedRefusal, parseRefusal, type BoardObjectOptions, type BoardRpc } from "./object";
-export { boardTools } from "./tools";
+export { boardTasks, boardTools } from "./tools";
 export { boardWorker, toolServer, type BoardWorkerOptions } from "./worker";
 
 /** Create a board: a new ULID unless one is given. Refused if it exists. */

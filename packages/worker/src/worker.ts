@@ -5,14 +5,17 @@
 //
 //   /boards/{board}/mcp                   the eight tools (MCP, Streamable HTTP)
 //   /boards/{board}/partyline/wake/{agent} the agent's wake events (partyline v1)
+//   /boards/{board}/a2a                   cards as A2A tasks (JSON-RPC, read-only)
 //
 // and outside it, with no token: `/boards/{board}/home`, the board's newest
-// home record (section 12.3). A board that has moved (section 12.4) refuses
-// every other request under it with `moved`, before the token check.
+// home record (section 12.3), and `/boards/{board}/.well-known/agent-card.json`,
+// the board's A2A Agent Card. A board that has moved (section 12.4) refuses
+// every request under it but `/home` with `moved`, before the token check.
 //
 // The MCP server is built per request by the agents SDK's createMcpHandler;
 // its tools call the board object over RPC with the authenticated agent id.
 
+import { A2A_PATH, AGENT_CARD_PATH, a2aCall, type AgentCardOptions, agentCardResponse, type CardSigner } from "@caravanserai/core/a2a";
 import { ULID } from "@caravanserai/core/ulid";
 import {
   OAuthResourceServer,
@@ -25,10 +28,10 @@ import { createMcpHandler } from "agents/mcp/server";
 import { CHANNEL, CLOSE } from "@caravanserai/core/hub";
 import { AGENT_HEADER, type BoardRpc, closedSocket, movedRefusal } from "./object";
 import { toolServer } from "./mcp";
-import { boardTools } from "./tools";
+import { boardTasks, boardTools } from "./tools";
 
 export { toolServer } from "./mcp";
-export { boardTools } from "./tools";
+export { boardTasks, boardTools } from "./tools";
 
 type Json = Record<string, unknown>;
 
@@ -75,6 +78,13 @@ export interface BoardWorkerOptions<Env, Props> {
   /** Server name and version reported in the MCP handshake. */
   name?: string;
   version?: string;
+  /**
+   * Signs a board's A2A Agent Card. Not the board key, which signs receipts
+   * and home records only (spec section 8.3). Default: cards are unsigned.
+   */
+  cardSigner?: (env: Env, board: string) => CardSigner | undefined;
+  /** Agent Card name, description and provider for a board. */
+  agentCard?: (env: Env, board: string) => AgentCardOptions;
 }
 
 function unauthenticated(message: string): Response {
@@ -120,6 +130,22 @@ export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown
     return new Response(request.method === "HEAD" ? null : record, { headers: { "content-type": "application/json" } });
   }
 
+  /** `GET /boards/{board}/.well-known/agent-card.json`: the board's Agent Card, for anyone. */
+  async function card(request: Request, env: Env, board: string): Promise<Response> {
+    try {
+      if (!(await options.boards(env).getByName(board).hosted())) {
+        return errorResponse({ error: "wrong_board", message: `board ${board} is not hosted here`, status: 404 });
+      }
+      const url = `${origin(env, request).replace(/\/$/, "")}/boards/${board}${A2A_PATH}`;
+      const signer = options.cardSigner?.(env, board);
+      return await agentCardResponse(request, board, url, { ...options.agentCard?.(env, board), ...(signer && { signer }) });
+    } catch (e) {
+      report(e, { board, during: "agent card" });
+      // As the Bun host: a retryable 503, never the failure's text.
+      return errorResponse({ error: "unavailable", message: "agent card unavailable", status: 503 });
+    }
+  }
+
   /**
    * Where the board has moved to, asked before the token check (section 10,
    * step 1). It reads one row and never loads the key. A failure here is
@@ -132,6 +158,15 @@ export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown
     } catch (e) {
       report(e, { board, during: "moved check" });
       return null;
+    }
+  }
+
+  async function hostedHere(env: Env, board: string): Promise<boolean> {
+    try {
+      return await options.boards(env).getByName(board).hosted();
+    } catch (e) {
+      report(e, { board, during: "hosted check" });
+      return true;
     }
   }
 
@@ -176,6 +211,12 @@ export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown
         const inner = new URL(request.url);
         inner.pathname = "/mcp";
         return mcp.fetch(new Request(inner, request), { authInfo });
+      }
+
+      if (rest === A2A_PATH) {
+        // a2aCall reports a failed RPC once and answers with a fixed message.
+        const host = boardTasks(board, stub);
+        return a2aCall(host, board, agent, request, { onError: (e) => report(e, { board, during: "a2a" }) });
       }
 
       const wake = /^\/partyline\/([^/]+)\/([^/]+)$/.exec(rest);
@@ -228,6 +269,13 @@ export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown
         if (moved !== null) {
           // A browser cannot read an upgrade's response: close the socket instead.
           return isUpgrade(request) ? closedSocket(CLOSE.forbidden, "board moved") : errorResponse(movedRefusal(board, moved));
+        }
+        if (path[2] === AGENT_CARD_PATH) return card(request, env, board);
+        // As the Bun host: an unknown board is 404 before the token check.
+        // A failed check is reported and the request goes on; the board
+        // object answers wrong_board itself.
+        if (path[2] === A2A_PATH && !(await hostedHere(env, board))) {
+          return errorResponse({ error: "wrong_board", message: `board ${board} is not hosted here`, status: 404 });
         }
       }
       const server = resourceServer(url.origin, board, options.authorizationServers(env));

@@ -1,6 +1,7 @@
 // The tools' view of one board object, over RPC. Kept apart from worker.ts
 // (no Workers-only imports) so it runs under Bun in tests.
 
+import type { TaskHost } from "@caravanserai/core/a2a";
 import { HostFailure, type ToolHost } from "@caravanserai/core/tools";
 import type { BoardRpc } from "./rpc";
 
@@ -34,5 +35,16 @@ export function boardTools(
     inbox: async (b, agent, limit) => (b === board ? rpc(() => stub.inbox(agent, limit)) : wrongBoard(b)),
     ack: async (b, agent, epoch, through) => (b === board ? rpc(() => stub.ack(agent, epoch, through)) : wrongBoard(b)),
     ready: async (b, agent, limit) => (b === board ? rpc(() => stub.ready(agent, limit)) : wrongBoard(b)),
+  };
+}
+
+/**
+ * The A2A projection's view of one board object, over RPC: only this
+ * board. A failed RPC is thrown as it is; `a2aCall` reports it to its
+ * `onError` once and gives the client a fixed message.
+ */
+export function boardTasks(board: string, stub: Pick<BoardRpc, "cards">): TaskHost {
+  return {
+    cards: async (b, agent, query) => (b === board ? stub.cards(agent, query) : wrongBoard(b)),
   };
 }

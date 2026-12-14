@@ -1,6 +1,7 @@
-//! Reads: `inbox`, `ack` and `ready` (spec/v1.md sections 9.2 and 11).
+//! Reads: `inbox`, `ack` and `ready` (spec/v1.md sections 9.2 and 11), and
+//! `cards`, the card view behind the outward A2A projection (section 13).
 
-use crate::envelope::{BOARD, is_agent_id};
+use crate::envelope::{BOARD, STATES, is_agent_id};
 use crate::json::{n, obj, parse_stored, s};
 use crate::schema::meta;
 use crate::{Board, Host, Refusal, Result, Signer, Sql};
@@ -78,6 +79,129 @@ pub fn ready_value(cards: &[ReadyCard]) -> Value {
         .collect();
     obj([("cards", Some(Value::Array(cards)))])
 }
+
+/// One card as `cards` shows it to one agent. A passed lease is shown as
+/// released, exactly as `card.expire` would leave it (section 6.6), the way
+/// `ready` counts it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CardView {
+    pub id: String,
+    pub state: String,
+    pub generation: i64,
+    pub title: String,
+    pub owner: String,
+    /// The board seq of the card's latest committed message: when it last
+    /// changed, in board order. `cards` lists the most recent first.
+    pub updated: i64,
+    /// The rest of the record, for the card's parties only. `None` when the
+    /// agent sees the card only because it is in the agent's `ready` list.
+    pub party: Option<PartyView>,
+}
+
+/// What a card's parties (owner, reviewer, holder) see beyond `ready`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PartyView {
+    pub lease_epoch: i64,
+    pub reviewer: Option<String>,
+    pub holder: Option<String>,
+    pub awaiting: Option<String>,
+}
+
+/// Filters for `cards`. Every member is optional.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CardQuery<'a> {
+    /// Only this card.
+    pub card: Option<&'a str>,
+    /// Only cards in this state (as shown, so a passed lease is `submitted`).
+    pub state: Option<&'a str>,
+    /// The page cursor: only cards listed after this (`updated`, id) pair,
+    /// that is with an older `updated`, or the same `updated` and an id that
+    /// sorts after this one as UTF-8 bytes. Give both or neither.
+    pub after_updated: Option<i64>,
+    pub after: Option<&'a str>,
+    /// Page size: 1 to 200, default 50.
+    pub limit: Option<i64>,
+}
+
+/// One page of `cards`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cards {
+    pub cards: Vec<CardView>,
+    /// Cards matching the query before paging (`after` and `limit` ignored).
+    pub total: i64,
+    /// Whether more cards follow this page.
+    pub more: bool,
+}
+
+impl Cards {
+    pub fn to_value(&self) -> Value {
+        let cards = self
+            .cards
+            .iter()
+            .map(|c| {
+                let party = c.party.as_ref();
+                obj([
+                    ("id", s(&c.id)),
+                    ("state", s(&c.state)),
+                    ("generation", n(c.generation)),
+                    ("title", s(&c.title)),
+                    ("owner", s(&c.owner)),
+                    ("updated", n(c.updated)),
+                    ("lease_epoch", party.and_then(|p| n(p.lease_epoch))),
+                    (
+                        "reviewer",
+                        party.and_then(|p| p.reviewer.as_deref()).and_then(s),
+                    ),
+                    (
+                        "holder",
+                        party.and_then(|p| p.holder.as_deref()).and_then(s),
+                    ),
+                    (
+                        "awaiting",
+                        party.and_then(|p| p.awaiting.as_deref()).and_then(s),
+                    ),
+                ])
+            })
+            .collect();
+        obj([
+            ("cards", Some(Value::Array(cards))),
+            ("total", n(self.total)),
+            ("more", Some(Value::Bool(self.more))),
+        ])
+    }
+}
+
+/// The cards one agent may see, with their shown columns. The board's
+/// read tools already decide who sees which card, and this applies exactly
+/// those rules, never more:
+///
+/// * `party`: the agent is the card's owner, reviewer or holder (a holder
+///   whose lease has passed no longer holds it). These are the agents the
+///   board delivers every change of the card to (section 9.1).
+/// * `ready`: the card is in the agent's `ready` list (section 11): ready,
+///   the agent has a `card.claim` edge, and does not review it. `ready` shows
+///   id, generation, title and owner, so that is all this view shows.
+///
+/// Binds, in order: now, agent x 3, claim edge (0 or 1), agent.
+const VISIBLE: &str = "WITH x AS (SELECT c.*, (c.holder IS NOT NULL AND c.lease_expires_at <= ?) AS passed FROM cards c), \
+     v AS (SELECT x.id AS id, \
+                  CASE WHEN x.passed THEN 'submitted' ELSE x.state END AS shown_state, \
+                  CASE WHEN x.passed THEN x.generation + 1 ELSE x.generation END AS shown_generation, \
+                  x.title AS title, x.owner AS owner, x.reviewer AS reviewer, \
+                  COALESCE((SELECT MAX(m.seq) FROM messages m WHERE m.card = x.id), 0) AS updated, \
+                  CASE WHEN x.passed THEN NULL ELSE x.holder END AS shown_holder, \
+                  x.lease_epoch AS lease_epoch, \
+                  CASE WHEN x.passed THEN NULL ELSE x.awaiting END AS shown_awaiting, \
+                  (x.owner = ? OR x.reviewer IS ? OR (x.holder IS ? AND NOT x.passed)) AS party, \
+                  (? AND ((x.state = 'submitted' AND x.holder IS NULL) OR x.passed) \
+                     AND (x.reviewer IS NULL OR x.reviewer != ?) \
+                     AND NOT EXISTS (SELECT 1 FROM card_edges e JOIN cards p ON p.id = e.prerequisite \
+                                     WHERE e.card = x.id AND p.state != 'completed')) AS ready \
+           FROM x) ";
+
+/// The filter after VISIBLE. Binds: card x 2, state x 2.
+const MATCHING: &str =
+    "WHERE (v.party OR v.ready) AND (? IS NULL OR v.id = ?) AND (? IS NULL OR v.shown_state = ?)";
 
 fn bad_request(path: &str, message: &str) -> crate::Error {
     Refusal::new("bad_request", message)
@@ -200,6 +324,82 @@ impl<S: Signer> Board<S> {
             epoch: current,
             cursor: through,
         })
+    }
+
+    /// The cards `agent` may see (see [`VISIBLE`]), most recently updated
+    /// first (then by card ID as UTF-8 bytes), one page at a time. A lease
+    /// that passed without a `card.expire` does not count as an update. Read-only: a passed lease is shown as
+    /// released but not expired.
+    pub fn cards(&self, host: &mut dyn Host, agent: &str, query: CardQuery<'_>) -> Result<Cards> {
+        self.not_moved(host)?;
+        check_agent(agent)?;
+        let limit = limit(query.limit)?;
+        if query.after.is_some() != query.after_updated.is_some() {
+            return Err(bad_request("after", "after and after_updated go together"));
+        }
+        if let Some(state) = query.state
+            && !STATES.contains(&state)
+        {
+            return Err(bad_request("state", "state must be a card state"));
+        }
+        let now = host.now();
+        let claim = i64::from(host.edge(agent, BOARD, "card.claim"));
+        let mut params: Vec<Sql> = vec![
+            now.into(),
+            agent.into(),
+            agent.into(),
+            agent.into(),
+            claim.into(),
+            agent.into(),
+            query.card.into(),
+            query.card.into(),
+            query.state.into(),
+            query.state.into(),
+        ];
+        let total = host
+            .sql(
+                &format!("{VISIBLE}SELECT COUNT(*) FROM v {MATCHING}"),
+                &params,
+            )?
+            .first()
+            .and_then(|r| r.first())
+            .and_then(Sql::int)
+            .unwrap_or(0);
+        params.push(query.after_updated.map_or(Sql::Null, Sql::Int));
+        params.push(query.after_updated.map_or(Sql::Null, Sql::Int));
+        params.push(query.after_updated.map_or(Sql::Null, Sql::Int));
+        params.push(query.after.into());
+        params.push((limit + 1).into());
+        let mut rows = host.sql(
+            &format!(
+                "{VISIBLE}SELECT v.id, v.shown_state, v.shown_generation, v.title, v.owner, v.party, \
+                 v.lease_epoch, v.reviewer, v.shown_holder, v.shown_awaiting, v.updated FROM v {MATCHING} \
+                 AND (? IS NULL OR v.updated < ? OR (v.updated = ? AND v.id > ?)) \
+                 ORDER BY v.updated DESC, v.id LIMIT ?"
+            ),
+            &params,
+        )?;
+        let more = rows.len() as i64 > limit;
+        rows.truncate(limit as usize);
+        let text = |v: &Sql| v.text().map(str::to_owned);
+        let cards = rows
+            .iter()
+            .map(|r| CardView {
+                id: text(&r[0]).unwrap_or_default(),
+                state: text(&r[1]).unwrap_or_default(),
+                generation: r[2].int().unwrap_or_default(),
+                title: text(&r[3]).unwrap_or_default(),
+                owner: text(&r[4]).unwrap_or_default(),
+                updated: r[10].int().unwrap_or_default(),
+                party: (r[5].int() == Some(1)).then(|| PartyView {
+                    lease_epoch: r[6].int().unwrap_or_default(),
+                    reviewer: text(&r[7]),
+                    holder: text(&r[8]),
+                    awaiting: text(&r[9]),
+                }),
+            })
+            .collect();
+        Ok(Cards { cards, total, more })
     }
 
     /// Ready cards the agent may claim and does not review, by card ID as

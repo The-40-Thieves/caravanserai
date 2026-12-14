@@ -15,6 +15,7 @@ import { afterAll, beforeAll, describe } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { a2aHandler } from "../src/a2a";
 import { homeHandler } from "../src/home";
 import { BoardHost } from "../src/host";
 import { mcpHandler } from "../src/mcp";
@@ -55,7 +56,16 @@ describe.skipIf(!present)("conformance: bun host", () => {
       onError: () => {},
     });
     const home = homeHandler(host);
-    const server = Bun.serve({ port: 0, fetch: async (req) => (await home(req)) ?? mcp(req) });
+    const a2a = a2aHandler({
+      host,
+      locator,
+      authenticate: (t) => {
+        if (t === THROWING_TOKEN) throw new Error("token check unavailable");
+        return TOKENS[t];
+      },
+      onError: () => {},
+    });
+    const server = Bun.serve({ port: 0, fetch: async (req) => (await home(req)) ?? (await a2a(req)) ?? mcp(req) });
     const origin = `http://localhost:${server.port}`;
     return { dir, host, server, url: new URL(`${origin}/mcp`), origin, locator };
   }
@@ -67,6 +77,8 @@ describe.skipIf(!present)("conformance: bun host", () => {
       key,
       locator: at.locator(board),
       mcp: at.url,
+      a2a: new URL(`${at.origin}/boards/${board}/a2a`),
+      agentCard: new URL(`${at.origin}/boards/${board}/.well-known/agent-card.json`),
       agent: (name) => mcpAgent(at.url, token(name)),
       withToken: (t) => mcpAgent(at.url, t),
       async knobs(k) {

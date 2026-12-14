@@ -9,6 +9,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { verifyChain } from "@caravanserai/conformance/verify";
+import { verifyAgentCard } from "@caravanserai/core/a2a";
 import { freePort, partyline, startWrangler, WASM } from "./wrangler";
 
 const present = existsSync(WASM);
@@ -368,5 +369,49 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
     expect(ok.status).toBe(200);
     expect(await ok.json()).toMatchObject({ board: b, record: expect.any(String) });
     expect((await fetch(new URL(`/b/boards/${b}/home`, base))).status).toBe(200);
+  });
+
+  test("A2A: Agent Cards are unsigned at home A, signed with home B's card key, and unknown boards have none", async () => {
+    const { board: a } = await newBoard();
+    const unsigned = (await (await fetch(new URL(`/boards/${a}/.well-known/agent-card.json`, base))).json()) as Structured;
+    expect(unsigned.signatures).toBeUndefined();
+    expect(unsigned.supportedInterfaces[0].url).toBe(`https://a.home.test/boards/${a}/a2a`);
+
+    const { board: b } = await newBoard("/b");
+    const signed = (await (await fetch(new URL(`/b/boards/${b}/.well-known/agent-card.json`, base))).json()) as Structured;
+    expect(signed.signatures).toHaveLength(1);
+    const key = Uint8Array.from(Buffer.from("sqQU0o9F6wmkc01SiHf6oHCKK2761vzQdH9IKsmUWwE", "base64url"));
+    expect(await verifyAgentCard(signed, key)).toBe(true);
+    expect(JSON.parse(Buffer.from(signed.signatures[0].protected, "base64url").toString())).toEqual({ alg: "EdDSA", kid: "test-card-key", typ: "JOSE" });
+    // Any changed member breaks the signature.
+    expect(await verifyAgentCard({ ...signed, name: "someone else" }, key)).toBe(false);
+
+    const ghost = await fetch(new URL("/boards/01ARZ3NDEKTSV4RRFFQ69G5FAV/.well-known/agent-card.json", base));
+    expect(ghost.status).toBe(404);
+    expect(await ghost.json()).toMatchObject({ error: "wrong_board" });
+  });
+
+  test("A2A: the endpoint is under the board's protected resource", async () => {
+    // A board not hosted here is 404 before the token check, as on the Bun host.
+    const ghost = await fetch(new URL("/boards/01ARZ3NDEKTSV4RRFFQ69G5FAV/a2a", base), { method: "POST", body: "{}" });
+    expect(ghost.status).toBe(404);
+    expect(await ghost.json()).toMatchObject({ error: "wrong_board" });
+    const { board: b } = await newBoard();
+    const challenge = await fetch(new URL(`/boards/${b}/a2a`, base), { method: "POST", body: "{}" });
+    expect(challenge.status).toBe(401);
+    expect(challenge.headers.get("www-authenticate")).toContain(`/.well-known/oauth-protected-resource/boards/${b}`);
+    // A token for another resource is refused there too.
+    const elsewhere = await fetch(new URL(`/boards/${b}/a2a`, base), {
+      method: "POST",
+      headers: { authorization: "Bearer tok-elsewhere", "a2a-version": "1.0" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ListTasks" }),
+    });
+    expect(elsewhere.status).toBe(401);
+    const listed = await fetch(new URL(`/boards/${b}/a2a`, base), {
+      method: "POST",
+      headers: { authorization: "Bearer tok-alice", "a2a-version": "1.0" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ListTasks" }),
+    });
+    expect(await listed.json()).toEqual({ jsonrpc: "2.0", id: 1, result: { tasks: [], nextPageToken: "", pageSize: 50, totalSize: 0 } });
   });
 });
