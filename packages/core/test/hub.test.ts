@@ -3,8 +3,8 @@
 
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import type { Store } from "@caravanserai/core/board";
-import type { SqlValue } from "@caravanserai/core";
+import type { Store } from "../src/board";
+import type { SqlValue } from "../src/index";
 import { Hub, parseCursor, REPLAY_BUDGET, RETAIN_EVENTS, RETAIN_MS, type HubSocket } from "../src/hub";
 
 type Frame = { t: string; [k: string]: unknown };
@@ -136,6 +136,23 @@ describe("partyline hub", () => {
     const s = new FakeSocket();
     second.open(s, "bob", { epoch, seq: 0 });
     expect(s.frames[1]).toEqual({ t: "event", seq: 1, event: { i: 1 } });
+  });
+
+  test("publish refuses to run inside an open transaction; append then deliver after commit", () => {
+    const db = new Database(":memory:");
+    const sock = new FakeSocket();
+    const hub = new Hub(store(db), () => [sock], { inTransaction: () => db.inTransaction });
+    expect(() => db.transaction(() => hub.publish("bob", { i: 1 }))()).toThrow(/inside a transaction/);
+    expect(sock.frames).toEqual([]);
+    // The host's way: append inside the transaction, deliver after commit.
+    let frame = "";
+    db.transaction(() => {
+      frame = hub.append("bob", { i: 2 }).frame;
+      expect(sock.frames).toEqual([]);
+    })();
+    expect(sock.frames).toEqual([]);
+    hub.deliver("bob", frame);
+    expect(sock.frames).toEqual([{ t: "event", seq: 1, event: { i: 2 } }]);
   });
 
   test("a socket that throws on send is reported; the others still get the event", () => {

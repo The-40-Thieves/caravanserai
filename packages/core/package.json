@@ -9,10 +9,13 @@
     ".": "./src/index.ts",
     "./board": "./src/board.ts",
     "./bun": "./src/bun.ts",
+    "./home": "./src/home.ts",
     "./host": "./src/host.ts",
+    "./hub": "./src/hub.ts",
     "./tools": "./src/tools.ts",
     "./mcp": "./src/mcp.ts",
-    "./ulid": "./src/ulid.ts"
+    "./ulid": "./src/ulid.ts",
+    "./wake": "./src/wake.ts"
   },
   "dependencies": {
     "@caravanserai/jcs": "workspace:*",

@@ -1,0 +1,214 @@
+// The partyline wake stream for the Bun host (spec section 9.3, THE-1926):
+//
+//   GET /boards/{board}/partyline/wake/{agent}?v=1[&cursor={epoch}.{seq}]
+//
+// a WebSocket that carries the agent's wake events, in partyline v1 log mode,
+// so the per-machine daemon reads a Bun-homed board with partyline-client
+// exactly as it reads one on the Durable Object host. The token is the one
+// the board's tools take, in the Authorization header or, for clients that
+// cannot set headers, as `?token=`. The checks, their order and their close
+// codes are the Durable Object host's (packages/worker): a refused stream is
+// accepted, then closed with the protocol's code.
+//
+//   const wake = wakeHandler({ host, authenticate });
+//   Bun.serve({
+//     websocket: wake.websocket,
+//     async fetch(req, server) {
+//       const r = await wake.fetch(req, server);
+//       if (r !== undefined) return r ?? undefined;
+//       return (await home(req)) ?? mcp(req);
+//     },
+//   });
+
+import type { ServerWebSocket, WebSocketHandler } from "bun";
+import type { WakeSocket } from "./host";
+import { CHANNEL, CLOSE, type Cursor, parseCursor } from "./hub";
+
+type Json = Record<string, unknown>;
+
+/** The spec's agent_id grammar (section 2). `@board` and other board names never match. */
+const AGENT_ID = /^[A-Za-z0-9._:/+-][A-Za-z0-9._:@/+-]{0,255}$/;
+// Anchored at both ends: a home locator has no path before /boards/ (section
+// 12.1). A board is a ULID, so any other path passes through to the next handler.
+const PATH = /^\/boards\/([0-9A-HJKMNP-TV-Z]{26})\/partyline\/([^/]+)\/([^/]+)$/;
+
+/** What the stream needs from a host. BoardHost implements it. */
+export interface WakeHost {
+  /** The new home's locator if the board has moved away. */
+  moved(board: string): string | undefined;
+  /** Whether the host has the board in any state. */
+  has(board: string): boolean;
+  /** Boards that failed to open, with the reason. */
+  unavailable(): Map<string, string>;
+  /** Start the stream on `socket`, or return the refusal the board gives instead. */
+  openWake(board: string, agent: string, socket: WakeSocket, cursor: Cursor | undefined): Promise<Json | undefined>;
+  /** Forget a socket that has closed. */
+  closeWake(board: string, agent: string, socket: WakeSocket): void;
+}
+
+export interface WakeOptions {
+  host: WakeHost;
+  /**
+   * The token check (section 14): the agent id for a bearer token, or
+   * undefined to refuse; throw when the check itself fails. The same check
+   * the MCP endpoint uses fits; this one is also told the board.
+   */
+  authenticate: (token: string, board: string) => string | undefined | Promise<string | undefined>;
+  /**
+   * Called when the stream fails on the server side, and the socket closes
+   * with 1011 (or the request gets 503): `authenticate` throws (`during` is
+   * "token check") or the host fails to open the stream ("open").
+   * Default: console.error.
+   */
+  onError?: (error: unknown, during: "token check" | "open") => void;
+}
+
+/** What a wake socket carries: the close it was refused with, or the stream it serves. */
+export type WakeData =
+  | { refuse: { code: number; reason: string } }
+  | { board: string; agent: string; cursor: Cursor | undefined; closed: boolean };
+
+/** What the handler needs from Bun's server: the upgrade. */
+export interface WakeServer {
+  upgrade(request: Request, options: { data: WakeData }): boolean;
+}
+
+export interface WakeHandler {
+  /**
+   * Bun.serve's fetch for the wake path. Resolves to undefined for any other
+   * path, so it composes with other handlers; to null once the request is
+   * upgraded (Bun.serve's fetch then returns nothing); to a Response for a
+   * plain HTTP request on the path.
+   */
+  fetch(req: Request, server: WakeServer): Promise<Response | null | undefined>;
+  /** Bun.serve's `websocket` option. */
+  websocket: WebSocketHandler<WakeData>;
+}
+
+function unauthenticated(message: string): Response {
+  return Response.json(
+    { error: "unauthenticated", message },
+    { status: 401, headers: { "WWW-Authenticate": 'Bearer realm="caravanserai"' } },
+  );
+}
+
+/** The wake stream: a fetch handler for its path and the socket handler behind it. */
+export function wakeHandler(options: WakeOptions): WakeHandler {
+  const { host } = options;
+  const report = (e: unknown, during: "token check" | "open") => {
+    try {
+      (options.onError ?? ((err, what) => console.error(`wake stream: ${what} failed`, err)))(e, during);
+    } catch {
+      // A broken reporter must not turn the refusal into a failed request.
+    }
+  };
+
+  async function fetch(req: Request, server: WakeServer): Promise<Response | null | undefined> {
+    const url = new URL(req.url);
+    const m = PATH.exec(url.pathname);
+    if (!m) return undefined;
+    const board = m[1]!;
+    const upgrade = req.headers.get("upgrade")?.toLowerCase() === "websocket";
+
+    const accept = (data: WakeData): Response | null =>
+      server.upgrade(req, { data }) ? null : new Response("WebSocket upgrade failed", { status: 400 });
+    // A browser cannot read an upgrade's response: refuse by accepting, then
+    // closing with the code. A plain HTTP request gets `http` instead.
+    const refuse = (code: number, reason: string, http: () => Response): Response | null =>
+      upgrade ? accept({ refuse: { code, reason } }) : http();
+
+    // Section 10 step 1: a moved board is answered before the token check.
+    const moved = host.moved(board);
+    if (moved !== undefined) {
+      return refuse(CLOSE.forbidden, "board moved", () =>
+        Response.json({ error: "moved", message: `board ${board} has moved`, details: { home: moved } }, { status: 409 }),
+      );
+    }
+
+    // Partyline carries the token in the connect URL for clients that cannot
+    // set headers. Either way it is only checked, never kept or logged.
+    const header = req.headers.get("authorization");
+    const token =
+      header !== null ? /^Bearer[ \t]+(\S+)[ \t]*$/i.exec(header)?.[1] : upgrade ? url.searchParams.get("token") || undefined : undefined;
+    if (token === undefined) {
+      return refuse(CLOSE.unauthorized, "token refused", () => unauthenticated("a bearer token is required"));
+    }
+    let agent: string | undefined;
+    try {
+      agent = await options.authenticate(token, board);
+    } catch (e) {
+      // A check that failed says nothing about the token: a server error,
+      // which a client retries, not a refusal that sends it for a new token.
+      report(e, "token check");
+      return refuse(1011, "server error", () => Response.json({ error: "unavailable", message: "token check failed" }, { status: 503 }));
+    }
+    if (agent === undefined || !AGENT_ID.test(agent)) {
+      return refuse(CLOSE.unauthorized, "token refused", () => unauthenticated("token refused"));
+    }
+    if (!upgrade) return new Response("expected a WebSocket upgrade", { status: 426 });
+
+    let channel: string;
+    let id: string;
+    try {
+      channel = decodeURIComponent(m[2]!);
+      id = decodeURIComponent(m[3]!);
+    } catch {
+      return accept({ refuse: { code: CLOSE.malformed, reason: "malformed path" } });
+    }
+    if (channel !== CHANNEL) return accept({ refuse: { code: CLOSE.malformed, reason: "unknown channel" } });
+    // An agent reads only its own wake events.
+    if (id !== agent) return accept({ refuse: { code: CLOSE.forbidden, reason: "not this agent's channel" } });
+
+    // 1011 for a board that failed to open: a server error, retried with backoff.
+    if (host.unavailable().has(board)) return accept({ refuse: { code: 1011, reason: "board unavailable" } });
+    if (!host.has(board)) return accept({ refuse: { code: CLOSE.forbidden, reason: "board unavailable" } });
+
+    const v = url.searchParams.get("v");
+    if (v === null) return accept({ refuse: { code: CLOSE.malformed, reason: "v is required" } });
+    if (v !== "1") return accept({ refuse: { code: CLOSE.version, reason: "protocol version not supported" } });
+    const cursorText = url.searchParams.get("cursor");
+    const cursor = cursorText === null ? undefined : parseCursor(cursorText);
+    if (cursorText !== null && !cursor) return accept({ refuse: { code: CLOSE.malformed, reason: "malformed cursor" } });
+
+    return accept({ board, agent, cursor, closed: false });
+  }
+
+  const websocket: WebSocketHandler<WakeData> = {
+    data: {} as WakeData,
+    async open(ws: ServerWebSocket<WakeData>) {
+      const data = ws.data;
+      if ("refuse" in data) {
+        ws.close(data.refuse.code, data.refuse.reason);
+        return;
+      }
+      let refused: Awaited<ReturnType<WakeHost["openWake"]>>;
+      try {
+        refused = await host.openWake(data.board, data.agent, ws, data.cursor);
+      } catch (e) {
+        // A server error: the client retries with backoff.
+        report(e, "open");
+        ws.close(1011, "server error");
+        return;
+      }
+      if (refused) {
+        // The board moved, or stopped serving, since the upgrade.
+        ws.close("error" in refused ? CLOSE.forbidden : 1011, "board unavailable");
+        return;
+      }
+      // Closed while the stream was opening: close() found nothing to forget.
+      if (data.closed) host.closeWake(data.board, data.agent, ws);
+    },
+    message(ws, message) {
+      // The only client message is partyline's heartbeat.
+      if (message === "ping") ws.send("pong");
+    },
+    close(ws) {
+      const data = ws.data;
+      if ("refuse" in data) return;
+      data.closed = true;
+      host.closeWake(data.board, data.agent, ws);
+    },
+  };
+
+  return { fetch, websocket };
+}

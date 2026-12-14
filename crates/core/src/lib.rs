@@ -1,5 +1,8 @@
 //! The caravanserai board core (THE-1919, THE-1997): spec/v1.md sections 4 to 12, host-independent.
 //!
+//! It also holds the pure checks a client needs to find a board (section
+//! 12.2 tickets, 12.3 home records): see [`Ticket`] and [`choose_home`].
+//!
 //! The core owns the rules; the host owns I/O. A host gives the core one
 //! [`Host`] (SQL, clock and the three in-transaction policies of section 14)
 //! and one [`Signer`] (the board key). The host also owns transactions:
@@ -26,6 +29,7 @@ mod envelope;
 mod error;
 mod home;
 mod json;
+mod locate;
 mod read;
 mod receipt;
 mod schema;
@@ -34,10 +38,12 @@ mod write;
 pub use caravanserai_jcs as jcs;
 pub use envelope::{
     BOARD, Envelope, Kind, is_agent_id, is_board_id, is_home_locator, is_id, is_key_id,
+    locator_names_board,
 };
 pub use error::Refusal;
 pub use home::HOME_DOMAIN;
 pub use json::{Obj, obj};
+pub use locate::{HomeChoice, HomeRecord, TICKET_PREFIX, Ticket, choose_home, verify_home_record};
 pub use read::{Ack, Inbox, InboxItem, ReadyCard, ready_value};
 pub use receipt::{
     Ed25519Signer, HostSigner, RECEIPT_DOMAIN, Signer, b64url, b64url_decode, verify_chain,

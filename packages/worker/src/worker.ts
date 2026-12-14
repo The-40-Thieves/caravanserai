@@ -22,7 +22,7 @@ import {
 } from "@cloudflare/workers-oauth-provider";
 import type { AuthInfo } from "@modelcontextprotocol/server";
 import { createMcpHandler } from "agents/mcp/server";
-import { CHANNEL, CLOSE } from "./hub";
+import { CHANNEL, CLOSE } from "@caravanserai/core/hub";
 import { AGENT_HEADER, type BoardRpc, closedSocket, movedRefusal } from "./object";
 import { toolServer } from "./mcp";
 import { boardTools } from "./tools";

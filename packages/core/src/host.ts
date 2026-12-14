@@ -8,9 +8,12 @@
 //                    (absent when a `signer` holds the board key instead)
 //   host.lock        held under an exclusive SQLite lock by the owning host
 //
-// Transports (the MCP tool surface, THE-1923, and the partyline stream,
-// THE-1926) sit on top of this: they call send/inbox/ack/ready and
-// subscribe to wake events.
+// Transports sit on top of this: the MCP tool surface (mcp.ts, THE-1923)
+// calls send/inbox/ack/ready, and the partyline wake stream (wake.ts,
+// THE-1926) calls openWake/closeWake. Each board keeps its wake events in its
+// own store, written in the same transaction as the write that produced
+// them (the hub of hub.ts, shared with the Durable Object host), and sends
+// them to the recipient's open sockets once that write has committed.
 //
 // Moving a board (spec section 12.4) is an operator call, never a tool:
 // move() on the old home, import() on the new one, then releaseKey() on the
@@ -22,6 +25,7 @@ import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, rea
 import { join, resolve } from "node:path";
 import { checkKey, movedTo, type Store, storedHomeRecord } from "./board";
 import { BunBoard, type Committed, type Policy } from "./bun";
+import { CLOSE, type Cursor, Hub, type HubSocket } from "./hub";
 import { Core, type Signer } from "./index";
 import { ULID, ulid } from "./ulid";
 
@@ -42,6 +46,11 @@ export interface WakeEvent {
   seq: number;
   kind: string;
   card?: string;
+}
+
+/** A wake stream socket, as the host needs it: the hub sends frames, a move closes it. */
+export interface WakeSocket extends HubSocket {
+  close(code?: number, reason?: string): void;
 }
 
 /** Timer functions, injectable so tests can drive lease expiry. */
@@ -149,6 +158,8 @@ interface Open {
   board: BunBoard;
   now: () => number;
   db: Database;
+  /** The board's wake events: one partyline channel per recipient, in the board's store. */
+  hub: Hub;
   queue: Queue;
   timer: unknown;
   /** Bumped on every rearm, so a stale timer callback does nothing. */
@@ -260,6 +271,10 @@ export class BoardHost {
   /** Guards create() and the open map, so two callers never open one file twice. */
   readonly #registry = new Queue();
   readonly #listeners = new Set<(event: WakeEvent) => void>();
+  /** Open wake sockets, by board and then by agent. */
+  readonly #sockets = new Map<string, Map<string, Set<WakeSocket>>>();
+  /** Frames a write stored in its transaction, delivered once it commits. */
+  readonly #staged = new WeakMap<Committed, [string, string][]>();
   /** Boards in `dir` that failed to open at start-up, with the reason. */
   readonly #failed = new Map<string, string>();
   #closed = false;
@@ -425,6 +440,7 @@ export class BoardHost {
         open.db.close();
         this.#boards.delete(board);
         this.#gone.set(board, gone);
+        this.#closeSockets(board, CLOSE.forbidden, "board moved");
       }
     });
     return "export" in moved ? moved : this.#reexport(board, locator, moved);
@@ -493,6 +509,47 @@ export class BoardHost {
         throw e;
       }
     });
+  }
+
+  /**
+   * Open a partyline wake stream (spec section 9.3) for `agent` on a board:
+   * send Hello, then the replay or Reset its cursor asks for, then each of
+   * the agent's wake events as its write commits. The caller has checked
+   * the token and that it names `agent`. When the board cannot serve the
+   * stream this sends nothing and returns the refusal instead: `moved`,
+   * `wrong_board`, or a host error.
+   */
+  async openWake(board: string, agent: string, socket: WakeSocket, cursor: Cursor | undefined): Promise<Json | undefined> {
+    const ready = this.#serving(board);
+    if (ready) return ready;
+    const open = await this.#boards.get(board)!;
+    // Moved or closed while this call waited.
+    if (this.#closed) return { host_error: "host is closed" };
+    if (open.moved) return movedRefusal(board, open.moved.home);
+    let agents = this.#sockets.get(board);
+    if (!agents) this.#sockets.set(board, (agents = new Map()));
+    let set = agents.get(agent);
+    if (!set) agents.set(agent, (set = new Set()));
+    set.add(socket);
+    try {
+      // Synchronous, so no write commits between the replay and live events.
+      open.hub.open(socket, agent, cursor);
+    } catch (e) {
+      this.closeWake(board, agent, socket);
+      this.#report(e, { board, during: "wake" });
+      return { host_error: `board ${board} wake stream failed: ${e instanceof Error ? e.message : String(e)}` };
+    }
+    return undefined;
+  }
+
+  /** Forget a wake socket that has closed. */
+  closeWake(board: string, agent: string, socket: WakeSocket): void {
+    const agents = this.#sockets.get(board);
+    const set = agents?.get(agent);
+    if (!agents || !set) return;
+    set.delete(socket);
+    if (set.size === 0) agents.delete(agent);
+    if (agents.size === 0) this.#sockets.delete(board);
   }
 
   /** Listen for wake events from every board. Returns the unsubscribe function. */
@@ -564,6 +621,8 @@ export class BoardHost {
     }
     this.#boards.clear();
     this.#gone.clear();
+    // 1001, going away: a client reconnects from its cursor.
+    for (const board of [...this.#sockets.keys()]) this.#closeSockets(board, 1001, "host closing");
     this.#lock.db.close();
     held.delete(this.#lock.path);
   }
@@ -640,16 +699,8 @@ export class BoardHost {
    * cascades and rearm the board's timer before the next task starts.
    */
   async #with(board: string, task: (o: Open) => Json): Promise<Json> {
-    if (this.#closed) return { host_error: "host is closed" };
-    // Section 12.4 step 2: a moved board refuses every call with `moved`.
-    // (The MCP endpoint answers it before the token check; see mcp.ts.)
-    const gone = this.#gone.get(board);
-    if (gone) return movedRefusal(board, gone.home);
-    const failed = this.#failed.get(board);
-    if (failed !== undefined) return { host_error: `board ${board} is unavailable: ${failed}` };
-    if (!ULID.test(board) || !this.#boards.has(board)) {
-      return refusal("wrong_board", `board ${board} is not hosted here`, 400);
-    }
+    const ready = this.#serving(board);
+    if (ready) return ready;
     const open = await this.#boards.get(board)!;
     return open.queue.run(() => {
       if (this.#closed) return { host_error: "host is closed" };
@@ -661,6 +712,36 @@ export class BoardHost {
         this.#settle(open);
       }
     });
+  }
+
+  /** Undefined for a board this host serves now, or the refusal a call to it gets. */
+  #serving(board: string): Json | undefined {
+    if (this.#closed) return { host_error: "host is closed" };
+    // Section 12.4 step 2: a moved board refuses every call with `moved`.
+    // (The MCP endpoint answers it before the token check; see mcp.ts.)
+    const gone = this.#gone.get(board);
+    if (gone) return movedRefusal(board, gone.home);
+    const failed = this.#failed.get(board);
+    if (failed !== undefined) return { host_error: `board ${board} is unavailable: ${failed}` };
+    if (!ULID.test(board) || !this.#boards.has(board)) {
+      return refusal("wrong_board", `board ${board} is not hosted here`, 400);
+    }
+    return undefined;
+  }
+
+  /** Close every wake socket open on a board. */
+  #closeSockets(board: string, code: number, reason: string): void {
+    const agents = this.#sockets.get(board);
+    this.#sockets.delete(board);
+    for (const set of agents?.values() ?? []) {
+      for (const socket of set) {
+        try {
+          socket.close(code, reason);
+        } catch {
+          // Already closed.
+        }
+      }
+    }
   }
 
   /** Open an existing board from disk (start-up only; create() opens new ones). */
@@ -697,9 +778,18 @@ export class BoardHost {
       const policy = signer ? { ...this.#policy(board), sign: (m: Uint8Array) => signer.sign(m) } : this.#policy(board);
       const opened = core.call({ ...policy, sql: () => [] }, { op: "open", board, ...key }) as { ok?: { key: string } };
       if (!opened.ok) throw new Error(`board ${board} did not open: ${JSON.stringify(opened)}`);
+      const hub = new Hub(
+        {
+          sql: (statement, params) => db.query(statement).values(...params) as ReturnType<Store["sql"]>,
+          transaction: (fn) => db.transaction(fn)(),
+        },
+        (agent) => this.#sockets.get(board)?.get(agent) ?? [],
+        { onError: (e) => this.#report(e, { board, during: "wake" }), inTransaction: () => db.inTransaction },
+      );
       const bunBoard = new BunBoard(core, db, policy, {
-        onCommit: (c) => this.#emit(board, c),
-        onCommitError: (e) => this.#onError(e, { board, during: "wake" }),
+        beforeCommit: (c) => this.#stage(board, hub, c),
+        onCommit: (c) => this.#emit(board, hub, c),
+        onCommitError: (e) => this.#report(e, { board, during: "wake" }),
       });
       const init = bunBoard.init();
       if (!("ok" in init)) throw new Error(`board ${board} store refused: ${JSON.stringify(init)}`);
@@ -712,21 +802,64 @@ export class BoardHost {
       else if (recorded !== opened.ok.key) {
         throw new Error(`board ${board} key ${opened.ok.key} is not its recorded key ${String(recorded)}`);
       }
-      return { id: board, board: bunBoard, now: () => policy.now(), db, queue: new Queue(), timer: undefined, armed: 0, key: opened.ok.key };
+      return { id: board, board: bunBoard, now: () => policy.now(), db, hub, queue: new Queue(), timer: undefined, armed: 0, key: opened.ok.key };
     } catch (e) {
       db.close();
       throw e;
     }
   }
 
-  #emit(board: string, committed: Committed): void {
+  /**
+   * Store each wake event of a write in its recipient's channel, inside the
+   * write's transaction: the events commit with the write or not at all. A
+   * failure here is reported and loses only the hint (section 9.3); the
+   * agent still reads the write from its inbox.
+   */
+  #stage(board: string, hub: Hub, committed: Committed): void {
+    const frames: [string, string][] = [];
+    for (const event of committed.wake) {
+      const recipient = (event as { recipient?: unknown }).recipient;
+      if (typeof recipient !== "string") continue;
+      try {
+        frames.push([recipient, hub.append(recipient, event).frame]);
+      } catch (e) {
+        // Inside the write's transaction: a reporter that throws must not
+        // roll back the accepted write.
+        this.#report(e, { board, during: "wake" });
+      }
+    }
+    if (frames.length > 0) this.#staged.set(committed, frames);
+  }
+
+  /** Report an error through onError; a reporter that throws is ignored. */
+  #report(error: unknown, context: { board: string; during: string }): void {
+    try {
+      this.#onError(error, context);
+    } catch {
+      // A broken reporter must not undo or skip the work around it.
+    }
+  }
+
+  /** After a write commits: send its stored events to open sockets, then to listeners. */
+  #emit(board: string, hub: Hub, committed: Committed): void {
+    const frames = this.#staged.get(committed);
+    this.#staged.delete(committed);
+    // Each delivery on its own: one that throws (a reporter that throws, say)
+    // must not cost the other recipients or the listeners below their event.
+    for (const [recipient, frame] of frames ?? []) {
+      try {
+        hub.deliver(recipient, frame);
+      } catch (e) {
+        this.#report(e, { board, during: "wake" });
+      }
+    }
     for (const raw of committed.wake) {
       const event = raw as WakeEvent;
       for (const listener of this.#listeners) {
         try {
           listener(event);
         } catch (e) {
-          this.#onError(e, { board, during: "wake listener" });
+          this.#report(e, { board, during: "wake listener" });
         }
       }
     }

@@ -1,0 +1,352 @@
+// The Bun host's partyline wake stream (wake.ts) on a real Bun.serve, driven
+// over WebSockets as a partyline client, with the MCP endpoint and the home
+// route on the same server. It mirrors the Durable Object host's coverage in
+// packages/worker/test/worker.test.ts. Needs the release wasm build.
+
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Policy } from "../src/bun";
+import { homeHandler } from "../src/home";
+import { BoardHost } from "../src/host";
+import { mcpHandler } from "../src/mcp";
+import { wakeHandler } from "../src/wake";
+
+const WASM = new URL("../../../target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm", import.meta.url);
+const present = existsSync(WASM);
+if (!present && process.env.CI) throw new Error(`wasm module missing at ${WASM.pathname}`);
+
+const TOKENS: Record<string, string> = { "tok-alice": "alice", "tok-bob": "bob", "tok-board": "@board" };
+
+const policy: Policy = {
+  now: () => Date.now(),
+  edge: (s, r, k) => s === "alice" && r === "bob" && k === "message",
+  admit: () => undefined,
+  approve: () => ({ approval: "allow" }),
+};
+
+type Frame = { t: string; [k: string]: any };
+
+/** A partyline client socket that collects frames. */
+function partyline(url: string, init?: { headers: Record<string, string> }) {
+  const frames: Frame[] = [];
+  const raw: string[] = [];
+  let closed: { code: number; reason: string } | undefined;
+  const ws = init ? new WebSocket(url, init as unknown as string[]) : new WebSocket(url);
+  ws.onmessage = (e) => {
+    const text = String(e.data);
+    raw.push(text);
+    if (text !== "pong") frames.push(JSON.parse(text) as Frame);
+  };
+  ws.onclose = (e) => {
+    closed = { code: e.code, reason: e.reason };
+  };
+  const until = async (check: () => boolean, what: string, ms = 10_000) => {
+    const end = Date.now() + ms;
+    while (!check()) {
+      if (Date.now() > end) throw new Error(`timed out waiting for ${what}; frames ${JSON.stringify(frames)}; closed ${JSON.stringify(closed)}`);
+      await Bun.sleep(10);
+    }
+  };
+  return {
+    ws,
+    frames,
+    raw,
+    until,
+    /** Wait for the close the server sends right after accepting. */
+    async closedWith() {
+      await until(() => closed !== undefined, "close");
+      return closed!;
+    },
+    async close() {
+      ws.close(1000);
+      await until(() => closed !== undefined, "close");
+    },
+  };
+}
+
+const message = (board: string, id: string, kind = "message") => ({ v: 1, board, message_id: id, recipient: "bob", kind, payload: {} });
+
+const cleanup: (() => Promise<void> | void)[] = [];
+afterEach(async () => {
+  for (const fn of cleanup.splice(0).reverse()) await fn();
+});
+
+function tempDir(): string {
+  const d = mkdtempSync(join(tmpdir(), "caravanserai-wake-"));
+  cleanup.push(() => rmSync(d, { recursive: true, force: true }));
+  return d;
+}
+
+/** A host and one Bun.serve with the wake stream, the home route and MCP on it. */
+async function serve(dir = tempDir(), authenticate = (t: string): string | undefined => TOKENS[t]) {
+  const host = await BoardHost.start({
+    dir,
+    wasm: readFileSync(WASM),
+    policy: () => policy,
+    onError: () => {},
+    locator: (b) => `https://a.test/boards/${b}`,
+  });
+  let open = true;
+  const stopHost = async () => {
+    if (!open) return;
+    open = false;
+    server.stop(true);
+    await host.close();
+  };
+  cleanup.push(stopHost);
+  const wake = wakeHandler({ host, authenticate, onError: () => {} });
+  const home = homeHandler(host);
+  const mcp = mcpHandler({ host, authenticate });
+  const server = Bun.serve({
+    port: 0,
+    websocket: wake.websocket,
+    async fetch(req, srv) {
+      const r = await wake.fetch(req, srv);
+      if (r !== undefined) return r ?? undefined;
+      return (await home(req)) ?? mcp(req);
+    },
+  });
+  const base = `127.0.0.1:${server.port}`;
+  const wakeUrl = (board: string, agent: string, query: string) =>
+    `ws://${base}/boards/${board}/partyline/wake/${encodeURIComponent(agent)}?${query}`;
+  return { host, server, base, wakeUrl, stop: stopHost };
+}
+
+describe.skipIf(!present)("Bun host: partyline wake stream", () => {
+  test("Hello, live wake events after an MCP send, replay from a cursor, Reset for another epoch, heartbeat", async () => {
+    const { host, base, wakeUrl } = await serve();
+    const { board } = await host.create();
+
+    const bob = partyline(wakeUrl(board, "bob", "v=1&token=tok-bob"));
+    await bob.until(() => bob.frames.length >= 1, "hello");
+    const hello = bob.frames[0]!;
+    expect(hello).toMatchObject({ t: "hello", v: 1, mode: "log" });
+    const [epoch, head] = (hello.head as string).split(".").map(Number) as [number, number];
+
+    const c = new Client({ name: "test", version: "1" });
+    await c.connect(
+      new StreamableHTTPClientTransport(new URL(`http://${base}/mcp`), { requestInit: { headers: { Authorization: "Bearer tok-alice" } } }),
+    );
+    for (const id of ["w1", "w2"]) {
+      const r = await c.callTool({ name: "send", arguments: { envelope: message(board, id) } });
+      expect(r.isError).not.toBe(true);
+    }
+    await c.close();
+    await bob.until(() => bob.frames.length >= 3, "two events");
+    expect(bob.frames[1]).toMatchObject({
+      t: "event",
+      seq: head + 1,
+      event: { v: 1, board, recipient: "bob", kind: "message", dseq: expect.any(Number), seq: expect.any(Number) },
+    });
+    expect(bob.frames[2]).toMatchObject({ t: "event", seq: head + 2 });
+
+    bob.ws.send("ping");
+    await bob.until(() => bob.raw.includes("pong"), "pong");
+    await bob.close();
+
+    // Reconnect from the first event's cursor: exactly the one after it.
+    const back = partyline(wakeUrl(board, "bob", `v=1&token=tok-bob&cursor=${epoch}.${head + 1}`));
+    await back.until(() => back.frames.length >= 2, "replay");
+    expect(back.frames.map((f) => f.t)).toEqual(["hello", "event"]);
+    expect(back.frames[1]).toMatchObject({ seq: head + 2 });
+    await back.close();
+
+    // Caught up: Hello alone.
+    const current = partyline(wakeUrl(board, "bob", `v=1&token=tok-bob&cursor=${epoch}.${head + 2}`));
+    await current.until(() => current.frames.length >= 1, "hello");
+    await Bun.sleep(50);
+    expect(current.frames).toEqual([{ t: "hello", v: 1, mode: "log", head: `${epoch}.${head + 2}` }]);
+    await current.close();
+
+    const reset = partyline(wakeUrl(board, "bob", `v=1&token=tok-bob&cursor=${epoch === 1 ? 2 : epoch - 1}.1`));
+    await reset.until(() => reset.frames.length >= 2, "reset");
+    expect(reset.frames[1]).toEqual({ t: "reset", head: `${epoch}.${head + 2}` });
+    await reset.close();
+
+    // Each agent reads only its own channel: alice saw none of bob's events.
+    const alice = partyline(wakeUrl(board, "alice", "v=1&token=tok-alice"));
+    await alice.until(() => alice.frames.length >= 1, "hello");
+    expect(alice.frames[0]).toMatchObject({ t: "hello", head: expect.stringMatching(/\.0$/) });
+    await alice.close();
+  });
+
+  test("events are stored with the write: a refused write publishes nothing, and the log outlives a restart", async () => {
+    const dir = tempDir();
+    const first = await serve(dir);
+    const { board } = await first.host.create();
+    const bob = partyline(first.wakeUrl(board, "bob", "v=1&token=tok-bob"));
+    await bob.until(() => bob.frames.length >= 1, "hello");
+    const [epoch, head] = (bob.frames[0]!.head as string).split(".").map(Number) as [number, number];
+
+    // Refused by the edge policy: no event is sent and none is stored.
+    expect(await first.host.send("alice", message(board, "r1", "other"))).toHaveProperty("error");
+    expect(await first.host.send("alice", message(board, "m1"))).toHaveProperty("ok");
+    await bob.until(() => bob.frames.length >= 2, "event");
+    await Bun.sleep(50);
+    expect(bob.frames.slice(1)).toEqual([expect.objectContaining({ t: "event", seq: head + 1 })]);
+    const listened: unknown[] = [];
+    first.host.subscribe((e) => listened.push(e));
+    expect(await first.host.send("alice", message(board, "m2"))).toHaveProperty("ok");
+    await bob.until(() => bob.frames.length >= 3, "second event");
+    expect(listened).toEqual([bob.frames[2]!.event]);
+
+    // Closing the host closes the socket; a new host on the same directory
+    // replays from the board's own store.
+    await first.stop();
+    expect(await bob.closedWith()).toMatchObject({ code: 1001 });
+    const second = await serve(dir);
+    const back = partyline(second.wakeUrl(board, "bob", `v=1&token=tok-bob&cursor=${epoch}.${head}`));
+    await back.until(() => back.frames.length >= 3, "replay");
+    expect(back.frames.map((f) => [f.t, f.seq])).toEqual([
+      ["hello", undefined],
+      ["event", head + 1],
+      ["event", head + 2],
+    ]);
+    expect(back.frames[0]).toMatchObject({ head: `${epoch}.${head + 2}` });
+    expect(back.frames[1]!.event).toEqual(bob.frames[1]!.event);
+    await back.close();
+  });
+
+  test("refusals: accepted, then closed with the protocol's code", async () => {
+    let fail = false;
+    const { host, wakeUrl } = await serve(undefined, (t) => {
+      if (fail) throw new Error("issuer unreachable");
+      return TOKENS[t];
+    });
+    const { board } = await host.create();
+    const closed = async (url: string, headers?: Record<string, string>) => partyline(url, headers && { headers }).closedWith();
+
+    expect(await closed(wakeUrl(board, "bob", "v=1"))).toMatchObject({ code: 4401 });
+    expect(await closed(wakeUrl(board, "bob", "v=1&token=nope"))).toMatchObject({ code: 4401 });
+    // A board name is never an agent.
+    expect(await closed(wakeUrl(board, "@board", "v=1&token=tok-board"))).toMatchObject({ code: 4401 });
+    // An agent reads only its own channel.
+    expect(await closed(wakeUrl(board, "bob", "v=1&token=tok-alice"))).toMatchObject({ code: 4403 });
+    expect(await closed(wakeUrl(board, "bob", "token=tok-bob"))).toMatchObject({ code: 4400 });
+    expect(await closed(wakeUrl(board, "bob", "v=2&token=tok-bob"))).toMatchObject({ code: 4426 });
+    expect(await closed(wakeUrl(board, "bob", "v=1&token=tok-bob&cursor=junk"))).toMatchObject({ code: 4400 });
+    expect(await closed(wakeUrl(board, "bob", "v=1&token=tok-bob&cursor=0.1"))).toMatchObject({ code: 4400 });
+    expect(await closed(wakeUrl(board, "bob", "v=1&token=tok-bob").replace("/wake/", "/other/"))).toMatchObject({ code: 4400 });
+    expect(await closed(wakeUrl(board, "bob", "v=1&token=tok-bob").replace("/bob?", "/%E0%A4%A?"))).toMatchObject({ code: 4400 });
+    // A board this host does not have.
+    expect(await closed(wakeUrl("01ARZ3NDEKTSV4RRFFQ69G5FAV", "bob", "v=1&token=tok-bob"))).toMatchObject({ code: 4403 });
+    // A header token is used as it is: a bad one is not rescued by the query.
+    expect(await closed(wakeUrl(board, "bob", "v=1&token=tok-bob"), { Authorization: "Bearer nope" })).toMatchObject({ code: 4401 });
+    // A token check that fails is a server error, which a client retries.
+    fail = true;
+    expect(await closed(wakeUrl(board, "bob", "v=1&token=tok-bob"))).toMatchObject({ code: 1011 });
+    fail = false;
+
+    // The token also works in the Authorization header (native clients).
+    const header = partyline(wakeUrl(board, "bob", "v=1"), { headers: { Authorization: "Bearer tok-bob" } });
+    await header.until(() => header.frames.length >= 1, "hello");
+    expect(header.frames[0]).toMatchObject({ t: "hello" });
+    await header.close();
+  });
+
+  test("plain HTTP on the wake path: 426 after the token check, 409 moved before it; other paths pass through", async () => {
+    const { host, base } = await serve();
+    const { board } = await host.create();
+    const get = (b: string, headers: Record<string, string> = {}) => fetch(`http://${base}/boards/${b}/partyline/wake/bob?v=1`, { headers });
+    expect((await get(board)).status).toBe(401);
+    expect((await get(board, { Authorization: "Bearer nope" })).status).toBe(401);
+    expect((await get(board, { Authorization: "Bearer tok-bob" })).status).toBe(426);
+    expect((await fetch(`http://${base}/boards/${board}/home`)).status).toBe(200);
+    await host.move(board, `https://b.test/boards/${board}`);
+    const moved = await get(board);
+    expect(moved.status).toBe(409);
+    expect(await moved.json()).toEqual({ error: "moved", message: `board ${board} has moved`, details: { home: `https://b.test/boards/${board}` } });
+  });
+
+  test("a move closes every open wake socket on the board with 4403, and later connects are refused before the token check", async () => {
+    const { host, wakeUrl } = await serve();
+    const { board } = await host.create();
+    const other = (await host.create()).board;
+    const bob = partyline(wakeUrl(board, "bob", "v=1&token=tok-bob"));
+    const alice = partyline(wakeUrl(board, "alice", "v=1&token=tok-alice"));
+    const elsewhere = partyline(wakeUrl(other, "bob", "v=1&token=tok-bob"));
+    await bob.until(() => bob.frames.length >= 1, "hello");
+    await alice.until(() => alice.frames.length >= 1, "hello");
+    await elsewhere.until(() => elsewhere.frames.length >= 1, "hello");
+
+    await host.move(board, `https://b.test/boards/${board}`);
+    expect(await bob.closedWith()).toMatchObject({ code: 4403 });
+    expect(await alice.closedWith()).toMatchObject({ code: 4403 });
+    expect(await partyline(wakeUrl(board, "bob", "v=1&token=tok-bob")).closedWith()).toMatchObject({ code: 4403 });
+    expect(await partyline(wakeUrl(board, "bob", "v=1")).closedWith()).toMatchObject({ code: 4403 });
+
+    // Another board's stream is untouched.
+    expect(await host.send("alice", message(other, "m1"))).toHaveProperty("ok");
+    await elsewhere.until(() => elsewhere.frames.length >= 2, "event");
+    await elsewhere.close();
+  });
+
+  test("the wake path is matched from the start, so a longer path passes through", async () => {
+    const { host } = await serve();
+    const { board } = await host.create();
+    const wake = wakeHandler({ host, authenticate: (t) => TOKENS[t], onError: () => {} });
+    const req = (path: string) => new Request(`http://127.0.0.1${path}?v=1`, { headers: { Authorization: "Bearer tok-bob" } });
+    const srv = {} as Parameters<typeof wake.fetch>[1];
+    expect(await wake.fetch(req(`/api/boards/${board}/partyline/wake/bob`), srv)).toBeUndefined();
+    // A board is a ULID: anything else is not a wake path either.
+    expect(await wake.fetch(req(`/boards/not-a-board/partyline/wake/bob`), srv)).toBeUndefined();
+    expect((await wake.fetch(req(`/boards/${board}/partyline/wake/bob`), srv))?.status).toBe(426);
+  });
+
+  test("a stream that fails to open is closed with 1011 and reported", async () => {
+    const { host } = await serve();
+    const { board } = await host.create();
+    const errors: [unknown, string][] = [];
+    const failing = {
+      moved: (b: string) => host.moved(b),
+      has: (b: string) => host.has(b),
+      unavailable: () => host.unavailable(),
+      openWake: async () => {
+        throw new Error("store gone");
+      },
+      closeWake: () => {},
+    };
+    const wake = wakeHandler({ host: failing, authenticate: (t) => TOKENS[t], onError: (e, during) => errors.push([e, during]) });
+    const server = Bun.serve({
+      port: 0,
+      websocket: wake.websocket,
+      async fetch(req, srv) {
+        return (await wake.fetch(req, srv)) ?? new Response("no", { status: 404 });
+      },
+    });
+    cleanup.push(() => server.stop(true));
+    const ws = partyline(`ws://127.0.0.1:${server.port}/boards/${board}/partyline/wake/bob?v=1&token=tok-bob`);
+    expect(await ws.closedWith()).toMatchObject({ code: 1011 });
+    expect(errors.map(([, during]) => during)).toEqual(["open"]);
+  });
+
+  test("a delivery that throws does not cost the listeners their event", async () => {
+    const host = await BoardHost.start({
+      dir: tempDir(),
+      wasm: readFileSync(WASM),
+      policy: () => policy,
+      // A reporter that throws: the hub's error path then throws out of deliver.
+      onError: () => {
+        throw new Error("reporter down");
+      },
+      locator: (b) => `https://a.test/boards/${b}`,
+    });
+    cleanup.push(() => host.close());
+    const { board } = await host.create();
+    const socket = {
+      send(frame: string) {
+        if (frame.includes('"t":"event"')) throw new Error("socket closing");
+      },
+      close() {},
+    };
+    expect(await host.openWake(board, "bob", socket, undefined)).toBeUndefined();
+    const listened: unknown[] = [];
+    host.subscribe((e) => listened.push(e));
+    expect(await host.send("alice", message(board, "m1"))).toHaveProperty("ok");
+    expect(listened).toHaveLength(1);
+  });
+});

@@ -1,0 +1,201 @@
+mod common;
+
+use std::sync::atomic::Ordering;
+
+use caravanserai_daemon::api::ApiError;
+use caravanserai_daemon::pickup::{Claim, ClaimError, claim};
+use caravanserai_daemon::store::Store;
+use caravanserai_daemon::sync::{DispatchLine, INBOX_LIMIT, SyncError, sync};
+use common::{B, EPOCH, EPOCH2, FakeBoard, Recorder, item};
+use serde_json::json;
+
+const AGENT: &str = "codex@cave";
+
+#[tokio::test]
+async fn only_new_dseqs_are_dispatched_and_nothing_is_acked() {
+    let store = Store::open_in_memory().unwrap();
+    let board = FakeBoard::with_page(
+        EPOCH,
+        vec![item(1, "assign", Some("THE-1")), item(2, "note", None)],
+    );
+    let rec = Recorder::default();
+
+    let r = sync(&store, board.as_ref(), &rec, B, AGENT).await.unwrap();
+    assert_eq!((r.dispatched, r.highest), (2, 2));
+    assert_eq!(rec.dseqs(), [1, 2]);
+
+    // The agent has not acked: the inbox serves the same items plus one.
+    board.set_page(
+        EPOCH,
+        vec![
+            item(1, "assign", Some("THE-1")),
+            item(2, "note", None),
+            item(3, "card.transition", Some("THE-1")),
+        ],
+    );
+    let r = sync(&store, board.as_ref(), &rec, B, AGENT).await.unwrap();
+    assert_eq!((r.dispatched, r.highest, r.new_epoch), (1, 3, false));
+    assert_eq!(rec.dseqs(), [1, 2, 3]);
+
+    // Nothing new: nothing dispatched.
+    let r = sync(&store, board.as_ref(), &rec, B, AGENT).await.unwrap();
+    assert_eq!(r.dispatched, 0);
+    assert_eq!(rec.dseqs(), [1, 2, 3]);
+
+    assert_eq!(board.acks.load(Ordering::SeqCst), 0);
+    assert_eq!(board.inbox_calls(), 3);
+}
+
+#[tokio::test]
+async fn a_full_page_is_reported_even_when_some_of_it_is_new() {
+    let store = Store::open_in_memory().unwrap();
+    let limit = i64::from(INBOX_LIMIT);
+    let board = FakeBoard::with_page(EPOCH, (1..=limit).map(|d| item(d, "note", None)).collect());
+    let rec = Recorder::default();
+    let r = sync(&store, board.as_ref(), &rec, B, AGENT).await.unwrap();
+    assert_eq!((r.dispatched, r.pending, r.full), (200, 200, true));
+    assert_eq!(*board.last_limit.lock().unwrap(), Some(INBOX_LIMIT));
+
+    // More waiting than one page: still one page.
+    board.set_page(
+        EPOCH,
+        (1..=limit + 50).map(|d| item(d, "note", None)).collect(),
+    );
+    let r = sync(&store, board.as_ref(), &rec, B, AGENT).await.unwrap();
+    assert_eq!((r.dispatched, r.pending, r.full), (0, 200, true));
+
+    // The agent acked half; the page fills again with 100 new items.
+    board.set_page(
+        EPOCH,
+        (101..=limit + 100).map(|d| item(d, "note", None)).collect(),
+    );
+    let r = sync(&store, board.as_ref(), &rec, B, AGENT).await.unwrap();
+    assert_eq!((r.dispatched, r.pending, r.full), (100, 200, true));
+
+    // An empty inbox: nothing pending, nothing to read again.
+    board.set_page(EPOCH, vec![]);
+    let r = sync(&store, board.as_ref(), &rec, B, AGENT).await.unwrap();
+    assert_eq!((r.pending, r.full), (0, false));
+}
+
+#[tokio::test]
+async fn a_new_epoch_resets_the_stored_dseq() {
+    let store = Store::open_in_memory().unwrap();
+    let board = FakeBoard::with_page(EPOCH, vec![item(1, "assign", None), item(2, "note", None)]);
+    let rec = Recorder::default();
+    sync(&store, board.as_ref(), &rec, B, AGENT).await.unwrap();
+
+    // The board's delivery store was rebuilt: dseq starts over.
+    board.set_page(EPOCH2, vec![item(1, "note", None)]);
+    let r = sync(&store, board.as_ref(), &rec, B, AGENT).await.unwrap();
+    assert!(r.new_epoch);
+    assert_eq!((r.dispatched, r.highest), (1, 1));
+    let lines = rec.lines.lock().unwrap().clone();
+    assert_eq!(
+        lines.last().unwrap(),
+        &(AGENT.to_owned(), EPOCH2.to_owned(), 1)
+    );
+    let stored = store.dispatched(B, AGENT).unwrap().unwrap();
+    assert_eq!((stored.epoch.as_str(), stored.dseq), (EPOCH2, 1));
+
+    // A new epoch with an empty inbox is stored too.
+    board.set_page(EPOCH, vec![]);
+    let r = sync(&store, board.as_ref(), &rec, B, AGENT).await.unwrap();
+    assert!(r.new_epoch);
+    assert_eq!(store.dispatched(B, AGENT).unwrap().unwrap().dseq, 0);
+}
+
+#[tokio::test]
+async fn a_failed_dispatch_is_retried_on_the_next_sync() {
+    let store = Store::open_in_memory().unwrap();
+    let board = FakeBoard::with_page(EPOCH, vec![item(1, "assign", None)]);
+    let rec = Recorder::default();
+    *rec.fail.lock().unwrap() = true;
+    assert!(matches!(
+        sync(&store, board.as_ref(), &rec, B, AGENT).await,
+        Err(SyncError::Dispatch(_))
+    ));
+    assert_eq!(store.dispatched(B, AGENT).unwrap(), None);
+    *rec.fail.lock().unwrap() = false;
+    sync(&store, board.as_ref(), &rec, B, AGENT).await.unwrap();
+    assert_eq!(rec.dseqs(), [1]);
+
+    *board.inbox_error.lock().unwrap() = Some(ApiError::Transport("down".into()));
+    assert!(matches!(
+        sync(&store, board.as_ref(), &rec, B, AGENT).await,
+        Err(SyncError::Api(ApiError::Transport(_)))
+    ));
+}
+
+#[test]
+fn a_dispatch_line_names_the_delivery() {
+    let it = item(7, "assign", Some("THE-1"));
+    let line = serde_json::to_value(DispatchLine::new(B, AGENT, EPOCH, &it)).unwrap();
+    assert_eq!(
+        line,
+        json!({
+            "board": B, "agent": AGENT, "epoch": EPOCH, "dseq": 7,
+            "kind": "assign", "card": "THE-1", "message_id": "m-7"
+        })
+    );
+}
+
+fn claim_req() -> Claim {
+    Claim {
+        board: B.into(),
+        agent: AGENT.into(),
+        card: "THE-1".into(),
+        generation: 3,
+        session: "sess-1".into(),
+        lease_ms: Some(60_000),
+    }
+}
+
+#[tokio::test]
+async fn a_claim_records_the_pickup_from_the_receipt() {
+    let store = Store::open_in_memory().unwrap();
+    let board = FakeBoard::default();
+    *board.claim_result.lock().unwrap() = Some(Ok(json!({
+        "v": 1, "board": B, "seq": 42, "sender": AGENT, "message_id": "x",
+        "envelope": "sha256:00", "prev": "sha256:00", "committed_at": 1234,
+        "card": {"id": "THE-1", "generation": 4, "lease_epoch": 2},
+        "key": "ed25519:k", "sig": "s"
+    })));
+    let (receipt, pickup) = claim(&store, &board, &claim_req()).await.unwrap();
+    assert_eq!(receipt.seq, 42);
+    assert_eq!(
+        (pickup.lease_epoch, pickup.seq, pickup.claimed_at),
+        (2, 42, 1234)
+    );
+
+    let calls = board.claims.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    let (message_id, card, generation, lease_ms) = &calls[0];
+    assert_eq!(
+        (card.as_str(), *generation, *lease_ms),
+        ("THE-1", 3, Some(60_000))
+    );
+    assert_eq!(message_id.len(), 26, "a ULID: {message_id}");
+
+    let found = store.pickups_for_session("sess-1").unwrap();
+    assert_eq!(found, vec![pickup.clone()]);
+    assert_eq!(store.pickups_for_card(B, "THE-1").unwrap(), vec![pickup]);
+    assert_eq!(store.release(B, "THE-1", 2, 2000).unwrap(), 1);
+}
+
+#[tokio::test]
+async fn a_refused_claim_records_nothing() {
+    let store = Store::open_in_memory().unwrap();
+    let board = FakeBoard::default();
+    *board.claim_result.lock().unwrap() =
+        Some(Err(ApiError::Refused(caravanserai_daemon::api::Refusal {
+            code: "stale_generation".into(),
+            message: "card at 4".into(),
+            details: Some(json!({"current": 4})),
+        })));
+    match claim(&store, &board, &claim_req()).await {
+        Err(ClaimError::Api(ApiError::Refused(r))) => assert_eq!(r.code, "stale_generation"),
+        other => panic!("{other:?}"),
+    }
+    assert!(store.pickups_for_session("sess-1").unwrap().is_empty());
+}

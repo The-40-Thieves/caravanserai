@@ -11,7 +11,7 @@ import { Core, type Signer, type SqlValue } from "@caravanserai/core";
 import { ULID } from "@caravanserai/core/ulid";
 import { Lifecycle, type LifecycleJobContext, type LifecycleJobOutcome } from "agents/lifecycle";
 import { DurableObject } from "cloudflare:workers";
-import { CLOSE, Hub, parseCursor } from "./hub";
+import { CLOSE, Hub, parseCursor } from "@caravanserai/core/hub";
 import type { BoardRpc } from "./rpc";
 import { RETRY_MS, type Settled, settle } from "./settle";
 

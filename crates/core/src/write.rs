@@ -33,6 +33,55 @@ impl WakeEvent {
             ("card", self.card.as_deref().and_then(s)),
         ])
     }
+
+    /// Read a wake event a host emitted (`spec/schemas/wake-event.schema.json`),
+    /// returning its board and the event. `None` for anything else: unknown
+    /// members, a wrong `v`, or a malformed member.
+    pub fn from_value(v: &Value) -> Option<(String, WakeEvent)> {
+        const MEMBERS: [&str; 8] = [
+            "board",
+            "card",
+            "dseq",
+            "epoch",
+            "kind",
+            "recipient",
+            "seq",
+            "v",
+        ];
+        let Value::Object(m) = v else { return None };
+        if !m.iter().all(|(k, _)| MEMBERS.contains(&k.as_str())) {
+            return None;
+        }
+        if get(v, "v").and_then(crate::json::as_int) != Some(crate::VERSION) {
+            return None;
+        }
+        let int = |name| {
+            get(v, name)
+                .and_then(crate::json::as_int)
+                .filter(|i| *i >= 1)
+        };
+        let board = get_str(v, "board").filter(|b| envelope::is_board_id(b))?;
+        let card = match get(v, "card") {
+            None => None,
+            Some(Value::String(c)) if envelope::is_id(c) => Some(c.clone()),
+            Some(_) => return None,
+        };
+        Some((
+            board.to_owned(),
+            WakeEvent {
+                recipient: get_str(v, "recipient")
+                    .filter(|r| is_agent_id(r))?
+                    .to_owned(),
+                epoch: get_str(v, "epoch")
+                    .filter(|e| envelope::is_board_id(e))?
+                    .to_owned(),
+                dseq: int("dseq")?,
+                seq: int("seq")?,
+                kind: get_str(v, "kind")?.to_owned(),
+                card,
+            },
+        ))
+    }
 }
 
 /// A committed write.

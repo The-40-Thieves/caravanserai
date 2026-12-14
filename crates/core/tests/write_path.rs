@@ -1574,3 +1574,26 @@ fn init_refuses_a_store_with_messages_but_no_marker() {
         1
     );
 }
+
+#[test]
+fn every_wake_event_reads_back() {
+    use caravanserai_core::WakeEvent;
+    let mut f = Fixture::new();
+    f.host.allow(A, B, "message");
+    f.send(A, &env("w1", B, "message", "", "{}")).receipt();
+    assert!(!f.wake.is_empty());
+    for w in &f.wake {
+        let v = w.to_value("01JF3Q2Z8X5V7W9Y0A1B2C3D4E");
+        let (board, back) = WakeEvent::from_value(&v).unwrap();
+        assert_eq!(board, "01JF3Q2Z8X5V7W9Y0A1B2C3D4E");
+        assert_eq!(&back, w);
+    }
+    let mut bad = f.wake[0].to_value("01JF3Q2Z8X5V7W9Y0A1B2C3D4E");
+    if let caravanserai_core::jcs::Value::Object(m) = &mut bad {
+        m.push(("payload".into(), caravanserai_core::jcs::Value::Null));
+    }
+    assert!(
+        WakeEvent::from_value(&bad).is_none(),
+        "events carry no payload"
+    );
+}

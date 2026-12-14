@@ -1,0 +1,387 @@
+//! The daemon's own state: one SQLite file in WAL mode.
+//!
+//! It holds what the daemon learned and where it is:
+//!
+//! * `homes`: the newest verified home record per board (section 12.3).
+//! * `wake_cursors`: the partyline cursor per board and agent, with the home
+//!   it belongs to. A cursor from another home is ignored: a new host has a
+//!   new partyline log.
+//! * `dispatched`: the highest `dseq` handed to the dispatcher per board and
+//!   agent, with the delivery epoch it belongs to (section 9.2).
+//! * `pickups`: which session claimed which card, under which lease epoch and
+//!   claim receipt. This is the join key agent-graph reads (THE-1936).
+//!
+//! The methods are blocking. Async code runs them through [`Store::call`],
+//! which moves the work to tokio's blocking pool.
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use caravanserai_core::HomeRecord;
+use partyline_client::Cursor;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+
+/// The schema version this build writes.
+pub const SCHEMA_VERSION: i64 = 1;
+
+/// A store failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreError(pub String);
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "store: {}", self.0)
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(e: rusqlite::Error) -> Self {
+        StoreError(e.to_string())
+    }
+}
+
+pub type Result<T, E = StoreError> = std::result::Result<T, E>;
+
+/// A board's learned home.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LearnedHome {
+    pub home: String,
+    /// The verified record, as served.
+    pub record: String,
+    pub since: i64,
+    /// When the daemon stored it, in ms.
+    pub learned_at: i64,
+}
+
+/// The highest delivery handed to the dispatcher.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dispatched {
+    pub epoch: String,
+    pub dseq: i64,
+}
+
+/// One pickup: a session claimed a card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Pickup {
+    pub board: String,
+    pub card: String,
+    pub agent: String,
+    pub session: String,
+    /// The card's lease epoch after the claim.
+    pub lease_epoch: i64,
+    /// The claim receipt's `seq`.
+    pub seq: i64,
+    /// The claim receipt's `committed_at`, in board time.
+    pub claimed_at: i64,
+    /// When the pickup ended, if it has.
+    pub released_at: Option<i64>,
+}
+
+/// The daemon's store. Clones share one connection.
+#[derive(Clone)]
+pub struct Store {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl std::fmt::Debug for Store {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Store")
+    }
+}
+
+const SCHEMA: &str = "
+CREATE TABLE homes (
+    board TEXT PRIMARY KEY,
+    home TEXT NOT NULL,
+    record TEXT NOT NULL,
+    since INTEGER NOT NULL,
+    learned_at INTEGER NOT NULL
+);
+CREATE TABLE wake_cursors (
+    board TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    home TEXT NOT NULL,
+    epoch INTEGER NOT NULL,
+    seq INTEGER NOT NULL,
+    PRIMARY KEY (board, agent)
+);
+CREATE TABLE dispatched (
+    board TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    epoch TEXT NOT NULL,
+    dseq INTEGER NOT NULL,
+    PRIMARY KEY (board, agent)
+);
+CREATE TABLE pickups (
+    board TEXT NOT NULL,
+    card TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    session TEXT NOT NULL,
+    lease_epoch INTEGER NOT NULL,
+    seq INTEGER NOT NULL,
+    claimed_at INTEGER NOT NULL,
+    released_at INTEGER,
+    PRIMARY KEY (board, seq)
+);
+CREATE INDEX pickups_by_card ON pickups (board, card);
+CREATE INDEX pickups_by_session ON pickups (session);
+";
+
+impl Store {
+    /// Open or create the store at `path`, in WAL mode.
+    pub fn open(path: &Path) -> Result<Store> {
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| StoreError(format!("cannot create {}: {e}", dir.display())))?;
+        }
+        let conn = Connection::open(path)?;
+        // Before anything that takes a lock, so a second process opening the
+        // store waits instead of failing at once on the switch to WAL.
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        Store::init(conn)
+    }
+
+    /// How long a statement waits on another connection's lock before it
+    /// fails. `open` sets five seconds.
+    pub fn set_busy_timeout(&self, wait: std::time::Duration) -> Result<()> {
+        self.lock().busy_timeout(wait)?;
+        Ok(())
+    }
+
+    /// A store that lives in memory, for tests.
+    pub fn open_in_memory() -> Result<Store> {
+        Store::init(Connection::open_in_memory()?)
+    }
+
+    fn init(mut conn: Connection) -> Result<Store> {
+        let tx = conn.transaction()?;
+        tx.execute(
+            "CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)",
+            [],
+        )?;
+        let version: Option<i64> = tx
+            .query_row("SELECT version FROM schema_version", [], |r| r.get(0))
+            .optional()?;
+        match version {
+            None => {
+                tx.execute_batch(SCHEMA)?;
+                tx.execute(
+                    "INSERT INTO schema_version (version) VALUES (?1)",
+                    [SCHEMA_VERSION],
+                )?;
+            }
+            Some(SCHEMA_VERSION) => {}
+            Some(v) => {
+                return Err(StoreError(format!(
+                    "schema version {v} is not {SCHEMA_VERSION}; this build cannot use the store"
+                )));
+            }
+        }
+        tx.commit()?;
+        Ok(Store {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Run blocking store work on tokio's blocking pool.
+    pub async fn call<T, F>(&self, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Store) -> Result<T> + Send + 'static,
+    {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || f(&store))
+            .await
+            .map_err(|e| StoreError(format!("blocking task failed: {e}")))?
+    }
+
+    /// The schema version on disk.
+    pub fn schema_version(&self) -> Result<i64> {
+        Ok(self
+            .lock()
+            .query_row("SELECT version FROM schema_version", [], |r| r.get(0))?)
+    }
+
+    /// The board's learned home, if any.
+    pub fn learned_home(&self, board: &str) -> Result<Option<LearnedHome>> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT home, record, since, learned_at FROM homes WHERE board = ?1",
+                [board],
+                |r| {
+                    Ok(LearnedHome {
+                        home: r.get(0)?,
+                        record: r.get(1)?,
+                        since: r.get(2)?,
+                        learned_at: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Store a verified home record as the board's learned home, unless the
+    /// stored one is newer: two refreshes that finish out of order cannot
+    /// move the board back to an older home.
+    pub fn set_learned_home(&self, record: &HomeRecord, at: i64) -> Result<()> {
+        self.lock().execute(
+            "INSERT INTO homes (board, home, record, since, learned_at) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (board) DO UPDATE SET home = ?2, record = ?3, since = ?4, learned_at = ?5
+             WHERE excluded.since >= homes.since",
+            params![record.board, record.home, record.text, record.since, at],
+        )?;
+        Ok(())
+    }
+
+    /// The stored partyline cursor, if it belongs to `home`.
+    pub fn cursor(&self, board: &str, agent: &str, home: &str) -> Result<Option<Cursor>> {
+        let row: Option<(i64, i64)> = self
+            .lock()
+            .query_row(
+                "SELECT epoch, seq FROM wake_cursors WHERE board = ?1 AND agent = ?2 AND home = ?3",
+                [board, agent, home],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.and_then(|(epoch, seq)| {
+            Some(Cursor::new(
+                u64::try_from(epoch).ok()?,
+                u64::try_from(seq).ok()?,
+            ))
+        }))
+    }
+
+    /// Store the partyline cursor for `home`, replacing any other.
+    pub fn set_cursor(&self, board: &str, agent: &str, home: &str, cursor: Cursor) -> Result<()> {
+        let epoch = i64::try_from(cursor.epoch)
+            .map_err(|_| StoreError("cursor epoch out of range".into()))?;
+        let seq =
+            i64::try_from(cursor.seq).map_err(|_| StoreError("cursor seq out of range".into()))?;
+        self.lock().execute(
+            "INSERT INTO wake_cursors (board, agent, home, epoch, seq) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (board, agent) DO UPDATE SET home = ?3, epoch = ?4, seq = ?5",
+            params![board, agent, home, epoch, seq],
+        )?;
+        Ok(())
+    }
+
+    /// The highest delivery handed to the dispatcher, if any.
+    pub fn dispatched(&self, board: &str, agent: &str) -> Result<Option<Dispatched>> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT epoch, dseq FROM dispatched WHERE board = ?1 AND agent = ?2",
+                [board, agent],
+                |r| {
+                    Ok(Dispatched {
+                        epoch: r.get(0)?,
+                        dseq: r.get(1)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Record the highest delivery handed to the dispatcher.
+    pub fn set_dispatched(&self, board: &str, agent: &str, epoch: &str, dseq: i64) -> Result<()> {
+        self.lock().execute(
+            "INSERT INTO dispatched (board, agent, epoch, dseq) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (board, agent) DO UPDATE SET epoch = ?3, dseq = ?4",
+            params![board, agent, epoch, dseq],
+        )?;
+        Ok(())
+    }
+
+    /// Record a pickup. Returns false when this claim receipt is already
+    /// recorded (a retried claim returns the same receipt).
+    pub fn record_pickup(&self, p: &Pickup) -> Result<bool> {
+        let n = self.lock().execute(
+            "INSERT INTO pickups (board, card, agent, session, lease_epoch, seq, claimed_at, released_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT (board, seq) DO NOTHING",
+            params![
+                p.board,
+                p.card,
+                p.agent,
+                p.session,
+                p.lease_epoch,
+                p.seq,
+                p.claimed_at,
+                p.released_at
+            ],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// End the open pickups of a card under `lease_epoch`. Returns how many
+    /// were ended.
+    pub fn release(&self, board: &str, card: &str, lease_epoch: i64, at: i64) -> Result<usize> {
+        Ok(self.lock().execute(
+            "UPDATE pickups SET released_at = ?4
+             WHERE board = ?1 AND card = ?2 AND lease_epoch = ?3 AND released_at IS NULL",
+            params![board, card, lease_epoch, at],
+        )?)
+    }
+
+    /// Every pickup of a card, oldest first.
+    pub fn pickups_for_card(&self, board: &str, card: &str) -> Result<Vec<Pickup>> {
+        self.pickups(
+            "WHERE board = ?1 AND card = ?2 ORDER BY seq",
+            params![board, card],
+        )
+    }
+
+    /// Every pickup by a session, oldest first.
+    pub fn pickups_for_session(&self, session: &str) -> Result<Vec<Pickup>> {
+        self.pickups(
+            "WHERE session = ?1 ORDER BY claimed_at, board, seq",
+            params![session],
+        )
+    }
+
+    fn pickups(&self, filter: &str, args: &[&dyn rusqlite::ToSql]) -> Result<Vec<Pickup>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT board, card, agent, session, lease_epoch, seq, claimed_at, released_at FROM pickups {filter}"
+        ))?;
+        let rows = stmt.query_map(args, |r| {
+            Ok(Pickup {
+                board: r.get(0)?,
+                card: r.get(1)?,
+                agent: r.get(2)?,
+                session: r.get(3)?,
+                lease_epoch: r.get(4)?,
+                seq: r.get(5)?,
+                claimed_at: r.get(6)?,
+                released_at: r.get(7)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Fold the WAL back into the main file. Called at shutdown. Fails when
+    /// another connection kept the checkpoint from finishing (SQLite's busy
+    /// flag), so the caller does not report a clean fold that did not happen.
+    pub fn checkpoint(&self) -> Result<()> {
+        let busy: Option<i64> = self
+            .lock()
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+            .optional()?;
+        if busy == Some(1) {
+            return Err(StoreError(
+                "the WAL checkpoint was blocked by another connection".into(),
+            ));
+        }
+        Ok(())
+    }
+}

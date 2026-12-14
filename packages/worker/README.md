@@ -49,7 +49,7 @@ Message idempotency comes from the core's duplicate check, not from `agents/task
 
 ## Wake events
 
-The hub (`src/hub.ts`) is the server side of the [partyline](https://github.com/sagikazarmark/partyline) v1 wire protocol, written in TypeScript, so the Rust daemon uses `partyline-client` unchanged. `partyline-worker` itself is a workers-rs crate, and decision R2 keeps workers-rs out of the board object.
+The hub (`@caravanserai/core/hub`, shared with the Bun host) is the server side of the [partyline](https://github.com/sagikazarmark/partyline) v1 wire protocol, written in TypeScript, so the Rust daemon uses `partyline-client` unchanged. `partyline-worker` itself is a workers-rs crate, and decision R2 keeps workers-rs out of the board object.
 
 The hub works as follows:
 
@@ -61,4 +61,4 @@ The hub works as follows:
 
 ## Tests
 
-`test/hub.test.ts` checks the protocol rules on `bun:sqlite`. `test/worker.test.ts` runs `test/fixture` under `wrangler dev` (local workerd) and drives it with the MCP SDK client and real WebSockets. It needs the release wasm build and Node, because wrangler will not forward requests when it runs under Bun.
+The hub's protocol rules are tested on `bun:sqlite` in `packages/core/test/hub.test.ts`. `test/worker.test.ts` runs `test/fixture` under `wrangler dev` (local workerd) and drives it with the MCP SDK client and real WebSockets. It needs the release wasm build and Node, because wrangler will not forward requests when it runs under Bun.
