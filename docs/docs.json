@@ -10,9 +10,32 @@
   "navigation": {
     "groups": [
       {
-        "group": "Caravanserai",
+        "group": "Get started",
         "pages": [
-          "index"
+          "index",
+          "concepts"
+        ]
+      },
+      {
+        "group": "Run Caravanserai",
+        "pages": [
+          "hosts/bun",
+          "hosts/durable-object",
+          "standalone",
+          "daemon"
+        ]
+      },
+      {
+        "group": "Backends",
+        "pages": [
+          "backends"
+        ]
+      },
+      {
+        "group": "Reference",
+        "pages": [
+          "reference/tools",
+          "reference/errors"
         ]
       }
     ]

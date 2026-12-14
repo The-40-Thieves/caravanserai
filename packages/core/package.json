@@ -15,12 +15,16 @@
     "./hub": "./src/hub.ts",
     "./tools": "./src/tools.ts",
     "./mcp": "./src/mcp.ts",
+    "./metrics": "./src/metrics.ts",
+    "./metrics-endpoint": "./src/metrics-endpoint.ts",
+    "./telemetry": "./src/telemetry.ts",
     "./ulid": "./src/ulid.ts",
     "./wake": "./src/wake.ts"
   },
   "dependencies": {
     "@caravanserai/jcs": "workspace:*",
-    "@modelcontextprotocol/sdk": "1.32.2"
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "@opentelemetry/api": "1.10.0"
   },
   "devDependencies": {
     "@caravanserai/conformance": "workspace:*"

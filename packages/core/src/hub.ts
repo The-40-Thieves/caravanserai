@@ -12,6 +12,7 @@
 // ctx.storage.sql, the Bun host (wake.ts) on each board's bun:sqlite file.
 
 import type { Store } from "./board";
+import { type Metrics, observe } from "./metrics";
 
 /** The partyline channel name for wake events. */
 export const CHANNEL = "wake";
@@ -69,6 +70,7 @@ export class Hub {
   readonly #now: () => number;
   readonly #onError: (error: unknown) => void;
   readonly #inTransaction: (() => boolean) | undefined;
+  readonly #metrics: Metrics | undefined;
 
   constructor(
     store: Store,
@@ -83,6 +85,8 @@ export class Hub {
        * transaction and deliver() once it commits instead.
        */
       inTransaction?: () => boolean;
+      /** Counts events published and frames delivered (metrics.ts). */
+      metrics?: Metrics;
     } = {},
   ) {
     this.#store = store;
@@ -90,6 +94,7 @@ export class Hub {
     this.#now = options.now ?? (() => Date.now());
     this.#onError = options.onError ?? ((e) => console.error("wake hub", e));
     this.#inTransaction = options.inTransaction;
+    this.#metrics = options.metrics;
     store.transaction(() => {
       store.sql(
         "CREATE TABLE IF NOT EXISTS _pl_channels (id TEXT PRIMARY KEY, epoch INTEGER NOT NULL, head INTEGER NOT NULL) WITHOUT ROWID",
@@ -147,11 +152,18 @@ export class Hub {
     return { seq, frame: `{"t":"event","seq":${seq},"event":${text}}` };
   }
 
-  /** The delivery half of publish: send a frame from append() to every open socket on the channel. */
+  /**
+   * The delivery half of publish: send a frame from append() to every open
+   * socket on the channel. Called once per event after its write commits,
+   * so this is where the event counts as published: an append whose
+   * transaction rolls back never counts.
+   */
   deliver(channel: string, frame: string): void {
+    observe(this.#metrics, (m) => m.wakePublished.inc({}));
     for (const socket of this.#sockets(channel)) {
       try {
         socket.send(frame);
+        observe(this.#metrics, (m) => m.wakeDelivered.inc({}));
       } catch (e) {
         // A socket that is closing cannot take the frame; its client
         // reconnects from its cursor and gets the event by replay.
@@ -175,7 +187,10 @@ export class Hub {
       socket.send(JSON.stringify({ t: "reset", head: format(head) }));
       return;
     }
-    for (const [seq, text] of backlog) socket.send(`{"t":"event","seq":${seq},"event":${text}}`);
+    for (const [seq, text] of backlog) {
+      socket.send(`{"t":"event","seq":${seq},"event":${text}}`);
+      observe(this.#metrics, (m) => m.wakeDelivered.inc({}));
+    }
   }
 
   #channel(channel: string): Cursor {

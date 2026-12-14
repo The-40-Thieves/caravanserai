@@ -9,6 +9,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { verifyChain } from "@caravanserai/conformance/verify";
+import { ulid } from "@caravanserai/core/ulid";
 import { verifyAgentCard } from "@caravanserai/core/a2a";
 import { freePort, partyline, startWrangler, WASM } from "./wrangler";
 
@@ -369,6 +370,48 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
     expect(ok.status).toBe(200);
     expect(await ok.json()).toMatchObject({ board: b, record: expect.any(String) });
     expect((await fetch(new URL(`/b/boards/${b}/home`, base))).status).toBe(200);
+  });
+  test("a new store is stamped with the core's schema version, and so is an imported one (THE-1935)", async () => {
+    const { board: b } = await newBoard();
+    const version = async (prefix = "") =>
+      ((await (await fetch(new URL(`${prefix}/test/boards/${b}/schema`, base))).json()) as { version: string | null }).version;
+    expect(await version()).toBe("1");
+    const moved = (await (await hook(b, "move", { locator: homeB(b) })).json()) as { export: string; seed: string };
+    expect(await version("/b")).toBeNull();
+    expect((await hook(b, "import", { ...moved, locator: homeB(b) }, "/b")).status).toBe(200);
+    expect(await version("/b")).toBe("1");
+  });
+
+  test("a store a newer build stamped is refused untouched, naming both versions", async () => {
+    // A fresh object name: no board was ever created on it.
+    const b = ulid();
+    const res = await hook(b, "newer", { version: "9" });
+    expect(res.status).toBe(200);
+    const out = (await res.json()) as { error: string | null; tables: string[]; meta: [string, string][] };
+    expect(out.error).toContain("store schema version 9 is newer than this build's 1");
+    // No board table was created, and meta holds only the newer version.
+    expect(out.tables).not.toContain("messages");
+    expect(out.tables).not.toContain("receipts");
+    expect(out.meta).toEqual([["schema_version", "9"]]);
+    // The failed create left no key behind: the board is not hosted here.
+    expect((await fetch(new URL(`/boards/${b}/home`, base))).status).toBe(404);
+  });
+  test("@opentelemetry/api runs in workerd: tool calls are SERVER spans with no caller data (THE-1935)", async () => {
+    type Span = { name: string; kind?: number; attributes: Record<string, unknown> };
+    const spansNow = async () => (await (await fetch(new URL("/test/spans", base))).json()) as Span[];
+    // Only spans this call adds count: earlier tests leave theirs behind.
+    const earlier = (await spansNow()).length;
+    const alice = await client("tok-alice");
+    const sent = await alice.call("send", {
+      envelope: { v: 1, board, message_id: "otel-1", recipient: "bob", kind: "message", payload: { text: "span-payload" } },
+    });
+    expect(sent.error).toBe(false);
+    await alice.close();
+    const spans = (await spansNow()).slice(earlier);
+    const tool = spans.find((s) => s.name === "caravanserai.send" && s.kind === 1);
+    expect(tool?.attributes).toMatchObject({ "caravanserai.tool": "send", "caravanserai.board": board, "caravanserai.status": "ok" });
+    const text = JSON.stringify(spans);
+    for (const leak of ["tok-alice", "alice", "otel-1", "span-payload"]) expect(text).not.toContain(leak);
   });
 
   test("A2A: Agent Cards are unsigned at home A, signed with home B's card key, and unknown boards have none", async () => {

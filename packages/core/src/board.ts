@@ -5,6 +5,7 @@
 
 import { checkPlain, PlainJsonError } from "@caravanserai/jcs";
 import type { Core, Host, SqlValue } from "./index";
+import { type Telemetry, traceWrite } from "./telemetry";
 
 type Json = Record<string, unknown>;
 
@@ -45,6 +46,13 @@ export interface Options {
    * error never reaches the caller as a failed write. Default: console.error.
    */
   onCommitError?: (error: unknown, committed: Committed) => void;
+  /** The board id, for span attributes (telemetry.ts). */
+  id?: string;
+  /**
+   * Where writes are counted and traced. Spans go to the global OpenTelemetry
+   * tracer when no tracer is given; nothing is counted without `metrics`.
+   */
+  telemetry?: Telemetry;
 }
 
 /**
@@ -110,6 +118,8 @@ export class Board {
   readonly #beforeCommit: ((c: Committed) => void) | undefined;
   readonly #onCommit: ((c: Committed) => void) | undefined;
   readonly #onCommitError: (error: unknown, c: Committed) => void;
+  readonly #id: string | undefined;
+  readonly #telemetry: Telemetry | undefined;
 
   constructor(
     readonly core: Core,
@@ -121,6 +131,8 @@ export class Board {
     this.#beforeCommit = options.beforeCommit;
     this.#onCommit = options.onCommit;
     this.#onCommitError = options.onCommitError ?? ((e) => console.error("onCommit failed", e));
+    this.#id = options.id;
+    this.#telemetry = options.telemetry;
     this.#host = { ...policy, sql: (statement, params) => store.sql(statement, params) };
   }
 
@@ -129,8 +141,15 @@ export class Board {
     return this.#store.sql("SELECT body FROM receipts ORDER BY seq DESC LIMIT 1", [])[0]?.[0] as string | undefined;
   }
 
-  /** Run one request in its own transaction; roll back unless it succeeded. */
+  /**
+   * Run one request in its own transaction; roll back unless it succeeded.
+   * A write (not a read) is traced and counted (telemetry.ts).
+   */
   write(request: Json): Json {
+    return traceWrite(this.#telemetry, this.#id, typeof request.op === "string" ? request.op : "", () => this.#write(request));
+  }
+
+  #write(request: Json): Json {
     let res: Json;
     try {
       res = this.#store.transaction(() => {

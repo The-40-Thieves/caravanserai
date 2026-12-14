@@ -22,6 +22,7 @@
 // refuses every call with `moved`, across restarts and without its key.
 
 import { Database } from "bun:sqlite";
+import type { Tracer } from "@opentelemetry/api";
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { CardQuery } from "./a2a";
@@ -29,6 +30,8 @@ import { checkKey, movedTo, type Store, storedHomeRecord } from "./board";
 import { BunBoard, type Committed, type Policy } from "./bun";
 import { CLOSE, type Cursor, Hub, type HubSocket } from "./hub";
 import { Core, type Signer } from "./index";
+import { Metrics } from "./metrics";
+import type { Telemetry } from "./telemetry";
 import { ULID, ulid } from "./ulid";
 
 export { ulid } from "./ulid";
@@ -90,6 +93,17 @@ export interface HostOptions {
    * sign a board's first home record; see home().
    */
   locator?: (board: string) => string;
+  /**
+   * The metrics recorder (THE-1935). Default: a new one, always live and
+   * cheap. It is read through `metrics`; serve it with `serveMetrics`
+   * (@caravanserai/core/metrics-endpoint), which is off unless started.
+   */
+  metrics?: Metrics;
+  /**
+   * The OpenTelemetry tracer for MCP tool calls and board writes. Default:
+   * the global one, a no-op until the deployment registers a provider.
+   */
+  tracer?: Tracer;
 }
 
 /** What move() hands the operator for the board's new home. */
@@ -279,6 +293,8 @@ export class BoardHost {
   readonly #staged = new WeakMap<Committed, [string, string][]>();
   /** Boards in `dir` that failed to open at start-up, with the reason. */
   readonly #failed = new Map<string, string>();
+  readonly #telemetry: Telemetry & { metrics: Metrics };
+  readonly #unwatchSockets: () => void;
   #closed = false;
 
   private constructor(options: HostOptions, module: WebAssembly.Module, lockHeld: { path: string; db: Database }) {
@@ -294,6 +310,22 @@ export class BoardHost {
     this.#onError = options.onError ?? ((e, c) => console.error(`board ${c.board}: ${c.during} failed`, e));
     this.#locator = options.locator;
     this.#lock = lockHeld;
+    this.#telemetry = { metrics: options.metrics ?? new Metrics(), ...(options.tracer && { tracer: options.tracer }) };
+    this.#unwatchSockets = this.#telemetry.metrics.wakeSockets.source(() => {
+      let n = 0;
+      for (const agents of this.#sockets.values()) for (const set of agents.values()) n += set.size;
+      return n;
+    });
+  }
+
+  /** The metrics recorder: every board's writes, wake events and tool calls. */
+  get metrics(): Metrics {
+    return this.#telemetry.metrics;
+  }
+
+  /** What the MCP tools record to (the ToolHost member; see tools.ts). */
+  get telemetry(): Telemetry {
+    return this.#telemetry;
   }
 
   /**
@@ -633,6 +665,7 @@ export class BoardHost {
     this.#gone.clear();
     // 1001, going away: a client reconnects from its cursor.
     for (const board of [...this.#sockets.keys()]) this.#closeSockets(board, 1001, "host closing");
+    this.#unwatchSockets();
     this.#lock.db.close();
     held.delete(this.#lock.path);
   }
@@ -794,12 +827,18 @@ export class BoardHost {
           transaction: (fn) => db.transaction(fn)(),
         },
         (agent) => this.#sockets.get(board)?.get(agent) ?? [],
-        { onError: (e) => this.#report(e, { board, during: "wake" }), inTransaction: () => db.inTransaction },
+        {
+          onError: (e) => this.#report(e, { board, during: "wake" }),
+          inTransaction: () => db.inTransaction,
+          metrics: this.#telemetry.metrics,
+        },
       );
       const bunBoard = new BunBoard(core, db, policy, {
         beforeCommit: (c) => this.#stage(board, hub, c),
         onCommit: (c) => this.#emit(board, hub, c),
         onCommitError: (e) => this.#report(e, { board, during: "wake" }),
+        id: board,
+        telemetry: this.#telemetry,
       });
       const init = bunBoard.init();
       if (!("ok" in init)) throw new Error(`board ${board} store refused: ${JSON.stringify(init)}`);

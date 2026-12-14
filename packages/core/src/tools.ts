@@ -9,6 +9,7 @@ import envelope from "../../../spec/schemas/envelope.schema.json";
 import error from "../../../spec/schemas/error.schema.json";
 import receipt from "../../../spec/schemas/receipt.schema.json";
 import tools from "../../../spec/schemas/tools.schema.json";
+import { type Telemetry, traceTool } from "./telemetry";
 
 type Json = Record<string, unknown>;
 
@@ -24,6 +25,11 @@ export interface ToolHost {
    * refuses calls to a moved board before the token check (section 10).
    */
   moved?(board: string): string | undefined | Promise<string | undefined>;
+  /**
+   * Where tool calls are counted and traced (telemetry.ts). Optional: spans
+   * go to the global OpenTelemetry tracer, and nothing is counted, without it.
+   */
+  readonly telemetry?: Telemetry;
 }
 
 /** An MCP tool result: the output or the error object as structuredContent. */
@@ -170,9 +176,14 @@ function pick(args: Json, names: string[]): Json {
 
 /**
  * Run one tool call for an authenticated agent. Refusals come back as
- * `isError` results; a host failure throws HostFailure.
+ * `isError` results; a host failure throws HostFailure. Every call is
+ * traced and counted through the host's telemetry.
  */
-export async function callTool(host: ToolHost, agent: string, name: string, rawArgs: unknown): Promise<ToolResult> {
+export function callTool(host: ToolHost, agent: string, name: string, rawArgs: unknown): Promise<ToolResult> {
+  return traceTool(host.telemetry, name, rawArgs, () => runTool(host, agent, name, rawArgs));
+}
+
+async function runTool(host: ToolHost, agent: string, name: string, rawArgs: unknown): Promise<ToolResult> {
   if (!(TOOL_NAMES as readonly string[]).includes(name)) return badRequest("name", `unknown tool ${name}`);
   const tool = name as ToolName;
   const args = (rawArgs ?? {}) as Json;

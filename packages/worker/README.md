@@ -63,6 +63,22 @@ The hub works as follows:
 - **Heartbeat.** The `ping` heartbeat is answered without waking the object.
 - **Tokens.** Browsers cannot set headers on a WebSocket, so the token may come in the `token` query parameter. The Worker removes it before the request reaches the object.
 
+## Store schema version
+
+The core stamps every board store with its schema version (`meta.schema_version`, THE-1935) when the board object loads it, inside the init transaction. A store with no version is stamped as the baseline without rewriting data. A store a newer build stamped is refused before the core changes any board table (the host's own wake and key tables are created with `IF NOT EXISTS` before that), with a message naming both versions; the object reports it as unavailable. Migrations run in the same transaction and never change what a receipt covers, so every receipt still verifies.
+
+## Metrics and traces
+
+Spans work as on the Bun host. The board object traces each write as `caravanserai.board.<op>` and the Worker traces each MCP tool call as `caravanserai.<tool>` (a SERVER span), through `@opentelemetry/api` only. With no tracer provider registered these spans are no-ops. A deployment that wants them registers a provider in its entry module (`trace.setGlobalTracerProvider`), or relies on the platform's own tracing. `test/fixture` registers a recording provider to check that the API runs in workerd.
+
+This host has no Prometheus recorder and no `/metrics` route, by design:
+
+- **Counters would lie.** A recorder lives in one isolate's memory. Each board is its own object, objects move between isolates and machines, and an isolate is evicted when idle, so its counts reset without notice. A scrape would see one isolate's partial, resetting numbers.
+- **Nothing to scrape.** A Durable Object has no listener of its own. A route on the Worker reaches one object per request, not the whole deployment.
+- **The platform already counts.** Workers metrics and Workers Logs give requests, errors and CPU time per Worker and per Durable Object. Per-board counts are already in each board's own store: its receipts are its committed writes, and its `_pl_events` table holds its recent wake events.
+
+A deployment that needs custom counters can write them from its own code to Workers Analytics Engine, using the same names and closed label sets as `@caravanserai/core/metrics` (see the core README). The recorder there is Workers-safe, so a later change can feed one into the board object if a sink is added.
+
 ## Tests
 
 The hub's protocol rules are tested on `bun:sqlite` in `packages/core/test/hub.test.ts`. `test/worker.test.ts` runs `test/fixture` under `wrangler dev` (local workerd) and drives it with the MCP SDK client and real WebSockets. It needs the release wasm build and Node, because wrangler will not forward requests when it runs under Bun. The fixture's home B signs its Agent Cards with a test-only card key; home A serves them unsigned.
