@@ -135,7 +135,15 @@ export function loadConfig(text: string): StandaloneConfig {
   try {
     value = parse(text);
   } catch (e) {
-    const reason = e instanceof PlainJsonError ? e.reason : e instanceof Error ? e.message : String(e);
+    let reason = e instanceof PlainJsonError ? e.reason : e instanceof Error ? e.message : String(e);
+    if (reason === "syntax") {
+      // The strict parser names no position; JSON.parse does.
+      try {
+        JSON.parse(text);
+      } catch (detail) {
+        if (detail instanceof Error) reason = `syntax (${detail.message})`;
+      }
+    }
     throw new ConfigError("config", `not JSON: ${reason}`);
   }
   return parseConfig(value);

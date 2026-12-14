@@ -236,6 +236,10 @@ describe("approvalGate and admitAll", () => {
 });
 
 describe("standalonePolicy", () => {
+  test("loadConfig says where a syntax error is", () => {
+    expect(() => loadConfig('{"edges": [,]}')).toThrow(/^config: not JSON: syntax \(.+\)$/);
+  });
+
   test("loadConfig refuses duplicate member names", () => {
     expect(() => loadConfig('{"edges":[],"approval":{"deny":["assign"]},"approval":{}}')).toThrow("not JSON: duplicate_name");
   });
