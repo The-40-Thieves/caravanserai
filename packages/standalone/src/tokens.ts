@@ -69,7 +69,7 @@ function hex(bytes: Uint8Array): string {
 
 function unhex(value: string): Uint8Array {
   const out = new Uint8Array(value.length / 2);
-  for (let i = 0; i < out.length; i++) out[i] = parseInt(value.slice(i * 2, i * 2 + 2), 16);
+  for (let i = 0; i < out.length; i++) out[i] = Number.parseInt(value.slice(i * 2, i * 2 + 2), 16);
   return out;
 }
 
