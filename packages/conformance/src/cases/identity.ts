@@ -49,25 +49,28 @@ const count = async (b: BoardHandle) => (await b.dump()).receipts.length;
  * MCP connect itself (the transport surfaces the host's refusal as a thrown
  * error) or come back as an `unauthenticated` tool error; either is a refusal.
  */
-async function tryToken(b: BoardHandle, token: string): Promise<{ thrown: string } | Call> {
+async function tryToken(b: BoardHandle, token: string): Promise<{ thrown: string; status?: unknown } | Call> {
   let agent: Agent;
   try {
     agent = await b.withToken(token);
   } catch (e) {
-    return { thrown: String(e) };
+    return { thrown: String(e), status: (e as { code?: unknown }).code };
   }
   try {
     return await send(agent, msg(b, `tok-${token}`, "bob"));
   } catch (e) {
-    return { thrown: String(e) };
+    return { thrown: String(e), status: (e as { code?: unknown }).code };
   } finally {
     await agent.close().catch(() => {});
   }
 }
 
-function expectUnauthenticated(r: { thrown: string } | Call): void {
+function expectUnauthenticated(r: { thrown: string; status?: unknown } | Call): void {
   if ("thrown" in r) {
-    expect(r.thrown.length).toBeGreaterThan(0);
+    // The MCP transport throws on an HTTP refusal; it must be the token
+    // check's 401 with the section 10 error object, not any other failure.
+    expect(r.status).toBe(401);
+    expect(r.thrown).toContain('"error":"unauthenticated"');
     return;
   }
   refused(r, "unauthenticated");

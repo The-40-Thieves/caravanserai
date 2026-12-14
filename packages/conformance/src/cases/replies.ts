@@ -6,7 +6,7 @@
 // bob and carol, so bob and carol may send progress/result to alice and
 // alice may cancel to either. alice and bob exchange messages both ways.
 
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import type { Agent, BoardHandle, Call, HostDriver } from "../driver";
 
 type Env = Record<string, unknown>;
@@ -48,10 +48,19 @@ const cancel = (id: string, target: string | undefined, to = "bob") => ({
 });
 
 export default function (driver: () => HostDriver): void {
+  // Agents opened by setup, closed after every test even when an assertion fails.
+  let opened: Agent[] = [];
+  afterEach(async () => {
+    await Promise.all(opened.map((a) => a.close().catch(() => {})));
+    opened = [];
+  });
+
   async function setup() {
     const b = await driver().board();
     const [alice, bob, carol] = [await b.agent("alice"), await b.agent("bob"), await b.agent("carol")];
-    return { b, alice, bob, carol, close: () => Promise.all([alice.close(), bob.close(), carol.close()]) };
+    opened.push(alice, bob, carol);
+    // Kept for tests that close explicitly; afterEach closes them regardless.
+    return { b, alice, bob, carol, close: async () => {} };
   }
 
   // Rule 0.
@@ -278,12 +287,17 @@ export default function (driver: () => HostDriver): void {
     ok(await send(b, alice, assign("a1")));
     ok(await send(b, bob, result("r1", "a1")));
     const before = await b.dump();
+    const inboxes = async () => Promise.all([alice, bob].map(async (a) => (await a.call("inbox", { board: b.board, limit: 200 })).out));
+    const delivered = await inboxes();
     invalidReply(await send(b, bob, result("r2", "a1")), "closed");
     invalidReply(await send(b, bob, result("r3", "nope")), "not_found");
     invalidReply(await send(b, alice, cancel("c1", "a1")), "cancel_target");
     refused(await send(b, bob, result("r4", "a1", "working")), "bad_envelope");
     const after = await b.dump();
+    // No receipt, no stored envelope and no delivery for any refused write.
     expect(after.receipts).toEqual(before.receipts);
+    expect(after.envelopes).toEqual(before.envelopes);
+    expect(await inboxes()).toEqual(delivered);
     await close();
   });
 }

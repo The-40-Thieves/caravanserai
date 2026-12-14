@@ -304,7 +304,7 @@ export default function (driver: () => HostDriver): void {
     await bob.close();
   });
 
-  test("11: a failed card cascades to cancel dependents breadth-first, in card_id byte order per level", async () => {
+  test("11: a failed card cascades to cancel dependents first in, first out, each card's dependents queued in card_id byte order", async () => {
     const b = await driver().board();
     const alice = await b.agent("alice");
     const bob = await b.agent("bob");
@@ -316,7 +316,8 @@ export default function (driver: () => HostDriver): void {
     ok(await create(b, alice, "a1", { prerequisites: [cancel("c2")] }));
     ok(await create(b, alice, "z9", { prerequisites: [cancel("c1")] }));
     ok(await create(b, alice, "blk", { prerequisites: [{ card: "root", on_failure: "block" }] }));
-    // Breadth-first: root's dependents c1, c2 (byte order), then c1's (z9), then c2's (a1).
+    // Section 6.6: root queues c1, c2 (byte order); canceling c1 queues z9 at the
+    // back, then c2 queues a1. So z9 comes before a1 although a1 < z9 as bytes.
     const order = ["c1", "c2", "z9", "a1"];
     const cause: Record<string, string> = { c1: "root", c2: "root", z9: "c1", a1: "c2" };
 

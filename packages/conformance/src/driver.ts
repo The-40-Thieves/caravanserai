@@ -72,9 +72,14 @@ export interface HostDriver {
 /** An MCP client over Streamable HTTP, checking outputs against the tools' schemas. */
 export async function mcpAgent(url: URL, token: string): Promise<Agent> {
   const c = new Client({ name: "conformance", version: "1" });
-  await c.connect(new StreamableHTTPClientTransport(url, { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
-  // Listing first makes the client check every result against its outputSchema.
-  await c.listTools();
+  try {
+    await c.connect(new StreamableHTTPClientTransport(url, { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
+    // Listing first makes the client check every result against its outputSchema.
+    await c.listTools();
+  } catch (e) {
+    await c.close().catch(() => {});
+    throw e;
+  }
   return {
     async call(tool, args) {
       const r = await c.callTool({ name: tool, arguments: args });

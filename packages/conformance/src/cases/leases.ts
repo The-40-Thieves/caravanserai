@@ -174,7 +174,11 @@ export default function (driver: () => HostDriver): void {
     expect(listed).toMatchObject({ id: "T", title: "T", owner: "alice" });
     const claimed = await claim(b, carol, "T", listed.generation, LEASE);
     expect(claimed.card).toMatchObject({ id: "T", lease_epoch: 2 });
-    expect(expiries(rows(await b.dump()), "T").length).toBe(1);
+    const expired = expiries(rows(await b.dump()), "T");
+    expect(expired.length).toBe(1);
+    // ready listed the generation the card has once its passed lease is
+    // expired, so a claim with it is not stale.
+    expect(listed.generation).toBe(expired[0]!.receipt.card.generation);
     await alice.close();
     await bob.close();
     await carol.close();

@@ -3,6 +3,7 @@
 
 import { type ChildProcess, spawn } from "node:child_process";
 import { createServer } from "node:net";
+import { isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const WASM = new URL("../../../target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm", import.meta.url);
@@ -20,12 +21,24 @@ export async function freePort(): Promise<number> {
   });
 }
 
+/**
+ * Node, as an absolute path: wrangler must run under Node (it will not
+ * forward requests under Bun). Set CARAVANSERAI_NODE to pin a binary;
+ * otherwise it is resolved once here rather than by spawn at each call.
+ */
+function nodeBinary(): string {
+  const pinned = process.env.CARAVANSERAI_NODE;
+  const found = pinned && isAbsolute(pinned) ? pinned : Bun.which("node");
+  if (!found || !isAbsolute(found)) throw new Error("node not found: set CARAVANSERAI_NODE to its absolute path");
+  return found;
+}
+
 /** Start `wrangler dev` on the fixture and resolve once it serves. */
 export async function startWrangler(port: number): Promise<{ child: ChildProcess; log: () => string }> {
   const root = fileURLToPath(new URL("..", import.meta.url));
   const bin = fileURLToPath(new URL("../node_modules/wrangler/bin/wrangler.js", import.meta.url));
   const child = spawn(
-    "node",
+    nodeBinary(),
     [bin, "dev", "-c", "test/fixture/wrangler.jsonc", "--ip", "127.0.0.1", "--port", String(port), "--inspector-port", "0", "--show-interactive-dev-session=false"],
     { cwd: root, env: { ...process.env, WRANGLER_SEND_METRICS: "false", CI: "1" } },
   );
