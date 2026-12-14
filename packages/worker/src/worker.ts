@@ -141,7 +141,8 @@ export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown
       return await agentCardResponse(request, board, url, { ...options.agentCard?.(env, board), ...(signer && { signer }) });
     } catch (e) {
       report(e, { board, during: "agent card" });
-      return new Response("agent card unavailable", { status: 500 });
+      // As the Bun host: a retryable 503, never the failure's text.
+      return errorResponse({ error: "unavailable", message: "agent card unavailable", status: 503 });
     }
   }
 
@@ -157,6 +158,15 @@ export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown
     } catch (e) {
       report(e, { board, during: "moved check" });
       return null;
+    }
+  }
+
+  async function hostedHere(env: Env, board: string): Promise<boolean> {
+    try {
+      return await options.boards(env).getByName(board).hosted();
+    } catch (e) {
+      report(e, { board, during: "hosted check" });
+      return true;
     }
   }
 
@@ -204,7 +214,8 @@ export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown
       }
 
       if (rest === A2A_PATH) {
-        const host = boardTasks(board, stub, (e) => report(e, { board, during: "board rpc" }));
+        // a2aCall reports a failed RPC once and answers with a fixed message.
+        const host = boardTasks(board, stub);
         return a2aCall(host, board, agent, request, { onError: (e) => report(e, { board, during: "a2a" }) });
       }
 
@@ -260,6 +271,12 @@ export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown
           return isUpgrade(request) ? closedSocket(CLOSE.forbidden, "board moved") : errorResponse(movedRefusal(board, moved));
         }
         if (path[2] === AGENT_CARD_PATH) return card(request, env, board);
+        // As the Bun host: an unknown board is 404 before the token check.
+        // A failed check is reported and the request goes on; the board
+        // object answers wrong_board itself.
+        if (path[2] === A2A_PATH && !(await hostedHere(env, board))) {
+          return errorResponse({ error: "wrong_board", message: `board ${board} is not hosted here`, status: 404 });
+        }
       }
       const server = resourceServer(url.origin, board, options.authorizationServers(env));
 

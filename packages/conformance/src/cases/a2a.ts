@@ -48,7 +48,14 @@ const result = async (r: Response) => {
 const errorCode = async (r: Response) => ((await answer(r)).error as Out | undefined)?.code;
 
 async function withAgents<T>(b: BoardHandle, names: ("alice" | "bob")[], run: (agents: Agent[]) => Promise<T>): Promise<T> {
-  const agents = await Promise.all(names.map((n) => b.agent(n)));
+  // Close every agent that opened, even when another failed to.
+  const opened = await Promise.allSettled(names.map((n) => b.agent(n)));
+  const agents = opened.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
+  const failed = opened.find((r): r is PromiseRejectedResult => r.status === "rejected");
+  if (failed) {
+    await Promise.all(agents.map((a) => a.close()));
+    throw failed.reason;
+  }
   try {
     return await run(agents);
   } finally {
@@ -205,7 +212,7 @@ export default function (driver: () => HostDriver): void {
       expect(body.error).toMatchObject({ code: -32004, data: [{ reason: "UNSUPPORTED_OPERATION" }] });
     }
     // Nothing reached the board: no receipt, no envelope.
-    expect((await b.dump()).receipts).toEqual([]);
+    expect(await b.dump()).toEqual({ receipts: [], envelopes: [] });
     expect(await errorCode(await rpc(b, token("alice"), "message/send", send))).toBe(-32601);
     // No A2A-Version means 0.3, which this endpoint does not speak.
     expect(await errorCode(await rpc(b, token("alice"), "ListTasks", {}, null))).toBe(-32009);

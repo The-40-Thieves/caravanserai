@@ -218,7 +218,9 @@ export async function verifyAgentCard(card: Json, publicKey: Uint8Array): Promis
     if (typeof header !== "string" || typeof signature !== "string") continue;
     try {
       const parsed = JSON.parse(new TextDecoder().decode(fromB64url(header))) as Json;
-      if (parsed.alg !== "EdDSA") continue;
+      // The header signAgentCard writes: EdDSA, naming its key.
+      if (parsed === null || typeof parsed !== "object" || parsed.alg !== "EdDSA") continue;
+      if (typeof parsed.kid !== "string" || parsed.kid === "") continue;
       if (await crypto.subtle.verify({ name: "Ed25519" }, key, new Uint8Array(fromB64url(signature)), encoder.encode(`${header}.${payload}`))) {
         return true;
       }
@@ -528,14 +530,19 @@ export async function a2aCall(
       ),
     );
   }
-  const params = msg.params === undefined ? {} : msg.params;
+  // Params are checked only for the methods served, so an unknown or
+  // unsupported method is named as such whatever its params.
+  const params = (): Json => {
+    const p = msg.params === undefined ? {} : msg.params;
+    if (p === null || typeof p !== "object" || Array.isArray(p)) throw invalidParams("params", "must be an object");
+    return p as Json;
+  };
   try {
-    if (params === null || typeof params !== "object" || Array.isArray(params)) throw invalidParams("params", "must be an object");
     switch (msg.method) {
       case "GetTask":
-        return rpcResponse({ id, result: await getTask(host, board, agent, params as Json) });
+        return rpcResponse({ id, result: await getTask(host, board, agent, params()) });
       case "ListTasks":
-        return rpcResponse({ id, result: await listTasks(host, board, agent, params as Json) });
+        return rpcResponse({ id, result: await listTasks(host, board, agent, params()) });
       default:
         if (UNSUPPORTED.has(msg.method)) {
           throw new RpcError(

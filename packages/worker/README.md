@@ -30,7 +30,7 @@ Each board is one OAuth protected resource, `https://{host}/boards/{board}`. A t
 | `/boards/{board}/mcp` | The eight tools of spec section 11. The agents SDK's `createMcpHandler` builds an SDK v2 server for each request. |
 | `/boards/{board}/partyline/wake/{agent}` | The agent's wake events (spec section 9.3), over the partyline v1 protocol. |
 | `/boards/{board}/home` | The board's newest home record (spec section 12.3), with no token. 404 for a board not hosted here. |
-| `/boards/{board}/a2a` | The board's cards as A2A tasks (spec section 13): A2A 1.0 JSON-RPC, `GetTask` and `ListTasks`, read-only. Every other A2A method gets `UnsupportedOperationError`. |
+| `/boards/{board}/a2a` | The board's cards as A2A tasks (spec section 13): A2A 1.0 JSON-RPC, `GetTask` and `ListTasks`, read-only. The other A2A 1.0 methods get `UnsupportedOperationError` (-32004); unknown method names get -32601. 404 for a board not hosted here, before the token check. |
 | `/boards/{board}/.well-known/agent-card.json` | The board's A2A Agent Card, with no token. Its endpoint is `{origin}/boards/{board}/a2a`. 404 for a board not hosted here. |
 
 The A2A endpoint and its rules (versions, visibility, errors, signing) are shared with the Bun host and described in [`@caravanserai/core`](../core/README.md#a2a-projection). The Worker calls the board object's `cards` RPC with the authenticated agent id. To sign Agent Cards, pass `cardSigner: (env, board) => ({ kid, sign })`, with a key of their own: never the board key, which signs receipts and home records only. `agentCard: (env, board) => ({ name, description, provider })` sets what the card says.

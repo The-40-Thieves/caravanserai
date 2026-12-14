@@ -64,7 +64,6 @@ describe("boardTasks", () => {
           return { ok: { cards: [], total: 0, more: false } };
         },
       },
-      () => {},
     );
     expect(await tasks.cards(OTHER, "bob", {})).toMatchObject({ error: "wrong_board" });
     expect(calls).toEqual([]);
@@ -73,13 +72,14 @@ describe("boardTasks", () => {
 
     const secret = new Error("SQLITE_CORRUPT at /var/do/board.sqlite");
     const reported: unknown[] = [];
-    const failing = boardTasks(BOARD, { cards: () => Promise.reject(secret) }, (e) => reported.push(e));
+    const failing = boardTasks(BOARD, { cards: () => Promise.reject(secret) });
     const req = new Request("https://a.test/boards/x/a2a", {
       method: "POST",
       headers: { "a2a-version": "1.0" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "ListTasks" }),
     });
-    const res = await a2aCall(failing, BOARD, "bob", req, { onError: () => {} });
+    // Reported once, by a2aCall, as the RPC failed.
+    const res = await a2aCall(failing, BOARD, "bob", req, { onError: (e) => reported.push(e) });
     const text = await res.text();
     expect(JSON.parse(text)).toEqual({ jsonrpc: "2.0", id: 7, error: { code: -32603, message: "internal error" } });
     expect(text).not.toContain("SQLITE");

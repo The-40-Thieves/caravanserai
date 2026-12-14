@@ -39,20 +39,12 @@ export function boardTools(
 }
 
 /**
- * The A2A projection's view of one board object, over RPC, on the same
- * terms as `boardTools`: only this board, and a failed RPC goes to
- * `onError` while the caller gets a fixed message.
+ * The A2A projection's view of one board object, over RPC: only this
+ * board. A failed RPC is thrown as it is; `a2aCall` reports it to its
+ * `onError` once and gives the client a fixed message.
  */
-export function boardTasks(board: string, stub: Pick<BoardRpc, "cards">, onError: (error: unknown) => void): TaskHost {
+export function boardTasks(board: string, stub: Pick<BoardRpc, "cards">): TaskHost {
   return {
-    cards: async (b, agent, query) => {
-      if (b !== board) return wrongBoard(b);
-      try {
-        return await stub.cards(agent, query);
-      } catch (e) {
-        onError(e);
-        throw new HostFailure("the board is unavailable");
-      }
-    },
+    cards: async (b, agent, query) => (b === board ? stub.cards(agent, query) : wrongBoard(b)),
   };
 }

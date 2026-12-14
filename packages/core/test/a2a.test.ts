@@ -97,6 +97,11 @@ describe("Agent Card", () => {
     const other = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"])) as unknown as CryptoKeyPair;
     expect(await verifyAgentCard(signed, new Uint8Array(await crypto.subtle.exportKey("raw", other.publicKey)))).toBe(false);
     expect(await verifyAgentCard(agentCard(BOARD, url), raw)).toBe(false);
+    // A valid signature under a header that names no key is not accepted.
+    const bare = Buffer.from(canonicalize({ alg: "EdDSA", typ: "JOSE" })).toString("base64url");
+    const bareInput = `${bare}.${Buffer.from(canonicalize(body)).toString("base64url")}`;
+    const bareSig = Buffer.from(await crypto.subtle.sign({ name: "Ed25519" }, pair.privateKey, new TextEncoder().encode(bareInput))).toString("base64url");
+    expect(await verifyAgentCard({ ...body, signatures: [{ protected: bare, signature: bareSig }] }, raw)).toBe(false);
   });
 
   test("a signer that returns a wrong-sized signature is refused", async () => {
@@ -153,6 +158,15 @@ describe("JSON-RPC", () => {
       expect((await call(host, rpc("ListTasks", params))).body.error.code).toBe(-32602);
     }
     expect(queries).toHaveLength(3);
+  });
+
+  test("bad params never hide an unknown or unsupported method", async () => {
+    const { host, queries } = fakeHost(() => page([]));
+    expect((await call(host, rpc("SendMessage", []))).body.error.code).toBe(-32004);
+    expect((await call(host, { jsonrpc: "2.0", id: 1, method: "CancelTask", params: null })).body.error.code).toBe(-32004);
+    expect((await call(host, rpc("tasks/list", "x"))).body.error.code).toBe(-32601);
+    expect((await call(host, rpc("GetTask", []))).body.error.code).toBe(-32602);
+    expect(queries).toEqual([]);
   });
 
   test("malformed requests: parse error, batch, no id, not 2.0", async () => {

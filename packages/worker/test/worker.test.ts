@@ -392,6 +392,10 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
   });
 
   test("A2A: the endpoint is under the board's protected resource", async () => {
+    // A board not hosted here is 404 before the token check, as on the Bun host.
+    const ghost = await fetch(new URL("/boards/01ARZ3NDEKTSV4RRFFQ69G5FAV/a2a", base), { method: "POST", body: "{}" });
+    expect(ghost.status).toBe(404);
+    expect(await ghost.json()).toMatchObject({ error: "wrong_board" });
     const { board: b } = await newBoard();
     const challenge = await fetch(new URL(`/boards/${b}/a2a`, base), { method: "POST", body: "{}" });
     expect(challenge.status).toBe(401);
