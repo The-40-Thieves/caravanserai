@@ -109,6 +109,8 @@ export async function verifyChain(receipts: string[], key: string, envelopes?: s
 
 const HOME_DOMAIN = new TextEncoder().encode("caravanserai/1 home\n");
 const RECORD_MEMBERS = ["board", "home", "issued_at", "key", "sig", "since", "v"];
+/** common.schema.json `home_locator` (section 12.2). */
+const HOME_LOCATOR = /^(https:\/\/[^\s/?#@]+\/boards\/[0-9A-HJKMNP-TV-Z]{26}|iroh:ed25519:[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048])$/;
 
 export type HomeVerdict = { ok: true } | { ok: false; message: string };
 
@@ -125,11 +127,11 @@ export async function verifyHomeRecord(record: string, key: string, board?: stri
     return fail("not JSON");
   }
   if (r === null || typeof r !== "object" || Array.isArray(r)) return fail("not an object");
-  if (Object.keys(r).sort().join() !== RECORD_MEMBERS.join()) return fail("members");
+  if (Object.keys(r).sort((a, b) => a.localeCompare(b)).join() !== RECORD_MEMBERS.join()) return fail("members");
   if (r.v !== 1) return fail("v");
   if (r.key !== key) return fail("key is not the trusted board key");
   if (board !== undefined && r.board !== board) return fail("board");
-  if (typeof r.home !== "string") return fail("home");
+  if (typeof r.home !== "string" || !HOME_LOCATOR.test(r.home)) return fail("home");
   if (!Number.isSafeInteger(r.since) || (r.since as number) < 1) return fail("since");
   if (!Number.isSafeInteger(r.issued_at) || (r.issued_at as number) < 0) return fail("issued_at");
   const raw = key.startsWith("ed25519:") ? b64url(key.slice(8), 32) : undefined;

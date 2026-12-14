@@ -12,15 +12,19 @@
 //
 //   POST /test/boards                 create a board
 //   POST /test/boards/{id}/knobs      set its policy knobs
-//   GET  /test/boards/{id}/dump       its receipts and envelopes
+//   GET  /test/boards/{id}/dump       its receipts and envelopes (404: no store)
 //   POST /test/boards/{id}/move       move it: { locator } in, the move out
+//                                     (repeated for the same locator: the export again)
 //   POST /test/boards/{id}/import     { export, locator, seed? } in
 //   POST /test/boards/{id}/release    delete a moved board's seed
+//
+// An operator call the board object refuses answers 409
+// `{ refused: <refusal>, during }`; any other failure is thrown.
 
 import { createPrivateKey, sign } from "node:crypto";
 import wasm from "../../../../target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm";
 import { type Knobs, THROWING_TOKEN, TOKENS, testPolicy } from "@caravanserai/conformance/policy";
-import { boardObject, boardWorker, createBoard, type BoardRpc } from "../../src";
+import { boardObject, boardWorker, createBoard, parseRefusal, type BoardRpc } from "../../src";
 
 type Namespace = DurableObjectNamespace<BoardRpc & Rpc.DurableObjectBranded>;
 
@@ -63,8 +67,10 @@ function testBoard() {
       knobs.set(board, k);
     }
 
-    async dump(): Promise<{ receipts: string[]; envelopes: string[] }> {
+    /** The store's receipts and envelopes; null where no board was ever stored. */
+    async dump(): Promise<{ receipts: string[]; envelopes: string[] } | null> {
       const sql = this.ctx.storage.sql;
+      if ([...sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'receipts'")].length === 0) return null;
       return {
         receipts: [...sql.exec<{ body: string }>("SELECT body FROM receipts ORDER BY seq")].map((r) => r.body),
         envelopes: [...sql.exec<{ envelope: string }>("SELECT envelope FROM messages ORDER BY seq")].map((r) => r.envelope),
@@ -146,10 +152,13 @@ export default {
           await stub.knobs(board, (await request.json()) as Knobs);
           return new Response(null, { status: 204 });
         }
-        if (what === "dump" && request.method === "GET") return Response.json(await stub.dump());
+        if (what === "dump" && request.method === "GET") {
+          const dump = await stub.dump();
+          return dump === null ? Response.json({ error: "no store" }, { status: 404 }) : Response.json(dump);
+        }
         if (what === "move" && request.method === "POST") {
           const { locator: to } = (await request.json()) as { locator: string };
-          return Response.json(await stub.move(to));
+          return Response.json(await stub.move(to, locator(board)));
         }
         if (what === "import" && request.method === "POST") {
           const body = (await request.json()) as { export: string; locator?: string; seed?: string };
@@ -160,8 +169,11 @@ export default {
           return new Response(null, { status: 204 });
         }
       } catch (e) {
-        // An operator call the object refused: its message, for the test.
-        return Response.json({ refused: e instanceof Error ? e.message : String(e) }, { status: 409 });
+        // Only an operator call the object refused becomes a 409; anything
+        // else is a failure of the test deployment and is thrown.
+        const refusal = parseRefusal(e);
+        if (!refusal) throw e;
+        return Response.json({ refused: refusal.response, during: refusal.during }, { status: 409 });
       }
     }
     return apps[name].fetch!(new Request(url, request), env, ctx);

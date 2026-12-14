@@ -36,6 +36,10 @@ test("a record signed by the board key verifies; another key, board, domain or m
   expect((await verifyHomeRecord(JSON.stringify({ ...JSON.parse(r), extra: 1 }), k.key)).ok).toBe(false);
   expect((await verifyHomeRecord(JSON.stringify({ ...JSON.parse(r), since: 0 }), k.key)).ok).toBe(false);
   expect((await verifyHomeRecord("not json", k.key)).ok).toBe(false);
+  // A signed record whose home is not a locator (section 12.2) is not routed to.
+  for (const bad of ["http://a.example/boards/" + BOARD, "https://a.example/x/" + BOARD, "https://a@b/boards/" + BOARD, "iroh:abc"]) {
+    expect((await verifyHomeRecord(await record(k, bad, 1), k.key)).ok).toBe(false);
+  }
 });
 
 test("the highest since wins, and records that do not verify are ignored", async () => {

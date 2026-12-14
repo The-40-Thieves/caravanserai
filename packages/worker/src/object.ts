@@ -57,9 +57,28 @@ export function movedRefusal(board: string, home: string): Json {
   return { error: "moved", message: `board ${board} has moved`, details: { home }, status: 409 };
 }
 
-/** A refusal or host error from the core, thrown out of an operator RPC. */
+const REFUSED = "caravanserai refused ";
+
+/**
+ * A refusal or host error from the core, or an operator call the object
+ * will not do, thrown out of an operator RPC (move, import, releaseKey,
+ * home). RPC carries an error's message, not its class, so the refusal is
+ * in the message: `parseRefusal` reads it back.
+ */
 function refused(during: string, response: Json): Error {
-  return new Error(`${during} refused: ${JSON.stringify(response)}`);
+  return new Error(`${REFUSED}${during}: ${JSON.stringify(response)}`);
+}
+
+/** The refusal an operator RPC threw (see `refused`), or undefined for any other error. */
+export function parseRefusal(error: unknown): { during: string; response: Json } | undefined {
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : undefined;
+  const m = message === undefined ? null : /^caravanserai refused ([^:]+): (\{.*\})$/s.exec(message);
+  if (!m) return undefined;
+  try {
+    return { during: m[1]!, response: JSON.parse(m[2]!) as Json };
+  } catch {
+    return undefined;
+  }
 }
 
 /** A failure inside the import transaction, carried out of it to roll it back. */
@@ -208,18 +227,46 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
     /**
      * Move the board to `locator` (section 12.4): drain the cascade queue,
      * commit `board.move` as this home's last write, then export the board
-     * for the new home. From here on this object refuses every call with
-     * `moved`, keeps no lease timer and closes its wake sockets. `seed` is
-     * the board's signing seed, for the operator to carry to the new home;
+     * for the new home. `from` is this home's own locator: a move to it is
+     * refused. From here on this object refuses every call with `moved`,
+     * keeps no lease timer and closes its wake sockets. `seed` is the
+     * board's signing seed, for the operator to carry to the new home;
      * absent when a host signer holds the key. Call `releaseKey` once the
      * new home has imported the board.
+     *
+     * Repeated for the locator the board already moved to, while its key
+     * is still here, it commits nothing and exports the board again, so an
+     * operator whose export failed can retry. Any other locator is refused
+     * with `moved`; after `releaseKey` the export is gone for good.
      */
-    async move(locator: string): Promise<{ export: string; record: string; seed?: string }> {
+    async move(locator: string, from?: string): Promise<{ export: string; record: string; seed?: string }> {
       await this.#lifecycle.start();
+      const board = this.#name();
+      const already = movedTo(this.#store);
+      if (already !== undefined) {
+        if (already !== locator) throw refused("move", movedRefusal(board, already));
+        const identity = this.#identity();
+        if (identity === undefined) {
+          throw refused("move", {
+            error: "key_released",
+            message: `board ${board} has moved and this home has released its key: it cannot be exported again`,
+          });
+        }
+        const record = storedHomeRecord(this.#store);
+        if (record === undefined) throw refused("move", { host_error: `moved board ${board} has no home record` });
+        // Opened only to export; every other call still sees the move.
+        let open: Open;
+        try {
+          open = this.#load(identity);
+        } finally {
+          this.#open = undefined;
+        }
+        return this.#export(open, record, identity);
+      }
       const opened = this.#opened();
       if (!opened.open) throw refused("move", opened.refused);
       const identity = this.#identity();
-      const moved = opened.open.board.move(locator);
+      const moved = opened.open.board.move(locator, from);
       const record = (moved.ok as { record?: unknown } | undefined)?.record;
       if (typeof record !== "string") throw refused("move", moved);
       // The move committed: whatever follows, this home serves no more writes.
@@ -232,7 +279,11 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
           // Already closed.
         }
       }
-      const exported = opened.open.board.exportBoard();
+      return this.#export(opened.open, record, identity);
+    }
+
+    #export(open: Open, record: string, identity: Identity | undefined): { export: string; record: string; seed?: string } {
+      const exported = open.board.exportBoard();
       if (!("ok" in exported)) throw refused("export", exported);
       return {
         export: JSON.stringify(exported.ok),
@@ -250,14 +301,21 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
      */
     async import(board: string, exportText: string, locator: string, seed?: string): Promise<{ board: string; key: string; record: string }> {
       await this.#lifecycle.start();
-      if (board !== this.#name()) throw new Error(`board object ${this.#name()} cannot import board ${board}`);
+      if (board !== this.#name()) {
+        throw refused("import", { error: "wrong_board", message: `board object ${this.#name()} cannot import board ${board}` });
+      }
       if (this.#identity() !== undefined || movedTo(this.#store) !== undefined) {
-        throw new Error(`board ${board} already exists`);
+        throw refused("import", { error: "exists", message: `board ${board} already exists` });
       }
       let identity: Identity;
-      if (seed !== undefined) identity = { name: "seed", value: seed };
+      if (seed !== undefined) {
+        if (!/^[0-9a-f]{64}$/.test(seed)) {
+          throw refused("import", { error: "bad_request", message: "seed is not 64 lowercase hex digits" });
+        }
+        identity = { name: "seed", value: seed };
+      }
       else if (options.signer) identity = { name: "key", value: options.signer(board, this.env).keyId };
-      else throw new Error(`importing board ${board} needs its seed`);
+      else throw refused("import", { error: "no_key", message: `importing board ${board} needs its seed` });
       let loaded: Open & { key: string; record: string };
       try {
         loaded = this.#store.transaction(() => {
@@ -283,7 +341,9 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
      * moved. A host signer's key id is not secret and stays.
      */
     async releaseKey(): Promise<void> {
-      if (movedTo(this.#store) === undefined) throw new Error(`board ${this.#name()} has not moved; its key stays`);
+      if (movedTo(this.#store) === undefined) {
+        throw refused("release", { error: "not_moved", message: `board ${this.#name()} has not moved; its key stays` });
+      }
       this.#open = undefined;
       this.#store.transaction(() => this.#store.sql("DELETE FROM _cv_host WHERE name = 'seed'", []));
     }

@@ -404,7 +404,11 @@ pub fn dispatch(host: &mut dyn Host, request: &str) -> String {
                 .home_record(host, field_str(&req, "locator").unwrap_or_default())
                 .map(|r| o(vec![("record", st(&r))])),
             "move" => board
-                .move_to(host, field_str(&req, "locator").unwrap_or_default())
+                .move_to(
+                    host,
+                    field_str(&req, "locator").unwrap_or_default(),
+                    field_str(&req, "from"),
+                )
                 .map(|(c, record)| {
                     let mut v = committed(c, &id);
                     if let Value::Object(m) = &mut v {

@@ -47,6 +47,7 @@ describe.skipIf(!present)("conformance: durable object host", () => {
         board,
         key,
         locator,
+        mcp,
         agent: (name) => mcpAgent(mcp, token(name)),
         withToken: (t) => mcpAgent(mcp, t),
         knobs: setKnobs,

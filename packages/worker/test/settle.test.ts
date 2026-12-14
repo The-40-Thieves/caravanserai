@@ -33,4 +33,12 @@ describe("settle", () => {
     expect(settle(open, (e) => reported.push(e))).toEqual({ state: "failed", at: 1_000 + RETRY_MS });
     expect(reported).toHaveLength(1);
   });
+
+  test("an expiry refused with moved ends the pass: nothing reported, nothing scheduled", () => {
+    const { open, writes } = fake({ error: "moved", message: "board has moved", details: { home: "https://b.example/boards/x" } });
+    const reported: unknown[] = [];
+    expect(settle(open, (e) => reported.push(e))).toEqual({ state: "done", at: null });
+    expect(writes).toEqual([{ op: "expire", card: "C1" }]);
+    expect(reported).toHaveLength(0);
+  });
 });

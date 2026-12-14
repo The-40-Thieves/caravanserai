@@ -537,13 +537,66 @@ pub fn is_home_locator(s: &str) -> bool {
         let Some((host, board)) = rest.split_once("/boards/") else {
             return false;
         };
-        return !host.is_empty()
-            && host
-                .bytes()
-                .all(|b| b.is_ascii_graphic() && !b"/?#@".contains(&b))
-            && is_board_id(board);
+        return is_authority(host) && is_board_id(board);
     }
     s.strip_prefix("iroh:").is_some_and(is_key_id)
+}
+
+/// A URL authority without userinfo: a host of graphic characters other than
+/// `/?#@`, or a bracketed IPv6 literal, and an optional port from 1 to 65535.
+fn is_authority(a: &str) -> bool {
+    if a.is_empty()
+        || !a
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !b"/?#@".contains(&b))
+    {
+        return false;
+    }
+    let (host, port) = if let Some(rest) = a.strip_prefix('[') {
+        let Some((v6, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if v6.is_empty()
+            || !v6
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        {
+            return false;
+        }
+        match after {
+            "" => (v6, None),
+            p => match p.strip_prefix(':') {
+                Some(port) => (v6, Some(port)),
+                None => return false,
+            },
+        }
+    } else {
+        match a.split_once(':') {
+            Some((h, port)) => (h, Some(port)),
+            None => (a, None),
+        }
+    };
+    if host.is_empty() || host.contains(['[', ']']) && !a.starts_with('[') {
+        return false;
+    }
+    match port {
+        None => true,
+        Some(p) => {
+            !p.is_empty()
+                && p.len() <= 5
+                && p.bytes().all(|b| b.is_ascii_digit())
+                && p.parse::<u32>().is_ok_and(|n| (1..=65535).contains(&n))
+        }
+    }
+}
+
+/// Whether `locator` can be a home of `board`: an https locator names the
+/// board in its path; an iroh locator names a machine, not a board.
+pub fn locator_names_board(locator: &str, board: &str) -> bool {
+    match locator.strip_prefix("https://") {
+        Some(rest) => rest.split_once("/boards/").is_some_and(|(_, b)| b == board),
+        None => true,
+    }
 }
 
 /// `key_id` (section 2): `ed25519:` and the canonical base64url of 32 bytes.
@@ -551,6 +604,59 @@ pub fn is_key_id(s: &str) -> bool {
     s.strip_prefix("ed25519:")
         .and_then(crate::receipt::b64url_decode)
         .is_some_and(|b| b.len() == 32)
+}
+
+#[cfg(test)]
+mod locator_tests {
+    use super::{is_home_locator, locator_names_board};
+
+    const B: &str = "01JF3Q2Z8X5V7W9Y0A1B2C3D4E";
+
+    #[test]
+    fn ports_must_be_numbers_from_1_to_65535() {
+        for ok in [
+            "a.example",
+            "a.example:443",
+            "a.example:65535",
+            "127.0.0.1:8787",
+            "[::1]",
+            "[::1]:8443",
+        ] {
+            assert!(is_home_locator(&format!("https://{ok}/boards/{B}")), "{ok}");
+        }
+        for bad in [
+            "a.example:",
+            "a.example:0",
+            "a.example:65536",
+            "a.example:99999",
+            "a.example:http",
+            "a.example:1:2",
+            ":443",
+            "[::1",
+            "[]:1",
+            "[::1]x",
+            "a]b",
+            "u@a.example",
+        ] {
+            assert!(
+                !is_home_locator(&format!("https://{bad}/boards/{B}")),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_https_locator_names_its_board() {
+        assert!(locator_names_board(
+            &format!("https://a.example/boards/{B}"),
+            B
+        ));
+        assert!(!locator_names_board(
+            "https://a.example/boards/01JF3Q2Z8X5V7W9Y0A1B2C3D4F",
+            B
+        ));
+        assert!(locator_names_board("iroh:ed25519:anything", B));
+    }
 }
 
 #[cfg(test)]

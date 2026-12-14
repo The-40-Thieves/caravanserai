@@ -14,7 +14,8 @@
 //   14-16 cases/receipts.ts       chain verification, approval, heartbeats and wake
 //   17    shared vectors: packages/jcs/test/vectors.test.ts, crates/jcs/tests/vectors.rs
 //   18-19 federation and peer policy are not built yet (THE-1929): todo below
-//   20-21 cases/homes.ts          moving a board, home records
+//   20-21 cases/homes.ts          moving a board, home records (between two homes
+//         of one host kind; a move across host kinds is a todo below)
 //   22    query frames ride on federation (THE-1929): todo below
 
 import { describe, test } from "bun:test";
@@ -38,5 +39,6 @@ export function runConformance(driver: () => HostDriver): void {
   for (const [name, register] of Object.entries(CASES)) describe(name, () => register(driver));
   test.todo("18: federation frames failing any check of section 12.5 are dropped (THE-1929)");
   test.todo("19: a forward from a machine that peer policy does not allow for the named agent is refused (unauthenticated), before the duplicate check (THE-1929)");
+  test.todo("20: a board moved from a Bun home to a Durable Object home (and back) verifies across the move and answers old retries (THE-1997 follow-up: needs both runtimes in one test)");
   test.todo("22: inbox, ack and ready work through query frames, and an inbox answer stays within the federation limit (THE-1929)");
 }

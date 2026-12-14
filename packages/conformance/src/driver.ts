@@ -62,6 +62,8 @@ export interface BoardHandle {
   wake(agent: AgentName): Promise<Wake>;
   /** This home's locator (section 12.2). */
   readonly locator: string;
+  /** The MCP endpoint agents of this board use at this home. */
+  readonly mcp: URL;
   /**
    * The newest home record this home serves (section 12.3), as canonical
    * JSON: over HTTPS at `/boards/{board}/home` without a token, or through

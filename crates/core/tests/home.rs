@@ -5,7 +5,8 @@ mod common;
 
 use caravanserai_core::jcs::{self, Value};
 use caravanserai_core::{
-    Board, Ed25519Signer, Error, HOME_DOMAIN, Host, Sent, Signer, b64url_decode, verify_chain,
+    Board, Ed25519Signer, Error, HOME_DOMAIN, Host, Refusal, Sent, Signer, b64url_decode,
+    verify_chain,
 };
 use common::*;
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -33,7 +34,7 @@ fn home(f: &mut Fixture, locator: &str) -> String {
 
 fn do_move(f: &mut Fixture, locator: &str) -> Result<(String, String), Error> {
     let board = &f.board;
-    let (c, record) = tx(&mut f.host, |h| board.move_to(h, locator))?;
+    let (c, record) = tx(&mut f.host, |h| board.move_to(h, locator, None))?;
     f.receipts.push(c.receipt.clone());
     Ok((c.receipt, record))
 }
@@ -89,6 +90,22 @@ fn verify_record(record: &str, key: &str) -> Value {
         .expect("home record signature verifies");
     assert_eq!(text(get(&v, &["key"])), key);
     v
+}
+
+/// A bad_request refusal whose message contains `why`.
+fn refused_because(e: Error, why: &str) -> Refusal {
+    match e {
+        Error::Refused(r) => {
+            assert_eq!(r.code, "bad_request", "{}", r.message);
+            assert!(
+                r.message.contains(why),
+                "{:?} does not say {why:?}",
+                r.message
+            );
+            r
+        }
+        Error::Host(h) => panic!("host error: {h}"),
+    }
 }
 
 fn refusal_code(e: Error) -> &'static str {
@@ -205,6 +222,19 @@ fn a_move_to_its_own_locator_or_a_bad_one_is_refused() {
     assert_eq!(
         refusal_code(do_move(&mut f, "https://new.example/").unwrap_err()),
         "bad_request"
+    );
+    // A locator for another board, and one with no usable port.
+    refused_because(
+        do_move(
+            &mut f,
+            "https://new.example/boards/01JF3Q2Z8X5V7W9Y0A1B2C3D4F",
+        )
+        .unwrap_err(),
+        "names another board",
+    );
+    refused_because(
+        do_move(&mut f, &NEW.replace("new.example", "new.example:99999")).unwrap_err(),
+        "not a home locator",
     );
     assert!(f.board.moved(&mut f.host).unwrap().is_none());
 }
@@ -345,9 +375,9 @@ fn import_refuses_what_it_cannot_verify() {
 
     // A locator other than the one the move names.
     let (mut host, board) = new_home(7);
-    assert_eq!(
-        refusal_code(import(&mut host, &board, &dump, OLD).unwrap_err()),
-        "bad_request"
+    refused_because(
+        import(&mut host, &board, &dump, OLD).unwrap_err(),
+        "not a board.move naming this home",
     );
     // Nothing was written by the refused import.
     assert_eq!(
@@ -357,30 +387,93 @@ fn import_refuses_what_it_cannot_verify() {
 
     // Another board key: check 1 fails.
     let (mut host, board) = new_home(8);
-    assert_eq!(
-        refusal_code(import(&mut host, &board, &dump, NEW).unwrap_err()),
-        "bad_request"
+    let r = refused_because(
+        import(&mut host, &board, &dump, NEW).unwrap_err(),
+        "check 1",
+    );
+    assert!(
+        r.details
+            .iter()
+            .any(|(k, v)| k == "check" && *v == Value::Number(1.0))
     );
 
     // A tampered envelope: its hash no longer matches.
-    let tampered = jcs::canonicalize(&dump)
-        .unwrap()
-        .replace(r#"\"text\":\"hi\""#, r#"\"text\":\"ho\""#);
-    assert_ne!(tampered, jcs::canonicalize(&dump).unwrap());
+    let canonical = jcs::canonicalize(&dump).unwrap();
+    let tampered = canonical.replace(r#"\"text\":\"hi\""#, r#"\"text\":\"ho\""#);
+    assert_ne!(tampered, canonical);
     let (mut host, board) = new_home(7);
-    assert_eq!(
-        refusal_code(import(&mut host, &board, &parse(&tampered), NEW).unwrap_err()),
-        "bad_request"
+    refused_because(
+        import(&mut host, &board, &parse(&tampered), NEW).unwrap_err(),
+        "hash does not match its envelope",
+    );
+
+    // A message row whose lookup columns disagree with its envelope.
+    let mut dump2 = parse(&canonical);
+    if let Value::Object(m) = &mut dump2
+        && let Some((_, Value::Object(tables))) = m.iter_mut().find(|(k, _)| k == "tables")
+        && let Some((_, Value::Array(rows))) = tables.iter_mut().find(|(k, _)| k == "messages")
+        && let Some(Value::Array(cells)) = rows.first_mut()
+    {
+        cells[2] = Value::String("not-m1".into());
+    }
+    let (mut host, board) = new_home(7);
+    refused_because(
+        import(&mut host, &board, &dump2, NEW).unwrap_err(),
+        "columns do not match its envelope",
+    );
+
+    // Another board's chain, with the export relabelled for this board:
+    // the same key, but every write names the other board.
+    const OTHER: &str = "01JF3Q2Z8X5V7W9Y0A1B2C3D4F";
+    let mut dump3 = parse(&canonical);
+    if let Value::Object(m) = &mut dump3
+        && let Some((_, v)) = m.iter_mut().find(|(k, _)| k == "board")
+    {
+        *v = Value::String(OTHER.into());
+    }
+    let mut host = TestHost::new();
+    let other = Board::new(OTHER, Ed25519Signer::from_seed(&[7; 32])).unwrap();
+    tx(&mut host, |h| other.init(h, &[9; 16])).unwrap();
+    let other_new = NEW.replace(BOARD_ID, OTHER);
+    refused_because(
+        import(&mut host, &other, &dump3, &other_new).unwrap_err(),
+        "write 1 is for another board",
     );
 
     // A store that already has writes.
     let (mut host, board) = new_home(7);
     let m = parse(&msg("x"));
     tx(&mut host, |h| board.send(h, A, &m)).unwrap();
-    assert_eq!(
-        refusal_code(import(&mut host, &board, &dump, NEW).unwrap_err()),
-        "bad_request"
+    refused_because(
+        import(&mut host, &board, &dump, NEW).unwrap_err(),
+        "freshly initialized store",
     );
+}
+
+#[test]
+fn a_move_from_its_own_locator_is_refused_before_any_record() {
+    // No home record yet: the host passes its own locator as `from`.
+    let mut f = messaging();
+    let board = &f.board;
+    let err = tx(&mut f.host, |h| board.move_to(h, OLD, Some(OLD))).unwrap_err();
+    refused_because(err, "already lives at that locator");
+    // A `from` that disagrees with the stored home is refused too.
+    home(&mut f, OLD);
+    let board = &f.board;
+    let err = tx(&mut f.host, |h| board.move_to(h, NEW, Some(NEW))).unwrap_err();
+    refused_because(err, "not this board's home locator");
+    assert!(board.moved(&mut f.host).unwrap().is_none());
+    // The right `from` moves it.
+    tx(&mut f.host, |h| board.move_to(h, NEW, Some(OLD))).unwrap();
+}
+
+#[test]
+fn a_lease_timer_after_the_move_is_refused_with_moved() {
+    let mut f = messaging();
+    do_move(&mut f, NEW).unwrap();
+    let board = &f.board;
+    let err = tx(&mut f.host, |h| board.expire(h, "any")).unwrap_err();
+    assert_eq!(refusal_code(err), "moved");
 }
 
 #[test]

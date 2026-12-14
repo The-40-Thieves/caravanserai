@@ -1,4 +1,4 @@
-//! The caravanserai board core (THE-1919): spec/v1.md sections 4 to 11, host-independent.
+//! The caravanserai board core (THE-1919, THE-1997): spec/v1.md sections 4 to 12, host-independent.
 //!
 //! The core owns the rules; the host owns I/O. A host gives the core one
 //! [`Host`] (SQL, clock and the three in-transaction policies of section 14)

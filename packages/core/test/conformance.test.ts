@@ -15,6 +15,7 @@ import { afterAll, beforeAll, describe } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { homeHandler } from "../src/home";
 import { BoardHost } from "../src/host";
 import { mcpHandler } from "../src/mcp";
 
@@ -28,6 +29,8 @@ interface Home {
   host: BoardHost;
   server: ReturnType<typeof Bun.serve>;
   url: URL;
+  /** This home's HTTP origin, serving /mcp and /boards/{board}/home. */
+  origin: string;
   locator: (board: string) => string;
 }
 
@@ -43,7 +46,7 @@ describe.skipIf(!present)("conformance: bun host", () => {
     const dir = mkdtempSync(join(tmpdir(), `caravanserai-conformance-${name}-`));
     const locator = (board: string) => `https://${name}.test/boards/${board}`;
     const host = await BoardHost.start({ dir, wasm, locator, policy: (id) => testPolicy(() => knobs.get(id)) });
-    const fetch = mcpHandler({
+    const mcp = mcpHandler({
       host,
       authenticate: (t) => {
         if (t === THROWING_TOKEN) throw new Error("token check unavailable");
@@ -51,8 +54,10 @@ describe.skipIf(!present)("conformance: bun host", () => {
       },
       onError: () => {},
     });
-    const server = Bun.serve({ port: 0, fetch });
-    return { dir, host, server, url: new URL(`http://localhost:${server.port}/mcp`), locator };
+    const home = homeHandler(host);
+    const server = Bun.serve({ port: 0, fetch: async (req) => (await home(req)) ?? mcp(req) });
+    const origin = `http://localhost:${server.port}`;
+    return { dir, host, server, url: new URL(`${origin}/mcp`), origin, locator };
   }
 
   /** A handle on `board` at `at`. Only a board on A can move (to B). */
@@ -61,6 +66,7 @@ describe.skipIf(!present)("conformance: bun host", () => {
       board,
       key,
       locator: at.locator(board),
+      mcp: at.url,
       agent: (name) => mcpAgent(at.url, token(name)),
       withToken: (t) => mcpAgent(at.url, t),
       async knobs(k) {
@@ -84,7 +90,12 @@ describe.skipIf(!present)("conformance: bun host", () => {
         });
         return { events, close: () => void stop() };
       },
-      home: () => at.host.home(board),
+      // Over HTTP, without a token, as any reader fetches it (section 12.3).
+      async home() {
+        const res = await fetch(`${at.origin}/boards/${board}/home`);
+        if (res.status !== 200) throw new Error(`home record: ${res.status} ${await res.text()}`);
+        return res.text();
+      },
       async move() {
         if (at !== a) throw new Error("this driver moves boards from host A to host B only");
         const to = b.locator(board);

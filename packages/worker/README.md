@@ -23,7 +23,7 @@ The class needs the SQLite backend (`new_sqlite_classes`) and the `nodejs_compat
 
 ## Routes
 
-Each board is one OAuth protected resource, `https://{host}/boards/{board}`. A token is bound to one board through its audience. `OAuthResourceServer` (workers-oauth-provider) checks the token before anything else runs, and it publishes the resource's RFC 9728 metadata at `/.well-known/oauth-protected-resource/boards/{board}`.
+Each board is one OAuth protected resource, `https://{host}/boards/{board}`. A token is bound to one board through its audience. `OAuthResourceServer` (workers-oauth-provider) checks the token before anything else runs, with two exceptions: `/boards/{board}/home` is served with no token, and every other request under a board first asks the board object `moved()` (spec section 10, step 1), so a moved board answers 409 `moved` whatever the token. The resource server publishes the resource's RFC 9728 metadata at `/.well-known/oauth-protected-resource/boards/{board}`.
 
 | Path | Serves |
 | -- | -- |
@@ -37,7 +37,7 @@ The agent id is the token's subject by default (override it with `identify`). It
 
 ## Moving a board
 
-The operator moves a board over RPC (spec section 12.4), never through a tool: `move(locator)` on the old home drains the cascade queue, commits `board.move`, cancels the expiry job and closes the wake sockets, and returns the export, the new home record and the seed (absent when a host signer holds the key). `import(board, export, locator, seed?)` on the new home's object creates the board with that seed (or the deployment's signer key) and verifies and loads the export in one transaction, so a refused import leaves nothing. `releaseKey()` on the old home then deletes the seed; it refuses a board that has not moved.
+The operator moves a board over RPC (spec section 12.4), never through a tool: `move(locator, from)` on the old home (`from` is its own locator, so a move to itself is refused) drains the cascade queue, commits `board.move`, cancels the expiry job and closes the wake sockets, and returns the export, the new home record and the seed (absent when a host signer holds the key). `import(board, export, locator, seed?)` on the new home's object creates the board with that seed (or the deployment's signer key) and verifies and loads the export in one transaction, so a refused import leaves nothing. `releaseKey()` on the old home then deletes the seed; it refuses a board that has not moved. Until then, repeating `move` with the same locator exports the board again (for an operator whose export failed); another locator is refused with `moved`. Seeds travel as 64 lowercase hex digits. A lease job that finds the board moved ends quietly.
 
 A moved board is read from its store alone, without its key. Before the token check, the Worker asks the object `moved()` and answers every request under the board except `/home` with HTTP 409 `moved` and `details.home` (a WebSocket upgrade is closed with 4403). The old home keeps serving its record naming the new home. `test/fixture` serves two homes (the root and `/b`) to move boards between.
 

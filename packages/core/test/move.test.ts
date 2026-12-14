@@ -8,7 +8,9 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Policy } from "../src/bun";
+import { homeHandler } from "../src/home";
 import { BoardHost, BoardRefused, type HostOptions } from "../src/host";
+import { mcpHandler } from "../src/mcp";
 
 const WASM = new URL("../../../target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm", import.meta.url);
 const present = existsSync(WASM);
@@ -65,7 +67,8 @@ describe.skipIf(!present)("Bun host: moving boards", () => {
     const { board } = await a.create();
     expect(await a.send("alice", message(board, "m1"))).toHaveProperty("ok");
     const moved = await a.move(board, at("b")(board));
-    expect(moved.seed?.length).toBe(32);
+    expect(moved.seed).toMatch(/^[0-9a-f]{64}$/);
+    expect(`${moved.seed}\n`).toBe(readFileSync(join(dir, `${board}.key`), "utf8"));
     await a.releaseKey(board);
     expect(existsSync(join(dir, `${board}.key`))).toBe(false);
 
@@ -76,7 +79,9 @@ describe.skipIf(!present)("Bun host: moving boards", () => {
       expect(await host.ack(board, "bob", "e", 1)).toMatchObject(refusal);
       expect(await host.ready(board, "bob")).toMatchObject(refusal);
       expect(await host.sweep(board)).toMatchObject(refusal);
+      // Elsewhere is refused; the same locator cannot export once the key is released.
       await expect(host.move(board, at("c")(board))).rejects.toBeInstanceOf(BoardRefused);
+      await expect(host.move(board, at("b")(board))).rejects.toThrow(/key was released/);
     };
     await check(a);
 
@@ -144,5 +149,102 @@ describe.skipIf(!present)("Bun host: moving boards", () => {
     const a = await start(tempDir());
     const { board } = await a.create();
     await expect(a.home(board)).rejects.toThrow(/no locator option/);
+  });
+
+  test("repeating a move to the same locator exports again and commits nothing; elsewhere is refused", async () => {
+    const dir = tempDir();
+    const a = await start(dir, { locator: at("a") });
+    const { board } = await a.create();
+    await a.send("alice", message(board, "m1"));
+    const first = await a.move(board, at("b")(board));
+    const again = await a.move(board, at("b")(board));
+    expect(again).toEqual(first);
+    await expect(a.move(board, at("c")(board))).rejects.toBeInstanceOf(BoardRefused);
+
+    // Across a restart too, while the key is still here.
+    await stop(a);
+    const restarted = await start(dir, { locator: at("a") });
+    expect(await restarted.move(board, at("b")(board))).toEqual(first);
+    // The export still imports: nothing was written by the repeats.
+    const b = await start(tempDir(), { locator: at("b") });
+    await b.import(board, first.export, at("b")(board), first.seed);
+  });
+
+  test("a move to the board's own locator is refused before any home record", async () => {
+    const a = await start(tempDir(), { locator: at("a") });
+    const { board } = await a.create();
+    await expect(a.move(board, at("a")(board))).rejects.toBeInstanceOf(BoardRefused);
+    expect(await a.send("alice", message(board, "m1"))).toHaveProperty("ok");
+  });
+
+  test("import refuses a seed that is not 64 lowercase hex digits", async () => {
+    const a = await start(tempDir(), { locator: at("a") });
+    const bDir = tempDir();
+    const b = await start(bDir, { locator: at("b") });
+    const { board } = await a.create();
+    const moved = await a.move(board, at("b")(board));
+    await expect(b.import(board, moved.export, at("b")(board), moved.seed?.toUpperCase())).rejects.toThrow(/hex/);
+    expect(readdirSync(bDir).filter((f) => f.startsWith(board))).toEqual([]);
+  });
+
+  test("the MCP endpoint answers a call to a moved board with 409 moved before the token check", async () => {
+    const a = await start(tempDir(), { locator: at("a") });
+    const { board } = await a.create();
+    const live = (await a.create()).board;
+    await a.move(board, at("b")(board));
+    const handler = mcpHandler({ host: a, authenticate: (t) => (t === "good" ? "alice" : undefined) });
+    const post = (body: unknown, token?: string) =>
+      handler(
+        new Request("http://x/mcp", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+            ...(token ? { authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify(body),
+        }),
+      );
+    const call = (args: Record<string, unknown>, name = "inbox") => ({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } });
+    for (const token of [undefined, "bad", "good"]) {
+      for (const body of [
+        call({ board }),
+        call({ envelope: message(board, "m1") }, "send"),
+        [call({ board: live }), call({ board })],
+      ]) {
+        const res = await post(body, token);
+        expect(res.status).toBe(409);
+        expect(await res.json()).toMatchObject({ error: "moved", details: { home: at("b")(board) } });
+      }
+    }
+    // Calls that name no moved board go on to the token check.
+    expect((await post(call({ board: live }))).status).toBe(401);
+    expect((await post({ jsonrpc: "2.0", id: 1, method: "tools/list" })).status).toBe(401);
+  });
+
+  test("the home route serves records without a token, 404 for an unknown board, 405 for other methods", async () => {
+    const a = await start(tempDir(), { locator: at("a") });
+    const { board } = await a.create();
+    const route = homeHandler(a);
+    const get = (path: string, method = "GET") => route(new Request(`http://x${path}`, { method }));
+
+    const ok = (await get(`/boards/${board}/home`))!;
+    expect(ok.status).toBe(200);
+    expect(ok.headers.get("content-type")).toBe("application/json");
+    expect(await ok.text()).toBe(await a.home(board));
+    const head = (await get(`/boards/${board}/home`, "HEAD"))!;
+    expect(head.status).toBe(200);
+    expect(await head.text()).toBe("");
+
+    const unknown = (await get("/boards/01ZZZZZZZZZZZZZZZZZZZZZZZZ/home"))!;
+    expect(unknown.status).toBe(404);
+    expect(await unknown.json()).toMatchObject({ error: "wrong_board" });
+    expect((await get(`/boards/${board}/home`, "POST"))!.status).toBe(405);
+    expect(await get("/mcp")).toBeUndefined();
+
+    // A moved board's record names its new home.
+    await a.move(board, at("b")(board));
+    const moved = (await get(`/boards/${board}/home`))!;
+    expect(JSON.parse(await moved.text())).toMatchObject({ home: at("b")(board) });
   });
 });

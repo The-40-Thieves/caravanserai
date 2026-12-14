@@ -10,7 +10,7 @@
 //! * `home_record`: the newest home record, canonical JSON with `sig`.
 //! * `moved_to`: the new home's locator, once `board.move` has committed.
 
-use crate::envelope::{BOARD, Kind, is_home_locator};
+use crate::envelope::{BOARD, Kind, is_home_locator, locator_names_board};
 use crate::json::{as_int, canonical, get, get_str, hash, n, obj, s};
 use crate::receipt::{b64url, verify_chain};
 use crate::schema::{meta, set_meta};
@@ -141,6 +141,9 @@ impl<S: Signer> Board<S> {
         if !is_home_locator(locator) {
             return Err(bad("locator is not a home locator (section 12.2)"));
         }
+        if !locator_names_board(locator, &self.id) {
+            return Err(bad("locator names another board"));
+        }
         let home = match meta(host, "home")? {
             Some(h) => h,
             None => {
@@ -159,11 +162,35 @@ impl<S: Signer> Board<S> {
     /// `board.move` as this home's last write and sign the home record that
     /// points at the new home. Refused while cascades are queued: drain them
     /// first. Returns the commit and the new record.
-    pub fn move_to(&self, host: &mut dyn Host, locator: &str) -> Result<(Committed, String)> {
+    ///
+    /// `from` is this home's own locator, when the host knows it: a board
+    /// that has never served a home record learns it here, so a move to
+    /// where it already lives is refused even then.
+    pub fn move_to(
+        &self,
+        host: &mut dyn Host,
+        locator: &str,
+        from: Option<&str>,
+    ) -> Result<(Committed, String)> {
         crate::write::enter(&self.id, || {
             self.not_moved(host)?;
             if !is_home_locator(locator) {
                 return Err(bad("locator is not a home locator (section 12.2)"));
+            }
+            if !locator_names_board(locator, &self.id) {
+                return Err(bad("locator names another board"));
+            }
+            if let Some(from) = from {
+                if !is_home_locator(from) || !locator_names_board(from, &self.id) {
+                    return Err(bad("from is not a home locator (section 12.2)"));
+                }
+                match meta(host, "home")? {
+                    None => set_meta(host, "home", from)?,
+                    Some(h) if h != from => {
+                        return Err(bad("from is not this board's home locator"));
+                    }
+                    Some(_) => {}
+                }
             }
             if meta(host, "home")?.as_deref() == Some(locator) {
                 return Err(bad("the board already lives at that locator"));
@@ -222,16 +249,20 @@ impl<S: Signer> Board<S> {
     /// against this board's key, every stored envelope against its receipt,
     /// and the last receipt MUST be a `board.move` naming `locator`.
     ///
-    /// Cards, deliveries, cursors and prerequisite edges are taken as the
-    /// old home stored them: they are derived from the verified envelopes,
-    /// and the move is between hosts of the same operator, so they are not
-    /// rebuilt here.
+    /// Each message row's lookup columns must match its envelope. Cards,
+    /// deliveries, cursors and prerequisite edges are taken as the old home
+    /// stored them (section 12.4): they are derived from the verified
+    /// envelopes, and the board key moves with the board, so whoever hands
+    /// over the export already holds the key that signs everything after it.
     ///
     /// Returns this home's new home record.
     pub fn import(&self, host: &mut dyn Host, dump: &Value, locator: &str) -> Result<String> {
         crate::write::enter(&self.id, || {
             if !is_home_locator(locator) {
                 return Err(bad("locator is not a home locator (section 12.2)"));
+            }
+            if !locator_names_board(locator, &self.id) {
+                return Err(bad("locator names another board"));
             }
             let fresh = meta(host, "seq")?.as_deref() == Some("0")
                 && host.sql("SELECT 1 FROM messages LIMIT 1", &[])?.is_empty();
@@ -297,6 +328,27 @@ impl<S: Signer> Board<S> {
                 if m[7].text() != Some(hash(&envelope).as_str()) {
                     return Err(bad(format!(
                         "export: message {seq} hash does not match its envelope"
+                    )));
+                }
+                // The chain is this board's, not another board's with the
+                // export's own `board` member changed.
+                if get_str(&envelope, "board") != Some(self.id.as_str())
+                    || get_str(&body, "board") != Some(self.id.as_str())
+                {
+                    return Err(bad(format!("export: write {seq} is for another board")));
+                }
+                // The columns the write path looks up by (duplicates, replies,
+                // cards) are the envelope's own, so retries still match.
+                let card = get(&envelope, "card").and_then(|c| get_str(c, "id"));
+                if m[1].text() != get_str(&envelope, "sender")
+                    || m[2].text() != get_str(&envelope, "message_id")
+                    || m[3].text() != get_str(&envelope, "recipient")
+                    || m[4].text() != get_str(&envelope, "kind")
+                    || m[5].text() != get_str(&envelope, "reply_to")
+                    || m[6].text() != card
+                {
+                    return Err(bad(format!(
+                        "export: message {seq} columns do not match its envelope"
                     )));
                 }
                 envelopes.push(envelope);

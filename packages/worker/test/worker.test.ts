@@ -34,13 +34,13 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
     wrangler?.child.kill();
   });
 
-  const mcpUrl = (b = board) => new URL(`/boards/${b}/mcp`, base);
+  const mcpUrl = (b = board, prefix = "") => new URL(`${prefix}/boards/${b}/mcp`, base);
   const wakeUrl = (agent: string, query: string) =>
     `ws://${base.host}/boards/${board}/partyline/wake/${encodeURIComponent(agent)}?${query}`;
 
-  async function client(token: string, b = board) {
+  async function client(token: string, b = board, prefix = "") {
     const c = new Client({ name: "test", version: "1" });
-    await c.connect(new StreamableHTTPClientTransport(mcpUrl(b), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
+    await c.connect(new StreamableHTTPClientTransport(mcpUrl(b, prefix), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
     // Listing first makes the client check every result against its outputSchema.
     await c.listTools();
     return {
@@ -264,11 +264,27 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
   test("after a move the old home answers 409 moved before any token check", async () => {
     const { board: b } = await newBoard();
     const alice = await client("tok-alice", b);
-    expect((await alice.call("send", { envelope: { v: 1, board: b, message_id: "m1", recipient: "bob", kind: "message", payload: {} } })).error).toBe(false);
+    const m1 = { envelope: { v: 1, board: b, message_id: "m1", recipient: "bob", kind: "message", payload: {} } };
+    const sent = await alice.call("send", m1);
+    expect(sent.error).toBe(false);
+    // A move to this home's own locator is refused, and nothing moves.
+    const self = await hook(b, "move", { locator: `https://a.home.test/boards/${b}` });
+    expect(self.status).toBe(409);
+    expect(await fetch(new URL(`/boards/${b}/home`, base)).then((r) => r.json())).toMatchObject({ home: `https://a.home.test/boards/${b}` });
     const moved = await hook(b, "move", { locator: homeB(b) });
     expect(moved.status).toBe(200);
-    const { export: exported, seed } = (await moved.json()) as { export: string; seed?: string };
+    const first = (await moved.json()) as { export: string; record: string; seed?: string };
+    const { export: exported, seed } = first;
     expect(seed).toMatch(/^[0-9a-f]{64}$/);
+    // An operator whose export went missing moves again to the same home:
+    // nothing new commits, and the same export comes back.
+    const again = await hook(b, "move", { locator: homeB(b) });
+    expect(again.status).toBe(200);
+    expect(await again.json()).toEqual(first);
+    // Another home is refused with moved.
+    const elsewhere = await hook(b, "move", { locator: `https://c.home.test/boards/${b}` });
+    expect(elsewhere.status).toBe(409);
+    expect(await elsewhere.json()).toMatchObject({ during: "move", refused: { error: "moved", details: { home: homeB(b) } } });
     expect((await hook(b, "import", { export: exported, locator: homeB(b), seed }, "/b")).status).toBe(200);
     expect((await hook(b, "release")).status).toBe(204);
 
@@ -294,8 +310,11 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
     expect(record).toMatchObject({ home: homeB(b), since: 3 });
     // The new home signed its own record at import: the same home and since.
     expect(JSON.parse(await (await fetch(new URL(`/b/boards/${b}/home`, base))).text())).toMatchObject({ home: homeB(b), since: 3 });
-    // Moving again is refused, and so is a new client at the old home.
-    expect((await hook(b, "move", { locator: homeB(b) })).status).toBe(409);
+    // With the key released the board cannot be exported again; a new
+    // client at the old home is refused.
+    const repeat = await hook(b, "move", { locator: homeB(b) });
+    expect(repeat.status).toBe(409);
+    expect(await repeat.json()).toMatchObject({ during: "move", refused: { error: "key_released" } });
     await expect(client("tok-bob", b)).rejects.toThrow(/"moved"/);
     // The new home serves the board.
     const c = new Client({ name: "test", version: "1" });
@@ -303,13 +322,19 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
     const inbox = await c.callTool({ name: "inbox", arguments: { board: b } });
     expect((inbox.structuredContent as Structured).items.map((d: Structured) => d.envelope.message_id)).toEqual(["m1"]);
     await c.close();
+    // The pre-move envelope, retried at the new home: its original receipt.
+    const a2 = await client("tok-alice", b, "/b");
+    const retried = await a2.call("send", m1);
+    expect(retried.error).toBe(false);
+    expect(retried.out).toEqual(sent.out);
+    await a2.close();
   });
 
   test("releaseKey refuses a board that has not moved, and the board keeps working", async () => {
     const { board: b } = await newBoard();
     const released = await hook(b, "release");
     expect(released.status).toBe(409);
-    expect(((await released.json()) as { refused: string }).refused).toContain("has not moved");
+    expect(await released.json()).toMatchObject({ during: "release", refused: { error: "not_moved" } });
     const alice = await client("tok-alice", b);
     expect((await alice.call("send", { envelope: { v: 1, board: b, message_id: "m1", recipient: "bob", kind: "message", payload: {} } })).error).toBe(false);
     await alice.close();
@@ -320,19 +345,23 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
     const moved = (await (await hook(b, "move", { locator: homeB(b) })).json()) as { export: string; seed: string };
     const absent = async () => {
       expect((await fetch(new URL(`/b/boards/${b}/home`, base))).status).toBe(404);
-      expect((await hook(b, "dump", undefined, "/b")).status).not.toBe(200);
+      // The fixture's dump answers 404 where no store exists.
+      expect((await fetch(new URL(`/b/test/boards/${b}/dump`, base))).status).toBe(404);
     };
     // The move names another home.
     const elsewhere = await hook(b, "import", { ...moved, locator: `https://c.home.test/boards/${b}` }, "/b");
     expect(elsewhere.status).toBe(409);
+    expect(await elsewhere.json()).toMatchObject({ during: "import", refused: { error: "bad_request", message: expect.stringContaining("not a board.move naming this home") } });
     await absent();
     // Another key: the chain does not verify.
     const wrongSeed = await hook(b, "import", { ...moved, locator: homeB(b), seed: "11".repeat(32) }, "/b");
     expect(wrongSeed.status).toBe(409);
+    expect(await wrongSeed.json()).toMatchObject({ during: "import", refused: { error: "bad_request", details: { check: 1 }, message: expect.stringContaining("key is not the board key") } });
     await absent();
     // A broken export.
     const broken = await hook(b, "import", { ...moved, locator: homeB(b), export: "{" }, "/b");
     expect(broken.status).toBe(409);
+    expect(await broken.json()).toMatchObject({ during: "import", refused: { error: "not_plain_json" } });
     await absent();
     // Nothing left behind: the real import still succeeds.
     const ok = await hook(b, "import", { ...moved, locator: homeB(b) }, "/b");

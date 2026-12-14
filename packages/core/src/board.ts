@@ -227,12 +227,14 @@ export class Board {
    * Move the board to `locator` (section 12.4): run every queued cascade,
    * then commit `board.move` as the board's last write. `ok` carries the
    * move's receipt and the home record naming the new home. A cascade that
-   * fails is returned as is and nothing moves.
+   * fails is returned as is and nothing moves. `from` is this home's own
+   * locator, when the host knows it, so a move to where the board already
+   * lives is refused even before its first home record.
    */
-  move(locator: string): Json {
+  move(locator: string, from?: string): Json {
     const drained = this.drain();
     if (drained.error) return drained.error;
-    return this.write({ op: "move", locator });
+    return this.write(from === undefined ? { op: "move", locator } : { op: "move", locator, from });
   }
 
   /** The moved board's tables, for its new home's `importBoard`. */

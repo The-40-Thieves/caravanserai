@@ -202,9 +202,9 @@ impl<S: Signer> Board<S> {
     /// transaction. `None` when the lease has not passed (nothing written).
     pub fn expire(&self, host: &mut dyn Host, card_id: &str) -> Result<Option<Committed>> {
         enter(&self.id, || {
-            if self.moved(host)?.is_some() {
-                return Ok(None);
-            }
+            // A lease timer that outlived the move gets the same answer as
+            // every other write at a former home.
+            self.not_moved(host)?;
             let now = host.now();
             let Some(card) = Card::load(host, card_id)? else {
                 return Ok(None);

@@ -31,15 +31,38 @@ async function movedHome(call: () => Promise<Call>): Promise<string> {
   try {
     r = await call();
   } catch (e) {
-    const body = /\{.*\}/s.exec(e instanceof Error ? e.message : String(e));
-    if (!body) throw e;
-    const err = JSON.parse(body[0]) as Out;
+    const text = e instanceof Error ? e.message : String(e);
+    const start = text.indexOf("{");
+    const end = text.lastIndexOf("}");
+    if (start < 0 || end < start) throw e;
+    let err: Out;
+    try {
+      err = JSON.parse(text.slice(start, end + 1)) as Out;
+    } catch {
+      throw e;
+    }
     expect(err.error).toBe("moved");
+    expect(typeof err.details?.home).toBe("string");
     return err.details.home;
   }
   expect(r.error).toBe(true);
   expect(r.out.error).toBe("moved");
+  expect(typeof r.out.details?.home).toBe("string");
   return r.out.details.home;
+}
+
+/**
+ * A tool call posted straight to the MCP endpoint with `authorization` (or
+ * none), the way a client that never initialized would send it.
+ */
+async function rawCall(b: BoardHandle, authorization: string | undefined, args: Record<string, unknown>): Promise<Response> {
+  const headers: Record<string, string> = { "content-type": "application/json", accept: "application/json, text/event-stream" };
+  if (authorization !== undefined) headers.authorization = authorization;
+  return fetch(b.mcp, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "send", arguments: args } }),
+  });
 }
 
 const parsed = async (b: BoardHandle) => {
@@ -107,6 +130,14 @@ export default function (driver: () => HostDriver): void {
           }
         }),
       ).toBe(moved.locator);
+      // The moved refusal comes before the token check (section 10, step 1):
+      // no token, a refused token and a valid one all learn where it went.
+      for (const auth of [undefined, "Bearer tok-nobody-knows", "Bearer tok-alice"]) {
+        const res = await rawCall(b, auth, message(b, "m4", "who"));
+        expect(res.status).toBe(409);
+        const body = (await res.json()) as Out;
+        expect(body).toMatchObject({ error: "moved", details: { home: moved.locator } });
+      }
       // Nothing was written at the old home after the move.
       expect((await b.dump()).receipts.length).toBe(receipts.length);
     } finally {
