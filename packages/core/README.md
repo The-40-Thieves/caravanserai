@@ -24,7 +24,7 @@ This is a [partyline](https://github.com/sagikazarmark/partyline) v1 WebSocket i
 
 - **Token.** The token is the one the board's tools take. It goes in the `Authorization` header, or in `?token=` for clients that cannot set headers. The handler never logs it, but proxies and access logs may record query strings, so prefer the header where the client can set one.
 - **Storage.** Each event is stored in the board's own SQLite, in the same transaction as the write that produced it. It is sent once that write has committed. A refused write sends nothing.
-- **Retention.** A channel keeps its last 1,000 events, and none older than 24 hours: whichever limit is reached first trims the log. A reconnect replays the missed events still kept, or gets `reset` when some are gone.
+- **Retention.** Each append trims the channel to its last 1,000 events and drops events older than 24 hours; whichever limit is reached first wins. Trimming happens only on append, so an idle channel can hold older events until its next one. A reconnect replays the missed events still kept, or gets `reset` when some are gone.
 - **Heartbeat.** The text `ping` is answered with `pong`.
 - **Refusals.** A refused stream is accepted, then closed: 4400 for a malformed request, 4401 for a missing or refused token, 4403 for another agent's channel, an unknown board or a moved board, 4426 for another protocol version, and 1011 when the token check or the board fails. The checks run in the Durable Object host's order.
 - **Moves.** Moving a board closes its open wake sockets with 4403.
