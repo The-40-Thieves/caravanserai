@@ -5,6 +5,7 @@ import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import type { Store } from "../src/board";
 import type { SqlValue } from "../src/index";
+import { Metrics } from "../src/metrics";
 import { Hub, parseCursor, REPLAY_BUDGET, RETAIN_EVENTS, RETAIN_MS, type HubSocket } from "../src/hub";
 
 type Frame = { t: string; [k: string]: unknown };
@@ -153,6 +154,26 @@ describe("partyline hub", () => {
     expect(sock.frames).toEqual([]);
     hub.deliver("bob", frame);
     expect(sock.frames).toEqual([{ t: "event", seq: 1, event: { i: 2 } }]);
+  });
+
+  test("an event counts as published when it is delivered, never when its write rolls back", () => {
+    const db = new Database(":memory:");
+    const metrics = new Metrics();
+    const hub = new Hub(store(db), () => [], { metrics });
+    expect(() =>
+      db.transaction(() => {
+        hub.append("bob", { i: 1 });
+        throw new Error("the write failed");
+      })(),
+    ).toThrow(/write failed/);
+    expect(metrics.wakePublished.get({})).toBe(0);
+    let frame = "";
+    db.transaction(() => {
+      frame = hub.append("bob", { i: 2 }).frame;
+    })();
+    expect(metrics.wakePublished.get({})).toBe(0);
+    hub.deliver("bob", frame);
+    expect(metrics.wakePublished.get({})).toBe(1);
   });
 
   test("a socket that throws on send is reported; the others still get the event", () => {

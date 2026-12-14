@@ -396,13 +396,17 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
     expect((await fetch(new URL(`/boards/${b}/home`, base))).status).toBe(404);
   });
   test("@opentelemetry/api runs in workerd: tool calls are SERVER spans with no caller data (THE-1935)", async () => {
+    type Span = { name: string; kind?: number; attributes: Record<string, unknown> };
+    const spansNow = async () => (await (await fetch(new URL("/test/spans", base))).json()) as Span[];
+    // Only spans this call adds count: earlier tests leave theirs behind.
+    const earlier = (await spansNow()).length;
     const alice = await client("tok-alice");
     const sent = await alice.call("send", {
       envelope: { v: 1, board, message_id: "otel-1", recipient: "bob", kind: "message", payload: { text: "span-payload" } },
     });
     expect(sent.error).toBe(false);
     await alice.close();
-    const spans = (await (await fetch(new URL("/test/spans", base))).json()) as { name: string; kind?: number; attributes: Record<string, unknown> }[];
+    const spans = (await spansNow()).slice(earlier);
     const tool = spans.find((s) => s.name === "caravanserai.send" && s.kind === 1);
     expect(tool?.attributes).toMatchObject({ "caravanserai.tool": "send", "caravanserai.board": board, "caravanserai.status": "ok" });
     const text = JSON.stringify(spans);

@@ -439,12 +439,20 @@ describe.skipIf(!present)("Bun host", () => {
     const first = await start(dir);
     const { board } = await first.create();
     const { board: fine } = await first.create();
+    expect(await first.send("alice", env(board, "m1", "message", { recipient: "bob" }, {}))).toHaveProperty("ok.seq", 1);
     await stop(first);
     const path = join(dir, `${board}.sqlite`);
     const db = new Database(path);
     db.run("UPDATE meta SET v = '7' WHERE k = 'schema_version'");
-    const layout = () => db.query("SELECT type, name, sql FROM sqlite_master ORDER BY name").values();
-    const before = layout();
+    // Layout and every row a receipt or the chain head depends on.
+    const snapshot = (d: Database) => ({
+      layout: d.query("SELECT type, name, sql FROM sqlite_master ORDER BY name").values(),
+      receipts: d.query("SELECT seq, hash, body FROM receipts ORDER BY seq").values(),
+      messages: d.query("SELECT * FROM messages ORDER BY seq").values(),
+      meta: d.query("SELECT k, v FROM meta ORDER BY k").values(),
+    });
+    const before = snapshot(db);
+    expect(before.receipts).toHaveLength(1);
     db.close();
 
     const errors: unknown[] = [];
@@ -456,7 +464,7 @@ describe.skipIf(!present)("Bun host", () => {
     await stop(second);
     const after = new Database(path, { readonly: true });
     try {
-      expect(after.query("SELECT type, name, sql FROM sqlite_master ORDER BY name").values()).toEqual(before);
+      expect(snapshot(after)).toEqual(before);
       expect(after.query("SELECT v FROM meta WHERE k = 'schema_version'").values()).toEqual([["7"]]);
     } finally {
       after.close();

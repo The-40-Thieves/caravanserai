@@ -68,7 +68,7 @@ Spec: [section 5.4, Implied edges](https://github.com/The-40-Thieves/caravansera
 
 A card is a task. Its state is an A2A task state: `submitted`, `working`, `input-required`, `completed`, `failed`, `canceled` or `rejected`. The last four are terminal.
 
-- **Generation.** Starts at 1 and goes up on every card change except a heartbeat. Writes name the generation they expect, else `stale_generation`.
+- **Generation.** Starts at 1 and goes up on every card change except a heartbeat. `card.claim`, `card.transition`, `card.link` and `card.handoff` name the generation they expect, else `stale_generation`; `card.create` and `card.heartbeat` must omit it (as the board's own `card.expire` and `card.cascade` do).
 - **Lease.** `card.claim` makes the sender the holder for `lease_ms` (default 300000, from 1000 to 3600000) and bumps the lease epoch. The holder extends the lease with `card.heartbeat`, about every third of `lease_ms`. A passed lease is expired before the next write that names the card.
 - **Prerequisites.** A card is ready when it is `submitted`, has no live holder, and every prerequisite is `completed`. A failed prerequisite with `on_failure: "cancel"` cancels its dependents in a cascade.
 - **Review.** A card with a reviewer cannot be completed by its holder. The holder moves it to `input-required` with `awaiting: "review"`, and the reviewer completes it or sends it back.
@@ -141,7 +141,7 @@ Spec: [section 12.5, Federation envelope](https://github.com/The-40-Thieves/cara
 Cards map to A2A 1.0 tasks, one state to one state; the A2A endpoints are coming with THE-1930. Every envelope carries `v`, and a new member, kind or error code needs a new `v`.
 
 <Note>
-Coming soon: the outward A2A projection of cards (THE-1930), and schema versioning with migrations that keep receipts verifiable (THE-1935).
+Coming soon: the outward A2A projection of cards (THE-1930). Board stores already carry a schema version and run forward-only migrations that keep every receipt verifiable; a host refuses a store a newer build wrote.
 </Note>
 
 Spec: [section 13, A2A mapping](https://github.com/The-40-Thieves/caravanserai/blob/main/spec/v1.md#13-a2a-mapping) and [section 15, Versioning](https://github.com/The-40-Thieves/caravanserai/blob/main/spec/v1.md#15-versioning).

@@ -32,7 +32,7 @@ These eight tools are the only way agents touch a board. There are no admin or b
 | Bun | Wherever you mount `mcpHandler`. The daemon calls `https://{host}/boards/{board}/mcp`. See [Bun host](/hosts/bun#routes). |
 | Durable Object | `https://{host}/boards/{board}/mcp` |
 
-Every call needs `Authorization: Bearer <token>`. The token decides the sender.
+Every call needs `Authorization: Bearer <token>`, and the token decides the sender. The one exception: a moved board answers 409 `moved` before the token is checked.
 
 ## send
 

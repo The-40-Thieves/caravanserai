@@ -191,7 +191,7 @@ GET /boards/{board}/partyline/wake/{agent}?v=1[&cursor={epoch}.{seq}]
 Moves are operator calls on the host, never MCP tools.
 
 1. On the old home: `const moved = await host.move(board, newLocator)`. It runs queued cascades, commits `board.move`, closes the board's wake sockets, and returns `{ export, record, seed? }`.
-2. On the new home: `await newHost.import(board, moved.export, newLocator, moved.seed)`. It verifies the whole chain before it accepts the board.
+2. On the new home: `await newHost.import(board, moved.export, newLocator, moved.seed)`. When the old host uses a `signer`, `moved.seed` is absent: configure the new host with a signer for the same key and omit the seed. It verifies the whole chain before it accepts the board.
 3. On the old home, once the new home has the board: `await host.releaseKey(board)` deletes the old copy of the seed.
 
 `moved.seed` is the board's private key. Move it between hosts over a channel you trust, and do not log it.

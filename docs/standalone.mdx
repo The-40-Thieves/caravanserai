@@ -50,7 +50,7 @@ Each row in `edges` allows one thing. Anything no row allows is denied.
 | Member | Values |
 | -- | -- |
 | `subject` | An `agent_id`, or `*` for any agent. |
-| `action` | `send:<kind>` or `send:*`. Kinds: `message`, `assign`, `progress`, `result`, `cancel`, `card.create`, `card.claim`, `card.heartbeat`, `card.transition`, `card.link`, `card.handoff`, and `card.notify`. |
+| `action` | `send:<kind>` or `send:*`. Kinds: `message`, `assign`, `progress`, `result`, `cancel`, `card.create`, `card.claim`, `card.heartbeat`, `card.transition`, `card.link` and `card.handoff`, plus `card.notify`, which is an edge action only: it is never sent, and an `approval.deny` list may not name it. |
 | `resource` | An `agent_id`, `@board`, or `*`. `*` matches any agent, never `@board`. |
 
 - Card kinds go only to `@board`, and nothing else does. A row that names a card kind with an agent resource, or an agent kind with `@board`, is refused as a typo.
@@ -145,7 +145,7 @@ The check verifies the signature, `iss`, `exp` (required) and `aud`. A bad token
 
 By default each board has its own Ed25519 seed, generated when the board is created and kept by the host (`<board>.key` on the Bun host, inside the object on the Durable Object host). You write no code for it.
 
-A host that holds board keys itself (in a KMS or provenance key store, say) passes a `signer` option to the host: `{ keyId, sign(message) }`, where `sign` returns a 64-byte Ed25519 signature **synchronously**. The core checks every signature before it stores the receipt. A board refuses to open under a key that does not match its receipts.
+A host that holds board keys itself (in a KMS or provenance key store, say) passes a `signer` factory to the host: `signer: (board) => ({ keyId, sign })` on the Bun host, `signer: (board, env) => ({ keyId, sign })` on the Durable Object host. `sign(message)` returns a 64-byte Ed25519 signature **synchronously**. The core checks every signature before it stores the receipt. A board refuses to open under a key that does not match its receipts.
 
 <Warning>
 The board key signs every receipt and home record. Anyone who holds it can forge the board's history. It must never be a machine's iroh key or an agent key.

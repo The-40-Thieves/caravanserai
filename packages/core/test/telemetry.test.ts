@@ -86,7 +86,12 @@ describe("metrics registry", () => {
     r.counter("t_zero_total", "Never counted.");
     const g = r.gauge("t_open", "Open things.");
     g.source(() => 2);
-    g.source(() => 3);
+    const three = () => 3;
+    g.source(three);
+    // The same reader twice counts twice; one remover takes away one.
+    const again = g.source(three);
+    expect(g.get()).toBe(8);
+    again();
     g.source(() => {
       throw new Error("broken source");
     });
@@ -193,6 +198,13 @@ describe("metrics endpoint", () => {
     expect(get("/metrics", "localhost:9464").status).toBe(200);
     expect(get("/metrics", "[::1]:9464").status).toBe(200);
     expect(get("/metrics", "metrics.internal").status).toBe(200);
+    // Entries with a port or an unbracketed IPv6 address match as the header does.
+    const tunnel = metricsHandler({ metrics, bind: "127.0.0.1", allowedHosts: ["Tunnel.example.com:8443", "fd00::1"] });
+    const via = (host: string) => tunnel(new Request("http://127.0.0.1:9464/metrics", { headers: { host } })).status;
+    expect(via("tunnel.example.com")).toBe(200);
+    expect(via("tunnel.example.com:8443")).toBe(200);
+    expect(via("[fd00::1]:9464")).toBe(200);
+    expect(via("other.example.com")).toBe(403);
     // A page on another name, resolved to 127.0.0.1 by DNS rebinding.
     expect(get("/metrics", "attacker.test:9464").status).toBe(403);
     expect(get("/", "127.0.0.1").status).toBe(404);

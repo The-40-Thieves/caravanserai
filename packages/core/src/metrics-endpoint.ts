@@ -53,6 +53,11 @@ function hostOnly(header: string): string {
   return colon > 0 && header.indexOf(":") === colon ? header.slice(0, colon) : header;
 }
 
+/** A host name as compared: lowercase, no port, no IPv6 brackets. */
+function hostName(value: string): string {
+  return hostOnly(value.trim()).toLowerCase().replace(/^\[(.*)\]$/, "$1");
+}
+
 function digest(s: string): Buffer {
   return createHash("sha256").update(s).digest();
 }
@@ -82,13 +87,15 @@ export function metricsHandler(options: MetricsEndpointOptions): (req: Request) 
   check(options);
   const expected = options.token === undefined ? undefined : digest(options.token);
   const guardHost = isLoopback(options.bind);
-  const allowed = new Set([options.bind, ...(options.allowedHosts ?? [])].map((h) => h.toLowerCase()));
+  // Entries are compared as the Host header is: a port or brackets in an
+  // entry are ignored.
+  const allowed = new Set([options.bind, ...(options.allowedHosts ?? [])].map(hostName));
   return (req) => {
     const url = new URL(req.url);
     if (url.pathname !== "/metrics") return new Response("not found", { status: 404 });
     if (req.method !== "GET") return new Response("method not allowed", { status: 405, headers: { allow: "GET" } });
     if (guardHost) {
-      const host = hostOnly(req.headers.get("host") ?? url.host).toLowerCase();
+      const host = hostName(req.headers.get("host") ?? url.host);
       if (!isLoopback(host) && !allowed.has(host)) return new Response("forbidden: host not allowed", { status: 403 });
     }
     if (expected) {

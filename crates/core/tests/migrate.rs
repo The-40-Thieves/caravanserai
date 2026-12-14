@@ -296,3 +296,14 @@ fn migrations_out_of_order_are_refused() {
     }
     assert_eq!(layout(&mut f), before);
 }
+
+#[test]
+fn a_list_that_drops_a_shipped_step_is_refused() {
+    let mut f = Fixture::new();
+    for list in [&[][..], &[V2][..]] {
+        match init(&mut f, list).unwrap_err() {
+            Error::Host(e) => assert!(e.0.contains("must start with MIGRATIONS"), "{e}"),
+            other => panic!("expected a host error, got {other:?}"),
+        }
+    }
+}

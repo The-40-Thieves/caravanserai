@@ -58,7 +58,7 @@ The packages are not published yet. Build your Worker inside a clone of the repo
 The entry module exports the board object class, under the name the wrangler config binds, and the Worker.
 
 ```ts main.ts
-import wasm from "../../target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm";
+import wasm from "./target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm";
 import { boardObject, boardWorker } from "@caravanserai/worker";
 import { jwtTokens, resourceValidator, standalonePolicy, type StandaloneConfig } from "@caravanserai/standalone";
 
@@ -106,7 +106,7 @@ A tool call that names another board than the one in the path is refused with `w
 
 ## Tokens
 
-The Worker uses `OAuthResourceServer` from `@cloudflare/workers-oauth-provider`. It checks the token before anything else runs, except two things: `/boards/{board}/home` needs no token, and a moved board answers 409 `moved` whatever the token.
+The Worker uses `OAuthResourceServer` from `@cloudflare/workers-oauth-provider`. It checks the token before anything else runs, except two things: `/boards/{board}/home` needs no token, and a moved board answers HTTP 409 `moved` whatever the token (the wake WebSocket closes with 4403 instead).
 
 `validateToken` is the token check. The standalone package gives you `resourceValidator(check)`, which adapts any token check:
 

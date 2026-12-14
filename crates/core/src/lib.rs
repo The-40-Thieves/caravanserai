@@ -229,6 +229,20 @@ impl<S: Signer> Board<S> {
         nonce: &[u8; 16],
         migrations: &[Migration],
     ) -> Result<()> {
+        // A list that drops or changes a shipped step would stamp a store at
+        // a version whose tables it never made.
+        let shipped = MIGRATIONS.len();
+        if migrations.len() < shipped
+            || migrations
+                .iter()
+                .zip(MIGRATIONS)
+                .any(|(a, b)| a.version != b.version || a.statements != b.statements)
+        {
+            return Err(HostError(
+                "init_with: the migration list must start with MIGRATIONS".to_owned(),
+            )
+            .into());
+        }
         schema::init_with(host, &self.id, nonce, migrations)
     }
 }

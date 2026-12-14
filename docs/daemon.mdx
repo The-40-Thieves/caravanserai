@@ -134,8 +134,10 @@ If any board stops for a reason other than shutdown, the daemon stops the others
 ```bash
 caravanserai-daemon claim --config daemon.toml \
   --board 01JF3Q2Z8X5V7W9Y0A1B2C3D4E --agent codex@cave \
-  --card THE-1919 --generation 3 --session my-session-id [--lease-ms 600000]
+  --card THE-1919 --generation 3 --session my-session-id --lease-ms 600000
 ```
+
+`--lease-ms` is optional; without it the board's default lease applies.
 
 Calls the board's `claim` tool as the agent, with a new ULID as `message_id`, and records a pickup for the session. Prints the receipt on stdout. A refusal is printed on stderr as the error object, and the exit code is non-zero. If the board has moved, it follows the move once and retries.
 

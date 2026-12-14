@@ -94,7 +94,7 @@ export class Counter<L extends string = never> extends Family<L> {
   inc(labels: Values<L>, n = 1): void {
     if (!(n >= 0) || !Number.isFinite(n)) return;
     const labelValues = this.key(labels);
-    const k = labelValues.join("\u0000");
+    const k = JSON.stringify(labelValues);
     const entry = this.#values.get(k);
     if (entry) entry.value += n;
     else this.#values.set(k, { labels: labelValues, value: n });
@@ -102,7 +102,7 @@ export class Counter<L extends string = never> extends Family<L> {
 
   /** The current value for these labels (0 if never counted). */
   get(labels: Values<L>): number {
-    return this.#values.get(this.key(labels).join("\u0000"))?.value ?? 0;
+    return this.#values.get(JSON.stringify(this.key(labels)))?.value ?? 0;
   }
 
   samples(): string[] {
@@ -115,7 +115,9 @@ export class Counter<L extends string = never> extends Family<L> {
 /** A gauge read when scraped, from every source registered on it, summed. */
 export class Gauge extends Family<never> {
   readonly type = "gauge";
-  readonly #sources = new Set<() => number>();
+  // Keyed per registration, so the same reader added twice counts twice
+  // and each remover takes away only its own registration.
+  readonly #sources = new Map<symbol, () => number>();
 
   constructor(name: string, help: string) {
     super(name, help, {});
@@ -123,13 +125,14 @@ export class Gauge extends Family<never> {
 
   /** Add a source; returns a function that removes it. */
   source(read: () => number): () => void {
-    this.#sources.add(read);
-    return () => this.#sources.delete(read);
+    const id = Symbol();
+    this.#sources.set(id, read);
+    return () => void this.#sources.delete(id);
   }
 
   get(): number {
     let total = 0;
-    for (const read of this.#sources) {
+    for (const read of this.#sources.values()) {
       try {
         const v = read();
         if (Number.isFinite(v)) total += v;
@@ -161,7 +164,7 @@ export class Histogram<L extends string = never> extends Family<L> {
   observe(labels: Values<L>, value: number): void {
     if (!Number.isFinite(value)) return;
     const labelValues = this.key(labels);
-    const k = labelValues.join("\u0000");
+    const k = JSON.stringify(labelValues);
     let entry = this.#values.get(k);
     if (!entry) {
       entry = { labels: labelValues, counts: this.#buckets.map(() => 0), sum: 0, count: 0 };
@@ -174,7 +177,7 @@ export class Histogram<L extends string = never> extends Family<L> {
 
   /** How many observations these labels have. */
   count(labels: Values<L>): number {
-    return this.#values.get(this.key(labels).join("\u0000"))?.count ?? 0;
+    return this.#values.get(JSON.stringify(this.key(labels)))?.count ?? 0;
   }
 
   samples(): string[] {

@@ -149,12 +149,17 @@ export class Hub {
       ]);
       return seq;
     });
-    observe(this.#metrics, (m) => m.wakePublished.inc({}));
     return { seq, frame: `{"t":"event","seq":${seq},"event":${text}}` };
   }
 
-  /** The delivery half of publish: send a frame from append() to every open socket on the channel. */
+  /**
+   * The delivery half of publish: send a frame from append() to every open
+   * socket on the channel. Called once per event after its write commits,
+   * so this is where the event counts as published: an append whose
+   * transaction rolls back never counts.
+   */
   deliver(channel: string, frame: string): void {
+    observe(this.#metrics, (m) => m.wakePublished.inc({}));
     for (const socket of this.#sockets(channel)) {
       try {
         socket.send(frame);
