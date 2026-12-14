@@ -12,6 +12,22 @@ export interface Host {
   /** Return a retry delay in ms to rate-limit, or undefined to admit. */
   admit(sender: string, kind: string): number | undefined;
   approve(stored: unknown): { approval: "allow" | "deny" } | { approval: "hold"; ref: string };
+  /**
+   * Receipt signer (spec/v1.md section 14). Synchronous: returns the 64-byte
+   * Ed25519 signature by the board key over exactly these bytes (the section
+   * 8.3 domain prefix and the canonical receipt body). Only called for boards
+   * opened with `key`; the core verifies the signature before it stores the
+   * receipt, and a failure rolls the write back.
+   */
+  sign?(message: Uint8Array): Uint8Array;
+}
+
+/** A board key held by the host, for boards opened with `key`. */
+export interface Signer {
+  /** `ed25519:` + base64url of the 32-byte public key: the `key` for `open`. */
+  keyId: string;
+  /** Synchronous Ed25519 signature (64 bytes) over `message`. */
+  sign(message: Uint8Array): Uint8Array;
 }
 
 type Json = Record<string, unknown>;
@@ -26,6 +42,18 @@ interface Exports {
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false });
 
+function toB64url(bytes: Uint8Array): string {
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  // "=" appears in base64 only as padding.
+  return btoa(bin).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+}
+
+function fromB64url(text: string): Uint8Array {
+  const bin = atob(text.replaceAll("-", "+").replaceAll("_", "/"));
+  return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+}
+
 function hostAnswer(host: Host, req: Json): Json {
   if ("sql" in req) return { rows: host.sql(req.sql as string, req.params as SqlValue[]) };
   if ("now" in req) return { now: host.now() };
@@ -39,6 +67,10 @@ function hostAnswer(host: Host, req: Json): Json {
     return ms === undefined ? {} : { retry_after_ms: ms };
   }
   if ("approve" in req) return host.approve(req.approve);
+  if ("sign" in req) {
+    if (!host.sign) return { error: "host has no receipt signer" };
+    return { sig: toB64url(host.sign(fromB64url(req.sign as string))) };
+  }
   return { error: "unknown host request" };
 }
 

@@ -59,6 +59,18 @@ function randomHex(bytes: number): string {
   return out;
 }
 
+/**
+ * Refuse a board whose key is not the one its last receipt was signed with:
+ * a swapped seed or signer would fork the receipt chain (section 8.5).
+ */
+export function checkKey(board: string, key: string, lastReceipt: string | undefined): void {
+  if (lastReceipt === undefined) return;
+  const signed = typeof lastReceipt === "string" ? (JSON.parse(lastReceipt) as Json).key : undefined;
+  if (signed !== key) {
+    throw new Error(`board ${board} key ${key} does not match its receipts (signed by ${String(signed)})`);
+  }
+}
+
 export class Board {
   readonly #host: Host;
   readonly #store: Store;
@@ -75,6 +87,11 @@ export class Board {
     this.#onCommit = options.onCommit;
     this.#onCommitError = options.onCommitError ?? ((e) => console.error("onCommit failed", e));
     this.#host = { ...policy, sql: (statement, params) => store.sql(statement, params) };
+  }
+
+  /** The body of the board's latest receipt, or undefined before its first write. */
+  lastReceipt(): string | undefined {
+    return this.#store.sql("SELECT body FROM receipts ORDER BY seq DESC LIMIT 1", [])[0]?.[0] as string | undefined;
   }
 
   /** Run one request in its own transaction; roll back unless it succeeded. */

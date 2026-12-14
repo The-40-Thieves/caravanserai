@@ -2,11 +2,13 @@
 // across restarts. Needs the release wasm build (see smoke.test.ts).
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { generateKeyPairSync, sign } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Policy } from "../src/bun";
-import { BoardHost, type Timers, type WakeEvent, ulid } from "../src/host";
+import { BoardHost, type HostOptions, type Timers, type WakeEvent, ulid } from "../src/host";
+import type { Signer } from "../src/index";
 
 const WASM = new URL(
   "../../../target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm",
@@ -84,13 +86,23 @@ function tempDir(): string {
   return d;
 }
 
-async function start(dir: string, time = fakeTime(), errors: unknown[] = []) {
+/** A synchronous Ed25519 signer on node:crypto, standing in for a host-held key. */
+function nodeSigner(): Signer {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  return {
+    keyId: `ed25519:${publicKey.export({ format: "jwk" }).x as string}`,
+    sign: (message) => new Uint8Array(sign(null, message, privateKey)),
+  };
+}
+
+async function start(dir: string, time = fakeTime(), errors: unknown[] = [], more: Partial<HostOptions> = {}) {
   const host = await BoardHost.start({
     dir,
     wasm: readFileSync(WASM),
     policy: () => policy(time.now, EDGES),
     timers: time.timers,
     onError: (e) => errors.push(e),
+    ...more,
   });
   hosts.push(host);
   return host;
@@ -373,6 +385,55 @@ describe.skipIf(!present)("Bun host", () => {
     await expect(second.create(broken)).rejects.toThrow(/already exists/);
     // The healthy board works.
     expect(await second.send("alice", env(fine, "m1", "message", { recipient: "bob" }, {}))).toHaveProperty("ok.seq", 1);
+  });
+
+  test("a host signer signs receipts with its own key; no seed is written", async () => {
+    const dir = tempDir();
+    const signer = nodeSigner();
+    const host = await start(dir, fakeTime(), [], { signer: () => signer });
+    const { board, key } = await host.create();
+    expect(key).toBe(signer.keyId);
+    expect(existsSync(join(dir, `${board}.key`))).toBe(false);
+    const sent = (await host.send("alice", env(board, "m1", "message", { recipient: "bob" }, {}))) as { ok: { receipt: string } };
+    expect(JSON.parse(sent.ok.receipt)).toHaveProperty("key", signer.keyId);
+    await stop(host);
+
+    // Restarted with the same signer, the board opens and keeps its chain.
+    const again = await start(dir, fakeTime(), [], { signer: () => signer });
+    expect(await again.send("alice", env(board, "m2", "message", { recipient: "bob" }, {}))).toHaveProperty("ok.seq", 2);
+  });
+
+  test("a board whose key no longer matches its receipts is held back", async () => {
+    const dir = tempDir();
+    const signer = nodeSigner();
+    const first = await start(dir, fakeTime(), [], { signer: () => signer });
+    const { board } = await first.create();
+    await first.send("alice", env(board, "m1", "message", { recipient: "bob" }, {}));
+    await stop(first);
+
+    // Another signer: refused, not a forked chain.
+    const errors: unknown[] = [];
+    const other = nodeSigner();
+    const second = await start(dir, fakeTime(), errors, { signer: () => other });
+    expect([...second.unavailable().keys()]).toEqual([board]);
+    expect(String(errors[0])).toContain("does not match its receipts");
+    await stop(second);
+
+    // A seed swapped in under the board: refused too.
+    writeFileSync(join(dir, `${board}.key`), `${"ab".repeat(32)}\n`);
+    const third = await start(dir, fakeTime(), []);
+    expect([...third.unavailable().keys()]).toEqual([board]);
+  });
+
+  test("a board with no receipts yet still refuses another signer", async () => {
+    const dir = tempDir();
+    const first = await start(dir, fakeTime(), [], { signer: () => nodeSigner() });
+    const { board } = await first.create();
+    await stop(first);
+    const errors: unknown[] = [];
+    const second = await start(dir, fakeTime(), errors, { signer: () => nodeSigner() });
+    expect([...second.unavailable().keys()]).toEqual([board]);
+    expect(String(errors[0])).toContain("is not its recorded key");
   });
 
   test("a failed expiry is reported and retried later, not spun on", async () => {

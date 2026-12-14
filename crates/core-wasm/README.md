@@ -26,7 +26,7 @@ cargo build -p caravanserai-core-wasm --target wasm32-unknown-unknown --release
 
 | `op` | Members | `ok` |
 | --- | --- | --- |
-| `open` | `board`, `seed` (64 hex digits, the Ed25519 seed) | `{"key": <key id>}` |
+| `open` | `board` and exactly one of `seed` (64 hex digits, the Ed25519 seed) or `key` (a board key id the host holds: `ed25519:` + base64url of the 32-byte public key) | `{"key": <key id>}` |
 | `init` | `nonce` (16 random bytes as 32 hex digits) | `{}` |
 | `send` | `agent`, `envelope` (the envelope's raw JSON text, as a string) | see below |
 | `expire` | `card` | committed or `null` |
@@ -75,6 +75,14 @@ expiries and cascades included, carries `wake` events for the shell to send;
 | `{"edge": [sender, recipient, action]}` | `{"allow": bool}` |
 | `{"admit": [sender, kind]}` | `{}` to admit, `{"retry_after_ms": n}` to rate-limit |
 | `{"approve": <stored envelope>}` | `{"approval": "allow" \| "deny"}` or `{"approval": "hold", "ref": ...}` |
+| `{"sign": <base64url message>}` | `{"sig": <base64url of the 64-byte Ed25519 signature>}` |
+
+`sign` is sent only for a board opened with `key`, once per receipt, inside
+the write's transaction. The message is the exact bytes to sign: the section
+8.3 domain prefix followed by the canonical receipt body. The core checks the
+signature against `key` (strict verification) before storing the receipt; a
+failed, malformed or wrong signature fails the call with `host_error`, so
+nothing is stored.
 
 Any request may be answered `{"error": <text>}`. A failed `approve` denies and
 a failed `admit` rate-limits: the gates fail closed.

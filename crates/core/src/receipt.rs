@@ -1,6 +1,7 @@
 //! Receipts (spec/v1.md section 8): build, sign inside the transaction, verify a chain.
 
 use crate::json::{canonical, get, get_str, hash, n, obj, s};
+use crate::{Host, HostError};
 use caravanserai_jcs::Value;
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 
@@ -11,8 +12,10 @@ pub const RECEIPT_DOMAIN: &[u8] = b"caravanserai/1 receipt\n";
 pub trait Signer {
     /// `ed25519:` + canonical base64url of the 32-byte public key.
     fn key_id(&self) -> String;
-    /// Ed25519 signature over `message` with the board key.
-    fn sign(&self, message: &[u8]) -> [u8; 64];
+    /// Ed25519 signature over `message` with the board key. `host` is the
+    /// host of the write being signed, for signers that delegate to it. An
+    /// `Err` fails the write, so the host rolls the transaction back.
+    fn sign(&self, host: &mut dyn Host, message: &[u8]) -> Result<[u8; 64], HostError>;
 }
 
 /// A board key held in memory: the standalone default.
@@ -35,8 +38,49 @@ impl Signer for Ed25519Signer {
     fn key_id(&self) -> String {
         self.key_id.clone()
     }
-    fn sign(&self, message: &[u8]) -> [u8; 64] {
-        self.key.sign(message).to_bytes()
+    fn sign(&self, _host: &mut dyn Host, message: &[u8]) -> Result<[u8; 64], HostError> {
+        Ok(self.key.sign(message).to_bytes())
+    }
+}
+
+/// A board key the host holds (section 14 "Receipt signer"): each receipt is
+/// signed through [`Host::sign`], and the core checks the signature against
+/// the board's public key before it stores the receipt.
+pub struct HostSigner {
+    key: VerifyingKey,
+    key_id: String,
+}
+
+impl HostSigner {
+    /// From a board key id (`ed25519:` + canonical base64url of 32 bytes, as
+    /// [`Signer::key_id`] returns). `None` if it is malformed, not a point on
+    /// the curve, or a weak (small-order) key.
+    pub fn from_key_id(key_id: &str) -> Option<Self> {
+        let bytes: [u8; 32] = key_id
+            .strip_prefix("ed25519:")
+            .and_then(b64url_decode)
+            .and_then(|b| b.try_into().ok())?;
+        let key = VerifyingKey::from_bytes(&bytes).ok()?;
+        if key.is_weak() {
+            return None;
+        }
+        Some(HostSigner {
+            key,
+            key_id: key_id.to_owned(),
+        })
+    }
+}
+
+impl Signer for HostSigner {
+    fn key_id(&self) -> String {
+        self.key_id.clone()
+    }
+    fn sign(&self, host: &mut dyn Host, message: &[u8]) -> Result<[u8; 64], HostError> {
+        let sig = host.sign(message)?;
+        self.key
+            .verify_strict(message, &Signature::from_bytes(&sig))
+            .map_err(|_| HostError("host signature does not verify under the board key".into()))?;
+        Ok(sig)
     }
 }
 
@@ -109,7 +153,11 @@ pub struct ReceiptInput<'a> {
 }
 
 /// Build and sign a receipt. Returns `(canonical receipt with sig, receipt hash)`.
-pub fn build(input: ReceiptInput<'_>, signer: &dyn Signer) -> (String, String) {
+pub fn build(
+    input: ReceiptInput<'_>,
+    signer: &dyn Signer,
+    host: &mut dyn Host,
+) -> Result<(String, String), HostError> {
     let card = input.card.map(|c| {
         obj([
             ("id", s(&c.id)),
@@ -132,12 +180,12 @@ pub fn build(input: ReceiptInput<'_>, signer: &dyn Signer) -> (String, String) {
     let receipt_hash = hash(&body);
     let mut msg = RECEIPT_DOMAIN.to_vec();
     msg.extend_from_slice(canonical(&body).as_bytes());
-    let sig = b64url(&signer.sign(&msg));
+    let sig = b64url(&signer.sign(host, &msg)?);
     let Value::Object(mut members) = body else {
         unreachable!()
     };
     members.push(("sig".to_owned(), Value::String(sig)));
-    (canonical(&Value::Object(members)), receipt_hash)
+    Ok((canonical(&Value::Object(members)), receipt_hash))
 }
 
 fn without_sig(r: &Value) -> Value {

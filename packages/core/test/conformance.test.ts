@@ -6,7 +6,7 @@
 import { runConformance } from "@caravanserai/conformance";
 import type { BoardHandle, HostDriver, Wake, WakeEvent } from "@caravanserai/conformance/driver";
 import { mcpAgent } from "@caravanserai/conformance/driver";
-import { type AgentName, type Knobs, TOKENS, testPolicy, token } from "@caravanserai/conformance/policy";
+import { type AgentName, type Knobs, THROWING_TOKEN, TOKENS, testPolicy, token } from "@caravanserai/conformance/policy";
 import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, describe } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -29,7 +29,15 @@ describe.skipIf(!present)("conformance: bun host", () => {
   beforeAll(async () => {
     dir = mkdtempSync(join(tmpdir(), "caravanserai-conformance-"));
     host = await BoardHost.start({ dir, wasm: readFileSync(WASM), policy: (b) => testPolicy(() => knobs.get(b)) });
-    server = Bun.serve({ port: 0, fetch: mcpHandler({ host, authenticate: (t) => TOKENS[t] }) });
+    const fetch = mcpHandler({
+      host,
+      authenticate: (t) => {
+        if (t === THROWING_TOKEN) throw new Error("token check unavailable");
+        return TOKENS[t];
+      },
+      onError: () => {},
+    });
+    server = Bun.serve({ port: 0, fetch });
     const url = new URL(`http://localhost:${server.port}/mcp`);
     driver = {
       name: "bun",

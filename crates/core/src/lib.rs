@@ -35,7 +35,9 @@ pub use envelope::{BOARD, Envelope, Kind, is_agent_id, is_board_id, is_id};
 pub use error::Refusal;
 pub use json::{Obj, obj};
 pub use read::{Ack, Inbox, InboxItem, ReadyCard, ready_value};
-pub use receipt::{Ed25519Signer, RECEIPT_DOMAIN, Signer, b64url, b64url_decode, verify_chain};
+pub use receipt::{
+    Ed25519Signer, HostSigner, RECEIPT_DOMAIN, Signer, b64url, b64url_decode, verify_chain,
+};
 pub use write::{Committed, Sent, WakeEvent};
 
 use jcs::Value;
@@ -126,6 +128,15 @@ pub trait Host {
     fn admit(&mut self, sender: &str, kind: &str) -> Result<(), u64>;
     /// Approval gate over the stored envelope.
     fn approve(&mut self, stored: &Value) -> Approval;
+    /// Receipt signer (section 14): the 64-byte Ed25519 signature by the
+    /// board key over exactly `message` (the section 8.3 domain prefix and
+    /// the canonical receipt body). Synchronous. Only called for boards
+    /// whose signer is a [`HostSigner`], which verifies the result; the
+    /// default has no signer and fails the write.
+    fn sign(&mut self, message: &[u8]) -> Result<[u8; 64], HostError> {
+        let _ = message;
+        Err(HostError("host has no receipt signer".to_owned()))
+    }
 }
 
 /// Why a call failed: a protocol refusal, or a host failure.

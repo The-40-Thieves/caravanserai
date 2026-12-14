@@ -5,6 +5,7 @@
 // Layout of `dir`:
 //   <board>.sqlite   the board's store (WAL)
 //   <board>.key      the board's Ed25519 seed, 64 hex digits, mode 0600
+//                    (absent when a `signer` holds the board key instead)
 //   host.lock        held under an exclusive SQLite lock by the owning host
 //
 // Transports (the MCP tool surface, THE-1923, and the partyline stream,
@@ -14,8 +15,9 @@
 import { Database } from "bun:sqlite";
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { checkKey } from "./board";
 import { BunBoard, type Committed, type Policy } from "./bun";
-import { Core } from "./index";
+import { Core, type Signer } from "./index";
 import { ULID, ulid } from "./ulid";
 
 export { ulid } from "./ulid";
@@ -48,13 +50,21 @@ export interface HostOptions {
   dir: string;
   /** The compiled core, or its bytes. Compiled once, instantiated per board. */
   wasm: WebAssembly.Module | ArrayBuffer | Uint8Array;
-  /** Host policy for a board (THE-1924 supplies the standalone defaults). */
+  /** Host policy for a board. Standalone defaults: `standalonePolicy` in @caravanserai/standalone. */
   policy: (board: string) => Policy;
   /**
    * Where a board's 32-byte signing seed comes from. Default: `<board>.key`
    * in `dir`, written once when the board is created and never replaced.
    */
   keys?: KeyStore;
+  /**
+   * The receipt signer (spec section 14) for a board, when the host holds
+   * the board key itself (Reliquary's provenance key, say) instead of a
+   * local seed. Given, `keys` is not used. It must return the same key for
+   * a board every time: a board whose key no longer matches its receipts
+   * refuses to open.
+   */
+  signer?: (board: string) => Signer;
   /** Called for every failure the host handles on its own (expiry, cascades, wake listeners). */
   onError?: (error: unknown, context: { board: string; during: string }) => void;
   timers?: Timers;
@@ -180,6 +190,7 @@ export class BoardHost {
   readonly #module: WebAssembly.Module;
   readonly #policy: (board: string) => Policy;
   readonly #keys: KeyStore;
+  readonly #signer: ((board: string) => Signer) | undefined;
   readonly #timers: Timers;
   readonly #onError: (error: unknown, context: { board: string; during: string }) => void;
   readonly #lock: { path: string; db: Database };
@@ -196,6 +207,7 @@ export class BoardHost {
     this.#module = module;
     this.#policy = options.policy;
     this.#keys = options.keys ?? fileKeys(options.dir);
+    this.#signer = options.signer;
     this.#timers = options.timers ?? {
       set: (fn, ms) => setTimeout(fn, ms),
       clear: (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
@@ -255,7 +267,7 @@ export class BoardHost {
       if (this.#boards.has(board) || this.#failed.has(board) || existsSync(this.#path(board))) {
         throw new Error(`board ${board} already exists`);
       }
-      this.#keys.create(board, crypto.getRandomValues(new Uint8Array(32)));
+      if (!this.#signer) this.#keys.create(board, crypto.getRandomValues(new Uint8Array(32)));
       try {
         const open = this.#load(board, true);
         this.#boards.set(board, Promise.resolve(open));
@@ -264,7 +276,7 @@ export class BoardHost {
       } catch (e) {
         // Leave nothing behind, so the id can be created again.
         for (const suffix of ["", "-wal", "-shm"]) rmSync(this.#path(board) + suffix, { force: true });
-        this.#keys.remove(board);
+        if (!this.#signer) this.#keys.remove(board);
         throw e;
       }
     });
@@ -385,8 +397,16 @@ export class BoardHost {
   }
 
   #load(board: string, fresh: boolean): Open & { key: string } {
-    const seed = this.#keys.load(board);
-    if (!seed) throw new Error(`board ${board} has no signing key`);
+    // The board key: the host's signer, or the board's own seed.
+    const signer = this.#signer?.(board);
+    let key: Json;
+    if (signer) {
+      key = { key: signer.keyId };
+    } else {
+      const seed = this.#keys.load(board);
+      if (!seed) throw new Error(`board ${board} has no signing key`);
+      key = { seed: hex(seed) };
+    }
     const db = new Database(this.#path(board), { create: fresh, readwrite: true });
     try {
       db.run("PRAGMA journal_mode = WAL");
@@ -394,11 +414,8 @@ export class BoardHost {
       db.run("PRAGMA synchronous = FULL");
       db.run("PRAGMA busy_timeout = 5000");
       const core = Core.fromModule(this.#module);
-      const policy = this.#policy(board);
-      const opened = core.call(
-        { ...policy, sql: () => [] },
-        { op: "open", board, seed: hex(seed) },
-      ) as { ok?: { key: string } };
+      const policy = signer ? { ...this.#policy(board), sign: (m: Uint8Array) => signer.sign(m) } : this.#policy(board);
+      const opened = core.call({ ...policy, sql: () => [] }, { op: "open", board, ...key }) as { ok?: { key: string } };
       if (!opened.ok) throw new Error(`board ${board} did not open: ${JSON.stringify(opened)}`);
       const bunBoard = new BunBoard(core, db, policy, {
         onCommit: (c) => this.#emit(board, c),
@@ -406,6 +423,15 @@ export class BoardHost {
       });
       const init = bunBoard.init();
       if (!("ok" in init)) throw new Error(`board ${board} store refused: ${JSON.stringify(init)}`);
+      checkKey(board, opened.ok.key, bunBoard.lastReceipt());
+      // Record the board key on first open and hold it to that key on every
+      // open after, so a board with no receipts yet cannot change key either.
+      db.run("CREATE TABLE IF NOT EXISTS _cv_host (name TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID");
+      const recorded = db.query("SELECT value FROM _cv_host WHERE name = 'key'").values()[0]?.[0];
+      if (recorded === undefined) db.run("INSERT INTO _cv_host (name, value) VALUES ('key', ?)", [opened.ok.key]);
+      else if (recorded !== opened.ok.key) {
+        throw new Error(`board ${board} key ${opened.ok.key} is not its recorded key ${String(recorded)}`);
+      }
       return { id: board, board: bunBoard, now: () => policy.now(), db, queue: new Queue(), timer: undefined, armed: 0, key: opened.ok.key };
     } catch (e) {
       db.close();

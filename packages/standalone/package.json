@@ -1,0 +1,21 @@
+{
+  "name": "@caravanserai/standalone",
+  "version": "0.1.0",
+  "description": "Standalone defaults for the caravanserai host interfaces (spec/v1.md section 14): token check, edge-kind policy, admission, approval gate",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./policy": "./src/policy.ts",
+    "./tokens": "./src/tokens.ts"
+  },
+  "dependencies": {
+    "@caravanserai/core": "workspace:*",
+    "@caravanserai/jcs": "workspace:*",
+    "jose": "6.3.1"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2"
+  }
+}
