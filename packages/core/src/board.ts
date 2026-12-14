@@ -71,6 +71,27 @@ export function checkKey(board: string, key: string, lastReceipt: string | undef
   }
 }
 
+/**
+ * Where the board in `store` has moved to, read straight from the store: a
+ * moved board's host may have deleted its key and cannot open the core.
+ * Undefined for a board that has not moved or a store not yet created.
+ */
+export function movedTo(store: Store): string | undefined {
+  return metaValue(store, "moved_to");
+}
+
+/** The newest home record kept in `store`, read the same way as `movedTo`. */
+export function storedHomeRecord(store: Store): string | undefined {
+  return metaValue(store, "home_record");
+}
+
+function metaValue(store: Store, k: string): string | undefined {
+  const table = store.sql("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'", []);
+  if (table.length === 0) return undefined;
+  const v = store.sql("SELECT v FROM meta WHERE k = ?", [k])[0]?.[0];
+  return typeof v === "string" ? v : undefined;
+}
+
 export class Board {
   readonly #host: Host;
   readonly #store: Store;
@@ -191,6 +212,41 @@ export class Board {
     // expiry clears its lease, so this is reached only through a bug. It is
     // reported like any other host failure, not thrown.
     return { host_error: "expire-first did not settle after 8 expiries" };
+  }
+
+  /**
+   * The board's newest home record (section 12.3) as canonical JSON. The
+   * first call signs one for `locator`, the board's own address; later
+   * calls return the stored record, which after a move names the new home.
+   */
+  homeRecord(locator: string): Json {
+    return this.write({ op: "home", locator });
+  }
+
+  /**
+   * Move the board to `locator` (section 12.4): run every queued cascade,
+   * then commit `board.move` as the board's last write. `ok` carries the
+   * move's receipt and the home record naming the new home. A cascade that
+   * fails is returned as is and nothing moves.
+   */
+  move(locator: string): Json {
+    const drained = this.drain();
+    if (drained.error) return drained.error;
+    return this.write({ op: "move", locator });
+  }
+
+  /** The moved board's tables, for its new home's `importBoard`. */
+  exportBoard(): Json {
+    return this.read({ op: "export" });
+  }
+
+  /**
+   * Load a moved board into this fresh store as its home at `locator`,
+   * after verifying the whole chain against this board's key and that its
+   * last write is a `board.move` naming `locator`.
+   */
+  importBoard(exportText: string, locator: string): Json {
+    return this.write({ op: "import", export: exportText, locator });
   }
 
   /**

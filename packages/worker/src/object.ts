@@ -6,7 +6,7 @@
 // The Worker (worker.ts) authenticates every caller and passes the agent id
 // in as an RPC argument; nothing here reads identity from a request.
 
-import { Board, checkKey, type Committed, type Policy, type Store } from "@caravanserai/core/board";
+import { Board, checkKey, type Committed, movedTo, type Policy, type Store, storedHomeRecord } from "@caravanserai/core/board";
 import { Core, type Signer, type SqlValue } from "@caravanserai/core";
 import { ULID } from "@caravanserai/core/ulid";
 import { Lifecycle, type LifecycleJobContext, type LifecycleJobOutcome } from "agents/lifecycle";
@@ -50,6 +50,23 @@ type Identity = { name: "seed" | "key"; value: string };
 
 function refusal(error: string, message: string, status: number): Json {
   return { error, message, status };
+}
+
+/** The section 10 refusal of a board that has committed `board.move`. */
+export function movedRefusal(board: string, home: string): Json {
+  return { error: "moved", message: `board ${board} has moved`, details: { home }, status: 409 };
+}
+
+/** A refusal or host error from the core, thrown out of an operator RPC. */
+function refused(during: string, response: Json): Error {
+  return new Error(`${during} refused: ${JSON.stringify(response)}`);
+}
+
+/** A failure inside the import transaction, carried out of it to roll it back. */
+class ImportRefused extends Error {
+  constructor(readonly response: Json) {
+    super("import refused");
+  }
 }
 
 function hex(bytes: Uint8Array): string {
@@ -104,7 +121,7 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
     async create(): Promise<{ board: string; key: string }> {
       await this.#lifecycle.start();
       const board = this.#name();
-      if (this.#identity() !== undefined) throw new Error(`board ${board} already exists`);
+      if (this.#identity() !== undefined || movedTo(this.#store) !== undefined) throw new Error(`board ${board} already exists`);
       const identity: Identity = options.signer
         ? { name: "key", value: options.signer(board, this.env).keyId }
         : { name: "seed", value: hex(crypto.getRandomValues(new Uint8Array(32))) };
@@ -156,6 +173,119 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
       while (settled.state === "more");
       await this.#schedule(settled.at);
       return settled.state === "done" ? { ok: {} } : { host_error: "lease expiry failed; see onError" };
+    }
+
+    /**
+     * Where this board has moved to (section 12.4), or null. Read from the
+     * store alone, without loading the key or the core, so the Worker can
+     * ask before its token check on every request.
+     */
+    async moved(): Promise<string | null> {
+      return movedTo(this.#store) ?? null;
+    }
+
+    /**
+     * The board's newest home record (section 12.3), canonical JSON; null
+     * for a board that is not hosted here. A live board signs its first one
+     * for `locator`, this home's address; a moved board serves the stored
+     * record naming its new home, without its key.
+     */
+    async home(locator: string): Promise<string | null> {
+      const stored = movedTo(this.#store) === undefined ? undefined : storedHomeRecord(this.#store);
+      if (stored !== undefined) return stored;
+      await this.#lifecycle.start();
+      const opened = this.#opened();
+      if (!opened.open) {
+        if (opened.refused.error === "wrong_board") return null;
+        throw refused("home record", opened.refused);
+      }
+      const res = opened.open.board.homeRecord(locator);
+      const record = (res.ok as { record?: unknown } | undefined)?.record;
+      if (typeof record !== "string") throw refused("home record", res);
+      return record;
+    }
+
+    /**
+     * Move the board to `locator` (section 12.4): drain the cascade queue,
+     * commit `board.move` as this home's last write, then export the board
+     * for the new home. From here on this object refuses every call with
+     * `moved`, keeps no lease timer and closes its wake sockets. `seed` is
+     * the board's signing seed, for the operator to carry to the new home;
+     * absent when a host signer holds the key. Call `releaseKey` once the
+     * new home has imported the board.
+     */
+    async move(locator: string): Promise<{ export: string; record: string; seed?: string }> {
+      await this.#lifecycle.start();
+      const opened = this.#opened();
+      if (!opened.open) throw refused("move", opened.refused);
+      const identity = this.#identity();
+      const moved = opened.open.board.move(locator);
+      const record = (moved.ok as { record?: unknown } | undefined)?.record;
+      if (typeof record !== "string") throw refused("move", moved);
+      // The move committed: whatever follows, this home serves no more writes.
+      this.#open = undefined;
+      await this.#schedule(null);
+      for (const ws of this.ctx.getWebSockets()) {
+        try {
+          ws.close(CLOSE.forbidden, "board moved");
+        } catch {
+          // Already closed.
+        }
+      }
+      const exported = opened.open.board.exportBoard();
+      if (!("ok" in exported)) throw refused("export", exported);
+      return {
+        export: JSON.stringify(exported.ok),
+        record,
+        ...(identity?.name === "seed" && { seed: identity.value }),
+      };
+    }
+
+    /**
+     * Take in a board moved here from another home: create it with its
+     * seed (or, with none, this deployment's signer key), then verify and
+     * load `exportText` as its home at `locator`. Refused, it leaves
+     * nothing behind: the key row, the store and the import roll back
+     * together.
+     */
+    async import(board: string, exportText: string, locator: string, seed?: string): Promise<{ board: string; key: string; record: string }> {
+      await this.#lifecycle.start();
+      if (board !== this.#name()) throw new Error(`board object ${this.#name()} cannot import board ${board}`);
+      if (this.#identity() !== undefined || movedTo(this.#store) !== undefined) {
+        throw new Error(`board ${board} already exists`);
+      }
+      let identity: Identity;
+      if (seed !== undefined) identity = { name: "seed", value: seed };
+      else if (options.signer) identity = { name: "key", value: options.signer(board, this.env).keyId };
+      else throw new Error(`importing board ${board} needs its seed`);
+      let loaded: Open & { key: string; record: string };
+      try {
+        loaded = this.#store.transaction(() => {
+          this.#store.sql("INSERT INTO _cv_host (name, value) VALUES (?, ?)", [identity.name, identity.value]);
+          const open = this.#load(identity);
+          const imported = open.board.importBoard(exportText, locator);
+          const record = (imported.ok as { record?: unknown } | undefined)?.record;
+          if (typeof record !== "string") throw new ImportRefused(imported);
+          return { ...open, record };
+        });
+      } catch (e) {
+        this.#open = undefined;
+        throw e instanceof ImportRefused ? refused("import", e.response) : e;
+      }
+      // Leases came with the board: time the expiry job for them.
+      await this.#schedule(this.#settle(loaded).at);
+      return { board, key: loaded.key, record: loaded.record };
+    }
+
+    /**
+     * Delete this home's copy of the board's seed (section 12.4, step 5),
+     * once the new home holds the board. Refused on a board that has not
+     * moved. A host signer's key id is not secret and stays.
+     */
+    async releaseKey(): Promise<void> {
+      if (movedTo(this.#store) === undefined) throw new Error(`board ${this.#name()} has not moved; its key stays`);
+      this.#open = undefined;
+      this.#store.transaction(() => this.#store.sql("DELETE FROM _cv_host WHERE name = 'seed'", []));
     }
 
     /**
@@ -246,6 +376,8 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
 
     /** The open board, loading it on first use after a wake; undefined if never created. */
     #current(): Open | undefined {
+      // A moved board never opens again: its key may already be gone.
+      if (movedTo(this.#store) !== undefined) return undefined;
       if (this.#open) return this.#open;
       const identity = this.#identity();
       return identity === undefined ? undefined : this.#load(identity);
@@ -323,6 +455,11 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
     /** The open board, or the refusal or host error a call gets instead. */
     #opened(): { open: Open; refused?: undefined } | { open?: undefined; refused: Json } {
       try {
+        const home = movedTo(this.#store);
+        if (home !== undefined) {
+          this.#open = undefined;
+          return { refused: movedRefusal(this.#name(), home) };
+        }
         const open = this.#current();
         return open ? { open } : { refused: refusal("wrong_board", `board ${this.#name()} is not hosted here`, 400) };
       } catch (e) {

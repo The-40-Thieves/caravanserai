@@ -117,6 +117,7 @@ fn cursor(host: &mut dyn Host, agent: &str) -> Result<i64> {
 impl<S: Signer> Board<S> {
     /// Deliveries after the agent's stored cursor. Does not move the cursor.
     pub fn inbox(&self, host: &mut dyn Host, agent: &str, limit_: Option<i64>) -> Result<Inbox> {
+        self.not_moved(host)?;
         check_agent(agent)?;
         let limit = limit(limit_)?;
         let epoch = meta(host, "epoch")?.unwrap_or_default();
@@ -150,6 +151,7 @@ impl<S: Signer> Board<S> {
 
     /// Move the agent's cursor to `through`. Writes no envelope or receipt.
     pub fn ack(&self, host: &mut dyn Host, agent: &str, epoch: &str, through: i64) -> Result<Ack> {
+        self.not_moved(host)?;
         check_agent(agent)?;
         let current = meta(host, "epoch")?.unwrap_or_default();
         if epoch != current {
@@ -208,6 +210,7 @@ impl<S: Signer> Board<S> {
         agent: &str,
         limit_: Option<i64>,
     ) -> Result<Vec<ReadyCard>> {
+        self.not_moved(host)?;
         check_agent(agent)?;
         let limit = limit(limit_)?;
         if !host.edge(agent, BOARD, "card.claim") {

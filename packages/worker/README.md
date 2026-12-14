@@ -29,8 +29,17 @@ Each board is one OAuth protected resource, `https://{host}/boards/{board}`. A t
 | -- | -- |
 | `/boards/{board}/mcp` | The eight tools of spec section 11. The agents SDK's `createMcpHandler` builds an SDK v2 server for each request. |
 | `/boards/{board}/partyline/wake/{agent}` | The agent's wake events (spec section 9.3), over the partyline v1 protocol. |
+| `/boards/{board}/home` | The board's newest home record (spec section 12.3), with no token. 404 for a board not hosted here. |
+
+Home locators are `{origin}/boards/{board}`, where `origin` is the `origin` option (default: the request's origin; set it under a local `wrangler dev`, since the core accepts only https locators).
 
 The agent id is the token's subject by default (override it with `identify`). It must match the agent_id grammar, else the token is refused. The tools call the board object over RPC with that agent id as an argument, so identity never travels in a header a client could set. A tool call that names another board is refused with `wrong_board`.
+
+## Moving a board
+
+The operator moves a board over RPC (spec section 12.4), never through a tool: `move(locator)` on the old home drains the cascade queue, commits `board.move`, cancels the expiry job and closes the wake sockets, and returns the export, the new home record and the seed (absent when a host signer holds the key). `import(board, export, locator, seed?)` on the new home's object creates the board with that seed (or the deployment's signer key) and verifies and loads the export in one transaction, so a refused import leaves nothing. `releaseKey()` on the old home then deletes the seed; it refuses a board that has not moved.
+
+A moved board is read from its store alone, without its key. Before the token check, the Worker asks the object `moved()` and answers every request under the board except `/home` with HTTP 409 `moved` and `details.home` (a WebSocket upgrade is closed with 4403). The old home keeps serving its record naming the new home. `test/fixture` serves two homes (the root and `/b`) to move boards between.
 
 ## Lease expiry
 

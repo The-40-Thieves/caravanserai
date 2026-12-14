@@ -10,4 +10,14 @@ export interface BoardRpc {
   ack(agent: string, epoch: string, through: number): Promise<Json>;
   ready(agent: string, limit?: number): Promise<Json>;
   sweep(): Promise<Json>;
+  /** The new home's locator once the board has moved, else null. Never loads the key. */
+  moved(): Promise<string | null>;
+  /** The newest home record, canonical JSON; null for a board not hosted here. */
+  home(locator: string): Promise<string | null>;
+  /** Move the board to `locator`; the export and record for the new home, and the seed if the board has one. */
+  move(locator: string): Promise<{ export: string; record: string; seed?: string }>;
+  /** Create this board from a moved board's export, as its home at `locator`. */
+  import(board: string, exportText: string, locator: string, seed?: string): Promise<{ board: string; key: string; record: string }>;
+  /** Delete the moved board's seed. Refused on a board that has not moved. */
+  releaseKey(): Promise<void>;
 }

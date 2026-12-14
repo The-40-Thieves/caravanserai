@@ -12,8 +12,10 @@ pub struct Refusal {
 }
 
 /// Section 10's error table: every code and its HTTP-style status.
-pub const CODES: [(&str, u16); 28] = [
+pub const CODES: [(&str, u16); 30] = [
     ("unauthenticated", 401),
+    ("moved", 409),
+    ("home_unreachable", 503),
     ("not_plain_json", 400),
     ("unsupported_version", 400),
     ("too_large", 413),

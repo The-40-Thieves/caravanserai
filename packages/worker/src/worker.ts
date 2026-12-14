@@ -6,6 +6,10 @@
 //   /boards/{board}/mcp                   the eight tools (MCP, Streamable HTTP)
 //   /boards/{board}/partyline/wake/{agent} the agent's wake events (partyline v1)
 //
+// and outside it, with no token: `/boards/{board}/home`, the board's newest
+// home record (section 12.3). A board that has moved (section 12.4) refuses
+// every other request under it with `moved`, before the token check.
+//
 // The MCP server is built per request by the agents SDK's createMcpHandler;
 // its tools call the board object over RPC with the authenticated agent id.
 
@@ -19,7 +23,7 @@ import {
 import type { AuthInfo } from "@modelcontextprotocol/server";
 import { createMcpHandler } from "agents/mcp/server";
 import { CHANNEL, CLOSE } from "./hub";
-import { AGENT_HEADER, type BoardRpc, closedSocket } from "./object";
+import { AGENT_HEADER, type BoardRpc, closedSocket, movedRefusal } from "./object";
 import { toolServer } from "./mcp";
 import { boardTools } from "./tools";
 
@@ -36,6 +40,13 @@ const METADATA_PATH = /^\/\.well-known\/oauth-protected-resource\/boards\/([0-9A
 export interface BoardWorkerOptions<Env, Props> {
   /** The Durable Object namespace of the board objects. */
   boards: (env: Env) => DurableObjectNamespace<BoardRpc & Rpc.DurableObjectBranded>;
+  /**
+   * This deployment's public origin, `https://{host}`: its boards' home
+   * locators (section 12.2) are `{origin}/boards/{board}`. Default: the
+   * request's origin, which is right behind a public HTTPS route but not
+   * under a local `wrangler dev` (the core accepts only https locators).
+   */
+  origin?: (env: Env, request: Request) => string;
   /** Issuers of tokens for the boards, published in each board's resource metadata. */
   authorizationServers: (env: Env) => string[];
   /**
@@ -73,6 +84,12 @@ function unauthenticated(message: string): Response {
   );
 }
 
+/** A section 10 error object as an HTTP response. */
+function errorResponse(body: Json, init: ResponseInit = {}): Response {
+  const { status, ...error } = body;
+  return Response.json(error, { status: typeof status === "number" ? status : 500, ...init });
+}
+
 function isUpgrade(request: Request): boolean {
   return request.headers.get("upgrade")?.toLowerCase() === "websocket";
 }
@@ -84,6 +101,39 @@ export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown
   const info = { name: options.name ?? "caravanserai", version: options.version ?? "1" };
   const identify = options.identify ?? ((auth: OAuthResourceAuth) => auth.userId);
   const report = options.onError ?? ((e, c) => console.error(`board ${c.board}: ${c.during} failed`, e));
+  const origin = options.origin ?? ((_env: Env, request: Request) => new URL(request.url).origin);
+
+  /** `GET /boards/{board}/home`: the newest home record, for anyone. */
+  async function home(request: Request, env: Env, board: string): Promise<Response> {
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      return new Response("Method Not Allowed", { status: 405, headers: { allow: "GET, HEAD" } });
+    }
+    let record: string | null;
+    try {
+      const locator = `${origin(env, request).replace(/\/$/, "")}/boards/${board}`;
+      record = await options.boards(env).getByName(board).home(locator);
+    } catch (e) {
+      report(e, { board, during: "home record" });
+      return new Response("home record unavailable", { status: 500 });
+    }
+    if (record === null) return errorResponse({ error: "wrong_board", message: `board ${board} is not hosted here`, status: 404 });
+    return new Response(request.method === "HEAD" ? null : record, { headers: { "content-type": "application/json" } });
+  }
+
+  /**
+   * Where the board has moved to, asked before the token check (section 10,
+   * step 1). It reads one row and never loads the key. A failure here is
+   * reported and the request goes on: the board object refuses a moved
+   * board's calls itself.
+   */
+  async function movedTo(env: Env, board: string): Promise<string | null> {
+    try {
+      return await options.boards(env).getByName(board).moved();
+    } catch (e) {
+      report(e, { board, during: "moved check" });
+      return null;
+    }
+  }
 
   const handler = {
     async fetch(request: Request, env: Env, ctx: OAuthResourceContext<Props>): Promise<Response> {
@@ -169,8 +219,17 @@ export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown
   return {
     async fetch(request, env, ctx) {
       const url = new URL(request.url);
-      const board = BOARD_PATH.exec(url.pathname)?.[1] ?? METADATA_PATH.exec(url.pathname)?.[1];
+      const path = BOARD_PATH.exec(url.pathname);
+      const board = path?.[1] ?? METADATA_PATH.exec(url.pathname)?.[1];
       if (!board || !ULID.test(board)) return new Response("Not Found", { status: 404 });
+      if (path) {
+        if (path[2] === "/home") return home(request, env, board);
+        const moved = await movedTo(env, board);
+        if (moved !== null) {
+          // A browser cannot read an upgrade's response: close the socket instead.
+          return isUpgrade(request) ? closedSocket(CLOSE.forbidden, "board moved") : errorResponse(movedRefusal(board, moved));
+        }
+      }
       const server = resourceServer(url.origin, board, options.authorizationServers(env));
 
       let incoming = request;

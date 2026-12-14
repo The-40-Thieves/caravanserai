@@ -40,10 +40,11 @@ pub enum Kind {
     Handoff,
     Expire,
     Cascade,
+    Move,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 13] = [
+    pub const ALL: [Kind; 14] = [
         Kind::Message,
         Kind::Assign,
         Kind::Progress,
@@ -57,6 +58,7 @@ impl Kind {
         Kind::Handoff,
         Kind::Expire,
         Kind::Cascade,
+        Kind::Move,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -74,6 +76,7 @@ impl Kind {
             Kind::Handoff => "card.handoff",
             Kind::Expire => "card.expire",
             Kind::Cascade => "card.cascade",
+            Kind::Move => "board.move",
         }
     }
 
@@ -91,12 +94,13 @@ impl Kind {
 
     /// Kinds the board writes itself (section 6.6).
     pub fn is_board(self) -> bool {
-        matches!(self, Kind::Expire | Kind::Cascade)
+        matches!(self, Kind::Expire | Kind::Cascade | Kind::Move)
     }
 
-    /// Kinds that change a card: client card kinds and board-generated kinds.
+    /// Kinds that change a card: client card kinds, `card.expire` and
+    /// `card.cascade`. `board.move` names no card.
     pub fn changes_card(self) -> bool {
-        !self.is_agent()
+        !self.is_agent() && self != Kind::Move
     }
 }
 
@@ -362,6 +366,9 @@ fn shape(stored: &Value, board_generated: bool) -> Result<Envelope, Refusal> {
         card_id = Some(required(string(c, "/card", "id", is_id)?, "/card/id")?.to_owned());
         generation = integer(c, "/card", "generation", 1, MAX)?;
         lease_epoch = integer(c, "/card", "lease_epoch", 0, MAX)?;
+        if kind == Kind::Move {
+            return Err(Refusal::bad_envelope("/card", "board.move names no card"));
+        }
     } else if kind.changes_card() {
         return Err(Refusal::bad_envelope("/card", "card is required"));
     }
@@ -515,7 +522,35 @@ fn payload_shape(kind: Kind, p: &Value) -> Result<(), Refusal> {
             )?;
             Ok(())
         }
+        Kind::Move => {
+            only(p, P, &["home"])?;
+            required(string(p, P, "home", is_home_locator)?, "/payload/home")?;
+            Ok(())
+        }
     }
+}
+
+/// A home locator (section 12.2): `https://<host>/boards/<board_id>`, or
+/// `iroh:` and a canonical `key_id`.
+pub fn is_home_locator(s: &str) -> bool {
+    if let Some(rest) = s.strip_prefix("https://") {
+        let Some((host, board)) = rest.split_once("/boards/") else {
+            return false;
+        };
+        return !host.is_empty()
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && !b"/?#@".contains(&b))
+            && is_board_id(board);
+    }
+    s.strip_prefix("iroh:").is_some_and(is_key_id)
+}
+
+/// `key_id` (section 2): `ed25519:` and the canonical base64url of 32 bytes.
+pub fn is_key_id(s: &str) -> bool {
+    s.strip_prefix("ed25519:")
+        .and_then(crate::receipt::b64url_decode)
+        .is_some_and(|b| b.len() == 32)
 }
 
 #[cfg(test)]

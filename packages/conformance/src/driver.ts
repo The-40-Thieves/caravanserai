@@ -60,6 +60,21 @@ export interface BoardHandle {
   dump(): Promise<Dump>;
   /** Subscribe to the agent's wake events. Resolves once subscribed. */
   wake(agent: AgentName): Promise<Wake>;
+  /** This home's locator (section 12.2). */
+  readonly locator: string;
+  /**
+   * The newest home record this home serves (section 12.3), as canonical
+   * JSON: over HTTPS at `/boards/{board}/home` without a token, or through
+   * the host's own call where it has no HTTPS route.
+   */
+  home(): Promise<string>;
+  /**
+   * Move the board (section 12.4) to a fresh home of the same host kind,
+   * the way its operator would, and return a handle on the new home: the
+   * same board and key, this board's knobs, its own endpoint and locator.
+   * This handle keeps pointing at the old home.
+   */
+  move(): Promise<BoardHandle>;
 }
 
 export interface HostDriver {

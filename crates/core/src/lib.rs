@@ -24,6 +24,7 @@
 mod card;
 mod envelope;
 mod error;
+mod home;
 mod json;
 mod read;
 mod receipt;
@@ -31,8 +32,11 @@ mod schema;
 mod write;
 
 pub use caravanserai_jcs as jcs;
-pub use envelope::{BOARD, Envelope, Kind, is_agent_id, is_board_id, is_id};
+pub use envelope::{
+    BOARD, Envelope, Kind, is_agent_id, is_board_id, is_home_locator, is_id, is_key_id,
+};
 pub use error::Refusal;
+pub use home::HOME_DOMAIN;
 pub use json::{Obj, obj};
 pub use read::{Ack, Inbox, InboxItem, ReadyCard, ready_value};
 pub use receipt::{
