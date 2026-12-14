@@ -95,6 +95,10 @@
       "type": "integer",
       "minimum": 1000,
       "maximum": 3600000
+    },
+    "home_locator": {
+      "type": "string",
+      "pattern": "^(https://[^\\s]+|iroh:ed25519:[A-Za-z0-9_-]{43})$"
     }
   }
 }

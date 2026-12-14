@@ -33,5 +33,8 @@ export const CASES: Record<string, Case> = { identity, idempotency, replies, car
 
 export function runConformance(driver: () => HostDriver): void {
   for (const [name, register] of Object.entries(CASES)) describe(name, () => register(driver));
-  test.todo("18: federation frames failing any check of section 12 are dropped (THE-1929)");
+  test.todo("18: federation frames failing any check of section 12.5 are dropped (THE-1929)");
+  test.todo("19: a forward from a machine peer policy does not allow is refused before the duplicate check (THE-1929)");
+  test.todo("20: after board.move the old home refuses with moved, and the chain and old receipts carry over (THE-1916)");
+  test.todo("21: home records verify against the board key and the highest since wins (THE-1916)");
 }

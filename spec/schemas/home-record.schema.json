@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/The-40-Thieves/caravanserai/spec/schemas/home-record.schema.json",
+  "title": "caravanserai v1 home record",
+  "description": "Section 12.3. sig is Ed25519 by the board key over 'caravanserai/1 home\\n' followed by JCS(record without sig).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "v",
+    "board",
+    "key",
+    "home",
+    "since",
+    "issued_at",
+    "sig"
+  ],
+  "properties": {
+    "v": {
+      "const": 1
+    },
+    "board": {
+      "$ref": "common.schema.json#/$defs/board_id"
+    },
+    "key": {
+      "$ref": "common.schema.json#/$defs/key_id"
+    },
+    "home": {
+      "$ref": "common.schema.json#/$defs/home_locator"
+    },
+    "since": {
+      "$ref": "common.schema.json#/$defs/seq"
+    },
+    "issued_at": {
+      "$ref": "common.schema.json#/$defs/time_ms"
+    },
+    "sig": {
+      "$ref": "common.schema.json#/$defs/sig"
+    }
+  }
+}
