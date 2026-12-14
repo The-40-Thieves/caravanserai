@@ -1,0 +1,18 @@
+{
+  "name": "@caravanserai/conformance",
+  "version": "0.1.0",
+  "description": "One conformance suite (spec/v1.md section 16) run against every caravanserai host",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/suite.ts",
+    "./policy": "./src/policy.ts",
+    "./driver": "./src/driver.ts",
+    "./verify": "./src/verify.ts"
+  },
+  "dependencies": {
+    "@caravanserai/jcs": "workspace:*",
+    "@modelcontextprotocol/sdk": "1.32.2"
+  }
+}

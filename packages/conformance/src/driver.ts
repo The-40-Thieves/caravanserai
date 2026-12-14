@@ -1,0 +1,106 @@
+// What a host gives the conformance suite. Cases talk to a board only
+// through its MCP tools, as agents do; the other members are test-only
+// hooks each host's test fixture provides (policy knobs, a read-only dump of
+// the board's store, and its wake stream).
+
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import type { AgentName, Knobs } from "./policy";
+
+// biome-ignore lint/suspicious/noExplicitAny: tool outputs are checked by the cases.
+export type Out = Record<string, any>;
+
+/** One tool call's result: `out` is the structuredContent (output or error object). */
+export interface Call {
+  error: boolean;
+  out: Out;
+}
+
+export interface Agent {
+  call(tool: string, args: Record<string, unknown>): Promise<Call>;
+  close(): Promise<void>;
+}
+
+/** A wake event (spec section 9.3). */
+export interface WakeEvent {
+  v: number;
+  board: string;
+  recipient: string;
+  epoch: string;
+  dseq: number;
+  seq: number;
+  kind: string;
+  card?: string;
+}
+
+export interface Wake {
+  /** Every event received so far, in arrival order. */
+  readonly events: WakeEvent[];
+  close(): void;
+}
+
+/** The board's store, read back for verification. */
+export interface Dump {
+  /** Canonical receipts including `sig`, ordered by seq. */
+  receipts: string[];
+  /** Canonical stored envelopes, same order and seq as `receipts`. */
+  envelopes: string[];
+}
+
+export interface BoardHandle {
+  readonly board: string;
+  /** The board's key_id, as returned when the board was created. */
+  readonly key: string;
+  /** An MCP client authenticated as the agent. */
+  agent(name: AgentName): Promise<Agent>;
+  /** An MCP client presenting a raw bearer token (see TOKENS). */
+  withToken(token: string): Promise<Agent>;
+  /** Replace this board's policy knobs. Takes effect for the next write. */
+  knobs(k: Knobs): Promise<void>;
+  dump(): Promise<Dump>;
+  /** Subscribe to the agent's wake events. Resolves once subscribed. */
+  wake(agent: AgentName): Promise<Wake>;
+}
+
+export interface HostDriver {
+  /** "bun" or "durable-object", for test names. */
+  readonly name: string;
+  /** A fresh board with no knobs set. Every case uses its own board. */
+  board(): Promise<BoardHandle>;
+}
+
+/** An MCP client over Streamable HTTP, checking outputs against the tools' schemas. */
+export async function mcpAgent(url: URL, token: string): Promise<Agent> {
+  const c = new Client({ name: "conformance", version: "1" });
+  try {
+    await c.connect(new StreamableHTTPClientTransport(url, { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
+    // Listing first makes the client check every result against its outputSchema.
+    await c.listTools();
+  } catch (e) {
+    await c.close().catch(() => {});
+    throw e;
+  }
+  return {
+    async call(tool, args) {
+      const r = await c.callTool({ name: tool, arguments: args });
+      return { error: r.isError === true, out: (r.structuredContent ?? {}) as Out };
+    },
+    close: () => c.close(),
+  };
+}
+
+/** Retry `check` until it stops throwing, or rethrow its last error after `ms`. */
+export async function eventually<T>(check: () => T | Promise<T>, ms = 10_000): Promise<T> {
+  const end = Date.now() + ms;
+  for (;;) {
+    try {
+      return await check();
+    } catch (e) {
+      if (Date.now() > end) throw e;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  }
+}
+
+/** Wait a fixed time, for "nothing happens" checks. */
+export const quiet = (ms = 300) => new Promise<void>((r) => setTimeout(r, ms));

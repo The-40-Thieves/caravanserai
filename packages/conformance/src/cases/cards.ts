@@ -1,0 +1,476 @@
+// Section 16 items 9, 10, 11 and 13: prerequisite refusals, generation and
+// lease epoch checks, readiness, blocked cards and cascade order, and the
+// reviewer rules. Lease expiry (item 12) is cases/leases.ts.
+
+import { expect, test } from "bun:test";
+import type { Agent, BoardHandle, Call, HostDriver, Out } from "../driver";
+import { eventually, quiet } from "../driver";
+
+type Prereq = { card: string; on_failure?: "block" | "cancel" };
+
+/** Send a `card.create` for `id`, owned by the sender unless `extra.owner` says otherwise. */
+function create(b: BoardHandle, a: Agent, id: string, extra: Record<string, unknown> = {}): Promise<Call> {
+  return a.call("send", {
+    envelope: { v: 1, board: b.board, message_id: `create-${id}`, recipient: "@board", kind: "card.create", card: { id }, payload: { title: id, ...extra } },
+  });
+}
+
+/** Expect a committed write and return its receipt. */
+function ok(c: Call): Out {
+  expect(c.error).toBe(false);
+  return c.out;
+}
+
+/** Expect a refusal with `code` (and, if given, matching details). */
+function refused(c: Call, code: string, details?: Record<string, unknown>): Out {
+  expect(c.error).toBe(true);
+  expect(c.out.error).toBe(code);
+  if (details) expect(c.out.details).toMatchObject(details);
+  return c.out;
+}
+
+async function readyIds(b: BoardHandle, a: Agent): Promise<string[]> {
+  return ok(await a.call("ready", { board: b.board })).cards.map((c: Out) => c.id);
+}
+
+/** Claim then move to `to` as the holder; returns the last receipt. */
+async function claimAnd(b: BoardHandle, a: Agent, id: string, generation: number, to: string, tag = id): Promise<Out> {
+  const c = ok(await a.call("claim", { board: b.board, message_id: `claim-${tag}`, card_id: id, generation }));
+  return ok(
+    await a.call("transition", {
+      board: b.board,
+      message_id: `to-${to}-${tag}`,
+      card_id: id,
+      generation: c.card.generation,
+      lease_epoch: c.card.lease_epoch,
+      to,
+    }),
+  );
+}
+
+const parsed = async (b: BoardHandle) => {
+  const d = await b.dump();
+  return { receipts: d.receipts.map((r) => JSON.parse(r) as Out), envelopes: d.envelopes.map((e) => JSON.parse(e) as Out) };
+};
+
+export default function (driver: () => HostDriver): void {
+  // ---------- item 9: prerequisite refusals ----------
+
+  test("9: link closing a cycle is refused, self link included, with the cycle's path", async () => {
+    const b = await driver().board();
+    const alice = await b.agent("alice");
+    ok(await create(b, alice, "P"));
+    ok(await create(b, alice, "Q", { prerequisites: [{ card: "P" }] }));
+
+    // Q waits on P; P waiting on Q closes P -> Q -> P.
+    const two = refused(await alice.call("link", { board: b.board, message_id: "l-pq", card_id: "P", generation: 1, prerequisite: "Q" }), "cycle");
+    expect(Array.isArray(two.details?.path)).toBe(true);
+    expect(two.details.path).toEqual(expect.arrayContaining(["P", "Q"]));
+
+    // A card waiting on itself.
+    const self = refused(await alice.call("link", { board: b.board, message_id: "l-pp", card_id: "P", generation: 1, prerequisite: "P" }), "cycle");
+    expect(self.details.path).toEqual(expect.arrayContaining(["P"]));
+
+    // Refusals change nothing: P is still at generation 1 and still ready.
+    expect(await readyIds(b, alice)).toEqual(["P"]);
+    await alice.close();
+  });
+
+  test("9: a longer cycle (A <- B <- C, then A on C) is refused with every card on the path", async () => {
+    const b = await driver().board();
+    const alice = await b.agent("alice");
+    ok(await create(b, alice, "A"));
+    ok(await create(b, alice, "B", { prerequisites: [{ card: "A" }] }));
+    ok(await create(b, alice, "C", { prerequisites: [{ card: "B" }] }));
+    const out = refused(await alice.call("link", { board: b.board, message_id: "l-ac", card_id: "A", generation: 1, prerequisite: "C" }), "cycle");
+    expect(out.details.path).toEqual(expect.arrayContaining(["A", "B", "C"]));
+    // A link that closes no cycle still works on the same card.
+    ok(await create(b, alice, "D"));
+    ok(await alice.call("link", { board: b.board, message_id: "l-ad", card_id: "A", generation: 1, prerequisite: "D" }));
+    await alice.close();
+  });
+
+  test("9: an unknown prerequisite is undeclared_prerequisite, on create and on link", async () => {
+    const b = await driver().board();
+    const alice = await b.agent("alice");
+    refused(await create(b, alice, "Q", { prerequisites: [{ card: "nope" }] }), "undeclared_prerequisite", { card: "nope" });
+    ok(await create(b, alice, "P"));
+    refused(await alice.call("link", { board: b.board, message_id: "l1", card_id: "P", generation: 1, prerequisite: "nope" }), "undeclared_prerequisite", {
+      card: "nope",
+    });
+    await alice.close();
+  });
+
+  test("9: a failed, canceled or rejected prerequisite is prerequisite_failed, on create and on link", async () => {
+    const b = await driver().board();
+    const alice = await b.agent("alice");
+    const bob = await b.agent("bob");
+    ok(await create(b, alice, "F"));
+    ok(await create(b, alice, "X"));
+    ok(await create(b, alice, "R"));
+    ok(await create(b, alice, "T"));
+    await claimAnd(b, bob, "F", 1, "failed");
+    ok(await alice.call("transition", { board: b.board, message_id: "cancel-X", card_id: "X", generation: 1, to: "canceled" }));
+    ok(await alice.call("transition", { board: b.board, message_id: "reject-R", card_id: "R", generation: 1, to: "rejected" }));
+
+    for (const p of ["F", "X", "R"]) {
+      refused(await create(b, alice, `on-${p}`, { prerequisites: [{ card: p }] }), "prerequisite_failed", { card: p });
+      refused(
+        await alice.call("link", { board: b.board, message_id: `l-${p}`, card_id: "T", generation: 1, prerequisite: p }),
+        "prerequisite_failed",
+        { card: p },
+      );
+    }
+    await alice.close();
+    await bob.close();
+  });
+
+  test("9: a prerequisite named twice is duplicate_prerequisite, on create and on link", async () => {
+    const b = await driver().board();
+    const alice = await b.agent("alice");
+    ok(await create(b, alice, "P"));
+    refused(await create(b, alice, "Q", { prerequisites: [{ card: "P" }, { card: "P", on_failure: "cancel" }] }), "duplicate_prerequisite", { card: "P" });
+    ok(await create(b, alice, "Q", { prerequisites: [{ card: "P" }] }));
+    refused(
+      await alice.call("link", { board: b.board, message_id: "l1", card_id: "Q", generation: 1, prerequisite: "P", on_failure: "cancel" }),
+      "duplicate_prerequisite",
+      { card: "P" },
+    );
+    await alice.close();
+  });
+
+  // ---------- item 10: generation and lease epoch ----------
+
+  test("10: a stale generation is refused on claim, transition and link, with the current generation", async () => {
+    const b = await driver().board();
+    const alice = await b.agent("alice");
+    const bob = await b.agent("bob");
+    ok(await create(b, alice, "A"));
+    ok(await create(b, alice, "P"));
+    refused(await bob.call("claim", { board: b.board, message_id: "c0", card_id: "A", generation: 2 }), "stale_generation", { current: 1 });
+    refused(await alice.call("link", { board: b.board, message_id: "l0", card_id: "A", generation: 3, prerequisite: "P" }), "stale_generation", {
+      current: 1,
+    });
+    refused(await alice.call("transition", { board: b.board, message_id: "t0", card_id: "A", generation: 5, to: "rejected" }), "stale_generation", {
+      current: 1,
+    });
+
+    const claim = ok(await bob.call("claim", { board: b.board, message_id: "c1", card_id: "A", generation: 1 }));
+    expect(claim.card).toMatchObject({ id: "A", generation: 2, lease_epoch: 1 });
+    // The pre-claim generation is stale now, even for the holder.
+    refused(
+      await bob.call("transition", { board: b.board, message_id: "t1", card_id: "A", generation: 1, lease_epoch: 1, to: "completed" }),
+      "stale_generation",
+      { current: 2 },
+    );
+    // A heartbeat does not bump the generation.
+    const hb = ok(await bob.call("heartbeat", { board: b.board, message_id: "h1", card_id: "A", lease_epoch: 1 }));
+    expect(hb.card).toMatchObject({ id: "A", generation: 2, lease_epoch: 1 });
+    ok(await bob.call("transition", { board: b.board, message_id: "t2", card_id: "A", generation: 2, lease_epoch: 1, to: "completed" }));
+    await alice.close();
+    await bob.close();
+  });
+
+  test("10: a stale lease epoch from the holder is refused on heartbeat and transition", async () => {
+    const b = await driver().board();
+    const alice = await b.agent("alice");
+    const bob = await b.agent("bob");
+    ok(await create(b, alice, "A"));
+    ok(await bob.call("claim", { board: b.board, message_id: "c1", card_id: "A", generation: 1 }));
+    refused(await bob.call("heartbeat", { board: b.board, message_id: "h0", card_id: "A", lease_epoch: 0 }), "stale_lease", { current: 1 });
+    refused(
+      await bob.call("transition", { board: b.board, message_id: "t0", card_id: "A", generation: 2, lease_epoch: 7, to: "completed" }),
+      "stale_lease",
+      { current: 1 },
+    );
+    await alice.close();
+    await bob.close();
+  });
+
+  test("10: after a release and reclaim by the same agent, writes under the old epoch fail", async () => {
+    const b = await driver().board();
+    const alice = await b.agent("alice");
+    const bob = await b.agent("bob");
+    ok(await create(b, alice, "A"));
+    const first = ok(await bob.call("claim", { board: b.board, message_id: "c1", card_id: "A", generation: 1 }));
+    // Release: working -> submitted by the holder clears the lease; the card is ready again.
+    const rel = ok(
+      await bob.call("transition", { board: b.board, message_id: "rel", card_id: "A", generation: first.card.generation, lease_epoch: 1, to: "submitted" }),
+    );
+    expect(await readyIds(b, bob)).toEqual(["A"]);
+    const second = ok(await bob.call("claim", { board: b.board, message_id: "c2", card_id: "A", generation: rel.card.generation }));
+    expect(second.card.lease_epoch).toBe(2);
+
+    refused(await bob.call("heartbeat", { board: b.board, message_id: "h-old", card_id: "A", lease_epoch: 1 }), "stale_lease", { current: 2 });
+    refused(
+      await bob.call("transition", {
+        board: b.board,
+        message_id: "t-old",
+        card_id: "A",
+        generation: second.card.generation,
+        lease_epoch: 1,
+        to: "completed",
+      }),
+      "stale_lease",
+      { current: 2 },
+    );
+    ok(await bob.call("heartbeat", { board: b.board, message_id: "h-new", card_id: "A", lease_epoch: 2 }));
+    await alice.close();
+    await bob.close();
+  });
+
+  test("10: after another agent reclaims, the old holder's writes fail and the new holder's succeed", async () => {
+    const b = await driver().board();
+    const alice = await b.agent("alice");
+    const bob = await b.agent("bob");
+    const carol = await b.agent("carol");
+    ok(await create(b, alice, "A"));
+    const first = ok(await bob.call("claim", { board: b.board, message_id: "c1", card_id: "A", generation: 1 }));
+    const rel = ok(
+      await bob.call("transition", { board: b.board, message_id: "rel", card_id: "A", generation: first.card.generation, lease_epoch: 1, to: "submitted" }),
+    );
+    const taken = ok(await carol.call("claim", { board: b.board, message_id: "c2", card_id: "A", generation: rel.card.generation }));
+    expect(taken.card.lease_epoch).toBe(2);
+    const g = taken.card.generation;
+
+    refused(await bob.call("heartbeat", { board: b.board, message_id: "h-old", card_id: "A", lease_epoch: 1 }), "not_holder");
+    refused(
+      await bob.call("transition", { board: b.board, message_id: "t-old", card_id: "A", generation: g, lease_epoch: 1, to: "completed" }),
+      "role_denied",
+    );
+    refused(await bob.call("claim", { board: b.board, message_id: "c3", card_id: "A", generation: g }), "not_ready");
+    ok(await carol.call("transition", { board: b.board, message_id: "done", card_id: "A", generation: g, lease_epoch: 2, to: "completed" }));
+    await alice.close();
+    await bob.close();
+    await carol.close();
+  });
+
+  // ---------- item 11: readiness, blocked and cascade ----------
+
+  test("11: a card is ready only once every prerequisite is completed", async () => {
+    const b = await driver().board();
+    const alice = await b.agent("alice");
+    const bob = await b.agent("bob");
+    ok(await create(b, alice, "P1"));
+    ok(await create(b, alice, "P2"));
+    ok(await create(b, alice, "D", { prerequisites: [{ card: "P1" }, { card: "P2", on_failure: "cancel" }] }));
+
+    const ready = ok(await bob.call("ready", { board: b.board }));
+    expect(ready.cards.map((c: Out) => c.id)).toEqual(["P1", "P2"]);
+    expect(ready.cards[0]).toMatchObject({ id: "P1", generation: 1, title: "P1", owner: "alice" });
+    refused(await bob.call("claim", { board: b.board, message_id: "cd0", card_id: "D", generation: 1 }), "not_ready");
+
+    // P1 completed, P2 only working: still not ready.
+    await claimAnd(b, bob, "P1", 1, "completed");
+    const p2 = ok(await bob.call("claim", { board: b.board, message_id: "claim-P2", card_id: "P2", generation: 1 }));
+    expect(await readyIds(b, bob)).toEqual([]);
+    refused(await bob.call("claim", { board: b.board, message_id: "cd1", card_id: "D", generation: 1 }), "not_ready");
+
+    // P2 completed: D is ready, at its unchanged generation.
+    ok(
+      await bob.call("transition", {
+        board: b.board,
+        message_id: "done-P2",
+        card_id: "P2",
+        generation: p2.card.generation,
+        lease_epoch: 1,
+        to: "completed",
+      }),
+    );
+    expect(ok(await bob.call("ready", { board: b.board })).cards).toEqual([{ id: "D", generation: 1, title: "D", owner: "alice" }]);
+    ok(await bob.call("claim", { board: b.board, message_id: "cd2", card_id: "D", generation: 1 }));
+    await alice.close();
+    await bob.close();
+  });
+
+  test("11: a block dependent of a failed card stays submitted and blocked, with no cascade, until its owner cancels it", async () => {
+    const b = await driver().board();
+    const alice = await b.agent("alice");
+    const bob = await b.agent("bob");
+    ok(await create(b, alice, "P"));
+    ok(await create(b, alice, "D", { prerequisites: [{ card: "P", on_failure: "block" }] }));
+    ok(await create(b, alice, "E", { prerequisites: [{ card: "P" }] })); // default on_failure is block
+    await claimAnd(b, bob, "P", 1, "failed");
+    await quiet();
+
+    const { envelopes } = await parsed(b);
+    expect(envelopes.filter((e) => e.kind === "card.cascade")).toEqual([]);
+    expect(await readyIds(b, bob)).toEqual([]);
+    refused(await bob.call("claim", { board: b.board, message_id: "cd", card_id: "D", generation: 1 }), "not_ready");
+    // Still submitted and not terminal: its owner can cancel or reject it at generation 1.
+    ok(await alice.call("transition", { board: b.board, message_id: "cancel-D", card_id: "D", generation: 1, to: "canceled" }));
+    ok(await alice.call("transition", { board: b.board, message_id: "reject-E", card_id: "E", generation: 1, to: "rejected" }));
+    await alice.close();
+    await bob.close();
+  });
+
+  test("11: a failed card cascades to cancel dependents first in, first out, each card's dependents queued in card_id byte order", async () => {
+    const b = await driver().board();
+    const alice = await b.agent("alice");
+    const bob = await b.agent("bob");
+    const cancel = (card: string): Prereq => ({ card, on_failure: "cancel" });
+    ok(await create(b, alice, "root"));
+    // Created out of order so the order cannot come from creation.
+    ok(await create(b, alice, "c2", { prerequisites: [cancel("root")] }));
+    ok(await create(b, alice, "c1", { prerequisites: [cancel("root")] }));
+    ok(await create(b, alice, "a1", { prerequisites: [cancel("c2")] }));
+    ok(await create(b, alice, "z9", { prerequisites: [cancel("c1")] }));
+    ok(await create(b, alice, "blk", { prerequisites: [{ card: "root", on_failure: "block" }] }));
+    // Section 6.6: root queues c1, c2 (byte order); canceling c1 queues z9 at the
+    // back, then c2 queues a1. So z9 comes before a1 although a1 < z9 as bytes.
+    const order = ["c1", "c2", "z9", "a1"];
+    const cause: Record<string, string> = { c1: "root", c2: "root", z9: "c1", a1: "c2" };
+
+    const failed = await claimAnd(b, bob, "root", 1, "failed");
+    const cascades = await eventually(async () => {
+      const { receipts, envelopes } = await parsed(b);
+      const idx = envelopes.map((e, i) => [e, i] as const).filter(([e]) => e.kind === "card.cascade");
+      expect(idx.length).toBe(order.length);
+      return idx.map(([e, i]) => ({ envelope: e, receipt: receipts[i] as Out }));
+    });
+    // Seq order is the specified order, and every cascade follows the failing write.
+    expect(cascades.map((c) => c.envelope.card.id)).toEqual(order);
+    const seqs = cascades.map((c) => c.receipt.seq as number);
+    expect(seqs[0]).toBeGreaterThan(failed.seq);
+    for (let i = 1; i < seqs.length; i++) expect(seqs[i]).toBeGreaterThan(seqs[i - 1] as number);
+    for (const { envelope, receipt } of cascades) {
+      const id = envelope.card.id;
+      expect(envelope).toMatchObject({ v: 1, board: b.board, sender: "@board", recipient: "@board", kind: "card.cascade" });
+      expect(envelope.card).toEqual({ id });
+      expect(envelope.payload).toEqual({ cause: cause[id], reason: "prerequisite_failed" });
+      expect(envelope.message_id.startsWith("board.cascade.")).toBe(true);
+      expect(receipt).toMatchObject({ sender: "@board", message_id: envelope.message_id, card: { id, generation: 2, lease_epoch: 0 } });
+    }
+
+    // The owner sees each cascade in its inbox, in the same order.
+    const inbox = ok(await alice.call("inbox", { board: b.board, limit: 200 }));
+    const seen = inbox.items.filter((it: Out) => it.envelope.kind === "card.cascade");
+    expect(seen.map((it: Out) => it.envelope.card.id)).toEqual(order);
+    expect(seen.map((it: Out) => it.receipt.seq)).toEqual(seqs);
+
+    // Every cascaded card is canceled (terminal), and the block dependent is still submitted but blocked.
+    for (const id of order) refused(await bob.call("claim", { board: b.board, message_id: `again-${id}`, card_id: id, generation: 2 }), "illegal_transition");
+    expect(await readyIds(b, bob)).toEqual([]);
+    refused(await bob.call("claim", { board: b.board, message_id: "c-blk", card_id: "blk", generation: 1 }), "not_ready");
+    ok(await alice.call("transition", { board: b.board, message_id: "cancel-blk", card_id: "blk", generation: 1, to: "canceled" }));
+    await alice.close();
+    await bob.close();
+  });
+
+  test("11: rejected and canceled cards cascade too, and a dependent already terminal gets no cascade", async () => {
+    const b = await driver().board();
+    const alice = await b.agent("alice");
+    const bob = await b.agent("bob");
+    ok(await create(b, alice, "R"));
+    ok(await create(b, alice, "X"));
+    ok(await create(b, alice, "r1", { prerequisites: [{ card: "R", on_failure: "cancel" }] }));
+    ok(await create(b, alice, "r0", { prerequisites: [{ card: "R", on_failure: "cancel" }] }));
+    ok(await create(b, alice, "x1", { prerequisites: [{ card: "X", on_failure: "cancel" }] }));
+    // r0 is canceled by its owner first: terminal, so R's rejection writes no cascade for it.
+    ok(await alice.call("transition", { board: b.board, message_id: "cancel-r0", card_id: "r0", generation: 1, to: "canceled" }));
+
+    ok(await alice.call("transition", { board: b.board, message_id: "reject-R", card_id: "R", generation: 1, to: "rejected" }));
+    await eventually(async () => {
+      const { envelopes } = await parsed(b);
+      expect(envelopes.filter((e) => e.kind === "card.cascade").map((e) => e.card.id)).toEqual(["r1"]);
+    });
+    ok(await alice.call("transition", { board: b.board, message_id: "cancel-X", card_id: "X", generation: 1, to: "canceled" }));
+    await eventually(async () => {
+      const { envelopes } = await parsed(b);
+      expect(envelopes.filter((e) => e.kind === "card.cascade").map((e) => [e.card.id, e.payload.cause])).toEqual([
+        ["r1", "R"],
+        ["x1", "X"],
+      ]);
+    });
+    await quiet();
+    const { envelopes } = await parsed(b);
+    expect(envelopes.filter((e) => e.kind === "card.cascade").length).toBe(2);
+    expect(await readyIds(b, bob)).toEqual([]);
+    await alice.close();
+    await bob.close();
+  });
+
+  // ---------- item 13: reviewer rules ----------
+
+  test("13: a reviewer cannot claim and does not see the card in ready; the holder cannot complete; only the reviewer approves", async () => {
+    const b = await driver().board();
+    const alice = await b.agent("alice");
+    const bob = await b.agent("bob");
+    const carol = await b.agent("carol");
+    ok(await create(b, alice, "T", { reviewer: "carol" }));
+    ok(await create(b, alice, "U"));
+
+    expect(await readyIds(b, carol)).toEqual(["U"]);
+    expect(await readyIds(b, bob)).toEqual(["T", "U"]);
+    refused(await carol.call("claim", { board: b.board, message_id: "c-carol", card_id: "T", generation: 1 }), "role_denied", { role: "reviewer" });
+
+    const c1 = ok(await bob.call("claim", { board: b.board, message_id: "c1", card_id: "T", generation: 1 })).card;
+    refused(
+      await bob.call("transition", { board: b.board, message_id: "done0", card_id: "T", generation: c1.generation, lease_epoch: c1.lease_epoch, to: "completed" }),
+      "illegal_transition",
+    );
+    // Review hands the card to the reviewer and clears the lease.
+    const r1 = ok(
+      await bob.call("transition", {
+        board: b.board,
+        message_id: "review1",
+        card_id: "T",
+        generation: c1.generation,
+        lease_epoch: c1.lease_epoch,
+        to: "input-required",
+        awaiting: "review",
+      }),
+    ).card;
+    refused(await bob.call("heartbeat", { board: b.board, message_id: "h1", card_id: "T", lease_epoch: c1.lease_epoch }), "not_holder");
+    refused(await bob.call("transition", { board: b.board, message_id: "done1", card_id: "T", generation: r1.generation, to: "completed" }), "role_denied");
+
+    // Changes requested: the card is ready again (for bob, never for carol).
+    const back = ok(await carol.call("transition", { board: b.board, message_id: "changes", card_id: "T", generation: r1.generation, to: "submitted" })).card;
+    expect(await readyIds(b, bob)).toEqual(["T", "U"]);
+    expect(await readyIds(b, carol)).toEqual(["U"]);
+    refused(await carol.call("claim", { board: b.board, message_id: "c-carol2", card_id: "T", generation: back.generation }), "role_denied", {
+      role: "reviewer",
+    });
+
+    const c2 = ok(await bob.call("claim", { board: b.board, message_id: "c2", card_id: "T", generation: back.generation })).card;
+    const r2 = ok(
+      await bob.call("transition", {
+        board: b.board,
+        message_id: "review2",
+        card_id: "T",
+        generation: c2.generation,
+        lease_epoch: c2.lease_epoch,
+        to: "input-required",
+        awaiting: "review",
+      }),
+    ).card;
+    ok(await carol.call("transition", { board: b.board, message_id: "approve", card_id: "T", generation: r2.generation, to: "completed" }));
+    refused(await bob.call("claim", { board: b.board, message_id: "c3", card_id: "T", generation: r2.generation + 1 }), "illegal_transition");
+    await alice.close();
+    await bob.close();
+    await carol.close();
+  });
+
+  test("13: review on a card with no reviewer is illegal_transition; its holder completes it directly", async () => {
+    const b = await driver().board();
+    const alice = await b.agent("alice");
+    const bob = await b.agent("bob");
+    ok(await create(b, alice, "T"));
+    const c = ok(await bob.call("claim", { board: b.board, message_id: "c1", card_id: "T", generation: 1 })).card;
+    refused(
+      await bob.call("transition", {
+        board: b.board,
+        message_id: "review",
+        card_id: "T",
+        generation: c.generation,
+        lease_epoch: c.lease_epoch,
+        to: "input-required",
+        awaiting: "review",
+      }),
+      "illegal_transition",
+    );
+    ok(await bob.call("transition", { board: b.board, message_id: "done", card_id: "T", generation: c.generation, lease_epoch: c.lease_epoch, to: "completed" }));
+    await alice.close();
+    await bob.close();
+  });
+}

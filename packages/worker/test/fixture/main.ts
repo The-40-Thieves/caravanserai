@@ -1,36 +1,39 @@
 // A test deployment of the Durable Object host: a static token table in
 // place of a real authorization server, and a fixture-only route that
-// creates boards. Run by worker.test.ts under wrangler's local workerd.
+// creates boards, plus the conformance hooks (policy knobs and a store
+// dump). Run by worker.test.ts and conformance.test.ts under local workerd.
 
 import wasm from "../../../../target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm";
+import { type Knobs, TOKENS, testPolicy } from "@caravanserai/conformance/policy";
 import { boardObject, boardWorker, createBoard, type BoardRpc } from "../../src";
 
 interface Env {
   BOARDS: DurableObjectNamespace<BoardRpc & Rpc.DurableObjectBranded>;
 }
 
-/** Token -> agent. A token for "not an agent" checks the agent_id grammar. */
-const TOKENS: Record<string, string> = {
-  "tok-alice": "alice",
-  "tok-bob": "bob",
-  "tok-board": "@board",
-};
-const ACTIONS = ["card.create", "card.claim", "card.heartbeat", "card.transition", "card.link"];
-const EDGES = new Set(
-  [["alice", "bob", "message"], ...["alice", "bob"].flatMap((a) => ACTIONS.map((k) => [a, "@board", k]))].map((e) =>
-    e.join("\u0000"),
-  ),
-);
+/**
+ * Per-board policy knobs for the conformance suite. Set only through the
+ * board object's own `knobs` method, so the map read by a board's policy is
+ * the one in that object's isolate.
+ */
+const KNOBS = new Map<string, Knobs>();
 
-export const Board = boardObject<Env>({
-  wasm,
-  policy: () => ({
-    now: () => Date.now(),
-    edge: (s, r, a) => EDGES.has([s, r, a].join("\u0000")),
-    admit: () => undefined,
-    approve: () => ({ approval: "allow" }),
-  }),
-});
+const Base = boardObject<Env>({ wasm, policy: (board) => testPolicy(() => KNOBS.get(board)) });
+
+/** The board object with test-only hooks: policy knobs and a store dump. */
+export class Board extends Base {
+  async knobs(board: string, k: Knobs): Promise<void> {
+    KNOBS.set(board, k);
+  }
+
+  async dump(): Promise<{ receipts: string[]; envelopes: string[] }> {
+    const sql = this.ctx.storage.sql;
+    return {
+      receipts: [...sql.exec<{ body: string }>("SELECT body FROM receipts ORDER BY seq")].map((r) => r.body),
+      envelopes: [...sql.exec<{ envelope: string }>("SELECT envelope FROM messages ORDER BY seq")].map((r) => r.envelope),
+    };
+  }
+}
 
 const app = boardWorker<Env, { broken?: boolean }>({
   boards: (env) => env.BOARDS,
@@ -59,6 +62,16 @@ export default {
     const url = new URL(request.url);
     if (request.method === "POST" && url.pathname === "/test/boards") {
       return Response.json(await createBoard(env.BOARDS));
+    }
+    const hook = /^\/test\/boards\/([^/]+)\/(knobs|dump)$/.exec(url.pathname);
+    if (hook) {
+      const [, board, what] = hook as unknown as [string, string, string];
+      const stub = env.BOARDS.getByName(board) as unknown as Board;
+      if (what === "knobs" && request.method === "POST") {
+        await stub.knobs(board, (await request.json()) as Knobs);
+        return new Response(null, { status: 204 });
+      }
+      if (what === "dump" && request.method === "GET") return Response.json(await stub.dump());
     }
     return app.fetch!(request, env, ctx);
   },
