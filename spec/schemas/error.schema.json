@@ -13,6 +13,8 @@
     "error": {
       "enum": [
         "unauthenticated",
+        "moved",
+        "home_unreachable",
         "not_plain_json",
         "unsupported_version",
         "too_large",
@@ -262,6 +264,65 @@
               "approval"
             ],
             "type": "object"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "error": {
+            "const": "moved"
+          }
+        },
+        "type": "object"
+      },
+      "then": {
+        "required": [
+          "details"
+        ],
+        "properties": {
+          "details": {
+            "required": [
+              "home"
+            ],
+            "type": "object",
+            "properties": {
+              "home": {
+                "$ref": "common.schema.json#/$defs/home_locator"
+              }
+            }
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "error": {
+            "const": "home_unreachable"
+          }
+        },
+        "type": "object"
+      },
+      "then": {
+        "required": [
+          "details"
+        ],
+        "properties": {
+          "details": {
+            "required": [
+              "retry_after_ms"
+            ],
+            "type": "object",
+            "properties": {
+              "retry_after_ms": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
           }
         },
         "type": "object"

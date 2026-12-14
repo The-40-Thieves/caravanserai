@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/The-40-Thieves/caravanserai/spec/schemas/federation.schema.json",
   "title": "caravanserai v1 federation envelope",
-  "description": "Section 12. sig is Ed25519 over 'caravanserai/1 federation\\n' followed by JCS(frame without sig). Receiver checks in section 12 need connection state and are not expressible here.",
+  "description": "Section 12.5. sig is Ed25519 over 'caravanserai/1 federation\\n' followed by JCS(frame without sig). Receiver checks in section 12.5 need connection state and are not expressible here.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -23,6 +23,8 @@
       "enum": [
         "forward",
         "result",
+        "query",
+        "answer",
         "event"
       ]
     },
@@ -137,6 +139,158 @@
         "properties": {
           "body": {
             "$ref": "wake-event.schema.json"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "query"
+          }
+        },
+        "type": "object"
+      },
+      "then": {
+        "properties": {
+          "body": {
+            "type": "object",
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "agent",
+                  "tool",
+                  "args"
+                ],
+                "properties": {
+                  "agent": {
+                    "$ref": "common.schema.json#/$defs/agent_id"
+                  },
+                  "tool": {
+                    "const": "inbox"
+                  },
+                  "args": {
+                    "$ref": "tools.schema.json#/$defs/inbox_input"
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "agent",
+                  "tool",
+                  "args"
+                ],
+                "properties": {
+                  "agent": {
+                    "$ref": "common.schema.json#/$defs/agent_id"
+                  },
+                  "tool": {
+                    "const": "ack"
+                  },
+                  "args": {
+                    "$ref": "tools.schema.json#/$defs/ack_input"
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "agent",
+                  "tool",
+                  "args"
+                ],
+                "properties": {
+                  "agent": {
+                    "$ref": "common.schema.json#/$defs/agent_id"
+                  },
+                  "tool": {
+                    "const": "ready"
+                  },
+                  "args": {
+                    "$ref": "tools.schema.json#/$defs/ready_input"
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "tool"
+                ],
+                "properties": {
+                  "tool": {
+                    "const": "home"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "answer"
+          }
+        },
+        "type": "object"
+      },
+      "then": {
+        "properties": {
+          "body": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "re"
+            ],
+            "properties": {
+              "re": {
+                "$ref": "common.schema.json#/$defs/ulid"
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "tools.schema.json#/$defs/inbox_output"
+                  },
+                  {
+                    "$ref": "tools.schema.json#/$defs/ack_output"
+                  },
+                  {
+                    "$ref": "tools.schema.json#/$defs/ready_output"
+                  },
+                  {
+                    "$ref": "home-record.schema.json"
+                  }
+                ]
+              },
+              "error": {
+                "$ref": "error.schema.json"
+              }
+            },
+            "oneOf": [
+              {
+                "required": [
+                  "result"
+                ],
+                "type": "object"
+              },
+              {
+                "required": [
+                  "error"
+                ],
+                "type": "object"
+              }
+            ]
           }
         },
         "type": "object"

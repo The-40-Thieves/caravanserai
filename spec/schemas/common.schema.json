@@ -95,6 +95,11 @@
       "type": "integer",
       "minimum": 1000,
       "maximum": 3600000
+    },
+    "home_locator": {
+      "type": "string",
+      "description": "Section 12.2: https://<host>/boards/<board_id> or iroh:<key_id>.",
+      "pattern": "^(https://[^\\s/?#@]+/boards/[0-9A-HJKMNP-TV-Z]{26}|iroh:ed25519:[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048])$"
     }
   }
 }

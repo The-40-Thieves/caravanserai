@@ -670,6 +670,53 @@
           }
         }
       }
+    },
+    {
+      "title": "board.move",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "v",
+        "board",
+        "message_id",
+        "sender",
+        "recipient",
+        "kind",
+        "payload"
+      ],
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "board": {
+          "$ref": "common.schema.json#/$defs/board_id"
+        },
+        "kind": {
+          "const": "board.move"
+        },
+        "message_id": {
+          "type": "string",
+          "pattern": "^board\\.move\\.[1-9][0-9]{0,15}$"
+        },
+        "sender": {
+          "const": "@board"
+        },
+        "recipient": {
+          "const": "@board"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "home"
+          ],
+          "properties": {
+            "home": {
+              "$ref": "common.schema.json#/$defs/home_locator"
+            }
+          }
+        }
+      }
     }
   ]
 }
