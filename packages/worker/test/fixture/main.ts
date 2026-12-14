@@ -6,7 +6,7 @@
 
 import { createPrivateKey, sign } from "node:crypto";
 import wasm from "../../../../target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm";
-import { type Knobs, TOKENS, testPolicy } from "@caravanserai/conformance/policy";
+import { type Knobs, THROWING_TOKEN, TOKENS, testPolicy } from "@caravanserai/conformance/policy";
 import { boardObject, boardWorker, createBoard, type BoardRpc } from "../../src";
 
 interface Env {
@@ -65,6 +65,8 @@ const app = boardWorker<Env, { broken?: boolean }>({
     return auth.userId;
   },
   validateToken: () => async (resource, token) => {
+    // A check that cannot decide: the resource server must fail closed (503).
+    if (token === THROWING_TOKEN) throw new Error("token check unavailable");
     // A valid token whose props make the fixture's identify throw.
     if (token === "tok-broken") {
       return { props: { broken: true }, audience: resource, userId: "alice", clientId: "test-client", scope: [] };

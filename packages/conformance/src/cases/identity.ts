@@ -5,6 +5,7 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import type { Agent, BoardHandle, Call, HostDriver } from "../driver";
+import { THROWING_TOKEN } from "../policy";
 
 type Env = Record<string, unknown>;
 
@@ -167,6 +168,13 @@ export default function (driver: () => HostDriver): void {
   test("1: an unknown token is refused (unauthenticated)", async () => {
     const b = await driver().board();
     expectUnauthenticated(await tryToken(b, "tok-nobody"));
+    expect(await count(b)).toBe(0);
+  });
+
+  test("1: a token check that throws fails closed with 503, not 401 (section 14)", async () => {
+    const b = await driver().board();
+    const r = await tryToken(b, THROWING_TOKEN);
+    expect("thrown" in r && r.status).toBe(503);
     expect(await count(b)).toBe(0);
   });
 

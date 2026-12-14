@@ -21,6 +21,12 @@ export const TOKENS: Record<string, string> = {
   "tok-bad": "Not An Agent",
 };
 
+/**
+ * A token whose check fails without deciding (an issuer's keys out of reach):
+ * every driver's token check throws on it, and the host must answer 503.
+ */
+export const THROWING_TOKEN = "tok-throw";
+
 export const CARD_ACTIONS = ["card.create", "card.claim", "card.heartbeat", "card.transition", "card.link", "card.handoff"];
 
 export type Edge = readonly [sender: string, recipient: string, action: string];
