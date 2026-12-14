@@ -99,30 +99,44 @@ impl Daemon {
     }
 
     /// Serve every board until `shutdown` turns true, then stop each
-    /// subscription and return how each board ended. A board that ends for
-    /// any reason but shutdown is in the list too, so the caller can exit
-    /// with a failure instead of looking healthy.
+    /// subscription and return how each board ended. The first board that
+    /// ends for any reason but shutdown stops the others too, so the daemon
+    /// exits with a failure a service manager sees instead of running on
+    /// with a board quietly gone.
     pub async fn run(
         &self,
         boards: Vec<BoardConfig>,
-        shutdown: watch::Receiver<bool>,
+        mut shutdown: watch::Receiver<bool>,
     ) -> Vec<(String, BoardEnd)> {
         crate::install_crypto();
+        let (stop_tx, stop_rx) = watch::channel(false);
         let mut tasks = JoinSet::new();
         for board in boards {
             let id = board.ticket.board.clone();
-            let run = self.clone().run_board(board, shutdown.clone());
+            let run = self.clone().run_board(board, stop_rx.clone());
             tasks.spawn(async move { (id, run.await) });
         }
         let mut ends = Vec::new();
-        while let Some(result) = tasks.join_next().await {
-            match result {
-                Ok(end) => ends.push(end),
-                Err(e) => {
-                    tracing::error!(error = %e, "a board supervisor failed");
-                    ends.push((String::new(), BoardEnd::Failed(e.to_string())));
+        loop {
+            let result = tokio::select! {
+                () = stopped(&mut shutdown), if !*stop_tx.borrow() => {
+                    let _ = stop_tx.send(true);
+                    continue;
                 }
+                result = tasks.join_next() => match result {
+                    Some(result) => result,
+                    None => break,
+                },
+            };
+            let end = result.unwrap_or_else(|e| {
+                tracing::error!(error = %e, "a board supervisor failed");
+                (String::new(), BoardEnd::Failed(e.to_string()))
+            });
+            if end.1 != BoardEnd::Shutdown && !*stop_tx.borrow() {
+                tracing::error!(board = %end.0, end = ?end.1, "a board stopped; stopping the others");
+                let _ = stop_tx.send(true);
             }
+            ends.push(end);
         }
         ends
     }
@@ -381,14 +395,12 @@ impl Daemon {
         stop: &mut watch::Receiver<bool>,
     ) -> SessionEnd {
         let (b, a, h) = (board.to_owned(), agent.id.clone(), home.to_owned());
-        let since = self
-            .store
-            .call(move |s| s.cursor(&b, &a, &h))
-            .await
-            .unwrap_or_else(|e| {
-                tracing::warn!(%board, agent = %agent.id, error = %e, "cannot read the stored cursor; starting live");
-                None
-            });
+        // Never fall back to a live start: events since the cursor would be
+        // skipped. A store that cannot be read is retried after a wait.
+        let since = match self.store.call(move |s| s.cursor(&b, &a, &h)).await {
+            Ok(since) => since,
+            Err(e) => return SessionEnd::Retry(format!("cannot read the stored cursor: {e}")),
+        };
         tracing::debug!(%board, agent = %agent.id, %home, cursor = ?since, "opening the wake stream");
         let options = ConnectOptions {
             since,

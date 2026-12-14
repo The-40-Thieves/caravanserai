@@ -148,7 +148,7 @@ pub fn verify_home_record(text: &str, key: &str, board: &str) -> Result<HomeReco
     if get_str(&r, "key") != Some(key) {
         return Err("key is not the trusted board key".into());
     }
-    if get_str(&r, "board") != Some(board) {
+    if !is_board_id(board) || get_str(&r, "board") != Some(board) {
         return Err("board".into());
     }
     let home = get_str(&r, "home")
@@ -345,6 +345,12 @@ mod tests {
         let wrong_board = "01JF3Q2Z8X5V7W9Y0A1B2C3D4F";
         assert_eq!(
             verify_home_record(&good, &key, wrong_board).unwrap_err(),
+            "board"
+        );
+        // A malformed board is refused even when the record carries it too.
+        let bad_board = record(&k, &key, "not-a-board", &at("a.example"), 3);
+        assert_eq!(
+            verify_home_record(&bad_board, &key, "not-a-board").unwrap_err(),
             "board"
         );
         // Signed by another key but claiming the trusted one.

@@ -223,11 +223,14 @@ impl Store {
             .optional()?)
     }
 
-    /// Store a verified home record as the board's learned home.
+    /// Store a verified home record as the board's learned home, unless the
+    /// stored one is newer: two refreshes that finish out of order cannot
+    /// move the board back to an older home.
     pub fn set_learned_home(&self, record: &HomeRecord, at: i64) -> Result<()> {
         self.lock().execute(
             "INSERT INTO homes (board, home, record, since, learned_at) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT (board) DO UPDATE SET home = ?2, record = ?3, since = ?4, learned_at = ?5",
+             ON CONFLICT (board) DO UPDATE SET home = ?2, record = ?3, since = ?4, learned_at = ?5
+             WHERE excluded.since >= homes.since",
             params![record.board, record.home, record.text, record.since, at],
         )?;
         Ok(())

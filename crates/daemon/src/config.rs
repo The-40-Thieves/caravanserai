@@ -233,17 +233,17 @@ impl Config {
                 None => None,
                 Some(d) => Some(dial_origin(&d).map_err(|e| format!("{at}.dial: {e}"))?),
             };
-            if let Some(d) = &dial {
-                let authority = https_authority(&ticket.home).unwrap_or_default();
-                let clash = boards.iter().any(|x| {
-                    https_authority(&x.ticket.home) == Some(authority)
-                        && x.dial.as_ref().is_some_and(|other| other != d)
-                });
-                if clash {
-                    return Err(format!(
-                        "{at}.dial: another board dials {authority} at a different origin"
-                    ));
-                }
+            // The endpoint maps an authority for every board, so boards on
+            // one authority must agree on dial, or a direct board's calls
+            // (and its token) would go to another board's dial origin.
+            let authority = https_authority(&ticket.home).unwrap_or_default();
+            let clash = boards
+                .iter()
+                .any(|x| https_authority(&x.ticket.home) == Some(authority) && x.dial != dial);
+            if clash {
+                return Err(format!(
+                    "{at}.dial: another board on {authority} sets a different dial (or none)"
+                ));
             }
             boards.push(BoardConfig {
                 ticket,

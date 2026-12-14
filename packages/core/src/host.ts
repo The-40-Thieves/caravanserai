@@ -536,7 +536,7 @@ export class BoardHost {
       open.hub.open(socket, agent, cursor);
     } catch (e) {
       this.closeWake(board, agent, socket);
-      this.#onError(e, { board, during: "wake" });
+      this.#report(e, { board, during: "wake" });
       return { host_error: `board ${board} wake stream failed: ${e instanceof Error ? e.message : String(e)}` };
     }
     return undefined;
@@ -784,12 +784,12 @@ export class BoardHost {
           transaction: (fn) => db.transaction(fn)(),
         },
         (agent) => this.#sockets.get(board)?.get(agent) ?? [],
-        { onError: (e) => this.#onError(e, { board, during: "wake" }), inTransaction: () => db.inTransaction },
+        { onError: (e) => this.#report(e, { board, during: "wake" }), inTransaction: () => db.inTransaction },
       );
       const bunBoard = new BunBoard(core, db, policy, {
         beforeCommit: (c) => this.#stage(board, hub, c),
         onCommit: (c) => this.#emit(board, hub, c),
-        onCommitError: (e) => this.#onError(e, { board, during: "wake" }),
+        onCommitError: (e) => this.#report(e, { board, during: "wake" }),
       });
       const init = bunBoard.init();
       if (!("ok" in init)) throw new Error(`board ${board} store refused: ${JSON.stringify(init)}`);
@@ -823,10 +823,21 @@ export class BoardHost {
       try {
         frames.push([recipient, hub.append(recipient, event).frame]);
       } catch (e) {
-        this.#onError(e, { board, during: "wake" });
+        // Inside the write's transaction: a reporter that throws must not
+        // roll back the accepted write.
+        this.#report(e, { board, during: "wake" });
       }
     }
     if (frames.length > 0) this.#staged.set(committed, frames);
+  }
+
+  /** Report an error through onError; a reporter that throws is ignored. */
+  #report(error: unknown, context: { board: string; during: string }): void {
+    try {
+      this.#onError(error, context);
+    } catch {
+      // A broken reporter must not undo or skip the work around it.
+    }
   }
 
   /** After a write commits: send its stored events to open sockets, then to listeners. */
@@ -839,11 +850,7 @@ export class BoardHost {
       try {
         hub.deliver(recipient, frame);
       } catch (e) {
-        try {
-          this.#onError(e, { board, during: "wake" });
-        } catch {
-          // The reporter already failed once; keep going.
-        }
+        this.#report(e, { board, during: "wake" });
       }
     }
     for (const raw of committed.wake) {
@@ -852,11 +859,7 @@ export class BoardHost {
         try {
           listener(event);
         } catch (e) {
-          try {
-            this.#onError(e, { board, during: "wake listener" });
-          } catch {
-            // A reporter that throws must not skip the other listeners.
-          }
+          this.#report(e, { board, during: "wake listener" });
         }
       }
     }

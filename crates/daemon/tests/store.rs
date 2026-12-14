@@ -78,6 +78,13 @@ fn homes_round_trip() {
         (home.as_str(), 5, 1000)
     );
     assert_eq!(learned.record, text);
+
+    // A refresh that finishes late with an older record changes nothing.
+    let older = home_record(&k, &key, &format!("https://a.example/boards/{B}"), 3);
+    let older = verify_home_record(&older, &key, B).unwrap();
+    s.set_learned_home(&older, 2000).unwrap();
+    let learned = s.learned_home(B).unwrap().unwrap();
+    assert_eq!((learned.home.as_str(), learned.since), (home.as_str(), 5));
 }
 
 #[test]

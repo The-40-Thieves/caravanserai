@@ -54,16 +54,23 @@ impl HomeFetcher for HttpFetcher {
             if !status.is_success() {
                 return Err(format!("GET {url}: HTTP {status}"));
             }
-            let body = response
-                .bytes()
+            // Read in chunks and stop past the limit, so a large (or
+            // endless chunked) body is never buffered whole.
+            let mut response = response;
+            let mut body = Vec::new();
+            while let Some(chunk) = response
+                .chunk()
                 .await
-                .map_err(|e| format!("GET {url}: {e}"))?;
-            if body.len() > RECORD_LIMIT {
-                return Err(format!(
-                    "GET {url}: the record is larger than {RECORD_LIMIT} bytes"
-                ));
+                .map_err(|e| format!("GET {url}: {e}"))?
+            {
+                if body.len().saturating_add(chunk.len()) > RECORD_LIMIT {
+                    return Err(format!(
+                        "GET {url}: the record is larger than {RECORD_LIMIT} bytes"
+                    ));
+                }
+                body.extend_from_slice(&chunk);
             }
-            String::from_utf8(body.to_vec()).map_err(|_| format!("GET {url}: not UTF-8"))
+            String::from_utf8(body).map_err(|_| format!("GET {url}: not UTF-8"))
         })
     }
 }

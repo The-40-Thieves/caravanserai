@@ -352,7 +352,14 @@ async fn a_4403_without_a_move_is_retried_after_a_wait() {
     // the subscription checks the home and then reconnects to the same one.
     let conn = next(&mut conns).await;
     conn.close(4403).await;
+    let closed = std::time::Instant::now();
     let again = next(&mut conns).await;
+    // Not at once: after restart_delay (50 ms in this rig).
+    assert!(
+        closed.elapsed() >= Duration::from_millis(50),
+        "reconnected after {:?}",
+        closed.elapsed()
+    );
     assert_eq!(rig.fetcher.fetched(), [home1]);
     drop(again);
     assert!(!rig.run.is_finished(), "the board must keep serving");
@@ -424,4 +431,125 @@ async fn a_moved_inbox_read_is_retried_when_the_home_is_unchanged() {
     *rig.board.inbox_error.lock().unwrap() = None;
     eventually("a retried read", || rig.recorder.dseqs() == [1]).await;
     assert_eq!(rig.stop().await, BoardEnd::Shutdown);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn events_replayed_on_reconnect_are_synced_once() {
+    let (_, key) = board_key(7);
+    let (port, mut conns) = server().await;
+    let home1 = home(port);
+    let rig = start_with(home1.clone(), &key, Duration::from_secs(3600));
+
+    let mut conn = next(&mut conns).await;
+    conn.hello("7.0").await;
+    conn.event(1, 1).await;
+    eventually("the cursor 7.1", || {
+        rig.cursor(&home1) == Some(Cursor::new(7, 1))
+    })
+    .await;
+    conn.close(1011).await;
+
+    // Two deliveries land while the socket is down. The server replays the
+    // one past the cursor, then sends the next one live.
+    rig.board.set_page(
+        EPOCH,
+        vec![
+            item(1, "assign", Some("THE-1")),
+            item(2, "assign", Some("THE-2")),
+            item(3, "assign", Some("THE-3")),
+        ],
+    );
+    let mut conn = next(&mut conns).await;
+    assert_eq!(conn.param("cursor").as_deref(), Some("7.1"));
+    conn.hello("7.2").await;
+    conn.event(2, 2).await;
+    conn.event(3, 3).await;
+    eventually("the cursor 7.3", || {
+        rig.cursor(&home1) == Some(Cursor::new(7, 3))
+    })
+    .await;
+    eventually("both deliveries", || rig.recorder.dseqs() == [1, 2, 3]).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        rig.recorder.dseqs(),
+        [1, 2, 3],
+        "each delivery exactly once"
+    );
+    assert_eq!(rig.stop().await, BoardEnd::Shutdown);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fork_found_after_a_move_ends_the_board() {
+    let (k, key) = board_key(7);
+    let (port1, mut first) = server().await;
+    let (port2, mut second) = server().await;
+    let (home1, home2) = (home(port1), home(port2));
+    let home3 = format!("https://c.example/boards/{B}");
+    let rig = start(home1.clone(), &key);
+    rig.fetcher
+        .serve(&home1, Ok(home_record(&k, &key, &home2, 5)));
+    // The new home names a third one with the same since: a fork.
+    rig.fetcher
+        .serve(&home2, Ok(home_record(&k, &key, &home3, 5)));
+
+    next(&mut first).await.close(4403).await;
+    next(&mut second).await.close(4403).await;
+    let end = tokio::time::timeout(Duration::from_secs(10), rig.run)
+        .await
+        .expect("the board did not stop")
+        .unwrap();
+    assert_eq!(end, BoardEnd::Fork);
+    // Neither side of the fork replaced the learned home.
+    assert_eq!(rig.store.learned_home(B).unwrap().unwrap().home, home2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_board_that_stops_stops_the_daemon() {
+    const B2: &str = "01JF3Q2Z8X5V7W9Y0A1B2C3D4F";
+    let (_, key) = board_key(7);
+    let (port1, mut first) = server().await;
+    let (port2, mut second) = server().await;
+    let dir = common::temp_dir("wake-two");
+    let token = dir.join("token");
+    std::fs::write(&token, "secret-token\n").unwrap();
+    let board = FakeBoard::with_page(EPOCH, vec![]);
+    let daemon = Daemon {
+        store: Store::open(&dir.join("daemon.sqlite")).unwrap(),
+        fetcher: Arc::new(FakeFetcher::default()),
+        apis: FakeFactory::new(board),
+        dispatcher: Arc::new(Recorder::default()),
+        endpoint: Endpoint::new(|home| home.replacen("https://", "http://", 1)),
+        partyline: ClientConfig::default(),
+        restart_delay: Duration::from_millis(50),
+        follow_up: Duration::from_secs(3600),
+    };
+    let config = |id: &str, port: u16| BoardConfig {
+        ticket: Ticket {
+            board: id.into(),
+            key: key.clone(),
+            home: format!("https://127.0.0.1:{port}/boards/{id}"),
+        },
+        agents: vec![AgentConfig {
+            id: AGENT.into(),
+            token: TokenSource::File(token.clone()),
+        }],
+        dial: None,
+    };
+    let (_shutdown, rx) = watch::channel(false);
+    let boards = vec![config(B, port1), config(B2, port2)];
+    let run = tokio::spawn(async move { daemon.run(boards, rx).await });
+    let _healthy = next(&mut first).await;
+    // The second board's only subscription is refused for good (4400).
+    next(&mut second).await.close(4400).await;
+    let mut ends = tokio::time::timeout(Duration::from_secs(10), run)
+        .await
+        .expect("the daemon kept running")
+        .unwrap();
+    ends.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut want = vec![
+        (B.to_owned(), BoardEnd::Shutdown),
+        (B2.to_owned(), BoardEnd::Stopped),
+    ];
+    want.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(ends, want);
 }

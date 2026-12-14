@@ -64,7 +64,7 @@ async fn the_highest_since_wins_and_is_stored() {
 }
 
 #[tokio::test]
-async fn a_fork_is_reported_and_nothing_routes_to_it() {
+async fn a_fork_is_reported_and_the_learned_home_is_kept() {
     let (k, key) = board_key(7);
     let t = ticket(&key, "a.example");
     let store = Store::open_in_memory().unwrap();

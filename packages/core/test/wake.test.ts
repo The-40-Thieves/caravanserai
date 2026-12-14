@@ -292,6 +292,8 @@ describe.skipIf(!present)("Bun host: partyline wake stream", () => {
     const req = (path: string) => new Request(`http://127.0.0.1${path}?v=1`, { headers: { Authorization: "Bearer tok-bob" } });
     const srv = {} as Parameters<typeof wake.fetch>[1];
     expect(await wake.fetch(req(`/api/boards/${board}/partyline/wake/bob`), srv)).toBeUndefined();
+    // A board is a ULID: anything else is not a wake path either.
+    expect(await wake.fetch(req(`/boards/not-a-board/partyline/wake/bob`), srv)).toBeUndefined();
     expect((await wake.fetch(req(`/boards/${board}/partyline/wake/bob`), srv))?.status).toBe(426);
   });
 

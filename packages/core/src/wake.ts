@@ -28,8 +28,9 @@ type Json = Record<string, unknown>;
 
 /** The spec's agent_id grammar (section 2). `@board` and other board names never match. */
 const AGENT_ID = /^[A-Za-z0-9._:/+-][A-Za-z0-9._:@/+-]{0,255}$/;
-// Anchored at both ends: a home locator has no path before /boards/ (section 12.1).
-const PATH = /^\/boards\/([^/]+)\/partyline\/([^/]+)\/([^/]+)$/;
+// Anchored at both ends: a home locator has no path before /boards/ (section
+// 12.1). A board is a ULID, so any other path passes through to the next handler.
+const PATH = /^\/boards\/([0-9A-HJKMNP-TV-Z]{26})\/partyline\/([^/]+)\/([^/]+)$/;
 
 /** What the stream needs from a host. BoardHost implements it. */
 export interface WakeHost {

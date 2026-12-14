@@ -155,9 +155,16 @@ fn a_token_is_read_fresh_and_never_shown() {
     let err = source.read().unwrap_err();
     assert!(err.contains("token file"), "{err}");
     assert!(
-        TokenSource::Env("CARAVANSERAI_DAEMON_TEST_UNSET_VAR".into())
-            .read()
-            .is_err()
+        TokenSource::Env(format!(
+            "CARAVANSERAI_DAEMON_TEST_UNSET_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+        .read()
+        .is_err()
     );
 }
 
@@ -225,4 +232,33 @@ fn dial_maps_only_the_ticket_homes_authority() {
     .config
     .endpoint();
     assert_eq!(none.url(&https()), https());
+}
+
+#[test]
+fn boards_on_one_authority_must_agree_on_dial() {
+    const B2: &str = "01JF3Q2Z8X5V7W9Y0A1B2C3D4F";
+    let (_, key) = board_key(7);
+    let board = |id: &str, dial: Option<&str>| {
+        let dial = dial
+            .map(|d| format!("dial = \"{d}\"\n"))
+            .unwrap_or_default();
+        format!(
+            "[[boards]]\nticket = \"caravanserai:1/{id}?key={key}&home=https://a.example/boards/{id}\"\n{dial}[[boards.agents]]\nid = \"a@b\"\ntoken_env = \"T\"\n"
+        )
+    };
+    let parse =
+        |a: String, b: String| Config::parse(&format!("state = \"s\"\n{a}{b}"), Path::new("."));
+    let loop1 = Some("http://127.0.0.1:8787");
+
+    // A direct board beside a dialed one on the same authority, either order.
+    for (a, b) in [(None, loop1), (loop1, None)] {
+        let err = parse(board(B, a), board(B2, b)).unwrap_err();
+        assert!(err.contains("boards[1].dial"), "{err}");
+    }
+    // Two dials that differ.
+    let err = parse(board(B, loop1), board(B2, Some("http://127.0.0.1:9999"))).unwrap_err();
+    assert!(err.contains("boards[1].dial"), "{err}");
+    // Agreeing is fine.
+    parse(board(B, loop1), board(B2, loop1)).unwrap();
+    parse(board(B, None), board(B2, None)).unwrap();
 }

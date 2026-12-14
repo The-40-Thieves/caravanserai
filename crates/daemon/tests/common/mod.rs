@@ -67,6 +67,8 @@ pub struct FakeBoard {
     pub claims: Mutex<Vec<ClaimCall>>,
     pub claim_result: Mutex<Option<Result<Value, ApiError>>>,
     pub inbox_error: Mutex<Option<ApiError>>,
+    /// The limit the last inbox call asked for.
+    pub last_limit: Mutex<Option<u32>>,
     pub called: Notify,
 }
 
@@ -91,18 +93,25 @@ impl FakeBoard {
 }
 
 impl BoardApi for FakeBoard {
-    fn inbox(&self, _limit: Option<u32>) -> BoxFut<'_, Result<InboxPage, ApiError>> {
+    fn inbox(&self, limit: Option<u32>) -> BoxFut<'_, Result<InboxPage, ApiError>> {
         Box::pin(async move {
             self.inbox_calls.fetch_add(1, Ordering::SeqCst);
+            *self.last_limit.lock().unwrap() = limit;
             self.called.notify_waiters();
             if let Some(e) = self.inbox_error.lock().unwrap().clone() {
                 return Err(e);
             }
-            self.page
+            // Like the board: at most `limit` items.
+            let mut page = self
+                .page
                 .lock()
                 .unwrap()
                 .clone()
-                .ok_or_else(|| ApiError::Transport("no page".into()))
+                .ok_or_else(|| ApiError::Transport("no page".into()))?;
+            if let Some(limit) = limit {
+                page.items.truncate(limit as usize);
+            }
+            Ok(page)
         })
     }
 

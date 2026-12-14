@@ -54,6 +54,15 @@ async fn a_full_page_is_reported_even_when_some_of_it_is_new() {
     let rec = Recorder::default();
     let r = sync(&store, board.as_ref(), &rec, B, AGENT).await.unwrap();
     assert_eq!((r.dispatched, r.pending, r.full), (200, 200, true));
+    assert_eq!(*board.last_limit.lock().unwrap(), Some(INBOX_LIMIT));
+
+    // More waiting than one page: still one page.
+    board.set_page(
+        EPOCH,
+        (1..=limit + 50).map(|d| item(d, "note", None)).collect(),
+    );
+    let r = sync(&store, board.as_ref(), &rec, B, AGENT).await.unwrap();
+    assert_eq!((r.dispatched, r.pending, r.full), (0, 200, true));
 
     // The agent acked half; the page fills again with 100 new items.
     board.set_page(

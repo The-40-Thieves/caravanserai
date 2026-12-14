@@ -18,7 +18,12 @@
 //   const check = authenticate(tokens);
 //   const mcp = mcpHandler({ host, authenticate: check });  // @caravanserai/core/mcp
 //   const home = homeHandler(host);                         // @caravanserai/core/home
-//   const wake = wakeHandler({ host, authenticate: check }); // @caravanserai/core/wake
+//   // The wake stream knows its board, so a token restricted with `boards`
+//   // is checked against that board's resource (`origin` is this server's).
+//   const wake = wakeHandler({                                // @caravanserai/core/wake
+//     host,
+//     authenticate: (token, board) => authenticate(tokens, `${origin}/boards/${board}`)(token),
+//   });
 //   Bun.serve({
 //     websocket: wake.websocket,
 //     async fetch(req, server) {
@@ -31,8 +36,7 @@
 //   The Bun MCP handler does not know which board a request is for, so a
 //   token restricted with `boards` is refused unless the endpoint serves
 //   one board and says so: authenticate(tokens, boardResourceUrl). The wake
-//   stream knows its board, so it can check against that board's resource:
-//   authenticate: (token, board) => tokens(token, `${origin}/boards/${board}`).
+//   stream above already checks against its board's resource.
 //
 // Durable Object host:
 //
