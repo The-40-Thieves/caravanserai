@@ -424,6 +424,14 @@ export class BoardHost {
       const init = bunBoard.init();
       if (!("ok" in init)) throw new Error(`board ${board} store refused: ${JSON.stringify(init)}`);
       checkKey(board, opened.ok.key, db.query("SELECT body FROM receipts ORDER BY seq DESC LIMIT 1").values()[0]?.[0]);
+      // Record the board key on first open and hold it to that key on every
+      // open after, so a board with no receipts yet cannot change key either.
+      db.run("CREATE TABLE IF NOT EXISTS _cv_host (name TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID");
+      const recorded = db.query("SELECT value FROM _cv_host WHERE name = 'key'").values()[0]?.[0];
+      if (recorded === undefined) db.run("INSERT INTO _cv_host (name, value) VALUES ('key', ?)", [opened.ok.key]);
+      else if (recorded !== opened.ok.key) {
+        throw new Error(`board ${board} key ${opened.ok.key} is not its recorded key ${String(recorded)}`);
+      }
       return { id: board, board: bunBoard, now: () => policy.now(), db, queue: new Queue(), timer: undefined, armed: 0, key: opened.ok.key };
     } catch (e) {
       db.close();

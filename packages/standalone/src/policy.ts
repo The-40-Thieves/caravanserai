@@ -119,7 +119,8 @@ function denyList(value: unknown, path: string): string[] {
 export function parseConfig(value: unknown): StandaloneConfig {
   const o = object(value, "config", ["edges", "approval"], ["edges"]);
   const edges = array(o.edges, "edges").map((r, i) => rule(r, `edges[${i}]`));
-  if (!("approval" in o)) return { edges };
+  // An absent approval (or one left undefined in code) allows every kind.
+  if (o.approval === undefined) return { edges };
   const a = object(o.approval, "approval", ["deny"], []);
   return { edges, approval: "deny" in a ? { deny: denyList(a.deny, "approval.deny") } : {} };
 }

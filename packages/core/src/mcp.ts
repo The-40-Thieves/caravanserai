@@ -72,7 +72,12 @@ export function mcpHandler(options: McpOptions): (req: Request) => Promise<Respo
       // A check that failed (an unreachable JWKS, say) says nothing about
       // the token: fail closed with 503, not a 401 that would send the
       // client off to get a new token.
-      (options.onError ?? ((err) => console.error("token check failed", err)))(e);
+      try {
+        (options.onError ?? ((err) => console.error("token check failed", err)))(e);
+      } catch {
+        // A broken reporter must not turn the 503 into a failed request.
+      }
+      // Section 14: the body of this 503 is host-defined.
       return Response.json({ error: "unavailable", message: "token check failed" }, { status: 503 });
     }
     if (agent === undefined || !AGENT_ID.test(agent)) return unauthenticated("token refused");

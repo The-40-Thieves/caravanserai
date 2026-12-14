@@ -208,12 +208,19 @@ describe.skipIf(!present)("MCP tools over HTTP", () => {
     }
   });
 
-  test("a token check that throws fails closed with 503, not 401", async () => {
+});
+
+// Needs no wasm: the token check runs before any tool does.
+describe("MCP handler", () => {
+  test("a token check that throws fails closed with 503, not 401, even if reporting throws", async () => {
     const errors: unknown[] = [];
     const handle = mcpHandler({
       host: {} as ToolHost,
       authenticate: () => Promise.reject(new Error("jwks down")),
-      onError: (e) => errors.push(e),
+      onError: (e) => {
+        errors.push(e);
+        throw new Error("reporter broken");
+      },
     });
     const res = await handle(
       new Request("http://localhost/mcp", {

@@ -425,6 +425,17 @@ describe.skipIf(!present)("Bun host", () => {
     expect([...third.unavailable().keys()]).toEqual([board]);
   });
 
+  test("a board with no receipts yet still refuses another signer", async () => {
+    const dir = tempDir();
+    const first = await start(dir, fakeTime(), [], { signer: () => nodeSigner() });
+    const { board } = await first.create();
+    await stop(first);
+    const errors: unknown[] = [];
+    const second = await start(dir, fakeTime(), errors, { signer: () => nodeSigner() });
+    expect([...second.unavailable().keys()]).toEqual([board]);
+    expect(String(errors[0])).toContain("is not its recorded key");
+  });
+
   test("a failed expiry is reported and retried later, not spun on", async () => {
     const time = fakeTime();
     const errors: unknown[] = [];

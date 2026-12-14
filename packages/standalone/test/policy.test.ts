@@ -236,6 +236,11 @@ describe("approvalGate and admitAll", () => {
 });
 
 describe("standalonePolicy", () => {
+  test("an approval left undefined in code allows every kind", () => {
+    const p = standalonePolicy({ edges: [], approval: undefined });
+    expect(p.approve({ kind: "assign" })).toEqual({ approval: "allow" });
+  });
+
   test("wires edges, approval, admission and clock", () => {
     const p = standalonePolicy(FULL, { now: () => 42 });
     expect(p.now()).toBe(42);
