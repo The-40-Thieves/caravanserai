@@ -13,7 +13,9 @@
 //   12    cases/leases.ts         expiry
 //   14-16 cases/receipts.ts       chain verification, approval, heartbeats and wake
 //   17    shared vectors: packages/jcs/test/vectors.test.ts, crates/jcs/tests/vectors.rs
-//   18    federation is not built yet (THE-1929): todo below
+//   18-19 federation and peer policy are not built yet (THE-1929): todo below
+//   20-22 moving a board, home records and query frames are not built yet
+//         (THE-1916): todo below
 
 import { describe, test } from "bun:test";
 import cards from "./cases/cards";
@@ -34,7 +36,8 @@ export const CASES: Record<string, Case> = { identity, idempotency, replies, car
 export function runConformance(driver: () => HostDriver): void {
   for (const [name, register] of Object.entries(CASES)) describe(name, () => register(driver));
   test.todo("18: federation frames failing any check of section 12.5 are dropped (THE-1929)");
-  test.todo("19: a forward from a machine peer policy does not allow is refused before the duplicate check (THE-1929)");
-  test.todo("20: after board.move the old home refuses with moved, and the chain and old receipts carry over (THE-1916)");
-  test.todo("21: home records verify against the board key and the highest since wins (THE-1916)");
+  test.todo("19: a forward from a machine that peer policy does not allow for the named agent is refused (unauthenticated), before the duplicate check (THE-1929)");
+  test.todo("20: after board.move the old home refuses every write with moved; queued cascades commit before the move; the chain verifies across the move at the new home; a write sent before the move and retried at the new home returns its original receipt (THE-1916)");
+  test.todo("21: home records verify against the board key; the highest since wins; two valid records with the same since are refused as a fork (THE-1916)");
+  test.todo("22: inbox, ack and ready work through query frames, and an inbox answer stays within the federation limit (THE-1916)");
 }

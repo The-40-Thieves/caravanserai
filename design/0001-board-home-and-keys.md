@@ -15,7 +15,7 @@ Status: **accepted** 2026-12-14 (THE-1916, with the key questions of THE-1917). 
 ## What the current code already fixes
 
 - A board's home is a **Bun host** (one SQLite file, on a machine) or a **Durable Object** (Cloudflare).
-- The board key signs receipts only. It is a seed stored by the host, or a key held by a host signer (PR #11). Both hosts pin it in `_cv_host` and refuse a different key afterwards.
+- The board key signs receipts (and, from this design, home records) only. It is a seed stored by the host, or a key held by a host signer (PR #11). Both hosts pin it in `_cv_host` and refuse a different key afterwards.
 - Machine keys use the iroh endpoint encoding (`key_id`), so a machine key and its iroh endpoint ID are the same string.
 - The core never does I/O; it cannot reach other machines. Forwarding is the job of the per-machine daemon (THE-1926) and the federation engine (THE-1929).
 
@@ -54,19 +54,21 @@ No global registry or DNS. Reliquary-TC may keep its own `board_id -> ticket` ta
 { "v": 1, "board": "01JF...", "key": "ed25519:...", "home": "https://...", "since": 1043, "issued_at": 1797035468174, "sig": "..." }
 ```
 
-`sig` is by the board key over `"caravanserai/1 home\n"` followed by the canonical bytes without `sig`. `since` is the first `seq` the named home commits. Every home serves its current record (HTTPS `GET /boards/{board}/home`, or an iroh query). A client holding several records trusts the one with the highest `since`.
+`sig` is by the board key over `"caravanserai/1 home\n"` followed by the canonical bytes without `sig`. `since` is the first `seq` the named home commits. Every home serves its current record (HTTPS `GET /boards/{board}/home`, or an iroh query). A client holding several records trusts the one with the highest `since`. Two valid records with the same `since` and different homes are proof of a fork (D6): the client routes to neither and reports it.
 
-**Why:** it lets a ticket outlive a move (D6) without a registry, and a client can check it with only the key from the ticket.
+**Why:** it lets a ticket outlive a move (D6) without a registry, and a client can check it with only the key from the ticket. Because the record verifies against the board key alone, any machine may pass it on.
+
+**Limit:** a client holding only a ticket for a former home that it cannot reach has no way to find the new home on its own. It needs a newer ticket or record from someone who has one (another machine, Reliquary's board table, the operator). The former home should keep serving its record for as long as it can. A registry would close this gap; it is not worth running one for it yet.
 
 ### D4. Peer policy decides who a machine may speak for
 
-A fifth host interface beside the four in section 14:
+An additional host interface beside the five already in section 14:
 
 | Interface | Input | Output |
 | -- | -- | -- |
 | Peer policy | `(machine key_id, agent_id)` | allow or deny |
 
-The home calls it on every `forward`, at write path step 1, in place of the token check. Standalone default: a config section listing each machine key and the agent IDs it may speak for (exact IDs, or a suffix pattern such as `*@lothlorien`). Reliquary-TC derives it from its machine registry and personas (THE-1925).
+The home calls it on every `forward`, in place of the token check, as the first step inside the write transaction (before the duplicate check). Running it inside the transaction is what gives revocation a single point in board order (D7). Standalone default: a config section listing each machine key and the agent IDs it may speak for (exact IDs, or a suffix pattern such as `*@lothlorien`). Reliquary-TC derives it from its machine registry and personas (THE-1925).
 
 The forwarding machine authenticates its local agents with its own token check before it forwards. The home trusts that check only as far as peer policy allows.
 
@@ -86,7 +88,7 @@ The forwarding machine authenticates its local agents with its own token check b
 
 The move is itself a committed write, so the chain shows exactly where the old home stopped:
 
-1. The operator asks the old home to move (host admin, not an MCP tool). The old home commits a board-generated envelope `board.move` with `payload: { "home": <new locator> }` as its last write. Like the other board-generated kinds its bytes are fixed (`message_id` `board.move.<seq>`, the `seq` it commits at), so a replay after a crash is absorbed; a board can move back to a home it left without its `message_id` colliding. It also stops the old home's lease timers.
+1. The operator asks the old home to move (host admin, not an MCP tool). The old home commits a board-generated envelope `board.move` with `payload: { "home": <new locator> }` as its last write. Before it, the old home finishes every queued cascade. Its `message_id` is `board.move.<seq>` (the `seq` it commits at), so a board can move back to a home it left without the two moves colliding. An operator who repeats the move after a crash either commits it, if the first attempt never committed, or is told the board has already moved. It also stops the old home's lease timers.
 2. From then on the old home refuses every write with a new error `moved` (`details.home`), and serves a home record (D3) naming the new home with `since` = move `seq` + 1.
 3. The old home exports the store and hands the board key to the new home (seed copy, or the host signer re-pointed).
 4. The new home imports, verifies the whole chain (8.5), checks that the last receipt is a `board.move` naming it, and starts committing at `seq` + 1 with `prev` = that receipt's hash.
@@ -114,7 +116,7 @@ Because the key does not change, verifiers need nothing new: 8.5 checks pass acr
 
 Caches are advisory. A machine MAY keep receipts it has received (they verify on their own), the wake events for its agents, and card snapshots for display. It MUST NOT answer an agent's read from a cache as if it were the board, and never decides anything from one: writes go to the home, where generation and epoch checks catch stale views.
 
-For reads, a Bun-homed board needs read tools to cross iroh too (`inbox`, `ready`). That needs two frame types the spec does not have yet: `query` (a read for the home) and `answer`.
+Tool calls that are not envelopes (`inbox`, `ack`, `ready`) need to cross iroh too for a Bun-homed board. They travel as two new frame types, `query` and `answer`, checked against peer policy like a `forward`. An `inbox` answer is cut short to fit the federation frame limit.
 
 ## Spec changes this needs
 

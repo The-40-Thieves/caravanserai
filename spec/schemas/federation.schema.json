@@ -171,13 +171,50 @@
                     "$ref": "common.schema.json#/$defs/agent_id"
                   },
                   "tool": {
-                    "enum": [
-                      "inbox",
-                      "ready"
-                    ]
+                    "const": "inbox"
                   },
                   "args": {
-                    "type": "object"
+                    "$ref": "tools.schema.json#/$defs/inbox_input"
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "agent",
+                  "tool",
+                  "args"
+                ],
+                "properties": {
+                  "agent": {
+                    "$ref": "common.schema.json#/$defs/agent_id"
+                  },
+                  "tool": {
+                    "const": "ack"
+                  },
+                  "args": {
+                    "$ref": "tools.schema.json#/$defs/ack_input"
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "agent",
+                  "tool",
+                  "args"
+                ],
+                "properties": {
+                  "agent": {
+                    "$ref": "common.schema.json#/$defs/agent_id"
+                  },
+                  "tool": {
+                    "const": "ready"
+                  },
+                  "args": {
+                    "$ref": "tools.schema.json#/$defs/ready_input"
                   }
                 }
               },
@@ -220,7 +257,22 @@
               "re": {
                 "$ref": "common.schema.json#/$defs/ulid"
               },
-              "result": {},
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "tools.schema.json#/$defs/inbox_output"
+                  },
+                  {
+                    "$ref": "tools.schema.json#/$defs/ack_output"
+                  },
+                  {
+                    "$ref": "tools.schema.json#/$defs/ready_output"
+                  },
+                  {
+                    "$ref": "home-record.schema.json"
+                  }
+                ]
+              },
               "error": {
                 "$ref": "error.schema.json"
               }

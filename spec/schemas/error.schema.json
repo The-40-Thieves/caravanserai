@@ -287,7 +287,12 @@
             "required": [
               "home"
             ],
-            "type": "object"
+            "type": "object",
+            "properties": {
+              "home": {
+                "$ref": "common.schema.json#/$defs/home_locator"
+              }
+            }
           }
         },
         "type": "object"
@@ -311,7 +316,13 @@
             "required": [
               "retry_after_ms"
             ],
-            "type": "object"
+            "type": "object",
+            "properties": {
+              "retry_after_ms": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
           }
         },
         "type": "object"
