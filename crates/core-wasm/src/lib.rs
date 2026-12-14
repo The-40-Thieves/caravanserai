@@ -20,8 +20,8 @@
 
 use caravanserai_core::jcs::{self, Value};
 use caravanserai_core::{
-    Approval, Board, Committed, Ed25519Signer, Error, Host, HostError, HostSigner, Refusal, Sent,
-    Signer, Sql, b64url, b64url_decode, ready_value,
+    Approval, Board, CardQuery, Committed, Ed25519Signer, Error, Host, HostError, HostSigner,
+    Refusal, Sent, Signer, Sql, b64url, b64url_decode, ready_value,
 };
 use std::cell::RefCell;
 
@@ -399,6 +399,18 @@ pub fn dispatch(host: &mut dyn Host, request: &str) -> String {
             "ready" => board
                 .ready(host, agent, field_int(&req, "limit"))
                 .map(|c| ready_value(&c)),
+            "cards" => board
+                .cards(
+                    host,
+                    agent,
+                    CardQuery {
+                        card: field_str(&req, "card"),
+                        state: field_str(&req, "state"),
+                        after: field_str(&req, "after"),
+                        limit: field_int(&req, "limit"),
+                    },
+                )
+                .map(|c| c.to_value()),
             "moved" => board.moved(host).map(|m| m.map_or(Value::Null, |h| st(&h))),
             "home" => board
                 .home_record(host, field_str(&req, "locator").unwrap_or_default())
