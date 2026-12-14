@@ -17,11 +17,16 @@
 //                                     (repeated for the same locator: the export again)
 //   POST /test/boards/{id}/import     { export, locator, seed? } in
 //   POST /test/boards/{id}/release    delete a moved board's seed
+//   GET  /test/boards/{id}/schema     its stored schema version (THE-1935)
+//   POST /test/boards/{id}/newer      create it on a store a newer build stamped:
+//                                     { version } in, the error and what is stored out
+//   GET  /test/spans                  the spans this isolate recorded (THE-1935)
 //
 // An operator call the board object refuses answers 409
 // `{ refused: <refusal>, during }`; any other failure is thrown.
 
 import { createPrivateKey, sign } from "node:crypto";
+import { type Span, type SpanOptions, trace, type Tracer } from "@opentelemetry/api";
 import wasm from "../../../../target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm";
 import { type Knobs, THROWING_TOKEN, TOKENS, testPolicy } from "@caravanserai/conformance/policy";
 import { boardObject, boardWorker, createBoard, parseRefusal, type BoardRpc } from "../../src";
@@ -33,6 +38,34 @@ interface Env {
   BOARDS_B: Namespace;
   SIGNED: Namespace;
 }
+
+/**
+ * A test-only OpenTelemetry tracer provider, registered globally the way a
+ * deployment registers its own: it proves @opentelemetry/api runs in
+ * workerd and lets the tests read the spans the hosts make.
+ */
+const SPANS: { name: string; kind?: number; attributes: Record<string, unknown>; status?: unknown }[] = [];
+const recordingTracer = {
+  startSpan(name: string, options: SpanOptions = {}): Span {
+    const r = { name, kind: options.kind, attributes: { ...options.attributes } as Record<string, unknown>, status: undefined as unknown };
+    if (SPANS.length < 1_000) SPANS.push(r);
+    const span: Span = {
+      spanContext: () => ({ traceId: "0".repeat(31) + "1", spanId: "0".repeat(15) + "1", traceFlags: 1 }),
+      setAttribute: (k, v) => ((r.attributes[k] = v), span),
+      setAttributes: (a) => (Object.assign(r.attributes, a), span),
+      addEvent: () => span,
+      addLink: () => span,
+      addLinks: () => span,
+      setStatus: (st) => ((r.status = st), span),
+      updateName: () => span,
+      end: () => undefined,
+      isRecording: () => true,
+      recordException: () => undefined,
+    };
+    return span;
+  },
+} as unknown as Tracer;
+trace.setGlobalTracerProvider({ getTracer: () => recordingTracer });
 
 /** A fixed, test-only board key, held by the "host" rather than the board object. */
 const TEST_KEY = {
@@ -74,6 +107,35 @@ function testBoard() {
       return {
         receipts: [...sql.exec<{ body: string }>("SELECT body FROM receipts ORDER BY seq")].map((r) => r.body),
         envelopes: [...sql.exec<{ envelope: string }>("SELECT envelope FROM messages ORDER BY seq")].map((r) => r.envelope),
+      };
+    }
+
+    /** The store's schema version; null where no board was ever stored. */
+    async schemaVersion(): Promise<string | null> {
+      const sql = this.ctx.storage.sql;
+      if ([...sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'")].length === 0) return null;
+      return [...sql.exec<{ v: string }>("SELECT v FROM meta WHERE k = 'schema_version'")][0]?.v ?? null;
+    }
+
+    /**
+     * Stamp this empty store with a newer schema version, as a newer build
+     * would, then try to create the board on it. Returns the failure and
+     * what the store holds afterwards.
+     */
+    async createOnNewer(version: string): Promise<{ error: string | null; tables: string[]; meta: [string, string][] }> {
+      const sql = this.ctx.storage.sql;
+      sql.exec("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
+      sql.exec("INSERT INTO meta (k, v) VALUES ('schema_version', ?)", version);
+      let error: string | null = null;
+      try {
+        await this.create();
+      } catch (e) {
+        error = e instanceof Error ? e.message : String(e);
+      }
+      return {
+        error,
+        tables: [...sql.exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")].map((r) => r.name),
+        meta: [...sql.exec<{ k: string; v: string }>("SELECT k, v FROM meta ORDER BY k")].map((r) => [r.k, r.v]),
       };
     }
   };
@@ -133,6 +195,7 @@ export default {
       });
       return Response.json({ board, key, sent });
     }
+    if (request.method === "GET" && url.pathname === "/test/spans") return Response.json(SPANS);
     const name = url.pathname === "/b" || url.pathname.startsWith("/b/") ? "b" : "a";
     const home = HOMES[name];
     url.pathname = url.pathname.slice(home.prefix.length) || "/";
@@ -143,7 +206,7 @@ export default {
       const created = await createBoard(boards);
       return Response.json({ ...created, locator: locator(created.board) });
     }
-    const hook = /^\/test\/boards\/([^/]+)\/(knobs|dump|move|import|release)$/.exec(url.pathname);
+    const hook = /^\/test\/boards\/([^/]+)\/(knobs|dump|move|import|release|schema|newer)$/.exec(url.pathname);
     if (hook) {
       const [, board, what] = hook as unknown as [string, string, string];
       const stub = boards.getByName(board) as unknown as TestBoard;
@@ -163,6 +226,13 @@ export default {
         if (what === "import" && request.method === "POST") {
           const body = (await request.json()) as { export: string; locator?: string; seed?: string };
           return Response.json(await stub.import(board, body.export, body.locator ?? locator(board), body.seed));
+        }
+        if (what === "schema" && request.method === "GET") {
+          return Response.json({ version: await stub.schemaVersion() });
+        }
+        if (what === "newer" && request.method === "POST") {
+          const { version } = (await request.json()) as { version: string };
+          return Response.json(await stub.createOnNewer(version));
         }
         if (what === "release" && request.method === "POST") {
           await stub.releaseKey();

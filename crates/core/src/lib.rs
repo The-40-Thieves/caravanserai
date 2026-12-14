@@ -48,6 +48,7 @@ pub use read::{Ack, Inbox, InboxItem, ReadyCard, ready_value};
 pub use receipt::{
     Ed25519Signer, HostSigner, RECEIPT_DOMAIN, Signer, b64url, b64url_decode, verify_chain,
 };
+pub use schema::{MIGRATIONS, Migration, SCHEMA_VERSION, VERSION_KEY, check_statement};
 pub use write::{Committed, Sent, WakeEvent};
 
 use jcs::Value;
@@ -207,13 +208,28 @@ impl<S: Signer> Board<S> {
         &self.signer
     }
 
-    /// Create the tables if they do not exist and record the board ID.
-    /// Refuses a store that belongs to another board.
     /// Create the store, or check that it belongs to this board. `nonce` is
     /// 16 random bytes from the shell; it makes the delivery epoch unique
     /// even when a store is rebuilt within the same millisecond.
+    ///
+    /// It also brings the store to [`SCHEMA_VERSION`]: every migration
+    /// above the stored version runs, in order, inside the caller's
+    /// transaction. A store at a newer version, or one that belongs to
+    /// another board, is refused unchanged.
     pub fn init(&self, host: &mut dyn Host, nonce: &[u8; 16]) -> Result<()> {
         schema::init(host, &self.id, nonce)
+    }
+
+    /// [`Board::init`] over another migration list, which must start with
+    /// [`MIGRATIONS`]. For tests of the migration runner; hosts call `init`.
+    #[doc(hidden)]
+    pub fn init_with(
+        &self,
+        host: &mut dyn Host,
+        nonce: &[u8; 16],
+        migrations: &[Migration],
+    ) -> Result<()> {
+        schema::init_with(host, &self.id, nonce, migrations)
     }
 }
 

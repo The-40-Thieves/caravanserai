@@ -1,6 +1,7 @@
 // The Bun host: board files, per-board queues, wake events and lease expiry
 // across restarts. Needs the release wasm build (see smoke.test.ts).
 
+import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import { generateKeyPairSync, sign } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -385,6 +386,81 @@ describe.skipIf(!present)("Bun host", () => {
     await expect(second.create(broken)).rejects.toThrow(/already exists/);
     // The healthy board works.
     expect(await second.send("alice", env(fine, "m1", "message", { recipient: "bob" }, {}))).toHaveProperty("ok.seq", 1);
+  });
+
+  test("a new store is stamped with the core's schema version (THE-1935)", async () => {
+    const dir = tempDir();
+    const host = await start(dir);
+    const { board } = await host.create();
+    await stop(host);
+    const db = new Database(join(dir, `${board}.sqlite`), { readonly: true });
+    try {
+      expect(db.query("SELECT v FROM meta WHERE k = 'schema_version'").values()).toEqual([["1"]]);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("a store an unversioned build made is stamped on open, its receipts unchanged", async () => {
+    const dir = tempDir();
+    const first = await start(dir);
+    const { board } = await first.create();
+    await first.send("alice", env(board, "m1", "message", { recipient: "bob" }, {}));
+    await stop(first);
+    const path = join(dir, `${board}.sqlite`);
+    const receipts = () => {
+      const db = new Database(path, { readonly: true });
+      try {
+        return db.query("SELECT seq, hash, body FROM receipts ORDER BY seq").values();
+      } finally {
+        db.close();
+      }
+    };
+    const before = receipts();
+    const db = new Database(path);
+    db.run("DELETE FROM meta WHERE k = 'schema_version'");
+    db.close();
+
+    const second = await start(dir);
+    expect(second.unavailable().size).toBe(0);
+    expect(await second.send("alice", env(board, "m2", "message", { recipient: "bob" }, {}))).toHaveProperty("ok.seq", 2);
+    await stop(second);
+    expect(receipts().slice(0, 1)).toEqual(before);
+    const check = new Database(path, { readonly: true });
+    try {
+      expect(check.query("SELECT v FROM meta WHERE k = 'schema_version'").values()).toEqual([["1"]]);
+    } finally {
+      check.close();
+    }
+  });
+
+  test("a store a newer build wrote is held back untouched, naming both versions", async () => {
+    const dir = tempDir();
+    const first = await start(dir);
+    const { board } = await first.create();
+    const { board: fine } = await first.create();
+    await stop(first);
+    const path = join(dir, `${board}.sqlite`);
+    const db = new Database(path);
+    db.run("UPDATE meta SET v = '7' WHERE k = 'schema_version'");
+    const layout = () => db.query("SELECT type, name, sql FROM sqlite_master ORDER BY name").values();
+    const before = layout();
+    db.close();
+
+    const errors: unknown[] = [];
+    const second = await start(dir, fakeTime(), errors);
+    const why = second.unavailable().get(board);
+    expect(why).toContain("store schema version 7 is newer than this build's 1");
+    expect(second.boards()).toEqual([fine]);
+    expect(await second.inbox(board, "bob")).toMatchObject({ host_error: expect.stringContaining("schema version 7") });
+    await stop(second);
+    const after = new Database(path, { readonly: true });
+    try {
+      expect(after.query("SELECT type, name, sql FROM sqlite_master ORDER BY name").values()).toEqual(before);
+      expect(after.query("SELECT v FROM meta WHERE k = 'schema_version'").values()).toEqual([["7"]]);
+    } finally {
+      after.close();
+    }
   });
 
   test("a host signer signs receipts with its own key; no seed is written", async () => {

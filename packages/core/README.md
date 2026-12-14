@@ -11,6 +11,9 @@ The TypeScript side of the board core: the wasm loader, the board shell, the Bun
 | `@caravanserai/core/home` | `GET /boards/{board}/home`, the tokenless home record route. |
 | `@caravanserai/core/wake` | The partyline wake stream for the Bun host. |
 | `@caravanserai/core/hub` | The partyline v1 hub, shared by the Bun and Durable Object hosts. |
+| `@caravanserai/core/metrics` | The metrics recorder and its Prometheus text exposition. Workers-safe. |
+| `@caravanserai/core/metrics-endpoint` | `serveMetrics`, the optional `/metrics` scrape endpoint for the Bun host. |
+| `@caravanserai/core/telemetry` | OpenTelemetry spans around MCP tool calls and board writes. Workers-safe. |
 
 ## Wake events
 
@@ -46,6 +49,56 @@ Bun.serve({
 ```
 
 `wakeHandler`'s `authenticate` is also given the board, so a deployment can check a token against that board's resource.
+
+## Store schema version
+
+The core owns the board schema, so it owns its version. Every board store records it in `meta` under `schema_version`. `init`, which both hosts run in one transaction each time they open a board, brings the store to the core's `SCHEMA_VERSION`:
+
+- A store with no version (made before versions existed) is treated as the baseline, version 1, and stamped. The baseline only creates what is missing; no data is rewritten.
+- Later migrations run in order, forward only, in the same transaction, and stamp each version as it completes.
+- A store at a newer version than the core knows is refused before the core changes any of the board's tables. (The host's own wake tables are created with `IF NOT EXISTS` when it opens the file.) The Bun host lists it in `unavailable()` with a message naming both versions.
+- Spec section 15: a migration may not write to `messages`, `receipts` or `meta`, which hold what receipts cover and the chain head. The core refuses such a statement before running it, and its tests run every migration over a store with a receipt chain and verify the chain byte for byte.
+
+The hosts' own tables (`_cv_host`, the hub's `_pl_channels` and `_pl_events`) are not part of the board schema and are not versioned.
+
+## Metrics and traces
+
+The conventions follow Reliquary-TC's observability strip.
+
+**Metrics.** `BoardHost` keeps a recorder (`host.metrics`; pass `metrics` to share one). It is always live and counts in memory. Every family is process-wide, and every label has a closed set of values; anything else is counted as `other`. No label carries a board id, card id, message id, agent id or token.
+
+| Metric | Type | Labels |
+| --- | --- | --- |
+| `caravanserai_writes_total` | counter | `op` (init, send, expire, cascade_next, ack, move, import), `outcome` (committed, duplicate, applied, refused, failed) |
+| `caravanserai_write_refusals_total` | counter | `op`, `code` (the section 10 codes) |
+| `caravanserai_receipts_total` | counter | none |
+| `caravanserai_lease_expiries_total` | counter | `outcome` (committed, failed) |
+| `caravanserai_cascades_total` | counter | `outcome` (committed, failed) |
+| `caravanserai_wake_events_published_total` | counter | none |
+| `caravanserai_wake_events_delivered_total` | counter | none |
+| `caravanserai_wake_sockets` | gauge | none |
+| `caravanserai_mcp_requests_total` | counter | `tool` (the eight tools), `status` (ok, denied, error) |
+| `caravanserai_mcp_request_duration_seconds` | histogram | `tool`; Prometheus default buckets |
+
+`denied` is a refusal in the 401, 403 or 429 class; `error` is any other refusal or a host failure. A request refused before any tool runs (no token, a bad token, a moved board) is not a tool call.
+
+**Scrape endpoint.** Off unless the operator starts it, on its own listener:
+
+```ts
+import { serveMetrics } from "@caravanserai/core/metrics-endpoint";
+serveMetrics({ metrics: host.metrics, bind: "127.0.0.1", port: 9464 });
+```
+
+`bind` has no default. A non-loopback bind is refused without a `token`, a bearer every scrape must then present (on a loopback bind too, once set). On a loopback bind the Host header must be a loopback name, the bind address or one of `allowedHosts`.
+
+**Traces.** Through `@opentelemetry/api` only: no SDK or exporter is bundled, and spans are no-ops until the deployment registers a tracer provider (or passes `tracer` to `BoardHost.start`).
+
+| Span | Kind | Attributes |
+| --- | --- | --- |
+| `caravanserai.<tool>` | SERVER | `caravanserai.tool`, `caravanserai.board`, `caravanserai.status`, `caravanserai.error_code`, `caravanserai.duration_ms` |
+| `caravanserai.board.<op>` | INTERNAL | `caravanserai.op`, `caravanserai.board`, `caravanserai.status` (the write outcome), `caravanserai.error_code`, `caravanserai.seq` |
+
+A failure sets the span status to ERROR with the error code as its only message: no exception event, no message text, no stack. `caravanserai.board` is set only for a well-formed board id. Tracing and counting never fail the call they observe.
 
 ## Tests
 

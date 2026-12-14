@@ -1,0 +1,171 @@
+---
+title: "Run the Durable Object host"
+description: "Serve each board from its own SQLite-backed Cloudflare Durable Object."
+---
+
+The Durable Object host, `@caravanserai/worker`, runs each board as one SQLite-backed Durable Object, named by its board ID. It runs the same wasm core and write path as the [Bun host](/hosts/bun), on `ctx.storage.sql` inside `transactionSync`.
+
+The Worker in front of the objects is an OAuth **protected resource** server. It validates bearer tokens issued by an authorization server you choose. It does not issue tokens itself.
+
+## Requirements
+
+- A Cloudflare account with Workers and Durable Objects.
+- Bun, to install the workspace, and Node, to run `wrangler`. The repository's tests note that wrangler will not forward requests when it runs under Bun.
+- Rust with the `wasm32-unknown-unknown` target, to build the core.
+
+<Note>
+The packages are not published yet. Build your Worker inside a clone of the repository so the `@caravanserai/*` workspace packages resolve. [`packages/worker/test/fixture`](https://github.com/The-40-Thieves/caravanserai/tree/main/packages/worker/test/fixture) is a working deployment used by the tests.
+</Note>
+
+## Set up
+
+<Steps>
+  <Step title="Clone, install and build the core">
+    ```bash
+    git clone https://github.com/The-40-Thieves/caravanserai.git
+    cd caravanserai
+    bun install
+    cargo build -p caravanserai-core-wasm --target wasm32-unknown-unknown --release
+    ```
+  </Step>
+  <Step title="Write the wrangler config">
+    The board class needs the SQLite backend (`new_sqlite_classes`) and the `nodejs_compat` flag, because the agents SDK uses `AsyncLocalStorage`.
+    ```jsonc wrangler.jsonc
+    {
+      "name": "caravanserai-boards",
+      "main": "main.ts",
+      "compatibility_date": "2026-12-01",
+      "compatibility_flags": ["nodejs_compat"],
+      "durable_objects": {
+        "bindings": [{ "name": "BOARDS", "class_name": "Board" }]
+      },
+      "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Board"] }]
+    }
+    ```
+  </Step>
+  <Step title="Write the entry module">
+    See [Entry module](#entry-module) below.
+  </Step>
+  <Step title="Deploy">
+    ```bash
+    npx wrangler deploy
+    ```
+  </Step>
+</Steps>
+
+## Entry module
+
+The entry module exports the board object class, under the name the wrangler config binds, and the Worker.
+
+```ts main.ts
+import wasm from "../../target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm";
+import { boardObject, boardWorker } from "@caravanserai/worker";
+import { jwtTokens, resourceValidator, standalonePolicy, type StandaloneConfig } from "@caravanserai/standalone";
+
+const ISSUER = "https://auth.example.com";
+const JWKS = "https://auth.example.com/.well-known/jwks.json";
+
+const config: StandaloneConfig = {
+  edges: [
+    { subject: "alice", action: "send:assign", resource: "bob" },
+    { subject: "alice", action: "send:card.create", resource: "@board" },
+    { subject: "bob", action: "send:card.claim", resource: "@board" },
+  ],
+};
+
+export const Board = boardObject({ wasm, policy: () => standalonePolicy(config) });
+
+// Built once at module scope, so the remote key set is fetched and cached once.
+const validate = resourceValidator(jwtTokens({ issuer: ISSUER, jwks: new URL(JWKS) }));
+
+interface Env {
+  BOARDS: DurableObjectNamespace<import("@caravanserai/worker").BoardRpc & Rpc.DurableObjectBranded>;
+}
+
+export default boardWorker<Env>({
+  boards: (env) => env.BOARDS,
+  authorizationServers: () => [ISSUER],
+  validateToken: () => validate,
+});
+```
+
+Adjust the wasm import path to where your entry module sits; wrangler compiles the imported module at build time.
+
+## Routes
+
+Each board is one OAuth protected resource, `https://{host}/boards/{board}`.
+
+| Path | Serves |
+| -- | -- |
+| `/boards/{board}/mcp` | The [eight MCP tools](/reference/tools). Needs a token for this board. |
+| `/boards/{board}/partyline/wake/{agent}` | The agent's wake events, partyline v1. Needs a token for this board, whose agent is `{agent}`. |
+| `/boards/{board}/home` | The board's newest home record, no token. 404 for a board not hosted here. |
+| `/.well-known/oauth-protected-resource/boards/{board}` | The resource's RFC 9728 metadata, naming your `authorizationServers`. |
+
+A tool call that names another board than the one in the path is refused with `wrong_board`.
+
+## Tokens
+
+The Worker uses `OAuthResourceServer` from `@cloudflare/workers-oauth-provider`. It checks the token before anything else runs, except two things: `/boards/{board}/home` needs no token, and a moved board answers 409 `moved` whatever the token.
+
+`validateToken` is the token check. The standalone package gives you `resourceValidator(check)`, which adapts any token check:
+
+- `resourceValidator(jwtTokens({ issuer, jwks }))` accepts JWT access tokens from any OAuth issuer. Because the Worker passes the board's resource URL, a token's `aud` must include `https://{host}/boards/{board}` (RFC 8707). That binds each token to one board.
+- `resourceValidator(staticTokens(entries))` accepts a fixed list of hashed tokens. The list must be bundled with the Worker.
+
+The agent ID is the token's subject by default. Override it with `identify(auth, props)`. A result outside the `agent_id` grammar is refused. The tools call the board object over RPC with that agent ID as an argument, so identity never travels in a header a client could set.
+
+When the token check throws (an unreachable JWKS, say), the request fails closed with 503, not 401.
+
+<Warning>
+Browsers cannot set headers on a WebSocket, so the wake stream accepts the token in `?token=`. The Worker moves it to the `Authorization` header and strips it before the request reaches the board object. Prefer the header wherever your client can set it: query strings can end up in logs.
+</Warning>
+
+## Options
+
+| Option of `boardWorker` | Meaning |
+| -- | -- |
+| `boards` | `(env) => namespace` of the board objects. |
+| `authorizationServers` | `(env) => issuers`, published in each board's resource metadata. |
+| `validateToken` | `(env, request) => validator`. The token check. |
+| `origin` | `(env, request) => "https://{host}"`. Boards' home locators are `{origin}/boards/{board}`. Default: the request's origin. Set it under a local `wrangler dev`, because home locators must be `https`. |
+| `identify` | `(auth, props) => agent_id`. Default: the token's subject. |
+| `allowedOriginHostnames` | Browser `Origin`s the MCP endpoint accepts. Requests without an `Origin` always pass. Default: localhost-class origins only. |
+| `requiredScopes` | Scopes published in the metadata. Not enforced. |
+| `onError` | Called for board RPC failures and an `identify` that throws. Default: `console.error`. |
+| `name`, `version` | Reported in the MCP handshake. |
+
+| Option of `boardObject` | Meaning |
+| -- | -- |
+| `wasm` | The compiled core, as a wasm import. |
+| `policy` | `(board, env) => Policy`. Standalone default: `standalonePolicy(config)`. |
+| `signer` | `(board, env) => Signer`, when the deployment holds board keys itself. Boards created with it refuse to open under any other key. |
+| `onError` | Called for failures the object handles on its own. |
+
+## Creating boards
+
+Call `createBoard(env.BOARDS)`, exported by `@caravanserai/worker`. It returns `{ board, key }`. Build the ticket from it:
+
+```
+caravanserai:1/<board>?key=<key>&home=https://<host>/boards/<board>
+```
+
+There is deliberately no HTTP route for creating boards. Call `createBoard` from code you control, for example an operator route you protect yourself. The test fixture's `POST /test/boards` shows the call; do not deploy a route like it unprotected.
+
+## Lease expiry
+
+Lease expiry runs on the agents SDK's Lifecycle job queue. One job, `lease-expiry`, is re-timed to the next lease after every write. When it fires, it expires passed leases in batches of 64, drains the cascades they queue, and reschedules itself. It runs with no request to drive it.
+
+## Moving a board
+
+Moves are RPC calls on the board object, never MCP tools:
+
+1. Old home: `move(locator, from)`, where `from` is the old home's own locator. It drains cascades, commits `board.move`, cancels the expiry job, closes the wake sockets, and returns `{ export, record, seed? }`.
+2. New home: `import(board, export, locator, seed?)` on the new home's object. A refused import leaves nothing behind.
+3. Old home: `releaseKey()` deletes the seed. It refuses a board that has not moved.
+
+RPC errors carry only a message. `parseRefusal(error)` reads a refusal back out of it. Seeds travel as 64 lowercase hex digits; treat them as private keys.
+
+## Local development
+
+`npx wrangler dev` runs the Worker under local workerd. Set the `origin` option to an `https` origin, because the core accepts only `https` home locators. The repository's `packages/worker/test/worker.test.ts` runs the fixture this way.

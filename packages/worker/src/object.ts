@@ -465,6 +465,7 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
       const shell = new Board(core, this.#store, policy, {
         onCommit: (c) => this.#wake(c),
         onCommitError: (e) => report(e, { board, during: "wake" }),
+        id: board,
       });
       const init = shell.init();
       if (!("ok" in init)) throw new Error(`board ${board} store refused: ${JSON.stringify(init)}`);
