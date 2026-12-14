@@ -138,6 +138,16 @@ describe("partyline hub", () => {
     expect(s.frames[1]).toEqual({ t: "event", seq: 1, event: { i: 1 } });
   });
 
+  test("publish refuses to run inside an open transaction; append then deliver after commit", () => {
+    const db = new Database(":memory:");
+    const sock = new FakeSocket();
+    const hub = new Hub(store(db), () => [sock], { inTransaction: () => db.inTransaction });
+    expect(() => db.transaction(() => hub.publish("bob", { i: 1 }))()).toThrow(/inside a transaction/);
+    expect(sock.frames).toEqual([]);
+    expect(hub.publish("bob", { i: 2 })).toBe(1);
+    expect(sock.frames).toEqual([{ t: "event", seq: 1, event: { i: 2 } }]);
+  });
+
   test("a socket that throws on send is reported; the others still get the event", () => {
     const errors: unknown[] = [];
     const good = new FakeSocket();

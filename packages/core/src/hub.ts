@@ -68,16 +68,28 @@ export class Hub {
   readonly #sockets: (channel: string) => Iterable<HubSocket>;
   readonly #now: () => number;
   readonly #onError: (error: unknown) => void;
+  readonly #inTransaction: (() => boolean) | undefined;
 
   constructor(
     store: Store,
     sockets: (channel: string) => Iterable<HubSocket>,
-    options: { now?: () => number; onError?: (error: unknown) => void } = {},
+    options: {
+      now?: () => number;
+      onError?: (error: unknown) => void;
+      /**
+       * Whether a transaction is open on the store. When given, publish()
+       * refuses to run inside one, as it would send a frame for an event
+       * the transaction could still roll back. Use append() inside the
+       * transaction and deliver() once it commits instead.
+       */
+      inTransaction?: () => boolean;
+    } = {},
   ) {
     this.#store = store;
     this.#sockets = sockets;
     this.#now = options.now ?? (() => Date.now());
     this.#onError = options.onError ?? ((e) => console.error("wake hub", e));
+    this.#inTransaction = options.inTransaction;
     store.transaction(() => {
       store.sql(
         "CREATE TABLE IF NOT EXISTS _pl_channels (id TEXT PRIMARY KEY, epoch INTEGER NOT NULL, head INTEGER NOT NULL) WITHOUT ROWID",
@@ -97,9 +109,14 @@ export class Hub {
 
   /**
    * Append one event to a channel and send it to every open socket on it.
-   * Returns its sequence number.
+   * Returns its sequence number. Call it only outside any transaction on the
+   * store: the frame goes out at once, so an enclosing transaction that
+   * rolled back would leave subscribers holding an event that never was.
    */
   publish(channel: string, event: unknown): number {
+    if (this.#inTransaction?.()) {
+      throw new Error("Hub.publish inside a transaction: append() there and deliver() after the commit");
+    }
     const { seq, frame } = this.append(channel, event);
     this.deliver(channel, frame);
     return seq;

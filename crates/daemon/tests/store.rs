@@ -27,6 +27,30 @@ fn the_schema_is_created_once_and_survives_reopening() {
 }
 
 #[test]
+fn a_checkpoint_blocked_by_a_reader_is_an_error() {
+    let dir = common::temp_dir("store-busy");
+    let path = dir.join("daemon.sqlite");
+    let s = Store::open(&path).unwrap();
+    s.set_dispatched(B, "codex@cave", "E1", 1).unwrap();
+
+    // Another process holds a read transaction open on the WAL.
+    let mut other = rusqlite::Connection::open(&path).unwrap();
+    other
+        .busy_timeout(std::time::Duration::from_millis(50))
+        .unwrap();
+    let reader = other.transaction().unwrap();
+    let n: i64 = reader
+        .query_row("SELECT count(*) FROM schema_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 1);
+    s.set_dispatched(B, "codex@cave", "E1", 2).unwrap();
+    assert!(s.checkpoint().is_err());
+
+    drop(reader);
+    s.checkpoint().unwrap();
+}
+
+#[test]
 fn a_newer_schema_is_refused() {
     let dir = common::temp_dir("store-newer");
     let path = dir.join("daemon.sqlite");

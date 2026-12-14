@@ -89,31 +89,44 @@ impl Stream for BearerConn {
     type Item = Result<Message, TransportError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        // Control frames are skipped: tungstenite answers protocol pings
+        // itself. Anything else ends this poll.
         loop {
-            let item = ready!(Pin::new(&mut self.inner).poll_next(cx));
-            return Poll::Ready(match item {
-                None => None,
-                Some(Ok(tungstenite::Message::Text(text))) => {
-                    Some(Ok(Message::Text(text.as_str().to_owned())))
-                }
-                Some(Ok(tungstenite::Message::Binary(bytes))) => {
-                    Some(Ok(Message::Binary(bytes.to_vec())))
-                }
-                Some(Ok(tungstenite::Message::Close(frame))) => Some(Err(TransportError::Closed {
-                    code: frame.map(|f| u16::from(f.code)),
-                })),
-                // tungstenite answers protocol pings itself.
+            match ready!(Pin::new(&mut self.inner).poll_next(cx)) {
                 Some(Ok(
                     tungstenite::Message::Ping(_)
                     | tungstenite::Message::Pong(_)
                     | tungstenite::Message::Frame(_),
-                )) => continue,
-                Some(Err(
-                    tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed,
-                )) => None,
-                Some(Err(e)) => Some(Err(TransportError::Io(e.to_string()))),
-            });
+                )) => {}
+                item => return Poll::Ready(translate(item)),
+            }
         }
+    }
+}
+
+/// One tungstenite item as partyline-client's transport item.
+fn translate(
+    item: Option<Result<tungstenite::Message, tungstenite::Error>>,
+) -> Option<Result<Message, TransportError>> {
+    match item {
+        None
+        | Some(Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed)) => {
+            None
+        }
+        Some(Ok(tungstenite::Message::Text(text))) => {
+            Some(Ok(Message::Text(text.as_str().to_owned())))
+        }
+        Some(Ok(tungstenite::Message::Binary(bytes))) => Some(Ok(Message::Binary(bytes.to_vec()))),
+        Some(Ok(tungstenite::Message::Close(frame))) => Some(Err(TransportError::Closed {
+            code: frame.map(|f| u16::from(f.code)),
+        })),
+        // Never reached: poll_next skips control frames before translating.
+        Some(Ok(
+            tungstenite::Message::Ping(_)
+            | tungstenite::Message::Pong(_)
+            | tungstenite::Message::Frame(_),
+        )) => None,
+        Some(Err(e)) => Some(Err(TransportError::Io(e.to_string()))),
     }
 }
 

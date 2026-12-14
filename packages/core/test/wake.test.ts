@@ -284,4 +284,67 @@ describe.skipIf(!present)("Bun host: partyline wake stream", () => {
     await elsewhere.until(() => elsewhere.frames.length >= 2, "event");
     await elsewhere.close();
   });
+
+  test("the wake path is matched from the start, so a longer path passes through", async () => {
+    const { host } = await serve();
+    const { board } = await host.create();
+    const wake = wakeHandler({ host, authenticate: (t) => TOKENS[t], onError: () => {} });
+    const req = (path: string) => new Request(`http://127.0.0.1${path}?v=1`, { headers: { Authorization: "Bearer tok-bob" } });
+    const srv = {} as Parameters<typeof wake.fetch>[1];
+    expect(await wake.fetch(req(`/api/boards/${board}/partyline/wake/bob`), srv)).toBeUndefined();
+    expect((await wake.fetch(req(`/boards/${board}/partyline/wake/bob`), srv))?.status).toBe(426);
+  });
+
+  test("a stream that fails to open is closed with 1011 and reported", async () => {
+    const { host } = await serve();
+    const { board } = await host.create();
+    const errors: unknown[] = [];
+    const failing = {
+      moved: (b: string) => host.moved(b),
+      has: (b: string) => host.has(b),
+      unavailable: () => host.unavailable(),
+      openWake: async () => {
+        throw new Error("store gone");
+      },
+      closeWake: () => {},
+    };
+    const wake = wakeHandler({ host: failing, authenticate: (t) => TOKENS[t], onError: (e) => errors.push(e) });
+    const server = Bun.serve({
+      port: 0,
+      websocket: wake.websocket,
+      async fetch(req, srv) {
+        return (await wake.fetch(req, srv)) ?? new Response("no", { status: 404 });
+      },
+    });
+    cleanup.push(() => server.stop(true));
+    const ws = partyline(`ws://127.0.0.1:${server.port}/boards/${board}/partyline/wake/bob?v=1&token=tok-bob`);
+    expect(await ws.closedWith()).toMatchObject({ code: 1011 });
+    expect(errors).toHaveLength(1);
+  });
+
+  test("a delivery that throws does not cost the listeners their event", async () => {
+    const host = await BoardHost.start({
+      dir: tempDir(),
+      wasm: readFileSync(WASM),
+      policy: () => policy,
+      // A reporter that throws: the hub's error path then throws out of deliver.
+      onError: () => {
+        throw new Error("reporter down");
+      },
+      locator: (b) => `https://a.test/boards/${b}`,
+    });
+    cleanup.push(() => host.close());
+    const { board } = await host.create();
+    const socket = {
+      send(frame: string) {
+        if (frame.includes('"t":"event"')) throw new Error("socket closing");
+      },
+      close() {},
+    };
+    expect(await host.openWake(board, "bob", socket, undefined)).toBeUndefined();
+    const listened: unknown[] = [];
+    host.subscribe((e) => listened.push(e));
+    expect(await host.send("alice", message(board, "m1"))).toHaveProperty("ok");
+    expect(listened).toHaveLength(1);
+  });
 });

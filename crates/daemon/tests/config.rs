@@ -25,11 +25,11 @@ ticket = "{}"
 
 [[boards.agents]]
 id = "codex@cave"
-token_file = "tokens/codex"
+token_file = " tokens/codex "
 
 [[boards.agents]]
 id = "claude-code@cave"
-token_env = "CLAUDE_TOKEN"
+token_env = " CLAUDE_TOKEN "
 "#,
         ticket(&https())
     );

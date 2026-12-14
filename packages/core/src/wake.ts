@@ -28,7 +28,8 @@ type Json = Record<string, unknown>;
 
 /** The spec's agent_id grammar (section 2). `@board` and other board names never match. */
 const AGENT_ID = /^[A-Za-z0-9._:/+-][A-Za-z0-9._:@/+-]{0,255}$/;
-const PATH = /\/boards\/([^/]+)\/partyline\/([^/]+)\/([^/]+)$/;
+// Anchored at both ends: a home locator has no path before /boards/ (section 12.1).
+const PATH = /^\/boards\/([^/]+)\/partyline\/([^/]+)\/([^/]+)$/;
 
 /** What the stream needs from a host. BoardHost implements it. */
 export interface WakeHost {
@@ -174,7 +175,15 @@ export function wakeHandler(options: WakeOptions): WakeHandler {
         ws.close(data.refuse.code, data.refuse.reason);
         return;
       }
-      const refused = await host.openWake(data.board, data.agent, ws, data.cursor);
+      let refused: Awaited<ReturnType<WakeHost["openWake"]>>;
+      try {
+        refused = await host.openWake(data.board, data.agent, ws, data.cursor);
+      } catch (e) {
+        // A server error: the client retries with backoff.
+        report(e);
+        ws.close(1011, "server error");
+        return;
+      }
       if (refused) {
         // The board moved, or stopped serving, since the upgrade.
         ws.close("error" in refused ? CLOSE.forbidden : 1011, "board unavailable");

@@ -784,7 +784,7 @@ export class BoardHost {
           transaction: (fn) => db.transaction(fn)(),
         },
         (agent) => this.#sockets.get(board)?.get(agent) ?? [],
-        { onError: (e) => this.#onError(e, { board, during: "wake" }) },
+        { onError: (e) => this.#onError(e, { board, during: "wake" }), inTransaction: () => db.inTransaction },
       );
       const bunBoard = new BunBoard(core, db, policy, {
         beforeCommit: (c) => this.#stage(board, hub, c),
@@ -833,14 +833,30 @@ export class BoardHost {
   #emit(board: string, hub: Hub, committed: Committed): void {
     const frames = this.#staged.get(committed);
     this.#staged.delete(committed);
-    for (const [recipient, frame] of frames ?? []) hub.deliver(recipient, frame);
+    // Each delivery on its own: one that throws (a reporter that throws, say)
+    // must not cost the other recipients or the listeners below their event.
+    for (const [recipient, frame] of frames ?? []) {
+      try {
+        hub.deliver(recipient, frame);
+      } catch (e) {
+        try {
+          this.#onError(e, { board, during: "wake" });
+        } catch {
+          // The reporter already failed once; keep going.
+        }
+      }
+    }
     for (const raw of committed.wake) {
       const event = raw as WakeEvent;
       for (const listener of this.#listeners) {
         try {
           listener(event);
         } catch (e) {
-          this.#onError(e, { board, during: "wake listener" });
+          try {
+            this.#onError(e, { board, during: "wake listener" });
+          } catch {
+            // A reporter that throws must not skip the other listeners.
+          }
         }
       }
     }

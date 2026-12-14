@@ -143,10 +143,11 @@ async fn run(path: &Path) -> Result<(), String> {
         let _ = shutdown_tx.send(true);
     });
     let ends = daemon.run(config.boards, shutdown_rx).await;
-    store
-        .call(|s| s.checkpoint())
-        .await
-        .map_err(|e| e.to_string())?;
+    // The WAL keeps every write either way; a blocked fold only leaves a
+    // larger WAL file for the next start, so it is a warning, not a failure.
+    if let Err(e) = store.call(|s| s.checkpoint()).await {
+        tracing::warn!(error = %e, "could not fold the WAL back at shutdown");
+    }
     // A board that stopped for any reason but shutdown is a failure, so a
     // service manager sees the daemon fail instead of exit cleanly.
     let failed: Vec<String> = ends
@@ -204,14 +205,16 @@ async fn claim(path: &Path, c: Claim) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
     // One more try after following a move.
-    for attempt in 0..2 {
+    let mut followed = false;
+    loop {
         let api = RmcpBoardApi::new(&endpoint, &home, &ticket.board, token.clone());
         match pickup::claim(&store, &api, &c).await {
             Ok((receipt, _)) => {
                 println!("{}", receipt.text);
                 return Ok(());
             }
-            Err(ClaimError::Api(e)) if e.is_moved() && attempt == 0 => {
+            Err(ClaimError::Api(e)) if e.is_moved() && !followed => {
+                followed = true;
                 let fetcher = HttpFetcher::new(endpoint.clone())?;
                 match refresh_home(&store, &fetcher, &ticket)
                     .await
@@ -227,7 +230,6 @@ async fn claim(path: &Path, c: Claim) -> Result<(), String> {
             Err(e) => return Err(e.to_string()),
         }
     }
-    Err("the board kept moving".into())
 }
 
 async fn pickups(

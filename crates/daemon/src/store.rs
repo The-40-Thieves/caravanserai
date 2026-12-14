@@ -138,9 +138,11 @@ impl Store {
                 .map_err(|e| StoreError(format!("cannot create {}: {e}", dir.display())))?;
         }
         let conn = Connection::open(path)?;
+        // Before anything that takes a lock, so a second process opening the
+        // store waits instead of failing at once on the switch to WAL.
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         Store::init(conn)
     }
 
@@ -357,11 +359,19 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Fold the WAL back into the main file. Called at shutdown.
+    /// Fold the WAL back into the main file. Called at shutdown. Fails when
+    /// another connection kept the checkpoint from finishing (SQLite's busy
+    /// flag), so the caller does not report a clean fold that did not happen.
     pub fn checkpoint(&self) -> Result<()> {
-        self.lock()
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        let busy: Option<i64> = self
+            .lock()
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
             .optional()?;
+        if busy == Some(1) {
+            return Err(StoreError(
+                "the WAL checkpoint was blocked by another connection".into(),
+            ));
+        }
         Ok(())
     }
 }

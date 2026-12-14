@@ -202,9 +202,11 @@ impl Config {
                 }
                 let token = match (a.token_file, a.token_env) {
                     (Some(file), None) if !file.trim().is_empty() => {
-                        TokenSource::File(resolve(base, &file))
+                        TokenSource::File(resolve(base, file.trim()))
                     }
-                    (None, Some(name)) if !name.trim().is_empty() => TokenSource::Env(name),
+                    (None, Some(name)) if !name.trim().is_empty() => {
+                        TokenSource::Env(name.trim().to_owned())
+                    }
                     (Some(_), Some(_)) => {
                         return Err(format!(
                             "{at}: give exactly one of token_file or token_env, not both"

@@ -75,6 +75,9 @@ pub struct Daemon {
     pub partyline: ClientConfig,
     /// The wait before reopening a socket the server closed normally.
     pub restart_delay: Duration,
+    /// The first wait before reading again an inbox that still holds
+    /// deliveries (see `syncer`).
+    pub follow_up: Duration,
 }
 
 impl Daemon {
@@ -91,6 +94,7 @@ impl Daemon {
             endpoint,
             partyline: ClientConfig::default(),
             restart_delay: Duration::from_secs(5),
+            follow_up: Duration::from_secs(30),
         })
     }
 
@@ -287,6 +291,16 @@ impl Daemon {
     }
 
     /// Run syncs when asked, one at a time.
+    ///
+    /// Besides wake events, two things schedule a read on a timer:
+    ///
+    /// * A page that still holds deliveries. `inbox` reads after the board's
+    ///   cursor and `ack` emits no wake event, so once the agent acks, the
+    ///   deliveries past a full (or byte-capped) page would otherwise wait
+    ///   for an unrelated wake. The wait starts at `follow_up` and doubles,
+    ///   up to eight times that, while nothing new turns up.
+    /// * A read refused as `moved`. If the supervisor finds the board did
+    ///   move, it stops this task; if not, the read is retried with backoff.
     async fn syncer(
         self,
         board: String,
@@ -297,12 +311,22 @@ impl Daemon {
         signals: mpsc::UnboundedSender<Signal>,
     ) {
         let mut failures: u32 = 0;
+        let mut idle: u32 = 0;
+        let mut retry_at: Option<tokio::time::Instant> = None;
         loop {
+            let timer = async {
+                match retry_at {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 biased;
                 () = stopped(&mut done) => return,
                 () = wake.notified() => {}
+                () = timer => {}
             }
+            retry_at = None;
             match sync(
                 &self.store,
                 api.as_ref(),
@@ -315,26 +339,32 @@ impl Daemon {
                 Ok(report) => {
                     failures = 0;
                     if report.dispatched > 0 {
+                        idle = 0;
                         tracing::info!(%board, %agent, dispatched = report.dispatched, highest = report.highest, "dispatched new deliveries");
                     } else {
+                        idle = idle.saturating_add(1);
                         tracing::debug!(%board, %agent, highest = report.highest, "nothing new in the inbox");
                     }
-                }
-                Err(SyncError::Api(e)) if e.is_moved() => {
-                    tracing::warn!(%board, %agent, error = %e, "the board refused the inbox read as moved");
-                    let _ = signals.send(Signal::CheckHome {
-                        agent: agent.clone(),
-                        closed: false,
-                    });
+                    if report.pending > 0 {
+                        let wait = self.follow_up.saturating_mul(1 << idle.min(3));
+                        retry_at = Some(tokio::time::Instant::now() + wait);
+                    } else {
+                        idle = 0;
+                    }
                 }
                 Err(e) => {
                     failures = failures.saturating_add(1);
                     let wait = Duration::from_secs(1u64 << failures.min(6));
-                    tracing::warn!(%board, %agent, error = %e, retry_in = ?wait, "sync failed");
-                    tokio::select! {
-                        () = stopped(&mut done) => return,
-                        () = tokio::time::sleep(wait) => wake.notify_one(),
+                    if matches!(&e, SyncError::Api(api) if api.is_moved()) {
+                        tracing::warn!(%board, %agent, error = %e, retry_in = ?wait, "the board refused the inbox read as moved");
+                        let _ = signals.send(Signal::CheckHome {
+                            agent: agent.clone(),
+                            closed: false,
+                        });
+                    } else {
+                        tracing::warn!(%board, %agent, error = %e, retry_in = ?wait, "sync failed");
                     }
+                    retry_at = Some(tokio::time::Instant::now() + wait);
                 }
             }
         }
@@ -433,7 +463,11 @@ impl Daemon {
             }
             ClientEvent::Status(status) => match status {
                 Status::Open => {
-                    tracing::info!(%board, %agent, "wake stream open");
+                    // Read the inbox once the stream is live: a delivery
+                    // committed between the last read and the hello is in
+                    // neither, as a fresh subscription gets no backlog.
+                    tracing::info!(%board, %agent, "wake stream open; reading the inbox");
+                    wake.notify_one();
                     None
                 }
                 Status::Idle | Status::Connecting => None,

@@ -9,7 +9,8 @@
 //! board's stored cursor (section 9.2). So while more than [`INBOX_LIMIT`]
 //! deliveries are unacked, the daemon sees only the first ones, and the
 //! rest reach the dispatcher once the agent acks. A sync that hits that
-//! wall logs a warning, so it is never silent.
+//! limit logs a warning, so it is never silent, and [`SyncReport::pending`]
+//! tells the caller to read again later, as an ack emits no wake event.
 
 use std::io::Write as _;
 
@@ -98,6 +99,12 @@ pub struct SyncReport {
     /// The delivery epoch differed from the stored one, so local state was
     /// treated as stale.
     pub new_epoch: bool,
+    /// How many deliveries the page held, new or not. While it is above
+    /// zero the board may hold more past the page, so read again later.
+    pub pending: usize,
+    /// The page held [`INBOX_LIMIT`] items, so deliveries past it are hidden
+    /// until the agent acks.
+    pub full: bool,
 }
 
 /// Why a sync failed.
@@ -138,7 +145,8 @@ pub async fn sync(
     agent: &str,
 ) -> Result<SyncReport, SyncError> {
     let page = api.inbox(Some(INBOX_LIMIT)).await.map_err(SyncError::Api)?;
-    let full = page.items.len() >= INBOX_LIMIT as usize;
+    let pending = page.items.len();
+    let full = pending >= INBOX_LIMIT as usize;
     let (b, a) = (board.to_owned(), agent.to_owned());
     let stored = store.call(move |s| s.dispatched(&b, &a)).await?;
     let (mut highest, new_epoch) = match &stored {
@@ -162,12 +170,13 @@ pub async fn sync(
         .collect();
     fresh.sort_by_key(|i| i.dseq);
     let dispatched = fresh.len();
-    if full && dispatched == 0 {
+    if full {
         tracing::warn!(
             board,
             agent,
             limit = INBOX_LIMIT,
-            "the inbox is full of unacked deliveries; newer ones reach the dispatcher only after the agent acks"
+            dispatched,
+            "the inbox page is full of unacked deliveries; newer ones reach the dispatcher only after the agent acks"
         );
     }
     if let Some(last) = fresh.last() {
@@ -188,5 +197,7 @@ pub async fn sync(
         dispatched,
         highest,
         new_epoch,
+        pending,
+        full,
     })
 }

@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use caravanserai_core::Ticket;
 use caravanserai_daemon::Endpoint;
+use caravanserai_daemon::api::{ApiError, Refusal};
 use caravanserai_daemon::config::{AgentConfig, BoardConfig, TokenSource};
 use caravanserai_daemon::daemon::{BoardEnd, Daemon};
 use caravanserai_daemon::store::Store;
@@ -150,6 +151,11 @@ struct Rig {
 }
 
 fn start(ticket_home: String, key: &str) -> Rig {
+    start_with(ticket_home, key, Duration::from_millis(100))
+}
+
+/// A rig whose follow-up reads wait `follow_up` at first.
+fn start_with(ticket_home: String, key: &str, follow_up: Duration) -> Rig {
     let dir = common::temp_dir("wake");
     let token = dir.join("token");
     std::fs::write(&token, "secret-token\n").unwrap();
@@ -171,6 +177,7 @@ fn start(ticket_home: String, key: &str) -> Rig {
             ..ClientConfig::default()
         },
         restart_delay: Duration::from_millis(50),
+        follow_up,
     };
     let config = BoardConfig {
         ticket: Ticket {
@@ -349,5 +356,72 @@ async fn a_4403_without_a_move_is_retried_after_a_wait() {
     assert_eq!(rig.fetcher.fetched(), [home1]);
     drop(again);
     assert!(!rig.run.is_finished(), "the board must keep serving");
+    assert_eq!(rig.stop().await, BoardEnd::Shutdown);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_inbox_is_read_again_once_the_stream_opens() {
+    let (_, key) = board_key(7);
+    let (port, mut conns) = server().await;
+    let rig = start_with(home(port), &key, Duration::from_secs(3600));
+
+    let mut conn = next(&mut conns).await;
+    eventually("the first sync", || rig.recorder.dseqs() == [1]).await;
+
+    // A delivery lands after the first read but before the hello. A fresh
+    // subscription gets no backlog, so only a read on open finds it.
+    rig.board.set_page(
+        EPOCH,
+        vec![
+            item(1, "assign", Some("THE-1")),
+            item(2, "assign", Some("THE-2")),
+        ],
+    );
+    conn.hello("7.0").await;
+    eventually("a sync on open", || rig.recorder.dseqs() == [1, 2]).await;
+    assert_eq!(rig.stop().await, BoardEnd::Shutdown);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_inbox_that_holds_deliveries_is_read_again_without_a_wake() {
+    let (_, key) = board_key(7);
+    let (port, mut conns) = server().await;
+    let rig = start(home(port), &key);
+
+    // No hello and no event: only the follow-up timer reads again.
+    let _conn = next(&mut conns).await;
+    eventually("the first sync", || rig.recorder.dseqs() == [1]).await;
+
+    // The agent acks the first page (which emits no wake event) and the
+    // board now serves what was hidden past it.
+    rig.board
+        .set_page(EPOCH, vec![item(2, "assign", Some("THE-2"))]);
+    eventually("a follow-up read", || rig.recorder.dseqs() == [1, 2]).await;
+    assert_eq!(rig.stop().await, BoardEnd::Shutdown);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_moved_inbox_read_is_retried_when_the_home_is_unchanged() {
+    let (k, key) = board_key(7);
+    let (port, mut conns) = server().await;
+    let home1 = home(port);
+    let rig = start_with(home1.clone(), &key, Duration::from_secs(3600));
+
+    // The first read is refused as moved, but the newest home record still
+    // names this home.
+    *rig.board.inbox_error.lock().unwrap() = Some(ApiError::Refused(Refusal {
+        code: "moved".into(),
+        message: "moved".into(),
+        details: None,
+    }));
+    rig.fetcher
+        .serve(&home1, Ok(home_record(&k, &key, &home1, 1)));
+    let _conn = next(&mut conns).await;
+    eventually("a home check", || !rig.fetcher.fetched().is_empty()).await;
+    assert!(rig.recorder.dseqs().is_empty());
+
+    // The refusal passes: the read is retried with no wake event.
+    *rig.board.inbox_error.lock().unwrap() = None;
+    eventually("a retried read", || rig.recorder.dseqs() == [1]).await;
     assert_eq!(rig.stop().await, BoardEnd::Shutdown);
 }

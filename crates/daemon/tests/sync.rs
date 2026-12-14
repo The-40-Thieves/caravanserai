@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use caravanserai_daemon::api::ApiError;
 use caravanserai_daemon::pickup::{Claim, ClaimError, claim};
 use caravanserai_daemon::store::Store;
-use caravanserai_daemon::sync::{DispatchLine, SyncError, sync};
+use caravanserai_daemon::sync::{DispatchLine, INBOX_LIMIT, SyncError, sync};
 use common::{B, EPOCH, EPOCH2, FakeBoard, Recorder, item};
 use serde_json::json;
 
@@ -44,6 +44,29 @@ async fn only_new_dseqs_are_dispatched_and_nothing_is_acked() {
 
     assert_eq!(board.acks.load(Ordering::SeqCst), 0);
     assert_eq!(board.inbox_calls(), 3);
+}
+
+#[tokio::test]
+async fn a_full_page_is_reported_even_when_some_of_it_is_new() {
+    let store = Store::open_in_memory().unwrap();
+    let limit = i64::from(INBOX_LIMIT);
+    let board = FakeBoard::with_page(EPOCH, (1..=limit).map(|d| item(d, "note", None)).collect());
+    let rec = Recorder::default();
+    let r = sync(&store, board.as_ref(), &rec, B, AGENT).await.unwrap();
+    assert_eq!((r.dispatched, r.pending, r.full), (200, 200, true));
+
+    // The agent acked half; the page fills again with 100 new items.
+    board.set_page(
+        EPOCH,
+        (101..=limit + 100).map(|d| item(d, "note", None)).collect(),
+    );
+    let r = sync(&store, board.as_ref(), &rec, B, AGENT).await.unwrap();
+    assert_eq!((r.dispatched, r.pending, r.full), (100, 200, true));
+
+    // An empty inbox: nothing pending, nothing to read again.
+    board.set_page(EPOCH, vec![]);
+    let r = sync(&store, board.as_ref(), &rec, B, AGENT).await.unwrap();
+    assert_eq!((r.pending, r.full), (0, false));
 }
 
 #[tokio::test]
