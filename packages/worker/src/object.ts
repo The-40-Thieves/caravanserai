@@ -178,6 +178,14 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
       return this.#with((o) => o.board.read(limit === undefined ? { op: "ready", agent } : { op: "ready", agent, limit }));
     }
 
+    async cards(agent: string, query: { card?: string; state?: string; after_updated?: number; after?: string; limit?: number }): Promise<Json> {
+      return this.#with((o) => o.board.read({ op: "cards", agent, ...query }));
+    }
+
+    async hosted(): Promise<boolean> {
+      return this.#identity() !== undefined || movedTo(this.#store) !== undefined;
+    }
+
     /**
      * Expire every passed lease now, in as many batches as it takes, and
      * drain the cascades they queue. A host error if an expiry failed.

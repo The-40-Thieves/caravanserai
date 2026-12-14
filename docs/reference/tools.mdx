@@ -97,5 +97,5 @@ Before anything reaches the board, the tools refuse with `bad_request` (`details
 Members that end up in an envelope are checked by the board, which refuses them with `bad_envelope` exactly as it would through `send`.
 
 <Note>
-Coming soon: A2A endpoints that project cards as A2A tasks (THE-1930). They are not part of the MCP surface above.
+Each board also serves its cards read-only as A2A 1.0 tasks (`GetTask`, `ListTasks`) at `/boards/{board}/a2a`. That endpoint is not part of the MCP surface above; see [Concepts](/concepts#a2a-and-versioning).
 </Note>

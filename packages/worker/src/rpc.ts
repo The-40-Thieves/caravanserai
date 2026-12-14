@@ -9,6 +9,13 @@ export interface BoardRpc {
   inbox(agent: string, limit?: number): Promise<Json>;
   ack(agent: string, epoch: string, through: number): Promise<Json>;
   ready(agent: string, limit?: number): Promise<Json>;
+  /**
+   * The cards `agent` may see, for the A2A projection: its own cards as a
+   * party and its `ready` list (`cards` in the core). Read-only.
+   */
+  cards(agent: string, query: { card?: string; state?: string; after_updated?: number; after?: string; limit?: number }): Promise<Json>;
+  /** Whether this board was created here (live or moved). Never loads the key. */
+  hosted(): Promise<boolean>;
   sweep(): Promise<Json>;
   /** The new home's locator once the board has moved, else null. Never loads the key. */
   moved(): Promise<string | null>;

@@ -48,6 +48,8 @@ describe.skipIf(!present)("conformance: durable object host", () => {
         key,
         locator,
         mcp,
+        a2a: at(prefix, `/boards/${board}/a2a`),
+        agentCard: at(prefix, `/boards/${board}/.well-known/agent-card.json`),
         agent: (name) => mcpAgent(mcp, token(name)),
         withToken: (t) => mcpAgent(mcp, t),
         knobs: setKnobs,

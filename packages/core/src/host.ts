@@ -9,8 +9,9 @@
 //   host.lock        held under an exclusive SQLite lock by the owning host
 //
 // Transports sit on top of this: the MCP tool surface (mcp.ts, THE-1923)
-// calls send/inbox/ack/ready, and the partyline wake stream (wake.ts,
-// THE-1926) calls openWake/closeWake. Each board keeps its wake events in its
+// calls send/inbox/ack/ready, the A2A projection (a2a.ts, THE-1930) calls
+// cards, and the partyline wake stream (wake.ts, THE-1926) calls
+// openWake/closeWake. Each board keeps its wake events in its
 // own store, written in the same transaction as the write that produced
 // them (the hub of hub.ts, shared with the Durable Object host), and sends
 // them to the recipient's open sockets once that write has committed.
@@ -24,6 +25,7 @@ import { Database } from "bun:sqlite";
 import type { Tracer } from "@opentelemetry/api";
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import type { CardQuery } from "./a2a";
 import { checkKey, movedTo, type Store, storedHomeRecord } from "./board";
 import { BunBoard, type Committed, type Policy } from "./bun";
 import { CLOSE, type Cursor, Hub, type HubSocket } from "./hub";
@@ -621,6 +623,14 @@ export class BoardHost {
 
   ready(board: string, agent: string, limit?: number): Promise<Json> {
     return this.#with(board, (o) => o.board.read(limit === undefined ? { op: "ready", agent } : { op: "ready", agent, limit }));
+  }
+
+  /**
+   * The cards an agent may see, for the A2A projection (a2a.ts): its own
+   * cards as a party, and its `ready` list. Read-only.
+   */
+  cards(board: string, agent: string, query: CardQuery = {}): Promise<Json> {
+    return this.#with(board, (o) => o.board.read({ op: "cards", agent, ...query }));
   }
 
   /**

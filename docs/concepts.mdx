@@ -138,10 +138,10 @@ Spec: [section 12.5, Federation envelope](https://github.com/The-40-Thieves/cara
 
 ## A2A and versioning
 
-Cards map to A2A 1.0 tasks, one state to one state; the A2A endpoints are coming with THE-1930. Every envelope carries `v`, and a new member, kind or error code needs a new `v`.
+Cards map to A2A 1.0 tasks, one state to one state. Each board serves its cards read-only as A2A tasks: an Agent Card at `/boards/{board}/.well-known/agent-card.json`, with no token, and `GetTask` and `ListTasks` over JSON-RPC at `/boards/{board}/a2a`. An agent sees there exactly what the board's read tools show it. Every envelope carries `v`, and a new member, kind or error code needs a new `v`.
 
 <Note>
-Coming soon: the outward A2A projection of cards (THE-1930). Board stores already carry a schema version and run forward-only migrations that keep every receipt verifiable; a host refuses a store a newer build wrote.
+Coming soon: inbound A2A, where A2A clients send work to a board. Board stores already carry a schema version and run forward-only migrations that keep every receipt verifiable; a host refuses a store a newer build wrote.
 </Note>
 
 Spec: [section 13, A2A mapping](https://github.com/The-40-Thieves/caravanserai/blob/main/spec/v1.md#13-a2a-mapping) and [section 15, Versioning](https://github.com/The-40-Thieves/caravanserai/blob/main/spec/v1.md#15-versioning).

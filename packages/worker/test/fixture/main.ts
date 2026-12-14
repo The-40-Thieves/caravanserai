@@ -22,6 +22,9 @@
 //                                     { version } in, the error and what is stored out
 //   GET  /test/spans                  the spans this isolate recorded (THE-1935)
 //
+// Home B signs its boards' A2A Agent Cards with CARD_KEY, a test-only key
+// that is no board's key (spec section 8.3); home A serves them unsigned.
+//
 // An operator call the board object refuses answers 409
 // `{ refused: <refusal>, during }`; any other failure is thrown.
 
@@ -75,6 +78,15 @@ const TEST_KEY = {
   d: "i4dJGxWx8qTEmVREgnn37UFa8_JidkZK9Db6MzvlfUQ",
 };
 const signingKey = createPrivateKey({ key: TEST_KEY, format: "jwk" });
+
+/** A fixed, test-only Agent Card key for home B. Its public half: `x`. */
+export const CARD_KEY = {
+  kty: "OKP",
+  crv: "Ed25519",
+  x: "sqQU0o9F6wmkc01SiHf6oHCKK2761vzQdH9IKsmUWwE",
+  d: "Us2cX79y4qubzlKAHDtG735rpOfWw-CSemtvnVC7fW4",
+};
+const cardKey = createPrivateKey({ key: CARD_KEY, format: "jwk" });
 
 /** Boards whose receipts the host signs (spec section 14, receipt signer). */
 export const SignedBoard = boardObject<Env>({
@@ -147,10 +159,13 @@ export const Board = testBoard();
 export const BoardB = testBoard();
 type TestBoard = InstanceType<typeof Board>;
 
-const worker = (boards: (env: Env) => Namespace, origin: string) =>
+const worker = (boards: (env: Env) => Namespace, origin: string, signCards = false) =>
   boardWorker<Env, { broken?: boolean }>({
     boards,
     origin: () => origin,
+    ...(signCards && {
+      cardSigner: () => ({ kid: "test-card-key", sign: (message: Uint8Array) => new Uint8Array(sign(null, message, cardKey)) }),
+    }),
     authorizationServers: () => ["https://issuer.test"],
     identify: (auth, props) => {
       if (props.broken) throw new Error("identify is misconfigured");
@@ -177,7 +192,7 @@ const HOMES = {
   a: { prefix: "", origin: "https://a.home.test", boards: (env: Env) => env.BOARDS },
   b: { prefix: "/b", origin: "https://b.home.test", boards: (env: Env) => env.BOARDS_B },
 };
-const apps = { a: worker(HOMES.a.boards, HOMES.a.origin), b: worker(HOMES.b.boards, HOMES.b.origin) };
+const apps = { a: worker(HOMES.a.boards, HOMES.a.origin), b: worker(HOMES.b.boards, HOMES.b.origin, true) };
 
 export default {
   async fetch(request, env, ctx) {
