@@ -84,6 +84,10 @@ function finish(span: Span | undefined, attributes: Record<string, string | numb
       span.setAttribute(SPAN_ATTR.errorCode, errorCode);
       span.setStatus({ code: SpanStatusCode.ERROR, message: errorCode });
     }
+  } catch {
+    // Observation only: the span still ends below.
+  }
+  try {
     span.end();
   } catch {
     // Observation only.

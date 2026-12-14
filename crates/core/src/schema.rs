@@ -238,7 +238,12 @@ pub fn check_statement(statement: &str) -> std::result::Result<(), String> {
     // the checks below, which read only the opening words, and hosts differ
     // on whether they run it at all. A trigger body needs its own `;`s; any
     // trigger that names a covered table is refused below anyway.
-    let lower = statement.to_ascii_lowercase();
+    // Comments are not SQL: read the statement without them, or a comment
+    // could supply the allowed opening words (`/* create table */ UPDATE
+    // receipts ..`). String literals stay, since SQLite may read a quoted
+    // string as a table name; a name inside one is refused, never ignored.
+    let code = strip_comments(statement);
+    let lower = code.to_ascii_lowercase();
     if !lower.trim_start().starts_with("create trigger") && has_second_statement(statement) {
         return Err(format!(
             "a migration entry must hold one statement: {statement}"
@@ -271,6 +276,49 @@ pub fn check_statement(statement: &str) -> std::result::Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// `sql` with each comment (`--` to end of line, `/* .. */`) replaced by a
+/// space. Strings and quoted names are copied as they are.
+fn strip_comments(sql: &str) -> String {
+    let b = sql.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            q @ (b'\'' | b'"' | b'`' | b'[') => {
+                let close = if q == b'[' { b']' } else { q };
+                let start = i;
+                i += 1;
+                while i < b.len() && b[i] != close {
+                    i += 1;
+                }
+                i = (i + 1).min(b.len());
+                out.extend_from_slice(&b[start..i]);
+                continue;
+            }
+            b'-' if b.get(i + 1) == Some(&b'-') => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+                out.push(b' ');
+                continue;
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i < b.len() && !(b[i] == b'*' && b.get(i + 1) == Some(&b'/')) {
+                    i += 1;
+                }
+                i = (i + 2).min(b.len());
+                out.push(b' ');
+                continue;
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    // Only ASCII bytes were removed or added, so this stays UTF-8.
+    String::from_utf8(out).unwrap_or_default()
 }
 
 /// Whether `sql` has anything but whitespace or comments after a `;` that is
@@ -405,6 +453,11 @@ mod tests {
             "CREATE TABLE IF NOT EXISTS x (a INT); DELETE FROM receipts",
             "ALTER TABLE messages ADD COLUMN n TEXT; UPDATE meta SET v = '0' WHERE k = 'head'",
             "CREATE INDEX i ON cards (id);DELETE FROM cards",
+            // A comment cannot supply an allowed opening.
+            "/* CREATE TABLE x */ UPDATE receipts SET body = ''",
+            "-- create index\nDELETE FROM messages",
+            "/* create table */ DELETE FROM meta",
+            "/**/CREATE TRIGGER t AFTER INSERT ON cards BEGIN DELETE FROM receipts; END",
         ] {
             assert!(check_statement(bad).is_err(), "{bad}");
         }
@@ -420,6 +473,8 @@ mod tests {
             "CREATE TABLE IF NOT EXISTS notes (a TEXT DEFAULT ';x');",
             "CREATE INDEX IF NOT EXISTS n ON cards (id); -- done",
             "CREATE TRIGGER t AFTER INSERT ON cards BEGIN SELECT 1; END",
+            "/* note */ CREATE INDEX IF NOT EXISTS n ON cards (id)",
+            "-- add a column\nALTER TABLE messages ADD COLUMN tag TEXT",
         ] {
             check_statement(good).unwrap();
         }

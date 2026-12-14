@@ -10,7 +10,7 @@ import { BoardHost, type WakeSocket } from "../src/host";
 import { mcpHandler } from "../src/mcp";
 import { ERROR_CODES, Metrics, OTHER, Registry, TOOL_LABELS, writeOutcome } from "../src/metrics";
 import { isLoopback, metricsHandler, serveMetrics } from "../src/metrics-endpoint";
-import { SPAN_ATTR, toolOutcome } from "../src/telemetry";
+import { SPAN_ATTR, toolOutcome, traceWrite } from "../src/telemetry";
 import { callTool, TOOL_NAMES } from "../src/tools";
 
 const WASM = new URL("../../../target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm", import.meta.url);
@@ -367,6 +367,23 @@ describe.skipIf(!present)("host telemetry", () => {
     for (const leak of ["tok-alice-secret", "tok-bob-secret", "alice", "bob", "m9", "exfiltrate"]) {
       expect(traced).not.toContain(leak);
     }
+  });
+
+  test("a span whose attributes throw is still ended", () => {
+    const { tracer, spans } = recordingTracer();
+    const throwing = {
+      ...tracer,
+      startSpan: (name: string, options?: SpanOptions) => {
+        const span = tracer.startSpan(name, options);
+        span.setAttributes = () => {
+          throw new Error("exporter down");
+        };
+        return span;
+      },
+    } as unknown as Tracer;
+    expect(traceWrite({ tracer: throwing }, undefined, "send", () => ({ ok: {} }))).toEqual({ ok: {} });
+    expect(spans).toHaveLength(1);
+    expect(spans[0]!.ended).toBe(true);
   });
 
   test("a tracer or recorder that throws never fails a write", async () => {
