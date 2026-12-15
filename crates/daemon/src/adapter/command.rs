@@ -100,6 +100,15 @@ async fn kill_tree(child: &mut tokio::process::Child) {
     let _ = child.kill().await;
 }
 
+/// Aborts a task when dropped: the stdin writer, which ends with its run.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Owns a wake command's `Child` from spawn, and ends the program and what
 /// it started if its run is dropped before the program exits: on daemon
 /// shutdown, say, or when the start fails after the spawn. The program runs
@@ -230,12 +239,15 @@ impl Adapter for CommandAdapter {
             // program reads, closes stdin or is killed. A program that
             // closes stdin unread is not an error: it may take its work from
             // the environment, which carries the card.
-            let program = cfg.program.clone();
-            tokio::spawn(async move {
+            // The run holds the writer and aborts it when it ends or is
+            // dropped, so a descendant that inherited stdin and never reads
+            // cannot keep the task and the pipe alive.
+            let (agent, for_log, program) = (wake.agent.clone(), card.clone(), cfg.program.clone());
+            let writer = AbortOnDrop(tokio::spawn(async move {
                 if let Err(e) = stdin.write_all(prompt.as_bytes()).await {
-                    tracing::info!(%program, error = %e, "the wake command closed stdin before reading the prompt");
+                    tracing::info!(%agent, card = for_log.as_deref().unwrap_or("none"), %program, error = %e, "the wake command's stdin took no prompt (closed unread, or the program ended)");
                 }
-            });
+            }));
             tracing::info!(
                 agent = %wake.agent,
                 card = card.as_deref().unwrap_or("none"),
@@ -245,6 +257,7 @@ impl Adapter for CommandAdapter {
             );
             let (program, timeout, agent) = (cfg.program.clone(), cfg.timeout, wake.agent.clone());
             let run: Run = Box::pin(async move {
+                let _writer = writer;
                 let status = match timeout {
                     // No limit: say so now and then, since the agent's later
                     // wakes wait for this run.

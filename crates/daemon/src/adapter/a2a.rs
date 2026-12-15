@@ -134,11 +134,12 @@ impl Adapter for A2aAdapter {
                 }
                 bytes.extend_from_slice(&chunk);
             }
-            // An empty 2xx (202 Accepted, 204) took the request and says
-            // nothing more: the wake reached the agent. A non-empty body
-            // that is not JSON still fails, since that is what a wrong URL
-            // (a login or index page) answers.
-            if bytes.trim_ascii().is_empty() {
+            // An empty 202 Accepted or 204 No Content took the request and
+            // says nothing more: the wake reached the agent. Any other
+            // answer must be JSON-RPC, so an empty 200 (a catch-all handler)
+            // or a body that is not JSON (a login or index page at a wrong
+            // URL) fails the wake rather than losing it.
+            if bytes.is_empty() && matches!(status.as_u16(), 202 | 204) {
                 tracing::info!(
                     agent = %wake.agent,
                     card = wake.card.as_deref().unwrap_or("none"),

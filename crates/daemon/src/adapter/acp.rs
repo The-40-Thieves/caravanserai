@@ -331,11 +331,20 @@ fn names_board(text: &str) -> bool {
     })
 }
 
-/// Log a notification. True when it reports that the board's MCP server
-/// did not start.
-/// True when a notice's text says something did not work.
+/// True when a notice's text says something did not work. Wording that
+/// denies a failure ("no errors", "without error") is taken out first, so a
+/// healthy report does not read as one.
 fn reports_failure(text: &str) -> bool {
-    const WORDS: [&str; 10] = [
+    const DENIED: [&str; 7] = [
+        "no errors",
+        "no error",
+        "0 errors",
+        "without errors",
+        "without error",
+        "no failures",
+        "did not fail",
+    ];
+    const WORDS: [&str; 17] = [
         "fail",
         "error",
         "could not",
@@ -346,11 +355,23 @@ fn reports_failure(text: &str) -> bool {
         "refused",
         "denied",
         "unavailable",
+        "did not",
+        "didn't",
+        "not start",
+        "not connect",
+        "timed out",
+        "timeout",
+        "crash",
     ];
-    let text = text.to_ascii_lowercase();
+    let mut text = text.to_ascii_lowercase();
+    for d in DENIED {
+        text = text.replace(d, " ");
+    }
     WORDS.iter().any(|w| text.contains(w))
 }
 
+/// Log a notification. True when it reports that the board's MCP server
+/// did not start.
 fn on_notification(ctx: &ReaderCtx, method: &str, params: Option<&Value>) -> bool {
     if method != "session/update" {
         return false;
@@ -817,6 +838,12 @@ mod tests {
         // A warning naming the board that reports no failure is not a refusal.
         let fine = json!({ "update": { "sessionUpdate": "notice", "severity": "warning", "title": "MCP token refreshed", "description": "caravanserai reconnected" } });
         assert!(!on_notification(&c, "session/update", Some(&fine)));
+        let healthy = json!({ "update": { "sessionUpdate": "notice", "severity": "warning", "title": "MCP check", "description": "caravanserai started with no errors" } });
+        assert!(!on_notification(&c, "session/update", Some(&healthy)));
+        for said in ["caravanserai did not start", "caravanserai timed out"] {
+            let n = json!({ "update": { "sessionUpdate": "notice", "severity": "warning", "title": "MCP server", "description": said } });
+            assert!(on_notification(&c, "session/update", Some(&n)), "{said}");
+        }
         let error = json!({ "update": { "sessionUpdate": "notice", "severity": "error", "title": "MCP", "description": "caravanserai" } });
         assert!(on_notification(&c, "session/update", Some(&error)));
         let chunk = json!({ "update": { "sessionUpdate": "agent_message_chunk", "_meta": { "claudeCode": { "servers": ["caravanserai"] } } } });

@@ -573,6 +573,16 @@ async fn the_a2a_adapter_sends_one_message_per_wake() {
     })
     .unwrap();
     assert!(accepted.start(&wake(&[6], None)).await.is_ok());
+    // An empty 200 is not an A2A answer: the wake fails and is retried.
+    let (url, _seen) = serve(Arc::new(|_: &Value| (200, Value::Null))).await;
+    let empty_ok = A2aAdapter::new(A2aWake {
+        url,
+        token: None,
+        timeout: Duration::from_secs(5),
+    })
+    .unwrap();
+    let err = empty_ok.start(&wake(&[6], None)).await.err().unwrap();
+    assert!(err.contains("not JSON"), "{err}");
 
     // A JSON-RPC error past the read limit still fails the wake.
     let (url, _seen) = serve(Arc::new(|req: &Value| {
