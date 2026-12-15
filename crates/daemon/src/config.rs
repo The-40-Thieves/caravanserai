@@ -130,14 +130,25 @@ pub enum Permission {
     Allow,
 }
 
-/// `adapter = "a2a"`.
-#[derive(Debug, Clone, PartialEq)]
+/// `adapter = "a2a"`. Its `Debug` output shows only the endpoint's origin,
+/// because the URL's path or query may carry a secret.
+#[derive(Clone, PartialEq)]
 pub struct A2aWake {
     /// The agent's A2A JSON-RPC endpoint.
     pub url: String,
     /// A bearer token for the endpoint.
     pub token: Option<TokenSource>,
     pub timeout: std::time::Duration,
+}
+
+impl std::fmt::Debug for A2aWake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("A2aWake")
+            .field("url", &crate::adapter::a2a::redacted_origin(&self.url))
+            .field("token", &self.token)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
 }
 
 /// The environment variables the daemon sets itself on every wake. A

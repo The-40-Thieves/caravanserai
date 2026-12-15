@@ -695,6 +695,21 @@ async fn a2a_errors_show_only_the_endpoint_origin() {
 }
 
 #[test]
+fn debug_output_shows_only_the_endpoint_origin() {
+    let cfg = A2aWake {
+        url: "https://agent.example:8443/a2a/s3cr3t-path-part?key=k3y-in-query".into(),
+        token: None,
+        timeout: Duration::from_secs(5),
+    };
+    let adapter = A2aAdapter::new(cfg.clone()).unwrap();
+    for shown in [format!("{cfg:?}"), format!("{adapter:?}")] {
+        assert!(shown.contains("https://agent.example:8443"), "{shown}");
+        assert!(!shown.contains("s3cr3t-path-part"), "{shown}");
+        assert!(!shown.contains("k3y-in-query"), "{shown}");
+    }
+}
+
+#[test]
 fn the_redacted_origin_keeps_scheme_host_and_port_only() {
     use caravanserai_daemon::adapter::a2a::redacted_origin;
     assert_eq!(

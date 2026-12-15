@@ -131,14 +131,21 @@ CREATE INDEX pickups_by_session ON pickups (session);
 ";
 
 /// Create `dir` private to this user, or check that an existing one is.
+/// Missing parents are created with the default mode; only `dir` itself is
+/// made private.
 #[cfg(unix)]
 pub fn private_dir(dir: &Path) -> Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-        .map_err(|e| StoreError(format!("cannot create {}: {e}", dir.display())))?;
+    let cannot_create =
+        |e: std::io::Error| StoreError(format!("cannot create {}: {e}", dir.display()));
+    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(cannot_create)?;
+    }
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => {}
+        Err(e) => return Err(cannot_create(e)),
+    }
     let mode = std::fs::metadata(dir)
         .map_err(|e| StoreError(format!("cannot read {}: {e}", dir.display())))?
         .permissions()
