@@ -320,26 +320,30 @@ async fn a_timeout_kills_the_processes_the_command_started() {
     adapter.start(&wake(&[1], None)).await.unwrap().await;
     let pid = std::fs::read_to_string(&pidfile).unwrap().trim().to_owned();
     // A killed process nobody reaped yet (a zombie) counts as dead.
-    let alive = || {
+    let alive = async || {
         if std::path::Path::new("/proc/self/stat").exists() {
             return std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| {
                 !s.rsplit_once(')')
                     .is_some_and(|(_, r)| r.trim_start().starts_with('Z'))
             });
         }
-        std::process::Command::new("kill")
+        tokio::process::Command::new("kill")
             .args(["-0", &pid])
             .stderr(std::process::Stdio::null())
             .status()
+            .await
             .is_ok_and(|s| s.success())
     };
     for _ in 0..40 {
-        if !alive() {
+        if !alive().await {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(!alive(), "the grandchild sleep {pid} outlived the timeout");
+    assert!(
+        !alive().await,
+        "the grandchild sleep {pid} outlived the timeout"
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 
