@@ -171,6 +171,27 @@ fn an_unversioned_store_is_stamped_as_the_baseline_without_rewriting_data() {
 }
 
 #[test]
+fn migration_2_counts_the_stored_bytes_of_a_version_1_store() {
+    let mut f = chain();
+    // A version 1 store: no usage table yet.
+    f.host.sql("DROP TABLE board_usage", &[]).unwrap();
+    f.host
+        .sql("UPDATE meta SET v = '1' WHERE k = ?", &[VERSION_KEY.into()])
+        .unwrap();
+
+    init(&mut f, MIGRATIONS).unwrap();
+    assert_eq!(version(&mut f), Some(SCHEMA_VERSION.to_string()));
+    // Counted by the migration, so no write (or refused write) counts it.
+    assert_eq!(
+        rows(&mut f, "SELECT v FROM board_usage WHERE k = 'stored_bytes'"),
+        rows(
+            &mut f,
+            "SELECT SUM(length(CAST(envelope AS BLOB))) FROM messages"
+        )
+    );
+}
+
+#[test]
 fn a_store_missing_a_baseline_table_gets_it_back() {
     let mut f = chain();
     f.host

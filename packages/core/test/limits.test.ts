@@ -200,4 +200,36 @@ describe.skipIf(!present)("admission limits on the Bun host", () => {
     // A sweep is unpaced: it drains whatever is queued now.
     expect(await host.sweep(board)).toEqual({ ok: {} });
   });
+
+  test("a passed lease expires while cascades wait on the pacer", async () => {
+    // One cascade every 1,000 seconds: the queue outlives the lease.
+    const { host, board, time, dir } = await start({ cascades: { perSecond: 0.001, burst: 1 }, cascadeBatch: 1 });
+    const send = (agent: string, e: Json) => host.send(agent, e) as Promise<Json>;
+    await send("alice", cardEnv(board, "r", "card.create", { id: "root" }, { title: "root" }));
+    for (const d of ["d1", "d2", "d3"]) {
+      await send("alice", cardEnv(board, `c-${d}`, "card.create", { id: d }, { title: d, prerequisites: [{ card: "root", on_failure: "cancel" }] }));
+    }
+    await send("alice", cardEnv(board, "l", "card.create", { id: "L" }, { title: "leased" }));
+    expect(await send("carol", cardEnv(board, "cl", "card.claim", { id: "L", generation: 1 }, { lease_ms: 60_000 }))).toHaveProperty("ok");
+    await send("bob", cardEnv(board, "claim", "card.claim", { id: "root", generation: 1 }, {}));
+    expect(await send("bob", cardEnv(board, "fail", "card.transition", { id: "root", generation: 2, lease_epoch: 1 }, { to: "failed" }))).toHaveProperty(
+      "cascades_pending",
+      true,
+    );
+
+    const count = (kind: string) => {
+      const db = new Database(join(dir, `${board}.sqlite`), { readonly: true });
+      try {
+        return (db.query("SELECT COUNT(*) FROM messages WHERE kind = ?").values(kind)[0] as number[])[0];
+      } finally {
+        db.close();
+      }
+    };
+    expect(count("card.cascade")).toBe(1);
+    expect(count("card.expire")).toBe(0);
+    await time.advance(60_000);
+    // L's lease passed while two cascades still wait: it expires anyway.
+    expect(count("card.expire")).toBe(1);
+    expect(count("card.cascade")).toBe(1);
+  });
 });

@@ -291,7 +291,12 @@ impl<S: Signer> Board<S> {
             )
             .into());
         }
-        schema::init_with(host, &self.id, nonce, migrations)
+        schema::init_with(host, &self.id, nonce, migrations)?;
+        // Count a missing stored-bytes total now, in the open's own
+        // transaction, so admission never counts it inside a write that
+        // it then refuses (and rolls back).
+        write::stored_bytes(host)?;
+        Ok(())
     }
 }
 

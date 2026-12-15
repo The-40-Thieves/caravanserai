@@ -298,7 +298,7 @@ export function approvalGate(config: { deny?: string[] } = {}): Policy["approve"
 }
 
 /** Admission that admits everything: for tests, or a host that limits writes elsewhere. */
-export const admitAll: Policy["admit"] = () => undefined;
+export const admitAll: Policy["admit"] = (_request) => undefined;
 
 /** Options for standalonePolicy. */
 export interface PolicyOptions {

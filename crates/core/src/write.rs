@@ -191,31 +191,22 @@ fn stored_message(host: &mut dyn Host, sender: &str, message_id: &str) -> Result
 /// The `board_usage` key holding the canonical bytes of every stored envelope.
 const STORED_BYTES: &str = "stored_bytes";
 
-/// Canonical bytes of every envelope the board stores. Kept in
-/// `board_usage` as each message commits; counted from `messages` when the
-/// row is missing (a store from before schema version 2, or an import).
+/// Canonical bytes of every envelope the board stores. Counted by schema
+/// migration 2 and by an import, then kept in `board_usage` as each message
+/// commits; counted again only if the row has gone missing.
 pub(crate) fn stored_bytes(host: &mut dyn Host) -> Result<i64> {
-    let rows = host.sql(
-        "SELECT v FROM board_usage WHERE k = ?",
-        &[STORED_BYTES.into()],
-    )?;
-    if let Some(v) = rows.first().and_then(|r| r.first()).and_then(Sql::int) {
+    let read = |host: &mut dyn Host| -> Result<Option<i64>> {
+        let rows = host.sql(
+            "SELECT v FROM board_usage WHERE k = ?",
+            &[STORED_BYTES.into()],
+        )?;
+        Ok(rows.first().and_then(|r| r.first()).and_then(Sql::int))
+    };
+    if let Some(v) = read(host)? {
         return Ok(v);
     }
-    let total = host
-        .sql(
-            "SELECT COALESCE(SUM(length(CAST(envelope AS BLOB))), 0) FROM messages",
-            &[],
-        )?
-        .first()
-        .and_then(|r| r.first())
-        .and_then(Sql::int)
-        .unwrap_or(0);
-    host.sql(
-        "INSERT INTO board_usage (k, v) VALUES (?, ?)",
-        &[STORED_BYTES.into(), total.into()],
-    )?;
-    Ok(total)
+    host.sql(crate::schema::COUNT_STORED_BYTES, &[])?;
+    Ok(read(host)?.unwrap_or(0))
 }
 
 /// Deliveries to `recipient` past its acknowledged cursor. Each recipient's

@@ -37,12 +37,18 @@ export interface Settled {
 export function settle(open: Open, onError: (error: unknown) => void, paced = true): Settled {
   const now = open.now;
   let next: Expiry = null;
+  // When cascades still queued want another pass (null: none queued).
+  let cascades: number | null = null;
   try {
-    const drain = () => (paced ? open.board.drainPaced() : open.board.drain(SWEEP_BATCH));
-    const drained = drain();
-    if (drained.error) throw new Error(`cascade failed: ${JSON.stringify(drained.error)}`);
-    // A long cascade queue: come back right away, or after the pacer's wait.
-    if (drained.more) return { state: "more", at: now() + (drained.wait_ms ?? 0) };
+    const drain = () => {
+      const drained = paced ? open.board.drainPaced() : open.board.drain(SWEEP_BATCH);
+      if (drained.error) throw new Error(`cascade failed: ${JSON.stringify(drained.error)}`);
+      // A long cascade queue: come back right away, or after the pacer's wait.
+      if (drained.more) cascades = now() + (drained.wait_ms ?? 0);
+    };
+    drain();
+    // Passed leases expire even while cascades wait, so a long cascade
+    // queue never holds back an expiry.
     for (let i = 0; ; i++) {
       const r = open.board.read({ op: "next_expiry" });
       if (!("ok" in r)) throw new Error(`next_expiry failed: ${JSON.stringify(r)}`);
@@ -59,13 +65,13 @@ export function settle(open: Open, onError: (error: unknown) => void, paced = tr
       if (expired.ok === null) {
         throw new Error(`expire ${next.card} found no passed lease (lease at ${next.at}, clock at ${now()})`);
       }
-      const after = drain();
-      if (after.error) throw new Error(`cascade failed: ${JSON.stringify(after.error)}`);
-      if (after.more) return { state: "more", at: now() + (after.wait_ms ?? 0) };
+      // The expiry's cascades join the queue; drain them now unless it waits.
+      if (cascades === null) drain();
     }
   } catch (e) {
     onError(e);
     return { state: "failed", at: now() + RETRY_MS };
   }
+  if (cascades !== null) return { state: "more", at: next ? Math.min(cascades, next.at) : cascades };
   return { state: "done", at: next ? next.at : null };
 }

@@ -933,15 +933,19 @@ export class BoardHost {
     if (this.#closed || open.moved) return "done";
     const now = open.now;
     let next: Expiry = null;
-    try {
+    // How long cascades still queued want before another pass (null: none queued).
+    let cascades: number | null = null;
+    const drain = () => {
       const drained = paced ? open.board.drainPaced() : open.board.drain(SWEEP_BATCH);
       if (drained.error) throw new Error(`cascade failed: ${JSON.stringify(drained.error)}`);
-      if (drained.more) {
-        // A long cascade queue: come back after other work, and after
-        // the wait the pacer asked for.
-        this.#arm(open, drained.wait_ms ?? 0);
-        return "more";
-      }
+      // A long cascade queue: come back after other work, and after the
+      // wait the pacer asked for.
+      if (drained.more) cascades = drained.wait_ms ?? 0;
+    };
+    try {
+      drain();
+      // Passed leases expire even while cascades wait, so a long cascade
+      // queue never holds back an expiry.
       for (let i = 0; ; i++) {
         const r = open.board.read({ op: "next_expiry" });
         if (!("ok" in r)) throw new Error(`next_expiry failed: ${JSON.stringify(r)}`);
@@ -967,17 +971,17 @@ export class BoardHost {
           this.#arm(open, RETRY_MS);
           return "failed";
         }
-        const after = paced ? open.board.drainPaced() : open.board.drain(SWEEP_BATCH);
-        if (after.error) throw new Error(`cascade failed: ${JSON.stringify(after.error)}`);
-        if (after.more) {
-          this.#arm(open, after.wait_ms ?? 0);
-          return "more";
-        }
+        // The expiry's cascades join the queue; drain them now unless it waits.
+        if (cascades === null) drain();
       }
     } catch (e) {
       this.#onError(e, { board: open.id, during: "lease expiry" });
       this.#arm(open, RETRY_MS);
       return "failed";
+    }
+    if (cascades !== null) {
+      this.#arm(open, next ? Math.min(cascades, Math.max(0, next.at - now())) : cascades);
+      return "more";
     }
     if (next) this.#arm(open, Math.max(0, next.at - now()));
     else this.#disarm(open);

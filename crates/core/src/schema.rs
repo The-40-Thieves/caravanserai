@@ -55,12 +55,18 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 2,
         name: "board usage",
         // Running totals admission policy reads (threat model section 6).
-        // The write path counts a missing total from `messages` on first use.
+        // Opening the board counts a missing total (`init_with`), so a
+        // refused write never has to count it.
         statements: &[
             "CREATE TABLE IF NOT EXISTS board_usage (k TEXT PRIMARY KEY, v INTEGER NOT NULL)",
         ],
     },
 ];
+
+/// Count the canonical bytes of every stored envelope into `board_usage`,
+/// replacing any total there.
+pub(crate) const COUNT_STORED_BYTES: &str = "INSERT OR REPLACE INTO board_usage (k, v) \
+     SELECT 'stored_bytes', COALESCE(SUM(length(CAST(envelope AS BLOB))), 0) FROM messages";
 
 const DDL: &[&str] = &[
     // Board identity, chain head, delivery epoch.
