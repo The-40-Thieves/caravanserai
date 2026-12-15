@@ -548,6 +548,24 @@ async fn the_a2a_adapter_sends_one_message_per_wake() {
     assert!(large.start(&wake(&[5], None)).await.is_ok());
     assert_eq!(seen.requests.lock().unwrap().len(), 1);
 
+    // A JSON-RPC error past the read limit still fails the wake.
+    let (url, _seen) = serve(Arc::new(|req: &Value| {
+        let filler = "x".repeat(2 * 1024 * 1024);
+        (
+            200,
+            json!({ "jsonrpc": "2.0", "id": req["id"], "error": { "code": -32000, "message": "busy", "data": filler } }),
+        )
+    }))
+    .await;
+    let large_error = A2aAdapter::new(A2aWake {
+        url,
+        token: None,
+        timeout: Duration::from_secs(10),
+    })
+    .unwrap();
+    let err = large_error.start(&wake(&[5], None)).await.err().unwrap();
+    assert!(err.contains("A2A error"), "{err}");
+
     // A retry of the same wake carries the same message ID; another wake
     // does not.
     let id = |w: &Wake| A2aAdapter::request(w)["params"]["message"]["messageId"].clone();
@@ -763,6 +781,65 @@ async fn an_acp_session_that_never_reaches_the_board_is_refused() {
     );
     let err = no_http.start(&wake(&[1], Some("C"))).await.err().unwrap();
     assert!(err.contains("cannot take an HTTP MCP server"), "{err}");
+}
+
+#[tokio::test]
+async fn a_board_that_refuses_initialize_leaves_the_session_unconnected() {
+    // HTTP 200 carrying a JSON-RPC error is a refusal, not a connection.
+    let (origin, _seen) = serve(Arc::new(|req: &Value| {
+        (
+            200,
+            json!({ "jsonrpc": "2.0", "id": req["id"], "error": { "code": -32001, "message": "no" } }),
+        )
+    }))
+    .await;
+    let endpoint = Endpoint::new(move |home| home.replacen("https://a.example", &origin, 1));
+    let proxy = McpProxy::start().await.unwrap();
+    let log = Arc::new(AgentLog::default());
+    let (token, _token) = token_file("t");
+    let mut cfg = acp_cfg(true);
+    cfg.connect_timeout = Duration::from_millis(500);
+    let adapter = AcpAdapter::with_spawner(
+        cfg,
+        proxy,
+        endpoint,
+        token,
+        fake_agent(log.clone(), true, true),
+    );
+    let err = adapter.start(&wake(&[1], Some("C"))).await.err().unwrap();
+    assert!(
+        err.contains("did not connect to the board's MCP server"),
+        "{err}"
+    );
+    assert!(log.prompts.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_run_dropped_mid_turn_ends_its_session_instead_of_reusing_it() {
+    let (endpoint, _board) = fake_board().await;
+    let proxy = McpProxy::start().await.unwrap();
+    let log = Arc::new(AgentLog::default());
+    let (token, _token) = token_file("t");
+    let adapter = AcpAdapter::with_spawner(
+        acp_cfg(true),
+        proxy,
+        endpoint,
+        token,
+        fake_agent(log.clone(), true, true),
+    );
+    let run = adapter.start(&wake(&[1], Some("C"))).await.unwrap();
+    assert_eq!(adapter.sessions(), 1);
+    drop(run);
+    assert_eq!(
+        adapter.sessions(),
+        0,
+        "a cancelled turn's session is not kept"
+    );
+
+    // The next wake for the card starts a fresh session.
+    adapter.start(&wake(&[2], Some("C"))).await.unwrap().await;
+    assert_eq!(log.spawns.load(Ordering::SeqCst), 2);
+    assert_eq!(adapter.sessions(), 1);
 }
 
 #[tokio::test]

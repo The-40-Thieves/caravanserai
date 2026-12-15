@@ -251,6 +251,38 @@ fn is_initialize(body: &[u8]) -> bool {
     }
 }
 
+/// How much of an `initialize` answer is read looking for its outcome.
+const INIT_SCAN_LIMIT: usize = 256 * 1024;
+
+/// The outcome of an `initialize` answer read so far, as a JSON body or as
+/// SSE `data:` lines: `Some(true)` for a result, `Some(false)` for an error,
+/// `None` while no complete message has arrived.
+fn init_answer(buf: &[u8]) -> Option<bool> {
+    fn outcome(v: &serde_json::Value) -> Option<bool> {
+        let one = |m: &serde_json::Value| {
+            let err = m.get("error").is_some_and(|e| !e.is_null());
+            let ok = m.get("result").is_some_and(|r| !r.is_null());
+            (err || ok).then_some(ok && !err)
+        };
+        match v {
+            serde_json::Value::Array(batch) => batch.iter().find_map(one),
+            m => one(m),
+        }
+    }
+    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(buf) {
+        return outcome(&v);
+    }
+    let text = match std::str::from_utf8(buf) {
+        Ok(t) => t,
+        // A chunk may end mid-character: read up to the last full one.
+        Err(e) => std::str::from_utf8(&buf[..e.valid_up_to()]).ok()?,
+    };
+    text.lines()
+        .filter_map(|l| l.strip_prefix("data:"))
+        .filter_map(|d| serde_json::from_str::<serde_json::Value>(d.trim()).ok())
+        .find_map(|v| outcome(&v))
+}
+
 async fn handle(
     routes: Routes,
     client: reqwest::Client,
@@ -307,16 +339,33 @@ async fn handle(
         }
     };
     let status = upstream.status();
-    if init && status.is_success() {
-        route.connected.send_replace(true);
-    }
     let mut response = Response::builder().status(status);
     if let Some(h) = response.headers_mut() {
         copy_headers(upstream.headers(), h);
     }
+    // The session counts as connected once the board answers `initialize`
+    // with a result, not on the HTTP status alone: a JSON-RPC error comes
+    // with 200 too. The answer (JSON or an SSE stream) is read as it passes.
+    let mut seen = (init && status.is_success()).then(Vec::new);
+    let connected = route.connected.clone();
     let stream = upstream
         .bytes_stream()
-        .map_ok(Frame::data)
+        .map_ok(move |chunk| {
+            if let Some(buf) = seen.as_mut() {
+                buf.extend_from_slice(&chunk);
+                match init_answer(buf) {
+                    Some(ok) => {
+                        if ok {
+                            connected.send_replace(true);
+                        }
+                        seen = None;
+                    }
+                    None if buf.len() > INIT_SCAN_LIMIT => seen = None,
+                    None => {}
+                }
+            }
+            Frame::data(chunk)
+        })
         .map_err(|e| Box::new(e) as BoxError);
     let body = BodyExt::boxed(StreamBody::new(stream));
     Ok(response
@@ -338,5 +387,23 @@ mod tests {
         ));
         assert!(!is_initialize(br#"{"method":"tools/list"}"#));
         assert!(!is_initialize(b"not json"));
+    }
+
+    #[test]
+    fn initialize_counts_as_answered_only_with_a_result() {
+        assert_eq!(
+            init_answer(br#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"x"}}"#),
+            Some(true)
+        );
+        assert_eq!(
+            init_answer(br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"no"}}"#),
+            Some(false)
+        );
+        let sse = b"event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n";
+        assert_eq!(init_answer(sse), Some(true));
+        let sse_err = b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":1}}\n\n";
+        assert_eq!(init_answer(sse_err), Some(false));
+        assert_eq!(init_answer(br#"{"jsonrpc":"2.0","id":1,"res"#), None);
+        assert_eq!(init_answer(b"data: {\"jsonrpc\""), None);
     }
 }

@@ -196,8 +196,11 @@ impl AcpConn {
                     (None, None) => {}
                 }
             }
+            // Closed is set under the pending lock, so `request` either sees
+            // it or registers before the drain below answers every entry.
+            let mut waiting = lock(&pending);
             closed_tx.send_replace(true);
-            for (_, tx) in lock(&pending).drain() {
+            for (_, tx) in waiting.drain() {
                 let _ = tx.send(Err(RpcError {
                     code: 0,
                     message: "the agent closed its output".into(),
@@ -225,12 +228,17 @@ impl AcpConn {
         method: &str,
         params: Value,
     ) -> Result<oneshot::Receiver<Result<Value, RpcError>>, String> {
-        if self.is_closed() {
-            return Err("the agent has exited".into());
-        }
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        lock(&self.pending).insert(id, tx);
+        {
+            // Checked under the lock the reader drains under, so an entry
+            // is never added after the drain and left unanswered.
+            let mut pending = lock(&self.pending);
+            if self.is_closed() {
+                return Err("the agent has exited".into());
+            }
+            pending.insert(id, tx);
+        }
         let msg = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         if let Err(e) = self.send_line(&msg).await {
             lock(&self.pending).remove(&id);
@@ -401,6 +409,41 @@ impl Session {
 
 type Sessions = Arc<Mutex<HashMap<Option<String>, Arc<Session>>>>;
 
+/// A turn in progress. Dropping it, whether the turn finished or its run was
+/// dropped first, marks the session idle and wakes the reaper. A run dropped
+/// mid-turn also takes the session out of the map: the agent may still be
+/// working on that turn, so no later wake reuses it, and it ends once the
+/// last reference goes.
+struct Turn {
+    session: Arc<Session>,
+    sessions: Sessions,
+    card: Option<String>,
+    finished: bool,
+}
+
+impl Turn {
+    /// The agent answered the prompt: the session stays for later wakes.
+    fn finish(&mut self) {
+        self.finished = true;
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let s = &self.session;
+        if !self.finished {
+            let mut map = lock(&self.sessions);
+            if map.get(&self.card).is_some_and(|x| Arc::ptr_eq(x, s)) {
+                map.remove(&self.card);
+            }
+            tracing::warn!(session = %s.id, card = self.card.as_deref().unwrap_or("none"), "acp: a turn's run was dropped before it ended; ending the session");
+        }
+        *lock(&s.last) = Instant::now();
+        s.busy.store(false, Ordering::SeqCst);
+        s.turn_ended.notify_one();
+    }
+}
+
 /// Spawns ACP agents, one session per card.
 pub struct AcpAdapter {
     cfg: AcpWake,
@@ -518,7 +561,14 @@ impl AcpAdapter {
             let mut refused = conn.refused.clone();
             let connected = tokio::select! {
                 c = registration.wait_connected(cfg.connect_timeout) => c,
-                _ = refused.wait_for(|r| *r) => false,
+                r = refused.wait_for(|r| *r) => {
+                    // The reader drops its sender when the agent's output
+                    // closes: that is an exit, not a refusal or a timeout.
+                    if r.is_err() {
+                        return Err("the agent exited before its session connected to the board's MCP server".into());
+                    }
+                    false
+                }
             };
             if !connected {
                 return Err(format!(
@@ -636,8 +686,14 @@ impl Adapter for AcpAdapter {
                 through = wake.highest(),
                 "acp: sent a wake prompt"
             );
-            let card = wake.card.clone();
+            let mut turn = Turn {
+                session,
+                sessions: self.sessions.clone(),
+                card: wake.card.clone(),
+                finished: false,
+            };
             let run: Run = Box::pin(async move {
+                let (session, card) = (turn.session.clone(), turn.card.clone());
                 match rx.await {
                     Ok(Ok(v)) => {
                         let stop = v
@@ -653,9 +709,7 @@ impl Adapter for AcpAdapter {
                         tracing::warn!(session = %session.id, card = card.as_deref().unwrap_or("none"), "acp: the agent exited during the turn");
                     }
                 }
-                *lock(&session.last) = Instant::now();
-                session.busy.store(false, Ordering::SeqCst);
-                session.turn_ended.notify_one();
+                turn.finish();
             });
             Ok(run)
         })

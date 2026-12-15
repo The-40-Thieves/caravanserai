@@ -131,7 +131,17 @@ impl Drop for Group {
         let ended = signal_group(pid, nix::sys::signal::Signal::SIGTERM);
         #[cfg(windows)]
         let ended = {
-            let tree = end_tree_briefly(pid);
+            // On a multi-thread runtime worker, hand the worker's other
+            // tasks off while this waits; elsewhere (a current-thread
+            // runtime, or no runtime) wait in place, as block_in_place
+            // would panic there.
+            let on_worker = tokio::runtime::Handle::try_current()
+                .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+            let tree = if on_worker {
+                tokio::task::block_in_place(|| end_tree_briefly(pid))
+            } else {
+                end_tree_briefly(pid)
+            };
             // Whatever taskkill managed, the program itself must not outlive
             // the run: a no-op when taskkill already ended it.
             let _ = self.child.start_kill();

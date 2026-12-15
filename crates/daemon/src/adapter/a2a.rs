@@ -110,10 +110,18 @@ impl Adapter for A2aAdapter {
                 .map_err(|e| format!("POST {url}: {e}"))?
             {
                 if bytes.len().saturating_add(chunk.len()) > ANSWER_LIMIT {
-                    // The endpoint accepted the request (2xx) and a JSON-RPC
-                    // error is never this large, so the wake reached the
-                    // agent. Failing it would send the same message again on
-                    // every sync.
+                    // Too large to parse: look at the start for which of
+                    // `error` and `result` the answer carries. An error
+                    // fails the wake; otherwise the endpoint accepted the
+                    // request (2xx) and the wake reached the agent, since
+                    // failing it would send the same message on every sync.
+                    let room = ANSWER_LIMIT.saturating_sub(bytes.len());
+                    bytes.extend_from_slice(&chunk[..room.min(chunk.len())]);
+                    if top_level_outcome(&bytes) == Some(Outcome::Error) {
+                        return Err(format!(
+                            "POST {url}: A2A error (the answer is too large to read)"
+                        ));
+                    }
                     tracing::warn!(
                         agent = %wake.agent,
                         card = wake.card.as_deref().unwrap_or("none"),
@@ -149,5 +157,78 @@ impl Adapter for A2aAdapter {
             );
             Ok(Box::pin(async {}) as Run)
         })
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    Result,
+    Error,
+}
+
+/// Which of a non-null `result` or `error` the top-level JSON object in
+/// `prefix` (the start of an answer, possibly cut off) carries first, read
+/// without parsing the whole: a key counts once its value starts.
+fn top_level_outcome(prefix: &[u8]) -> Option<Outcome> {
+    let (mut depth, mut in_string, mut escaped) = (0usize, false, false);
+    let mut expect_key = false;
+    let (mut start, mut key): (usize, Option<&[u8]>) = (0, None);
+    let mut after_colon = false;
+    for (i, &b) in prefix.iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+                if depth == 1 && expect_key {
+                    key = Some(&prefix[start..i]);
+                    expect_key = false;
+                }
+            }
+            continue;
+        }
+        if after_colon && !b.is_ascii_whitespace() {
+            after_colon = false;
+            let value_null = b == b'n';
+            match key.take() {
+                Some(b"error") if !value_null => return Some(Outcome::Error),
+                Some(b"result") if !value_null => return Some(Outcome::Result),
+                _ => {}
+            }
+        }
+        match b {
+            b'"' => {
+                in_string = true;
+                start = i + 1;
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                expect_key = depth == 1 && b == b'{';
+            }
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            b',' if depth == 1 => expect_key = true,
+            b':' if depth == 1 => after_colon = true,
+            _ => {}
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_start_of_a_large_answer_shows_an_error_or_a_result() {
+        let big = "x".repeat(100);
+        let err = format!(r#"{{"jsonrpc":"2.0","id":"m","error":{{"code":1,"data":"{big}"#);
+        assert_eq!(top_level_outcome(err.as_bytes()), Some(Outcome::Error));
+        let ok = format!(r#"{{"jsonrpc":"2.0","error":null,"result":{{"error":1,"s":"{big}"#);
+        assert_eq!(top_level_outcome(ok.as_bytes()), Some(Outcome::Result));
+        let tricky = format!(r#"{{"id":"\"error\":1","result":{{"x":"{big}"#);
+        assert_eq!(top_level_outcome(tricky.as_bytes()), Some(Outcome::Result));
+        assert_eq!(top_level_outcome(br#"{"jsonrpc":"2.0","id":"m"#), None);
     }
 }
