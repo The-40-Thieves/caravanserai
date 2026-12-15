@@ -238,15 +238,17 @@ fn plain(status: StatusCode, text: &'static str) -> Response<Body> {
     r
 }
 
-/// True when a JSON-RPC body (one message or a batch) holds `initialize`.
-fn is_initialize(body: &[u8]) -> bool {
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) else {
-        return false;
+/// The id of the `initialize` request in a JSON-RPC body (one message or a
+/// batch), if it holds one.
+fn initialize_id(body: &[u8]) -> Option<serde_json::Value> {
+    let v = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    let init = |m: &serde_json::Value| {
+        (m.get("method").and_then(|x| x.as_str()) == Some("initialize"))
+            .then(|| m.get("id").cloned())
+            .flatten()
     };
-    let init =
-        |m: &serde_json::Value| m.get("method").and_then(|x| x.as_str()) == Some("initialize");
     match &v {
-        serde_json::Value::Array(batch) => batch.iter().any(init),
+        serde_json::Value::Array(batch) => batch.iter().find_map(init),
         m => init(m),
     }
 }
@@ -254,33 +256,100 @@ fn is_initialize(body: &[u8]) -> bool {
 /// How much of an `initialize` answer is read looking for its outcome.
 const INIT_SCAN_LIMIT: usize = 256 * 1024;
 
-/// The outcome of an `initialize` answer read so far, as a JSON body or as
-/// SSE `data:` lines: `Some(true)` for a result, `Some(false)` for an error,
-/// `None` while no complete message has arrived.
-fn init_answer(buf: &[u8]) -> Option<bool> {
-    fn outcome(v: &serde_json::Value) -> Option<bool> {
-        let one = |m: &serde_json::Value| {
-            let err = m.get("error").is_some_and(|e| !e.is_null());
-            let ok = m.get("result").is_some_and(|r| !r.is_null());
-            (err || ok).then_some(ok && !err)
-        };
-        match v {
-            serde_json::Value::Array(batch) => batch.iter().find_map(one),
-            m => one(m),
+/// The outcome of the answer to the request with `id` in a JSON-RPC value
+/// (one message or a batch): `Some(true)` for a result, `Some(false)` for
+/// an error, `None` when it is not there.
+fn init_outcome(v: &serde_json::Value, id: &serde_json::Value) -> Option<bool> {
+    let one = |m: &serde_json::Value| {
+        if m.get("id") != Some(id) {
+            return None;
+        }
+        let err = m.get("error").is_some_and(|e| !e.is_null());
+        let ok = m.get("result").is_some_and(|r| !r.is_null());
+        (err || ok).then_some(ok && !err)
+    };
+    match v {
+        serde_json::Value::Array(batch) => batch.iter().find_map(one),
+        m => one(m),
+    }
+}
+
+/// Reads an `initialize` answer as it streams through the proxy, looking at
+/// each byte once: an SSE stream line by line, a JSON body by tracking its
+/// nesting until the top-level value closes, then parsing that once.
+struct InitScan {
+    id: serde_json::Value,
+    sse: bool,
+    buf: Vec<u8>,
+    /// Bytes of `buf` already looked at.
+    pos: usize,
+    /// Start of the SSE line in progress.
+    line: usize,
+    depth: usize,
+    in_string: bool,
+    escaped: bool,
+}
+
+impl InitScan {
+    fn new(id: serde_json::Value, sse: bool) -> InitScan {
+        InitScan {
+            id,
+            sse,
+            buf: Vec::new(),
+            pos: 0,
+            line: 0,
+            depth: 0,
+            in_string: false,
+            escaped: false,
         }
     }
-    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(buf) {
-        return outcome(&v);
+
+    /// Add a chunk. `Some(outcome)` once the answer to `initialize` is
+    /// read; `None` while it is still to come.
+    fn feed(&mut self, chunk: &[u8]) -> Option<bool> {
+        self.buf.extend_from_slice(chunk);
+        while self.pos < self.buf.len() {
+            let (i, b) = (self.pos, self.buf[self.pos]);
+            self.pos += 1;
+            if self.sse {
+                if b == b'\n' {
+                    let line = &self.buf[self.line..i];
+                    self.line = i + 1;
+                    let data = line.strip_prefix(b"data:").map(<[u8]>::trim_ascii);
+                    if let Some(v) = data.and_then(|d| serde_json::from_slice(d).ok())
+                        && let Some(o) = init_outcome(&v, &self.id)
+                    {
+                        return Some(o);
+                    }
+                }
+                continue;
+            }
+            if self.in_string {
+                match b {
+                    _ if self.escaped => self.escaped = false,
+                    b'\\' => self.escaped = true,
+                    b'"' => self.in_string = false,
+                    _ => {}
+                }
+                continue;
+            }
+            match b {
+                b'"' => self.in_string = true,
+                b'{' | b'[' => self.depth += 1,
+                b'}' | b']' => {
+                    self.depth = self.depth.saturating_sub(1);
+                    if self.depth == 0 {
+                        // The whole answer is here: no result for initialize
+                        // in it (or not JSON) is not a connection.
+                        let v = serde_json::from_slice(&self.buf[..=i]).ok();
+                        return Some(v.and_then(|v| init_outcome(&v, &self.id)).unwrap_or(false));
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
     }
-    let text = match std::str::from_utf8(buf) {
-        Ok(t) => t,
-        // A chunk may end mid-character: read up to the last full one.
-        Err(e) => std::str::from_utf8(&buf[..e.valid_up_to()]).ok()?,
-    };
-    text.lines()
-        .filter_map(|l| l.strip_prefix("data:"))
-        .filter_map(|d| serde_json::from_str::<serde_json::Value>(d.trim()).ok())
-        .find_map(|v| outcome(&v))
 }
 
 async fn handle(
@@ -311,7 +380,9 @@ async fn handle(
         Ok(b) => b.to_bytes(),
         Err(_) => return Ok(plain(StatusCode::PAYLOAD_TOO_LARGE, "request too large")),
     };
-    let init = parts.method == hyper::Method::POST && is_initialize(&body);
+    let init_id = (parts.method == hyper::Method::POST)
+        .then(|| initialize_id(&body))
+        .flatten();
     let token = match route.token.read() {
         Ok(t) => t,
         Err(e) => {
@@ -346,21 +417,27 @@ async fn handle(
     // The session counts as connected once the board answers `initialize`
     // with a result, not on the HTTP status alone: a JSON-RPC error comes
     // with 200 too. The answer (JSON or an SSE stream) is read as it passes.
-    let mut seen = (init && status.is_success()).then(Vec::new);
+    let sse = upstream
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("text/event-stream"));
+    let mut scan = init_id
+        .filter(|_| status.is_success())
+        .map(|id| InitScan::new(id, sse));
     let connected = route.connected.clone();
     let stream = upstream
         .bytes_stream()
         .map_ok(move |chunk| {
-            if let Some(buf) = seen.as_mut() {
-                buf.extend_from_slice(&chunk);
-                match init_answer(buf) {
+            if let Some(s) = scan.as_mut() {
+                match s.feed(&chunk) {
                     Some(ok) => {
                         if ok {
                             connected.send_replace(true);
                         }
-                        seen = None;
+                        scan = None;
                     }
-                    None if buf.len() > INIT_SCAN_LIMIT => seen = None,
+                    None if s.buf.len() > INIT_SCAN_LIMIT => scan = None,
                     None => {}
                 }
             }
@@ -379,31 +456,44 @@ mod tests {
 
     #[test]
     fn initialize_is_found_alone_or_in_a_batch() {
-        assert!(is_initialize(
-            br#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#
-        ));
-        assert!(is_initialize(
-            br#"[{"method":"ping"},{"method":"initialize"}]"#
-        ));
-        assert!(!is_initialize(br#"{"method":"tools/list"}"#));
-        assert!(!is_initialize(b"not json"));
+        assert_eq!(
+            initialize_id(br#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#),
+            Some(serde_json::json!(1))
+        );
+        assert_eq!(
+            initialize_id(br#"[{"id":"p","method":"ping"},{"id":"i","method":"initialize"}]"#),
+            Some(serde_json::json!("i"))
+        );
+        assert_eq!(initialize_id(br#"{"id":1,"method":"tools/list"}"#), None);
+        assert_eq!(initialize_id(b"not json"), None);
+    }
+
+    /// Feed `answer` to a scan a few bytes at a time.
+    fn scan(id: serde_json::Value, sse: bool, answer: &[u8]) -> Option<bool> {
+        let mut s = InitScan::new(id, sse);
+        answer.chunks(3).find_map(|c| s.feed(c))
     }
 
     #[test]
-    fn initialize_counts_as_answered_only_with_a_result() {
-        assert_eq!(
-            init_answer(br#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"x"}}"#),
-            Some(true)
-        );
-        assert_eq!(
-            init_answer(br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"no"}}"#),
-            Some(false)
-        );
-        let sse = b"event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n";
-        assert_eq!(init_answer(sse), Some(true));
+    fn initialize_counts_as_answered_only_with_a_result_for_its_id() {
+        let one = serde_json::json!(1);
+        let ok = br#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"x","s":"}]\"{"}}"#;
+        assert_eq!(scan(one.clone(), false, ok), Some(true));
+        let err = br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"no"}}"#;
+        assert_eq!(scan(one.clone(), false, err), Some(false));
+        // In a batch only the answer to initialize counts.
+        let batch = br#"[{"id":"p","result":{}},{"id":1,"error":{"code":1}}]"#;
+        assert_eq!(scan(one.clone(), false, batch), Some(false));
+        let batch_ok = br#"[{"id":"p","error":{"code":1}},{"id":1,"result":{}}]"#;
+        assert_eq!(scan(one.clone(), false, batch_ok), Some(true));
+        let sse = b"event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}}\r\n\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n";
+        assert_eq!(scan(one.clone(), true, sse), Some(true));
         let sse_err = b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":1}}\n\n";
-        assert_eq!(init_answer(sse_err), Some(false));
-        assert_eq!(init_answer(br#"{"jsonrpc":"2.0","id":1,"res"#), None);
-        assert_eq!(init_answer(b"data: {\"jsonrpc\""), None);
+        assert_eq!(scan(one.clone(), true, sse_err), Some(false));
+        assert_eq!(
+            scan(one.clone(), false, br#"{"jsonrpc":"2.0","id":1,"res"#),
+            None
+        );
+        assert_eq!(scan(one, true, b"data: {\"jsonrpc\""), None);
     }
 }
