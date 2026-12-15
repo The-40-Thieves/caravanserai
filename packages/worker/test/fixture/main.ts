@@ -143,6 +143,7 @@ function testBoard() {
             took: () => p()?.took(),
           };
         },
+        finish: (committed) => limits.get(board)?.finish(committed),
       };
       return { ...base, admit: (r) => limits.get(board)?.admit(r) ?? base.admit(r), admission };
     },

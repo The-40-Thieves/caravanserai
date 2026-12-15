@@ -265,7 +265,10 @@ impl<S: Signer> Board<S> {
     /// transaction. A store at a newer version, or one that belongs to
     /// another board, is refused unchanged.
     pub fn init(&self, host: &mut dyn Host, nonce: &[u8; 16]) -> Result<()> {
-        schema::init(host, &self.id, nonce)
+        schema::init(host, &self.id, nonce)?;
+        // As in `init_with`: count a missing stored-bytes total now.
+        write::stored_bytes(host)?;
+        Ok(())
     }
 
     /// [`Board::init`] over another migration list, which must start with

@@ -132,6 +132,7 @@ export class Board {
   readonly #id: string | undefined;
   readonly #telemetry: Telemetry | undefined;
   readonly #pacer: Pacer | undefined;
+  readonly #admission: HostLimits | undefined;
 
   constructor(
     readonly core: Core,
@@ -146,6 +147,7 @@ export class Board {
     this.#id = options.id;
     this.#telemetry = options.telemetry;
     this.#pacer = options.pacer;
+    this.#admission = policy.admission;
     this.#host = { ...policy, sql: (statement, params) => store.sql(statement, params) };
   }
 
@@ -164,6 +166,8 @@ export class Board {
 
   #write(request: Json): Json {
     let res: Json;
+    // Whether this write committed, for admission's shared capacity.
+    let done = false;
     try {
       res = this.#store.transaction(() => {
         const r = this.core.call(this.#host, request);
@@ -171,9 +175,12 @@ export class Board {
         if (this.#beforeCommit && committed(r.ok)) this.#beforeCommit(r.ok);
         return r;
       });
+      done = committed(res.ok);
     } catch (e) {
       if (e instanceof Rollback) return e.response;
       throw e;
+    } finally {
+      this.#admission?.finish?.(done);
     }
     const ok = res.ok;
     if (this.#onCommit && committed(ok)) {

@@ -7,7 +7,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import { BunBoard } from "@caravanserai/core/bun";
 import { Core } from "@caravanserai/core";
-import { type AdmitRequest, DEFAULT_LIMITS } from "@caravanserai/core/admission";
+import { Admission, type AdmitRequest, DEFAULT_LIMITS } from "@caravanserai/core/admission";
 import {
   type AccessRequest,
   admitAll,
@@ -301,6 +301,16 @@ describe("standalonePolicy", () => {
     expect(p.admit(request({ kind: "card.claim", card: "T1", lease_ms: 60_001 }))).toEqual({ retry_after_ms: 60_000, limit: "lease_ms" });
     expect(p.admit(request({ kind: "card.claim", card: "T1", lease_ms: 60_000 }))).toBeUndefined();
     expect(standalonePolicy({ edges: [] }, { admission: false }).admission).toBeUndefined();
+  });
+
+  test("refuses config limits or a clock that the given admission would ignore", () => {
+    const limits = { wakeConnections: 1 };
+    expect(() => standalonePolicy({ edges: [], limits }, { admit: () => undefined })).toThrow("limits: not applied");
+    expect(() => standalonePolicy({ edges: [], limits }, { admission: false })).toThrow("limits: not applied");
+    expect(() => standalonePolicy({ edges: [], limits }, { admission: new Admission() })).toThrow("limits: not applied");
+    expect(() => standalonePolicy({ edges: [] }, { admission: new Admission(), now: () => 0 })).toThrow("now: not applied");
+    // Each alone is fine.
+    expect(standalonePolicy({ edges: [] }, { admission: new Admission({}, () => 0) }).admission).toBeInstanceOf(Admission);
   });
 
   test("validates its limits", () => {

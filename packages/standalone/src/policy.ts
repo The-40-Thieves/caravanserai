@@ -302,11 +302,14 @@ export const admitAll: Policy["admit"] = (_request) => undefined;
 
 /** Options for standalonePolicy. */
 export interface PolicyOptions {
-  /** The board clock. Default: the wall clock. */
+  /** The board clock. Default: the wall clock. Refused with an `admission`, which has its own. */
   now?: () => number;
-  /** Replaces admission of writes. Reads, wake streams and cascades then go unlimited unless `admission` is also given. */
+  /**
+   * Replaces admission of writes. Reads, wake streams and cascades then go
+   * unlimited unless `admission` is also given. Refused with config `limits`.
+   */
   admit?: Policy["admit"];
-  /** Replaces the admission limits, or `false` for none at all. */
+  /** Replaces the admission limits, or `false` for none at all. Refused with config `limits`. */
   admission?: Admission | false;
   /** A hosted board (the Durable Object host): leases of at most 30 minutes by default. */
   hosted?: boolean;
@@ -323,6 +326,13 @@ export interface PolicyOptions {
  */
 export function standalonePolicy(config: StandaloneConfig, options: PolicyOptions = {}): Policy & { admission?: Admission } {
   const c = parseConfig(config);
+  // Refuse options that would silently drop part of the config or the clock.
+  if (c.limits !== undefined && (options.admit !== undefined || options.admission !== undefined)) {
+    throw new ConfigError("limits", "not applied when the `admit` or `admission` option is given; put them in that admission instead");
+  }
+  if (options.now !== undefined && options.admission) {
+    throw new ConfigError("now", "not applied to a given `admission`, which keeps its own clock; pass the clock to its constructor instead");
+  }
   const now = options.now ?? (() => Date.now());
   const admission =
     options.admission === false

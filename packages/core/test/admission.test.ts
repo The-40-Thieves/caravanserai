@@ -42,6 +42,13 @@ function only(limits: Partial<Limits>, clock: { t: number }): Admission {
   return new Admission({ ...off, ...limits }, () => clock.t);
 }
 
+/** Admit a write and, when admitted, report it committed (as the board does). */
+function commit(a: Admission, r: AdmitRequest) {
+  const limited = a.admit(r);
+  a.finish(limited === undefined);
+  return limited;
+}
+
 describe("Admission", () => {
   test("the defaults are the threat model's", () => {
     expect(DEFAULT_LIMITS).toEqual({
@@ -77,20 +84,34 @@ describe("Admission", () => {
   test("writes per board count every sender", () => {
     const clock = { t: 0 };
     const a = only({ writesPerBoard: { perSecond: 200, burst: 3 } }, clock);
-    for (const sender of ["a1", "a2", "a3"]) expect(a.admit(request({ sender }))).toBeUndefined();
+    for (const sender of ["a1", "a2", "a3"]) expect(commit(a, request({ sender }))).toBeUndefined();
     expect(a.admit(request({ sender: "a4" }))).toEqual({ retry_after_ms: 5, limit: "writes_per_board" });
   });
 
   test("a write one limit refuses costs nothing against the others", () => {
     const clock = { t: 0 };
     const a = only({ writesPerSender: { perSecond: 1, burst: 1 }, writesPerBoard: { perSecond: 1, burst: 2 } }, clock);
-    expect(a.admit(request())).toBeUndefined();
+    expect(commit(a, request())).toBeUndefined();
     // alice's bucket is empty, so the board's token is not spent...
-    expect(a.admit(request())?.limit).toBe("writes_per_sender");
-    expect(a.admit(request())?.limit).toBe("writes_per_sender");
+    expect(commit(a, request())?.limit).toBe("writes_per_sender");
+    expect(commit(a, request())?.limit).toBe("writes_per_sender");
     // ...and carol still gets the board's second one.
-    expect(a.admit(request({ sender: "carol" }))).toBeUndefined();
+    expect(commit(a, request({ sender: "carol" }))).toBeUndefined();
     expect(a.admit(request({ sender: "dave" }))?.limit).toBe("writes_per_board");
+  });
+
+  test("a write refused after admission spends the sender's tokens, never the board's", () => {
+    const clock = { t: 0 };
+    const a = only({ writesPerSender: { perSecond: 1, burst: 2 }, writesPerBoard: { perSecond: 1, burst: 1 } }, clock);
+    // mallory's writes pass admission, then the edge check refuses them.
+    for (let i = 0; i < 2; i++) {
+      expect(a.admit(request({ sender: "mallory" }))).toBeUndefined();
+      a.finish(false);
+    }
+    expect(a.admit(request({ sender: "mallory" }))?.limit).toBe("writes_per_sender");
+    // The board's one token is still there for alice.
+    expect(commit(a, request())).toBeUndefined();
+    expect(a.admit(request({ sender: "carol" }))?.limit).toBe("writes_per_board");
   });
 
   test("card.create per hour", () => {

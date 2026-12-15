@@ -223,6 +223,11 @@ export interface HostLimits {
   wake(open: number): Limited | undefined;
   /** The cascade pacer for one board. */
   pacer(board: string): Pacer;
+  /**
+   * Called by the board after every write, with whether it committed, so
+   * capacity shared by every sender is spent only by writes that commit.
+   */
+  finish?(committed: boolean): void;
 }
 
 /**
@@ -237,6 +242,8 @@ export class Admission implements HostLimits {
   readonly #creates: Buckets | undefined;
   readonly #cascades: Buckets | undefined;
   readonly #reads: Buckets | undefined;
+  /** The board bucket the write being run will spend if it commits (`finish`). */
+  #pending: Bucket | undefined;
 
   constructor(limits: Partial<Limits> = {}, now: () => number = Date.now) {
     const all: Limits = { ...DEFAULT_LIMITS, ...limits };
@@ -251,10 +258,19 @@ export class Admission implements HostLimits {
     this.#reads = buckets(all.readsPerAgent);
   }
 
-  /** Admit a client write, or say how long to wait and which limit refused. */
+  /**
+   * Admit a client write, or say how long to wait and which limit refused.
+   * The sender's own buckets are spent now, so a sender pays for its
+   * refused writes; the board-wide bucket, which every sender shares, is
+   * spent only when the board reports the write committed (`finish`), so
+   * writes a later check refuses (no edge, say) cannot use up other
+   * senders' capacity. The core runs one write at a time, synchronously,
+   * so at most one write is pending.
+   */
   admit(r: AdmitRequest): Limited | undefined {
     const l = this.limits;
     const now = this.#now();
+    this.#pending = undefined;
     if (l.leaseMsMax !== null && r.lease_ms !== null && r.lease_ms > l.leaseMsMax) {
       return { retry_after_ms: STUCK_RETRY_MS, limit: "lease_ms" };
     }
@@ -283,8 +299,17 @@ export class Admission implements HostLimits {
       if (wait > 0) return { retry_after_ms: wait, limit };
       take.push(b);
     }
-    for (const b of take) b.take(now);
+    const board = this.#boards?.get(r.board, now);
+    for (const b of take) if (b !== board) b.take(now);
+    this.#pending = board;
     return undefined;
+  }
+
+  /** Spend the board-wide token of the write just run, if it committed. */
+  finish(committed: boolean): void {
+    const b = this.#pending;
+    this.#pending = undefined;
+    if (b && committed) b.take(this.#now());
   }
 
   /** Admit an `inbox` or `ready` read, or say how long to wait. */

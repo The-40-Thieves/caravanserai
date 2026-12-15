@@ -91,6 +91,19 @@ fn the_running_total_is_counted_again_when_missing() {
 }
 
 #[test]
+fn opening_a_board_counts_a_missing_total() {
+    let mut f = board();
+    f.send(A, &env("m1", B, "message", "", "{}")).receipt();
+    f.query_one("DELETE FROM board_usage RETURNING k");
+    // `init` is what the hosts call on every open.
+    tx(&mut f.host, |h| f.board.init(h, &[7; 16])).unwrap();
+    assert_eq!(
+        f.query_one("SELECT v FROM board_usage WHERE k = 'stored_bytes'")[0].int(),
+        Some(stored_total(&mut f))
+    );
+}
+
+#[test]
 fn a_heartbeat_carries_when_its_lease_was_set_and_for_how_long() {
     let mut f = board();
     f.send(
