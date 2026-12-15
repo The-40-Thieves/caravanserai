@@ -277,6 +277,11 @@ export class Board {
    * fails is returned as is and nothing moves. `from` is this home's own
    * locator, when the host knows it, so a move to where the board already
    * lives is refused even before its first home record.
+   *
+   * The drain is unpaced on purpose: section 12.4 has queued cascades commit
+   * before the move, and the old home refuses every write after it, so a
+   * cascade the pacer held back would never commit. A move is an operator
+   * action, not a client write, so admission does not limit it.
    */
   move(locator: string, from?: string): Json {
     const drained = this.drain();

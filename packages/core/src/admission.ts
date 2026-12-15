@@ -99,7 +99,9 @@ export const STUCK_RETRY_MS = 60_000;
 export const WAITING_RETRY_MS = 5_000;
 
 /** Buckets kept per map before full (idle) ones are dropped. */
-const PRUNE_AT = 10_000;
+export const PRUNE_AT = 10_000;
+/** What a prune leaves at most, so the next prune is PRUNE_AT - PRUNE_TO new keys away. */
+export const PRUNE_TO = 7_500;
 
 class Bucket {
   #tokens: number;
@@ -137,19 +139,39 @@ class Bucket {
   }
 }
 
-class Buckets {
+/**
+ * Token buckets by key, least recently used first. At PRUNE_AT keys, a new
+ * key drops every full (idle) bucket, then the least recently used ones
+ * down to PRUNE_TO: the map stays bounded, and the scan runs once per
+ * PRUNE_AT - PRUNE_TO new keys, never once per key. A dropped bucket that
+ * was not full comes back full; the least recently used have had the most
+ * time to refill.
+ */
+export class Buckets {
   readonly #map = new Map<string, Bucket>();
 
   constructor(readonly rate: Rate) {}
 
+  get size(): number {
+    return this.#map.size;
+  }
+
   get(key: string, now: number): Bucket {
     let b = this.#map.get(key);
-    if (!b) {
-      if (this.#map.size >= PRUNE_AT) {
-        for (const [k, v] of this.#map) if (v.full(now)) this.#map.delete(k);
-      }
-      this.#map.set(key, (b = new Bucket(this.rate, now)));
+    if (b) {
+      // Most recently used goes last.
+      this.#map.delete(key);
+      this.#map.set(key, b);
+      return b;
     }
+    if (this.#map.size >= PRUNE_AT) {
+      for (const [k, v] of this.#map) if (v.full(now)) this.#map.delete(k);
+      for (const k of this.#map.keys()) {
+        if (this.#map.size <= PRUNE_TO) break;
+        this.#map.delete(k);
+      }
+    }
+    this.#map.set(key, (b = new Bucket(this.rate, now)));
     return b;
   }
 }

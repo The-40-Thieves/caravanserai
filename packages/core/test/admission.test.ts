@@ -2,7 +2,7 @@
 // on a clock the test moves.
 
 import { describe, expect, test } from "bun:test";
-import { Admission, type AdmitRequest, DEFAULT_LIMITS, HOSTED_LIMITS, type Limits } from "../src/admission";
+import { Admission, type AdmitRequest, Buckets, DEFAULT_LIMITS, HOSTED_LIMITS, type Limits, PRUNE_AT, PRUNE_TO } from "../src/admission";
 
 const BOARD = "01JF3Q2Z8X5V7W9Y0A1B2C3D4E";
 const OTHER = "01JF3Q2Z8X5V7W9Y0A1B2C3D4F";
@@ -181,5 +181,24 @@ describe("Admission", () => {
     expect(() => new Admission({ cascades: { perSecond: 1, burst: 0 } })).toThrow("cascades.burst");
     expect(() => new Admission({ storedBytes: -1 })).toThrow("storedBytes");
     expect(() => new Admission({ cascadeBatch: 0 })).toThrow("cascadeBatch");
+  });
+});
+
+describe("Buckets", () => {
+  test("stay bounded when every bucket is busy, keeping the most recently used", () => {
+    const buckets = new Buckets({ perSecond: 1, burst: 2 });
+    // PRUNE_AT keys, each partly spent: none is full, so none is idle.
+    for (let i = 0; i < PRUNE_AT; i++) buckets.get(`k${i}`, 0).take(0);
+    // k0 is used again, so it is now the most recently used.
+    buckets.get("k0", 0).take(0);
+    expect(buckets.size).toBe(PRUNE_AT);
+
+    buckets.get("new", 0);
+    expect(buckets.size).toBe(PRUNE_TO + 1);
+    // k0 kept its spent bucket; the least recently used were dropped.
+    expect(buckets.get("k0", 0).wait(0)).toBe(1_000);
+    expect(buckets.size).toBe(PRUNE_TO + 1);
+    buckets.get("k1", 0);
+    expect(buckets.size).toBe(PRUNE_TO + 2);
   });
 });
