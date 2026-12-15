@@ -50,7 +50,7 @@ struct Route {
 
 type Routes = Arc<Mutex<HashMap<String, Arc<Route>>>>;
 
-/// The proxy. Dropping it stops the listener.
+/// The proxy. Dropping it stops the listener and closes every connection.
 pub struct McpProxy {
     addr: SocketAddr,
     routes: Routes,
@@ -132,12 +132,16 @@ impl McpProxy {
         let routes: Routes = Arc::default();
         let state = (routes.clone(), client);
         let task = tokio::spawn(async move {
+            // The connections belong to this task: aborting it (dropping
+            // the proxy) drops the set, which aborts every open connection.
+            let mut conns = tokio::task::JoinSet::new();
             loop {
+                while conns.try_join_next().is_some() {}
                 let Ok((stream, _)) = listener.accept().await else {
                     continue;
                 };
                 let (routes, client) = state.clone();
-                tokio::spawn(async move {
+                conns.spawn(async move {
                     let service = hyper::service::service_fn(move |req| {
                         handle(routes.clone(), client.clone(), req)
                     });

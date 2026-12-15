@@ -1,4 +1,4 @@
-//! Wake adapters (THE-1927): the router, one run per card, the command and
+//! Wake adapters (THE-1927): the router, one run at a time per agent, the command and
 //! A2A adapters, and an ACP session against a fake agent and a fake board.
 
 mod common;
@@ -25,7 +25,7 @@ use hyper::body::Incoming;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
@@ -53,6 +53,8 @@ fn wake(dseqs: &[i64], card: Option<&str>) -> Wake {
 struct Fake {
     started: Mutex<Vec<(Option<String>, Vec<i64>)>>,
     fail_on: Mutex<Option<Option<String>>>,
+    /// Fail this many starts for a card, then succeed.
+    fail_times: Mutex<HashMap<Option<String>, usize>>,
     release: Arc<Notify>,
 }
 
@@ -61,6 +63,12 @@ impl Adapter for Fake {
         Box::pin(async move {
             if self.fail_on.lock().unwrap().as_ref() == Some(&wake.card) {
                 return Err("cannot reach it".into());
+            }
+            if let Some(left) = self.fail_times.lock().unwrap().get_mut(&wake.card)
+                && *left > 0
+            {
+                *left -= 1;
+                return Err("not yet".into());
             }
             self.started.lock().unwrap().push((
                 wake.card.clone(),
@@ -79,57 +87,119 @@ async fn settle() {
     tokio::time::sleep(Duration::from_millis(20)).await;
 }
 
+fn started(fake: &Fake) -> Vec<(Option<String>, Vec<i64>)> {
+    fake.started.lock().unwrap().clone()
+}
+
+fn on(card: &str, dseqs: &[i64]) -> (Option<String>, Vec<i64>) {
+    (Some(card.into()), dseqs.to_vec())
+}
+
 #[tokio::test]
-async fn a_wake_for_a_busy_card_waits_and_is_merged() {
+async fn an_agents_wakes_run_one_at_a_time_in_dseq_order() {
     let fake = Arc::new(Fake::default());
     let slots = Slots::new(fake.clone());
     slots.wake(wake(&[1], Some("C"))).await.unwrap();
     slots.wake(wake(&[2], Some("C"))).await.unwrap();
     slots.wake(wake(&[2, 3], Some("C"))).await.unwrap();
+    // Another card waits too: its session could otherwise ack past C's
+    // unread deliveries, since the board has one cursor per agent.
     slots.wake(wake(&[4], Some("D"))).await.unwrap();
-    assert_eq!(
-        *fake.started.lock().unwrap(),
-        [(Some("C".into()), vec![1]), (Some("D".into()), vec![4])]
-    );
-    assert_eq!(slots.busy(), 2);
-    // C's run ends: the kept wakes start as one. (Let the runs reach their
-    // wait first: notify_waiters wakes only futures already waiting.)
-    settle().await;
-    fake.release.notify_waiters();
-    settle().await;
-    assert_eq!(
-        fake.started.lock().unwrap()[2],
-        (Some("C".into()), vec![2, 3])
-    );
+    // A later wake for C is not merged ahead of D's.
+    slots.wake(wake(&[5], Some("C"))).await.unwrap();
+    assert_eq!(started(&fake), [on("C", &[1])]);
+    assert_eq!(slots.busy(), 1);
+    // Each run ends in turn. (Let the run reach its wait first:
+    // notify_waiters wakes only futures already waiting.)
+    let mut expected = vec![on("C", &[1])];
+    for next in [on("C", &[2, 3]), on("D", &[4]), on("C", &[5])] {
+        settle().await;
+        fake.release.notify_waiters();
+        settle().await;
+        expected.push(next);
+        assert_eq!(started(&fake), expected);
+    }
     fake.release.notify_waiters();
     settle().await;
     assert_eq!(slots.busy(), 0);
 }
 
 #[tokio::test]
-async fn the_router_reports_how_far_it_got_before_a_failure() {
+async fn a_waiting_wake_that_cannot_start_is_retried_with_later_wakes_for_its_card() {
+    let fake = Arc::new(Fake::default());
+    fake.fail_times.lock().unwrap().insert(Some("D".into()), 3);
+    let slots = Slots::with_backoff(
+        fake.clone(),
+        Duration::from_millis(20),
+        Duration::from_millis(80),
+    );
+    slots.wake(wake(&[1], Some("C"))).await.unwrap();
+    slots.wake(wake(&[2], Some("D"))).await.unwrap();
+    settle().await;
+    fake.release.notify_waiters();
+    // D fails to start; a later wake for D arrives while it is retried.
+    settle().await;
+    slots.wake(wake(&[3], Some("D"))).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(started(&fake), [on("C", &[1]), on("D", &[2, 3])]);
+    assert_eq!(slots.busy(), 1, "D's run is going");
+    settle().await;
+    fake.release.notify_waiters();
+    settle().await;
+    assert_eq!(slots.busy(), 0);
+}
+
+#[tokio::test]
+async fn the_router_reports_a_wake_that_cannot_start_and_queues_the_rest() {
     let fake = Arc::new(Fake::default());
     *fake.fail_on.lock().unwrap() = Some(Some("BAD".into()));
     let mut router = Router::new();
-    router.route(BOARD, AGENT, Arc::new(Slots::new(fake.clone())));
+    let slots = Arc::new(Slots::new(fake.clone()));
+    router.route(BOARD, AGENT, slots.clone());
+    // The first wake cannot start: nothing was handed on.
+    let items = [
+        item(1, "assign", Some("BAD")),
+        item(2, "assign", Some("OK")),
+    ];
+    let err = router.deliver(to(), &items).await.unwrap_err();
+    assert_eq!(err.through, None);
+    assert_eq!(err.message, "cannot reach it");
+    assert_eq!(slots.busy(), 0);
+    // The first wake starts; the rest wait for it, so they are handed on.
     let items = [
         item(1, "assign", Some("OK")),
         item(2, "assign", Some("OK")),
         item(3, "assign", Some("BAD")),
-        item(4, "assign", Some("OK")),
     ];
-    let err = router.deliver(to(), &items).await.unwrap_err();
-    assert_eq!(err.through, Some(2));
-    assert_eq!(err.message, "cannot reach it");
-    assert_eq!(fake.started.lock().unwrap().len(), 1);
+    router.deliver(to(), &items).await.unwrap();
+    assert_eq!(started(&fake), [on("OK", &[1, 2])]);
+}
+
+/// Hands on wakes up to `upto`, then fails.
+struct FailAfter {
+    upto: i64,
+}
+
+impl Dispatcher for FailAfter {
+    fn deliver<'a>(
+        &'a self,
+        _to: Recipient<'a>,
+        items: &'a [caravanserai_daemon::api::InboxItem],
+    ) -> BoxFut<'a, Result<(), caravanserai_daemon::sync::DispatchError>> {
+        Box::pin(async move {
+            if items.iter().any(|i| i.dseq > self.upto) {
+                return Err(caravanserai_daemon::sync::DispatchError {
+                    through: Some(self.upto),
+                    message: "cannot reach it".into(),
+                });
+            }
+            Ok(())
+        })
+    }
 }
 
 #[tokio::test]
 async fn a_sync_keeps_the_items_handed_on_before_a_failure() {
-    let fake = Arc::new(Fake::default());
-    *fake.fail_on.lock().unwrap() = Some(Some("BAD".into()));
-    let mut router = Router::new();
-    router.route(BOARD, AGENT, Arc::new(Slots::new(fake.clone())));
     let store = caravanserai_daemon::store::Store::open_in_memory().unwrap();
     let board = common::FakeBoard::with_page(
         EPOCH,
@@ -138,8 +208,10 @@ async fn a_sync_keeps_the_items_handed_on_before_a_failure() {
             item(2, "assign", Some("BAD")),
         ],
     );
+    let dispatcher = FailAfter { upto: 1 };
     let r =
-        caravanserai_daemon::sync::sync(&store, board.as_ref(), &router, BOARD, AGENT, HOME).await;
+        caravanserai_daemon::sync::sync(&store, board.as_ref(), &dispatcher, BOARD, AGENT, HOME)
+            .await;
     assert!(r.is_err());
     let d = store.dispatched(BOARD, AGENT).unwrap().unwrap();
     assert_eq!((d.epoch.as_str(), d.dseq), (EPOCH, 1));
@@ -278,10 +350,31 @@ async fn serve(answer: Answer) -> (String, Arc<Seen>) {
     (format!("http://{addr}"), seen)
 }
 
-fn token_file(value: &str) -> TokenSource {
+/// A token file, removed when the returned guard drops.
+fn token_file(value: &str) -> (TokenSource, TempFile) {
     let path: PathBuf = std::env::temp_dir().join(format!("cvs-token-{}", ulid::Ulid::new()));
     std::fs::write(&path, value).unwrap();
-    TokenSource::File(path)
+    (TokenSource::File(path.clone()), TempFile(path))
+}
+
+/// Removes its file on drop.
+struct TempFile(PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[test]
+fn a_token_file_is_removed_with_its_guard() {
+    let (source, guard) = token_file("x");
+    let TokenSource::File(path) = source else {
+        unreachable!()
+    };
+    assert!(path.exists());
+    drop(guard);
+    assert!(!path.exists());
 }
 
 #[tokio::test]
@@ -293,9 +386,10 @@ async fn the_a2a_adapter_sends_one_message_per_wake() {
         )
     }))
     .await;
+    let (token, _token) = token_file("hermes-secret");
     let adapter = A2aAdapter::new(A2aWake {
         url: format!("{url}/"),
-        token: Some(token_file("hermes-secret")),
+        token: Some(token),
         timeout: Duration::from_secs(5),
     })
     .unwrap();
@@ -331,6 +425,19 @@ async fn the_a2a_adapter_sends_one_message_per_wake() {
     .unwrap();
     let err = failing.start(&wake(&[3], None)).await.err().unwrap();
     assert!(err.ends_with("A2A error -32001: busy"), "{err}");
+
+    // `"error": null` beside a result is not an error.
+    let (url, _) = serve(Arc::new(|req: &Value| {
+        (200, json!({ "jsonrpc": "2.0", "id": req["id"], "result": { "task": { "id": "t2" } }, "error": null }))
+    }))
+    .await;
+    let null_error = A2aAdapter::new(A2aWake {
+        url,
+        token: None,
+        timeout: Duration::from_secs(5),
+    })
+    .unwrap();
+    assert!(null_error.start(&wake(&[4], None)).await.is_ok());
 }
 
 /// What the fake ACP agent did.
@@ -454,11 +561,12 @@ async fn an_acp_session_reaches_the_board_through_the_proxy_and_is_reused() {
     let (endpoint, board) = fake_board().await;
     let proxy = McpProxy::start().await.unwrap();
     let log = Arc::new(AgentLog::default());
+    let (token, _token) = token_file("board-token-for-codex");
     let adapter = AcpAdapter::with_spawner(
         acp_cfg(true),
         proxy,
         endpoint,
-        token_file("board-token-for-codex"),
+        token,
         fake_agent(log.clone(), true, true),
     );
 
@@ -509,11 +617,12 @@ async fn an_acp_session_that_never_reaches_the_board_is_refused() {
     let (endpoint, board) = fake_board().await;
     let proxy = McpProxy::start().await.unwrap();
     let log = Arc::new(AgentLog::default());
+    let (token, _token) = token_file("t");
     let adapter = AcpAdapter::with_spawner(
         acp_cfg(true),
         proxy.clone(),
         endpoint.clone(),
-        token_file("t"),
+        token.clone(),
         fake_agent(log.clone(), false, true),
     );
     let err = adapter.start(&wake(&[1], Some("C"))).await.err().unwrap();
@@ -534,7 +643,7 @@ async fn an_acp_session_that_never_reaches_the_board_is_refused() {
         acp_cfg(true),
         proxy,
         endpoint,
-        token_file("t"),
+        token,
         fake_agent(log, true, false),
     );
     let err = no_http.start(&wake(&[1], Some("C"))).await.err().unwrap();
@@ -545,8 +654,9 @@ async fn an_acp_session_that_never_reaches_the_board_is_refused() {
 async fn the_proxy_refuses_unknown_secrets_and_revoked_sessions() {
     let (endpoint, board) = fake_board().await;
     let proxy = McpProxy::start().await.unwrap();
+    let (token, _token) = token_file("t");
     let registration = proxy
-        .register(format!("{}/mcp", endpoint.url(HOME)), token_file("t"))
+        .register(format!("{}/mcp", endpoint.url(HOME)), token)
         .unwrap();
     let url = registration.url.clone();
     let auth = registration.authorization();
@@ -563,4 +673,51 @@ async fn the_proxy_refuses_unknown_secrets_and_revoked_sessions() {
     drop(registration);
     assert_eq!(post(auth).await.unwrap().status(), 401);
     assert_eq!(board.requests.lock().unwrap().len(), 1);
+}
+
+/// Read what the peer sends until it pauses or closes.
+async fn read_some(stream: &mut tokio::net::TcpStream) -> Option<String> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match tokio::time::timeout(Duration::from_millis(300), stream.read(&mut buf)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => {
+                return (!out.is_empty()).then(|| String::from_utf8_lossy(&out).into_owned());
+            }
+            Ok(Ok(n)) => out.extend_from_slice(&buf[..n]),
+            Err(_) => return Some(String::from_utf8_lossy(&out).into_owned()),
+        }
+    }
+}
+
+#[tokio::test]
+async fn dropping_the_proxy_closes_connections_already_open() {
+    let (endpoint, _board) = fake_board().await;
+    let proxy = McpProxy::start().await.unwrap();
+    let (token, _token) = token_file("t");
+    let registration = proxy
+        .register(format!("{}/mcp", endpoint.url(HOME)), token)
+        .unwrap();
+    let addr = proxy.addr();
+    let request = format!(
+        "POST /mcp HTTP/1.1\r\nhost: {addr}\r\nauthorization: {}\r\ncontent-length: 2\r\n\r\n{{}}",
+        registration.authorization()
+    );
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let first = read_some(&mut stream).await.unwrap_or_default();
+    assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+
+    drop(proxy);
+    settle().await;
+    // The kept-alive connection is closed: a second request gets nothing.
+    let _ = stream.write_all(request.as_bytes()).await;
+    let second = tokio::time::timeout(Duration::from_secs(3), read_some(&mut stream))
+        .await
+        .expect("the connection closes");
+    assert_eq!(
+        second.as_deref().unwrap_or(""),
+        "",
+        "no answer after the drop"
+    );
 }

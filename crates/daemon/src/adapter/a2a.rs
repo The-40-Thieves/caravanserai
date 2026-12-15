@@ -88,7 +88,8 @@ impl Adapter for A2aAdapter {
             }
             let answer: Value = serde_json::from_slice(&bytes)
                 .map_err(|_| format!("POST {url}: the answer is not JSON"))?;
-            if let Some(err) = answer.get("error") {
+            // Some servers send `"error": null` beside a result.
+            if let Some(err) = answer.get("error").filter(|e| !e.is_null()) {
                 let message = err
                     .get("message")
                     .and_then(Value::as_str)
@@ -96,7 +97,7 @@ impl Adapter for A2aAdapter {
                 let code = err.get("code").and_then(Value::as_i64).unwrap_or(0);
                 return Err(format!("POST {url}: A2A error {code}: {message}"));
             }
-            if answer.get("result").is_none() {
+            if answer.get("result").is_none_or(Value::is_null) {
                 return Err(format!("POST {url}: the answer has no result"));
             }
             tracing::info!(

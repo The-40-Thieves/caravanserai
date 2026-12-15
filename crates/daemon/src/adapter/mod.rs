@@ -24,8 +24,9 @@ pub mod acp;
 pub mod command;
 pub mod proxy;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use caravanserai_core::{Kind, is_id};
 
@@ -168,103 +169,152 @@ pub trait Adapter: Send + Sync + 'static {
     fn start<'a>(&'a self, wake: &'a Wake) -> BoxFut<'a, Result<Run, String>>;
 }
 
-type SlotKey = (String, String, Option<String>);
+type LaneKey = (String, String);
+type Lanes = Arc<Mutex<HashMap<LaneKey, VecDeque<Wake>>>>;
 
-/// One run at a time per agent and card.
+fn lock_lanes(lanes: &Lanes) -> std::sync::MutexGuard<'_, HashMap<LaneKey, VecDeque<Wake>>> {
+    lanes.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// One run at a time per agent, in `dseq` order.
 ///
-/// A wake for a card whose run is still going does not start another: it is
-/// kept, merged with any other kept wake, and started when the run ends. An
-/// ACP session gets it as its next prompt; a command runs again.
+/// The board keeps one ack cursor per agent, not per card, so two sessions
+/// of one agent must not run at once: one could ack past a delivery the
+/// other has not read yet, and `inbox` would never show it again. A wake
+/// that arrives while the agent's run is going waits in a queue. It is
+/// merged into the last waiting wake when that one is for the same card,
+/// so the queue stays in `dseq` order. When a run ends, the next wake
+/// starts: an ACP session gets it as its next prompt; a command runs again.
+///
+/// The sync has already recorded a waiting wake as handed on, so a waiting
+/// wake that cannot start is not dropped: it is retried with backoff, taking
+/// in later wakes for the same card, until it starts or a wake for a newer
+/// epoch or home supersedes it. A daemon restart forgets waiting wakes; their
+/// deliveries stay unacked on the board.
 pub struct Slots {
     adapter: Arc<dyn Adapter>,
-    running: Arc<Mutex<HashMap<SlotKey, Option<Wake>>>>,
+    lanes: Lanes,
+    backoff: (Duration, Duration),
 }
 
 impl Slots {
     pub fn new(adapter: Arc<dyn Adapter>) -> Self {
+        Slots::with_backoff(adapter, Duration::from_secs(1), Duration::from_secs(60))
+    }
+
+    /// Retry a waiting wake that cannot start after `first`, doubling up
+    /// to `max`.
+    pub fn with_backoff(adapter: Arc<dyn Adapter>, first: Duration, max: Duration) -> Self {
         Slots {
             adapter,
-            running: Arc::new(Mutex::new(HashMap::new())),
+            lanes: Arc::default(),
+            backoff: (first, max.max(first)),
         }
     }
 
-    /// How many cards have a run going.
+    /// How many agents have a run going.
     pub fn busy(&self) -> usize {
-        self.running.lock().unwrap_or_else(|e| e.into_inner()).len()
+        lock_lanes(&self.lanes).len()
     }
 
-    /// Start `wake`, or keep it for after the card's current run.
+    /// Start `wake`, or queue it for after the agent's current run.
     pub async fn wake(&self, wake: Wake) -> Result<(), String> {
-        let key = (wake.board.clone(), wake.agent.clone(), wake.card.clone());
+        let key = (wake.board.clone(), wake.agent.clone());
         {
-            let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(kept) = running.get_mut(&key) {
-                match kept {
-                    Some(k) => k.merge(wake),
-                    None => *kept = Some(wake),
+            let mut lanes = lock_lanes(&self.lanes);
+            if let Some(waiting) = lanes.get_mut(&key) {
+                match waiting.back_mut() {
+                    Some(last) if last.card == wake.card => last.merge(wake),
+                    _ => waiting.push_back(wake),
                 }
                 return Ok(());
             }
-            running.insert(key.clone(), None);
+            lanes.insert(key.clone(), VecDeque::new());
         }
-        let run = match self.adapter.start(&wake).await {
-            Ok(run) => run,
+        let (run, result) = match self.adapter.start(&wake).await {
+            Ok(run) => (run, Ok(())),
             Err(e) => {
-                self.running
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&key);
-                return Err(e);
+                let mut lanes = lock_lanes(&self.lanes);
+                if lanes.get(&key).is_none_or(VecDeque::is_empty) {
+                    lanes.remove(&key);
+                    return Err(e);
+                }
+                // Wakes queued meanwhile were reported as handed on: keep
+                // the lane going for them.
+                (Box::pin(async {}) as Run, Err(e))
             }
         };
-        let adapter = self.adapter.clone();
-        let running = self.running.clone();
-        tokio::spawn(async move {
-            let mut run = run;
-            loop {
-                run.await;
-                let next = {
-                    let mut map = running.lock().unwrap_or_else(|e| e.into_inner());
-                    match map.get_mut(&key).and_then(Option::take) {
-                        Some(next) => next,
-                        None => {
-                            map.remove(&key);
-                            return;
-                        }
-                    }
-                };
-                match adapter.start(&next).await {
-                    Ok(r) => run = r,
-                    Err(e) => {
-                        // The deliveries stay unacked on the board; the
-                        // next wake for this card names them again only
-                        // if the agent has not acked past them.
-                        tracing::error!(
-                            board = %next.board,
-                            agent = %next.agent,
-                            card = next.card.as_deref().unwrap_or("none"),
-                            through = next.highest(),
-                            error = %e,
-                            "a kept wake could not start"
-                        );
-                        let mut map = running.lock().unwrap_or_else(|e| e.into_inner());
-                        match map.get_mut(&key).and_then(Option::take) {
-                            // Another wake arrived meanwhile: try once more
-                            // with it on the next loop.
-                            Some(again) => {
-                                map.insert(key.clone(), Some(again));
-                                run = Box::pin(async {});
-                            }
-                            None => {
-                                map.remove(&key);
-                                return;
-                            }
-                        }
-                    }
+        tokio::spawn(drain(
+            self.adapter.clone(),
+            self.lanes.clone(),
+            key,
+            run,
+            self.backoff,
+        ));
+        result
+    }
+}
+
+/// Run an agent's queue: wait for the current run, then start the next
+/// waiting wake, retrying it until it starts or is superseded.
+async fn drain(
+    adapter: Arc<dyn Adapter>,
+    lanes: Lanes,
+    key: LaneKey,
+    mut run: Run,
+    (first, max): (Duration, Duration),
+) {
+    loop {
+        run.await;
+        let mut next = {
+            let mut map = lock_lanes(&lanes);
+            match map.get_mut(&key).and_then(VecDeque::pop_front) {
+                Some(next) => next,
+                None => {
+                    map.remove(&key);
+                    return;
                 }
             }
-        });
-        Ok(())
+        };
+        let mut delay = first;
+        run = loop {
+            let e = match adapter.start(&next).await {
+                Ok(r) => break r,
+                Err(e) => e,
+            };
+            tracing::error!(
+                board = %next.board,
+                agent = %next.agent,
+                card = next.card.as_deref().unwrap_or("none"),
+                through = next.highest(),
+                retry_in = ?delay,
+                error = %e,
+                "a waiting wake could not start; retrying"
+            );
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(max);
+            let mut map = lock_lanes(&lanes);
+            let Some(waiting) = map.get_mut(&key) else {
+                break Box::pin(async {});
+            };
+            if waiting
+                .iter()
+                .any(|w| w.epoch != next.epoch || w.home != next.home)
+            {
+                tracing::warn!(
+                    agent = %next.agent,
+                    card = next.card.as_deref().unwrap_or("none"),
+                    through = next.highest(),
+                    "a newer epoch or home supersedes a waiting wake that could not start"
+                );
+                break Box::pin(async {});
+            }
+            if waiting.front().is_some_and(|w| w.card == next.card)
+                && let Some(later) = waiting.pop_front()
+            {
+                next.merge(later);
+            }
+        };
     }
 }
 

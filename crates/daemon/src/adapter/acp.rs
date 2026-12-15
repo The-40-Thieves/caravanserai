@@ -274,7 +274,7 @@ fn answer_request(
                 .unwrap_or_default();
             let kinds: &[&str] = match ctx.permission {
                 Permission::Allow => &["allow_once", "reject_once"],
-                Permission::Reject => &["reject_once", "reject_always"],
+                Permission::Reject => &["reject_once"],
             };
             let chosen = kinds.iter().find_map(|kind| {
                 options
@@ -305,9 +305,15 @@ fn answer_request(
     }
 }
 
-/// True when the text names the board's MCP server.
+/// True when the text names the board's MCP server as a whole name, not as
+/// part of a longer one such as `caravanserai-dev`.
 fn names_board(text: &str) -> bool {
-    text.contains(MCP_SERVER_NAME)
+    let part = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.');
+    text.match_indices(MCP_SERVER_NAME).any(|(at, name)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + name.len()..].chars().next();
+        !before.is_some_and(part) && !after.is_some_and(part)
+    })
 }
 
 /// Log a notification. True when it reports that the board's MCP server
@@ -374,6 +380,8 @@ struct Session {
     home: String,
     busy: AtomicBool,
     last: Mutex<Instant>,
+    /// Signalled when a turn ends, so the reaper waits for it.
+    turn_ended: Arc<tokio::sync::Notify>,
     _registration: Registration,
     _child: Option<Child>,
 }
@@ -525,6 +533,7 @@ impl AcpAdapter {
             home: wake.home.clone(),
             busy: AtomicBool::new(false),
             last: Mutex::new(Instant::now()),
+            turn_ended: Arc::new(tokio::sync::Notify::new()),
             _registration: registration,
             _child: spawned.child,
         });
@@ -541,13 +550,23 @@ impl AcpAdapter {
         let mut closed = session.conn.closed.clone();
         tokio::spawn(async move {
             loop {
-                let wait = {
+                // While a turn runs there is nothing to time: wait for it
+                // to end instead of polling.
+                let (wait, turn_ended) = {
                     let Some(s) = weak.upgrade() else { return };
-                    let since = lock(&s.last).elapsed();
-                    idle.saturating_sub(since).max(Duration::from_millis(10))
+                    let wait = (!s.busy.load(Ordering::SeqCst))
+                        .then(|| idle.saturating_sub(lock(&s.last).elapsed()));
+                    (wait, s.turn_ended.clone())
+                };
+                let sleep = async {
+                    match wait {
+                        Some(w) => tokio::time::sleep(w).await,
+                        None => std::future::pending().await,
+                    }
                 };
                 tokio::select! {
-                    () = tokio::time::sleep(wait) => {}
+                    () = sleep => {}
+                    () = turn_ended.notified() => {}
                     _ = closed.wait_for(|c| *c) => {}
                 }
                 let Some(s) = weak.upgrade() else { return };
@@ -629,6 +648,7 @@ impl Adapter for AcpAdapter {
                 }
                 *lock(&session.last) = Instant::now();
                 session.busy.store(false, Ordering::SeqCst);
+                session.turn_ended.notify_one();
             });
             Ok(run)
         })
@@ -690,6 +710,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c, json!({ "outcome": { "outcome": "cancelled" } }));
+        let only_never = json!({ "options": [{ "optionId": "ra", "kind": "reject_always" }] });
+        let n = answer_request(
+            &ctx(Permission::Reject),
+            "session/request_permission",
+            Some(&only_never),
+        )
+        .unwrap();
+        assert_eq!(n, json!({ "outcome": { "outcome": "cancelled" } }));
         assert_eq!(
             answer_request(&ctx(Permission::Allow), "fs/read_text_file", None)
                 .unwrap_err()
@@ -707,5 +735,15 @@ mod tests {
         assert!(!on_notification(&c, "session/update", Some(&other)));
         let chunk = json!({ "update": { "sessionUpdate": "agent_message_chunk", "_meta": { "claudeCode": { "servers": ["caravanserai"] } } } });
         assert!(on_notification(&c, "session/update", Some(&chunk)));
+    }
+
+    #[test]
+    fn the_board_server_is_named_only_as_a_whole_name() {
+        assert!(names_board("caravanserai failed"));
+        assert!(names_board(r#"["github","caravanserai"]"#));
+        assert!(names_board("server 'caravanserai': refused"));
+        assert!(!names_board("caravanserai-dev failed"));
+        assert!(!names_board(r#"["my_caravanserai"]"#));
+        assert!(!names_board("caravanserai2 and caravanserai.old"));
     }
 }
