@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { exportJWK, generateKeyPair, type JSONWebKeySet, type JWTPayload, SignJWT, UnsecuredJWT } from "jose";
-import { authenticate, hashToken, isAgentId, jwtTokens, resourceValidator, staticTokens } from "../src/tokens";
+import { authenticate, boardRestricted, hashToken, isAgentId, jwtTokens, resourceValidator, staticTokens } from "../src/tokens";
 
 const BOARD_A = "01JABCDEFGHJKMNPQRSTVWXYZ0";
 const BOARD_B = "01JZZZZZZZZZZZZZZZZZZZZZZZ";
@@ -168,10 +168,41 @@ describe("jwtTokens", () => {
   });
 
   test("agentClaim picks the claim", async () => {
-    const check = jwtTokens({ issuer: ISSUER, jwks, agentClaim: "agent" });
+    const check = jwtTokens({ issuer: ISSUER, jwks, agentClaim: "agent", warn: () => {} });
     expect(await check(await sign({ agent: "builder-1" }), RES_A)).toBe("builder-1");
     expect(await check(await sign({}), RES_A)).toBeUndefined();
     expect(await check(await sign({ agent: 7 }), RES_A)).toBeUndefined();
+  });
+
+  test("an agentClaim other than sub warns once, at load (F-04)", () => {
+    const warnings: string[] = [];
+    jwtTokens({ issuer: ISSUER, jwks, warn: (m) => warnings.push(m) });
+    jwtTokens({ issuer: ISSUER, jwks, agentClaim: "sub", warn: (m) => warnings.push(m) });
+    expect(warnings).toEqual([]);
+    jwtTokens({ issuer: ISSUER, jwks, agentClaim: "preferred_username", warn: (m) => warnings.push(m) });
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain('agentClaim is "preferred_username", not "sub"');
+    expect(warnings[0]).toContain("the user cannot change");
+    expect(() => jwtTokens({ issuer: ISSUER, jwks, agentClaim: "" })).toThrow("agentClaim");
+  });
+});
+
+describe("boardRestricted", () => {
+  test("static tokens are restricted only when every entry names boards", async () => {
+    const sha256 = await hashToken("t1");
+    const other = await hashToken("t2");
+    expect(boardRestricted(staticTokens([{ agent: "a", sha256, boards: [BOARD_A] }]))).toBe(true);
+    expect(boardRestricted(staticTokens([{ agent: "a", sha256, boards: [BOARD_A] }, { agent: "b", sha256: other }]))).toBe(false);
+    expect(boardRestricted(staticTokens([]))).toBe(false);
+  });
+
+  test("a JWT check is restricted unless it has a fallback audience", () => {
+    expect(boardRestricted(jwtTokens({ issuer: ISSUER, jwks }))).toBe(true);
+    expect(boardRestricted(jwtTokens({ issuer: ISSUER, jwks, audience: "caravanserai" }))).toBe(false);
+  });
+
+  test("unknown for a check built elsewhere", () => {
+    expect(boardRestricted(async () => "alice")).toBeUndefined();
   });
 });
 

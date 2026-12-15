@@ -43,12 +43,31 @@ type DetailedCheck = (token: string, resource?: string) => Promise<Verified | un
 
 /** The detailed form behind each check built here, for resourceValidator. */
 const DETAILED = new WeakMap<TokenCheck, DetailedCheck>();
+/** Whether each check built here accepts a token only for the boards it names. */
+const RESTRICTED = new WeakMap<TokenCheck, boolean>();
 
-function tokenCheck(detailed: DetailedCheck): TokenCheck {
+function tokenCheck(detailed: DetailedCheck, restricted: boolean): TokenCheck {
   const check: TokenCheck = async (token, resource) => (await detailed(token, resource))?.agent;
   DETAILED.set(check, detailed);
+  RESTRICTED.set(check, restricted);
   return check;
 }
+
+/**
+ * Whether a check accepts a token only for the boards it was issued for, so
+ * a subject `*` policy row grants only that board's tokens (threat model
+ * F-05). True for static tokens that all name `boards`, and for JWT checks
+ * with no fallback `audience` (every token's `aud` must name the board).
+ * Undefined for a check not built here.
+ */
+export function boardRestricted(check: TokenCheck): boolean | undefined {
+  return RESTRICTED.get(check);
+}
+
+/** Where load-time warnings go. Default: console.warn. Never given a token. */
+export type Warn = (message: string) => void;
+
+const consoleWarn: Warn = (message) => console.warn(message);
 
 /** The board id of a board resource URL, or undefined if it is not one. */
 function resourceBoard(resource: string): string | undefined {
@@ -143,7 +162,7 @@ export function staticTokens(entries: StaticToken[]): TokenCheck {
       if (board === undefined || !entry.boards.has(board)) return undefined;
     }
     return { agent: entry.agent };
-  });
+  }, table.length > 0 && table.every((entry) => entry.boards !== undefined));
 }
 
 /** Asymmetric signature algorithms only: never `none`, never HS*. */
@@ -162,10 +181,18 @@ export interface JwtTokensOptions {
   audience?: string | string[];
   /** Accepted `alg` values. Default: asymmetric algorithms. `none` and HS* are refused. */
   algorithms?: string[];
-  /** The claim holding the agent id. Default `sub`. */
+  /**
+   * The claim holding the agent id. Default `sub`. It MUST be a claim the
+   * issuer sets and the user cannot change: the agent id decides which edges
+   * apply, so a claim like `preferred_username` or an unverified `email`
+   * lets a user pick an agent id and its edges (threat model F-04). Any
+   * claim but `sub` logs a warning when the check is built.
+   */
   agentClaim?: string;
   /** Leeway for `exp` and `nbf`, in seconds or a jose duration string. */
   clockTolerance?: number | string;
+  /** Where load-time warnings go. Default: console.warn. */
+  warn?: Warn;
 }
 
 /**
@@ -200,6 +227,16 @@ export function jwtTokens(options: JwtTokensOptions): TokenCheck {
     if (alg === "none" || /^HS/i.test(alg)) throw new TypeError(`algorithm ${alg} is not allowed`);
   }
   const agentClaim = options.agentClaim ?? "sub";
+  if (typeof agentClaim !== "string" || agentClaim.length === 0) throw new TypeError("agentClaim must be a claim name");
+  if (agentClaim !== "sub") {
+    (options.warn ?? consoleWarn)(
+      `jwtTokens: agentClaim is ${JSON.stringify(agentClaim)}, not "sub". The agent id decides which policy edges apply, so this claim ` +
+        "must be one the issuer sets and the user cannot change; a user-chosen claim lets a user pick their agent id (threat model F-04).",
+    );
+  }
+  // With no fallback audience, a token is accepted only when its `aud`
+  // names the board resource it was presented to.
+  const restricted = options.audience === undefined;
   // Built once: a remote set caches keys across calls.
   const keys: JWTVerifyGetKey = options.jwks instanceof URL ? createRemoteJWKSet(options.jwks) : createLocalJWKSet(options.jwks);
 
@@ -241,7 +278,7 @@ export function jwtTokens(options: JwtTokensOptions): TokenCheck {
     const agent = payload[agentClaim];
     if (!isAgentId(agent)) return undefined;
     return typeof payload.exp === "number" ? { agent, expiresAt: payload.exp } : { agent };
-  });
+  }, restricted);
 }
 
 /** The validator result the Worker's resource server expects (OAuthResourceTokenValidation). */

@@ -13,8 +13,9 @@
 // Bun host:
 //
 //   const config = loadConfig(readFileSync("board.json", "utf8"));
-//   const host = await BoardHost.start({ dir, wasm, policy: () => standalonePolicy(config) });
 //   const tokens = staticTokens(JSON.parse(readFileSync("tokens.json", "utf8")));
+//   // `tokens` lets the policy warn about subject "*" rows (F-05).
+//   const host = await BoardHost.start({ dir, wasm, policy: () => standalonePolicy(config, { tokens }) });
 //   const check = authenticate(tokens);
 //   const mcp = mcpHandler({ host, authenticate: check });  // @caravanserai/core/mcp
 //   const home = homeHandler(host);                         // @caravanserai/core/home
@@ -40,9 +41,11 @@
 //
 // Durable Object host:
 //
-//   export const Board = boardObject({ wasm, policy: () => standalonePolicy(config) });
 //   // Built once at module scope, so the remote key set is fetched and cached once.
-//   const validate = resourceValidator(jwtTokens({ issuer: ISSUER, jwks: new URL(JWKS) }));
+//   // The agent id is `sub`, which the issuer sets (F-04).
+//   const tokens = jwtTokens({ issuer: ISSUER, jwks: new URL(JWKS) });
+//   const validate = resourceValidator(tokens);
+//   export const Board = boardObject({ wasm, policy: () => standalonePolicy(config, { tokens, hosted: true }) });
 //   export default boardWorker({
 //     boards: (env) => env.BOARDS,
 //     authorizationServers: () => [ISSUER],
