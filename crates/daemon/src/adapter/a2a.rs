@@ -83,7 +83,9 @@ impl Adapter for A2aAdapter {
     fn start<'a>(&'a self, wake: &'a Wake) -> BoxFut<'a, Result<Run, String>> {
         Box::pin(async move {
             let url = &self.cfg.url;
-            let body = serde_json::to_vec(&A2aAdapter::request(wake)).map_err(|e| e.to_string())?;
+            let request = A2aAdapter::request(wake);
+            let id = request["id"].clone();
+            let body = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
             let mut req = self
                 .client
                 .post(url)
@@ -173,6 +175,12 @@ impl Adapter for A2aAdapter {
             if answer.get("result").is_none_or(Value::is_null) {
                 return Err(format!("POST {url}: the answer has no result"));
             }
+            // A result counts only as the answer to this request.
+            if answer.get("id") != Some(&id) {
+                return Err(format!(
+                    "POST {url}: the answer's id does not match the request's"
+                ));
+            }
             tracing::info!(
                 agent = %wake.agent,
                 card = wake.card.as_deref().unwrap_or("none"),
@@ -195,6 +203,11 @@ enum Outcome {
 /// `prefix` (the start of an answer, possibly cut off) carries first, read
 /// without parsing the whole: a key counts once its value starts.
 fn top_level_outcome(prefix: &[u8]) -> Option<Outcome> {
+    // Only an answer that is itself a JSON object counts: a page with an
+    // object somewhere inside it (an inline script, say) does not.
+    if prefix.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return None;
+    }
     let (mut depth, mut in_string, mut escaped) = (0usize, false, false);
     let mut expect_key = false;
     let (mut start, mut key): (usize, Option<&[u8]>) = (0, None);
@@ -260,5 +273,7 @@ mod tests {
         assert_eq!(top_level_outcome(null.as_bytes()), None);
         let page = format!("<!doctype html><html><body>{big}");
         assert_eq!(top_level_outcome(page.as_bytes()), None);
+        let script = format!(r#"<html><script>var x = {{"result":{{"ok":1}}}}</script>{big}"#);
+        assert_eq!(top_level_outcome(script.as_bytes()), None);
     }
 }

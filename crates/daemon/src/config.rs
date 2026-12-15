@@ -436,12 +436,13 @@ fn token_env_name(name: &str) -> Result<(), String> {
 /// Check an A2A endpoint: `https` anywhere, or `http` on a loopback host
 /// only, so a token never crosses the network in plain text.
 pub fn a2a_url(url: &str) -> Result<(), String> {
-    let parsed = reqwest::Url::parse(url).map_err(|e| format!("{url:?} is not a URL: {e}"))?;
+    // No message here repeats the URL: it may carry a secret, and these
+    // errors reach logs and terminals.
+    let parsed = reqwest::Url::parse(url).map_err(|e| format!("not a URL: {e}"))?;
     if parsed.host_str().is_none_or(str::is_empty) {
-        return Err(format!("{url:?} has no host"));
+        return Err("the URL has no host".into());
     }
-    // A secret in the URL would sit in the config and in every error that
-    // names the URL. (The message leaves the URL out for the same reason.)
+    // A secret in the URL would sit in the config and in every request log.
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("the URL must not carry credentials; use token_file or token_env".into());
     }

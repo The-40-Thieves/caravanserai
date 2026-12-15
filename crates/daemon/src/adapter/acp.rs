@@ -235,6 +235,15 @@ impl AcpConn {
         method: &str,
         params: Value,
     ) -> Result<oneshot::Receiver<Result<Value, RpcError>>, String> {
+        self.send_request(method, params).await.map(|(_, rx)| rx)
+    }
+
+    /// Send a request; its id and the receiver for its answer.
+    async fn send_request(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<(u64, oneshot::Receiver<Result<Value, RpcError>>), String> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         {
@@ -251,7 +260,7 @@ impl AcpConn {
             lock(&self.pending).remove(&id);
             return Err(e);
         }
-        Ok(rx)
+        Ok((id, rx))
     }
 
     /// Send a request and wait up to `limit` for its answer.
@@ -261,9 +270,13 @@ impl AcpConn {
         params: Value,
         limit: Duration,
     ) -> Result<Value, String> {
-        let rx = self.request(method, params).await?;
+        let (id, rx) = self.send_request(method, params).await?;
         match tokio::time::timeout(limit, rx).await {
-            Err(_) => Err(format!("{method}: no answer within {limit:?}")),
+            Err(_) => {
+                // Nothing will wait for a late answer: forget the request.
+                lock(&self.pending).remove(&id);
+                Err(format!("{method}: no answer within {limit:?}"))
+            }
             Ok(Err(_)) => Err(format!("{method}: the agent closed its output")),
             Ok(Ok(Err(e))) => Err(format!("{method}: {e}")),
             Ok(Ok(Ok(v))) => Ok(v),
@@ -424,7 +437,17 @@ fn on_notification(ctx: &ReaderCtx, method: &str, params: Option<&Value>) -> boo
                         .collect::<String>()
                 })
                 .unwrap_or_default();
-            if names_board(&servers) {
+            // Naming the board is not enough: the chunk's text (or its
+            // metadata) must also report a failure, as for a notice.
+            let text = update
+                .pointer("/content/text")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let meta = update
+                .get("_meta")
+                .map(Value::to_string)
+                .unwrap_or_default();
+            if names_board(&servers) && reports_failure(&format!("{text} {meta}")) {
                 tracing::warn!(agent = %ctx.agent, %card, "acp: the agent reports the board's MCP server did not start");
                 return true;
             }
@@ -853,8 +876,11 @@ mod tests {
         }
         let error = json!({ "update": { "sessionUpdate": "notice", "severity": "error", "title": "MCP", "description": "caravanserai" } });
         assert!(on_notification(&c, "session/update", Some(&error)));
-        let chunk = json!({ "update": { "sessionUpdate": "agent_message_chunk", "_meta": { "claudeCode": { "servers": ["caravanserai"] } } } });
+        let chunk = json!({ "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "MCP server \"caravanserai\" failed to start" }, "_meta": { "claudeCode": { "servers": ["caravanserai"] } } } });
         assert!(on_notification(&c, "session/update", Some(&chunk)));
+        // A chunk that only names the board, with no failure, is not one.
+        let mention = json!({ "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "connected to caravanserai" }, "_meta": { "claudeCode": { "servers": ["caravanserai"] } } } });
+        assert!(!on_notification(&c, "session/update", Some(&mention)));
     }
 
     #[test]

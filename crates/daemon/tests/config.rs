@@ -408,4 +408,14 @@ fn bad_wake_tables_are_refused() {
         let err = with_wake(wake).err().unwrap_or_default();
         assert!(err.contains(want), "{wake:?}: {err}");
     }
+    // A malformed URL that carries a password is refused without repeating it.
+    for url in ["https://user:s3cret-pw@[bad/", "https://user:s3cret-pw@:9/"] {
+        let err = with_wake(&format!("adapter = \"a2a\"\nurl = \"{url}\""))
+            .err()
+            .unwrap_or_default();
+        assert!(
+            !err.is_empty() && !err.contains("s3cret-pw"),
+            "{url}: {err}"
+        );
+    }
 }

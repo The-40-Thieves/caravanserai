@@ -225,7 +225,7 @@ timeout_s = 3600
 
 The wake has reached the agent once the program started. A program that closes stdin without reading the prompt still counts as reached (the daemon logs it), since the environment carries the card. Its stdout and stderr go to the daemon's log, never to its stdout.
 
-On Unix the program runs in its own process group, so a timeout can end what it started. That also means a Ctrl-C at the daemon's terminal does not reach it directly. Instead, when the daemon shuts down (Ctrl-C or SIGTERM) while the program is still running, it sends SIGTERM to the program's group; on Windows it ends the program's process tree. Anything a program leaves running after it exits on its own is left alone.
+On Unix the program runs in its own process group, so a timeout can end what it started. That also means a Ctrl-C at the daemon's terminal does not reach it directly. Instead, when the daemon shuts down (Ctrl-C or SIGTERM) while the program is still running, it sends SIGTERM to the program's group, and SIGKILL two seconds later to anything in it still running; on Windows it ends the program's process tree. Anything a program leaves running after it exits on its own is left alone.
 
 The example runs one Codex turn on a running Codex app server (`codex exec --remote` needs Codex 0.171 or later; `-` reads the prompt from stdin). A remote exec does not pass the daemon's environment to the session, so the card ID reaches it only through the prompt line. The working directory, sandbox and approvals come from the app server's own settings.
 

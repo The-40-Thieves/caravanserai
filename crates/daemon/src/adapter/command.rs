@@ -100,6 +100,49 @@ async fn kill_tree(child: &mut tokio::process::Child) {
     let _ = child.kill().await;
 }
 
+/// Run `f`, which blocks briefly, from Drop. On a multi-thread runtime
+/// worker the worker's other tasks are handed off while it waits; elsewhere
+/// (a current-thread runtime, or no runtime) it waits in place, since
+/// block_in_place would panic there.
+#[cfg(any(unix, windows))]
+fn wait_off_worker<T>(f: impl FnOnce() -> T) -> T {
+    let on_worker = tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+    if on_worker {
+        tokio::task::block_in_place(f)
+    } else {
+        f()
+    }
+}
+
+/// How long a dropped run's process group gets to end on SIGTERM before it
+/// is sent SIGKILL.
+#[cfg(unix)]
+const TERM_GRACE: Duration = Duration::from_secs(2);
+
+/// End a dropped run's process group on Unix: SIGTERM, then wait up to
+/// [`TERM_GRACE`] for every process in it to exit (reaping the program as
+/// it goes), then SIGKILL whatever is left, so a process that ignores
+/// SIGTERM does not outlive the run.
+#[cfg(unix)]
+fn end_group_briefly(pid: u32, child: &mut tokio::process::Child) -> Result<(), String> {
+    use nix::sys::signal::{Signal, killpg};
+    signal_group(pid, Signal::SIGTERM)?;
+    let pgid = nix::unistd::Pid::from_raw(i32::try_from(pid).map_err(|e| e.to_string())?);
+    let deadline = std::time::Instant::now() + TERM_GRACE;
+    while std::time::Instant::now() < deadline {
+        let _ = child.try_wait();
+        // No process left in the group: nothing to kill.
+        if killpg(pgid, None) == Err(nix::errno::Errno::ESRCH) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    match killpg(pgid, Signal::SIGKILL) {
+        Ok(()) | Err(nix::errno::Errno::ESRCH) => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
 /// Aborts a task when dropped: the stdin writer, which ends with its run.
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
@@ -115,8 +158,9 @@ impl Drop for AbortOnDrop {
 /// in its own process group on Unix, so a Ctrl-C at the daemon's terminal
 /// does not reach it; this is how it is stopped instead.
 ///
-/// On Unix it sends SIGTERM to the group without waiting, and `kill_on_drop`
-/// then kills the program itself. On Windows the program is spawned without
+/// On Unix it sends SIGTERM to the group, waits up to two seconds for it to
+/// end, then sends SIGKILL to what is left; `kill_on_drop` also kills the
+/// program itself. On Windows the program is spawned without
 /// `kill_on_drop`, so `taskkill /T /F` finds the whole tree through the
 /// still-running program and ends all of it. Drop waits for taskkill, for
 /// at most two seconds, then kills the program directly whatever taskkill
@@ -137,20 +181,13 @@ impl Drop for Group {
     fn drop(&mut self) {
         let Some(pid) = self.pid else { return };
         #[cfg(unix)]
-        let ended = signal_group(pid, nix::sys::signal::Signal::SIGTERM);
+        let ended = {
+            let child = &mut self.child;
+            wait_off_worker(|| end_group_briefly(pid, child))
+        };
         #[cfg(windows)]
         let ended = {
-            // On a multi-thread runtime worker, hand the worker's other
-            // tasks off while this waits; elsewhere (a current-thread
-            // runtime, or no runtime) wait in place, as block_in_place
-            // would panic there.
-            let on_worker = tokio::runtime::Handle::try_current()
-                .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
-            let tree = if on_worker {
-                tokio::task::block_in_place(|| end_tree_briefly(pid))
-            } else {
-                end_tree_briefly(pid)
-            };
+            let tree = wait_off_worker(|| end_tree_briefly(pid));
             // Whatever taskkill managed, the program itself must not outlive
             // the run: a no-op when taskkill already ended it.
             let _ = self.child.start_kill();

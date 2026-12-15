@@ -253,7 +253,8 @@ impl Slots {
                     "a wake could not start; it waits ahead of the agent's later wakes"
                 );
                 waiting.push_front(wake);
-                (Box::pin(async {}) as Run, Ok(()))
+                // Its first retry waits the backoff's first delay too.
+                (Box::pin(tokio::time::sleep(self.backoff.0)) as Run, Ok(()))
             }
         };
         tokio::spawn(drain(

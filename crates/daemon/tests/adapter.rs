@@ -564,6 +564,23 @@ async fn the_a2a_adapter_sends_one_message_per_wake() {
     assert!(large.start(&wake(&[5], None)).await.is_ok());
     assert_eq!(seen.requests.lock().unwrap().len(), 1);
 
+    // A result answering some other request does not confirm this wake.
+    let (url, _seen) = serve(Arc::new(|_: &Value| {
+        (
+            200,
+            json!({ "jsonrpc": "2.0", "id": "someone-else", "result": { "kind": "task" } }),
+        )
+    }))
+    .await;
+    let mismatched = A2aAdapter::new(A2aWake {
+        url,
+        token: None,
+        timeout: Duration::from_secs(5),
+    })
+    .unwrap();
+    let err = mismatched.start(&wake(&[6], None)).await.err().unwrap();
+    assert!(err.contains("id does not match"), "{err}");
+
     // An empty 2xx answer (202 Accepted) took the wake.
     let (url, _seen) = serve(Arc::new(|_: &Value| (202, Value::Null))).await;
     let accepted = A2aAdapter::new(A2aWake {
