@@ -372,7 +372,12 @@ impl InitScan {
             return None;
         }
         self.after_cr = b == b'\r';
-        let line = &self.buf[self.line..i];
+        let mut line = &self.buf[self.line..i];
+        if self.line == 0 {
+            // A stream may open with one UTF-8 BOM, which is not part of
+            // the first field.
+            line = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line);
+        }
         self.line = i + 1;
         if line.is_empty() {
             let mut data = self.data.take()?;
@@ -546,6 +551,10 @@ mod tests {
         // CR alone ends a line, and CRLF ends one line, not two.
         let cr = b"event: message\rdata: {\"id\":1,\"result\":{}}\r\r";
         assert_eq!(scan(one.clone(), true, cr), Some(true));
+        // A leading BOM is not part of the first field, typed or not.
+        let bom = b"\xef\xbb\xbfdata: {\"id\":1,\"result\":{}}\n\n";
+        assert_eq!(scan(one.clone(), true, bom), Some(true));
+        assert_eq!(scan(one.clone(), false, bom), Some(true));
         // An event's data lines are joined before parsing.
         let split = b": hi\ndata: {\"id\":1,\ndata:\"result\":{}}\n\n";
         assert_eq!(scan(one.clone(), true, split), Some(true));
