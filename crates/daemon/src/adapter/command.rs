@@ -24,40 +24,69 @@ use crate::config::CommandWake;
 /// How often a run with no `timeout_s` is logged as still going.
 const STILL_RUNNING: Duration = Duration::from_secs(600);
 
+/// Signal the program's process group on Unix. The program leads its own
+/// group (`process_group(0)` at spawn), so one `killpg` reaches everything
+/// it started. It is a single system call, with no helper program to find
+/// on `PATH`, and it does not wait.
+#[cfg(unix)]
+fn signal_group(pid: u32, signal: nix::sys::signal::Signal) -> Result<(), String> {
+    let pgid = i32::try_from(pid).map_err(|_| format!("pid {pid} is out of range"))?;
+    nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pgid), signal).map_err(|e| e.to_string())
+}
+
+/// `taskkill /T /F` for the program's process tree on Windows, from the
+/// system directory rather than `PATH`.
+#[cfg(windows)]
+fn taskkill(pid: u32) -> std::process::Command {
+    let path = std::env::var_os("SystemRoot").map_or_else(
+        || std::path::PathBuf::from("taskkill.exe"),
+        |root| {
+            std::path::PathBuf::from(root)
+                .join("System32")
+                .join("taskkill.exe")
+        },
+    );
+    let mut cmd = std::process::Command::new(path);
+    cmd.args(["/T", "/F", "/PID", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd
+}
+
 /// Kill a timed-out program and the processes it started: its process
-/// group on Unix, its process tree on Windows.
+/// group on Unix, its process tree on Windows (waiting for `taskkill`,
+/// which finds the tree through the program, before killing the program).
 async fn kill_tree(child: &mut tokio::process::Child) {
     if let Some(pid) = child.id() {
         #[cfg(unix)]
-        let killer = Command::new("kill")
-            .args(["-KILL", "--", &format!("-{pid}")])
-            .status()
-            .await;
+        let ended = signal_group(pid, nix::sys::signal::Signal::SIGKILL);
         #[cfg(windows)]
-        let killer = Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &pid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+        let ended = Command::from(taskkill(pid))
             .status()
-            .await;
+            .await
+            .map(drop)
+            .map_err(|e| e.to_string());
         #[cfg(any(unix, windows))]
-        if let Err(e) = killer {
+        if let Err(e) = ended {
             tracing::warn!(pid, error = %e, "cannot kill the wake command's processes");
         }
     }
     let _ = child.kill().await;
 }
 
-/// Ends a wake command's processes if its run is dropped before the program
-/// exits: on daemon shutdown, say. The program runs in its own process group
-/// on Unix, so a Ctrl-C at the daemon's terminal does not reach it; this is
-/// how it and what it started are stopped instead. `kill_on_drop` alone
-/// would end only the program itself.
+/// Owns a wake command's `Child` from spawn, and ends the program and what
+/// it started if its run is dropped before the program exits: on daemon
+/// shutdown, say, or when the start fails after the spawn. The program runs
+/// in its own process group on Unix, so a Ctrl-C at the daemon's terminal
+/// does not reach it; this is how it is stopped instead.
 ///
-/// It owns the program's `Child`, so its `drop` signals the group or tree
-/// while the program is still alive, and only then does the `Child` field
-/// drop and `kill_on_drop` end the program. (`taskkill /T` finds the tree
-/// through the program, so the order matters on Windows.)
+/// Nothing here waits, since Drop may run on a runtime thread. On Unix it
+/// sends SIGTERM to the group, and `kill_on_drop` then kills the program
+/// itself. On Windows the program is spawned without `kill_on_drop`, so
+/// `taskkill /T /F` (started, not waited for) finds the whole tree through
+/// the still-running program and ends all of it; if taskkill cannot start,
+/// the program alone is killed.
 struct Group {
     pid: Option<u32>,
     child: tokio::process::Child,
@@ -73,39 +102,22 @@ impl Group {
 impl Drop for Group {
     fn drop(&mut self) {
         let Some(pid) = self.pid else { return };
-        // Drop may run on a runtime thread, so nothing here waits: the kill
-        // command is started, not waited for. (The crate forbids unsafe
-        // code, so there is no direct killpg.)
         #[cfg(unix)]
-        let (tool, args) = (
-            "kill",
-            ["-TERM".to_owned(), "--".to_owned(), format!("-{pid}")],
-        );
+        let ended = signal_group(pid, nix::sys::signal::Signal::SIGTERM);
         #[cfg(windows)]
-        let (tool, args) = (
-            "taskkill",
-            [
-                "/T".to_owned(),
-                "/F".to_owned(),
-                "/PID".to_owned(),
-                pid.to_string(),
-            ],
-        );
-        #[cfg(any(unix, windows))]
-        match std::process::Command::new(tool)
-            .args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            Ok(_) => tracing::info!(
+        let ended = taskkill(pid).spawn().map(drop).map_err(|e| {
+            let _ = self.child.start_kill();
+            e.to_string()
+        });
+        #[cfg(not(any(unix, windows)))]
+        let ended: Result<(), String> = self.child.start_kill().map_err(|e| e.to_string());
+        match ended {
+            Ok(()) => tracing::info!(
                 pid,
-                tool,
-                "started a kill for a wake command's processes; its run ended early"
+                "asked a wake command's processes to end; its run ended early"
             ),
             Err(e) => {
-                tracing::warn!(pid, tool, error = %e, "cannot start a kill for a wake command's processes; its run ended early")
+                tracing::warn!(pid, error = %e, "cannot end a wake command's processes; its run ended early")
             }
         }
     }
@@ -152,21 +164,27 @@ impl Adapter for CommandAdapter {
             cmd.stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
-                .kill_on_drop(true);
+                // On Windows the Group ends the program with its tree.
+                .kill_on_drop(cfg!(not(windows)));
             if let Some(cwd) = &cfg.cwd {
                 cmd.current_dir(cwd);
             }
-            let mut child = cmd
+            let child = cmd
                 .spawn()
                 .map_err(|e| format!("cannot start {}: {e}", cfg.program))?;
+            // From here on, an early return ends the program too.
+            let mut group = Group {
+                pid: child.id(),
+                child,
+            };
             let card = wake.card.clone();
-            if let Some(out) = child.stdout.take() {
+            if let Some(out) = group.child.stdout.take() {
                 log_lines(out, wake.agent.clone(), card.clone(), "stdout");
             }
-            if let Some(err) = child.stderr.take() {
+            if let Some(err) = group.child.stderr.take() {
                 log_lines(err, wake.agent.clone(), card.clone(), "stderr");
             }
-            let mut stdin = child.stdin.take().ok_or("the program has no stdin")?;
+            let mut stdin = group.child.stdin.take().ok_or("the program has no stdin")?;
             let prompt = wake.prompt();
             // A program that closes stdin without reading it is not an
             // error: it may take its work from the environment, which
@@ -183,10 +201,6 @@ impl Adapter for CommandAdapter {
                 "started a wake command"
             );
             let (program, timeout, agent) = (cfg.program.clone(), cfg.timeout, wake.agent.clone());
-            let mut group = Group {
-                pid: child.id(),
-                child,
-            };
             let run: Run = Box::pin(async move {
                 let status = match timeout {
                     // No limit: say so now and then, since the agent's later

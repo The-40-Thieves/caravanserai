@@ -43,3 +43,6 @@ ulid = "1"
 [dev-dependencies]
 ed25519-dalek = { version = "3", default-features = false, features = ["fast"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }
+
+[target."cfg(unix)".dependencies]
+nix = { version = "0.32.0", default-features = false, features = ["signal"] }
