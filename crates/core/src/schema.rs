@@ -29,7 +29,7 @@ use crate::{Error, Host, HostError, Refusal, Result, Sql};
 pub const VERSION_KEY: &str = "schema_version";
 
 /// The schema version this build writes, and the newest it can open.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// One forward step of the store schema.
 #[derive(Debug, Clone, Copy)]
@@ -45,11 +45,22 @@ pub struct Migration {
 }
 
 /// Every migration, oldest first. The last one's version is [`SCHEMA_VERSION`].
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "baseline",
-    statements: DDL,
-}];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "baseline",
+        statements: DDL,
+    },
+    Migration {
+        version: 2,
+        name: "board usage",
+        // Running totals admission policy reads (threat model section 6).
+        // The write path counts a missing total from `messages` on first use.
+        statements: &[
+            "CREATE TABLE IF NOT EXISTS board_usage (k TEXT PRIMARY KEY, v INTEGER NOT NULL)",
+        ],
+    },
+];
 
 const DDL: &[&str] = &[
     // Board identity, chain head, delivery epoch.

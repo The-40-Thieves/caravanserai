@@ -395,7 +395,7 @@ describe.skipIf(!present)("Bun host", () => {
     await stop(host);
     const db = new Database(join(dir, `${board}.sqlite`), { readonly: true });
     try {
-      expect(db.query("SELECT v FROM meta WHERE k = 'schema_version'").values()).toEqual([["1"]]);
+      expect(db.query("SELECT v FROM meta WHERE k = 'schema_version'").values()).toEqual([["2"]]);
     } finally {
       db.close();
     }
@@ -428,7 +428,7 @@ describe.skipIf(!present)("Bun host", () => {
     expect(receipts().slice(0, 1)).toEqual(before);
     const check = new Database(path, { readonly: true });
     try {
-      expect(check.query("SELECT v FROM meta WHERE k = 'schema_version'").values()).toEqual([["1"]]);
+      expect(check.query("SELECT v FROM meta WHERE k = 'schema_version'").values()).toEqual([["2"]]);
     } finally {
       check.close();
     }
@@ -458,7 +458,7 @@ describe.skipIf(!present)("Bun host", () => {
     const errors: unknown[] = [];
     const second = await start(dir, fakeTime(), errors);
     const why = second.unavailable().get(board);
-    expect(why).toContain("store schema version 7 is newer than this build's 1");
+    expect(why).toContain("store schema version 7 is newer than this build's 2");
     expect(second.boards()).toEqual([fine]);
     expect(await second.inbox(board, "bob")).toMatchObject({ host_error: expect.stringContaining("schema version 7") });
     await stop(second);

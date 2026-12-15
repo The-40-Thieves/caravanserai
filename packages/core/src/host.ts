@@ -26,6 +26,7 @@ import type { Tracer } from "@opentelemetry/api";
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { CardQuery } from "./a2a";
+import { type HostLimits, rateLimited } from "./admission";
 import { checkKey, movedTo, type Store, storedHomeRecord } from "./board";
 import { BunBoard, type Committed, type Policy } from "./bun";
 import { CLOSE, type Cursor, Hub, type HubSocket } from "./hub";
@@ -182,6 +183,8 @@ interface Open {
   armed: number;
   /** Set once the board has moved: its store is closed and nothing runs on it again. */
   moved?: Gone;
+  /** The policy's admission limits, for reads and wake streams (writes and cascades get them through the board). */
+  admission?: HostLimits;
 }
 
 /** A board that has moved away: where to, and the home record it serves. */
@@ -563,6 +566,11 @@ export class BoardHost {
     let agents = this.#sockets.get(board);
     if (!agents) this.#sockets.set(board, (agents = new Map()));
     let set = agents.get(agent);
+    const full = open.admission?.wake(set?.size ?? 0);
+    if (full) {
+      if (agents.size === 0) this.#sockets.delete(board);
+      return rateLimited(full);
+    }
     if (!set) agents.set(agent, (set = new Set()));
     set.add(socket);
     try {
@@ -614,7 +622,7 @@ export class BoardHost {
   }
 
   inbox(board: string, agent: string, limit?: number): Promise<Json> {
-    return this.#with(board, (o) => o.board.read(limit === undefined ? { op: "inbox", agent } : { op: "inbox", agent, limit }));
+    return this.#with(board, (o) => this.#limitRead(o, agent) ?? o.board.read(limit === undefined ? { op: "inbox", agent } : { op: "inbox", agent, limit }));
   }
 
   ack(board: string, agent: string, epoch: string, through: number): Promise<Json> {
@@ -622,7 +630,7 @@ export class BoardHost {
   }
 
   ready(board: string, agent: string, limit?: number): Promise<Json> {
-    return this.#with(board, (o) => o.board.read(limit === undefined ? { op: "ready", agent } : { op: "ready", agent, limit }));
+    return this.#with(board, (o) => this.#limitRead(o, agent) ?? o.board.read(limit === undefined ? { op: "ready", agent } : { op: "ready", agent, limit }));
   }
 
   /**
@@ -641,7 +649,9 @@ export class BoardHost {
   sweep(board: string): Promise<Json> {
     return this.#with(board, (open) => {
       let state: Settled;
-      do state = this.#settle(open);
+      // Unpaced: the caller asked for everything now, and a paced pass
+      // would only spin here until the pacer refilled.
+      do state = this.#settle(open, false);
       while (state === "more");
       return state === "done" ? { ok: {} } : { host_error: "lease expiry failed; see onError" };
     });
@@ -839,6 +849,7 @@ export class BoardHost {
         onCommitError: (e) => this.#report(e, { board, during: "wake" }),
         id: board,
         telemetry: this.#telemetry,
+        pacer: policy.admission?.pacer(board),
       });
       const init = bunBoard.init();
       if (!("ok" in init)) throw new Error(`board ${board} store refused: ${JSON.stringify(init)}`);
@@ -851,7 +862,7 @@ export class BoardHost {
       else if (recorded !== opened.ok.key) {
         throw new Error(`board ${board} key ${opened.ok.key} is not its recorded key ${String(recorded)}`);
       }
-      return { id: board, board: bunBoard, now: () => policy.now(), db, hub, queue: new Queue(), timer: undefined, armed: 0, key: opened.ok.key };
+      return { id: board, board: bunBoard, now: () => policy.now(), db, hub, queue: new Queue(), timer: undefined, armed: 0, key: opened.ok.key, admission: policy.admission };
     } catch (e) {
       db.close();
       throw e;
@@ -918,16 +929,17 @@ export class BoardHost {
    * Expire passed leases (at most SWEEP_BATCH, then yield), drain cascades,
    * and arm the timer for the next lease. Runs inside the board's queue.
    */
-  #settle(open: Open): Settled {
+  #settle(open: Open, paced = true): Settled {
     if (this.#closed || open.moved) return "done";
     const now = open.now;
     let next: Expiry = null;
     try {
-      const drained = open.board.drain(SWEEP_BATCH);
+      const drained = paced ? open.board.drainPaced() : open.board.drain(SWEEP_BATCH);
       if (drained.error) throw new Error(`cascade failed: ${JSON.stringify(drained.error)}`);
       if (drained.more) {
-        // A long cascade queue: come back right away, after other work.
-        this.#arm(open, 0);
+        // A long cascade queue: come back after other work, and after
+        // the wait the pacer asked for.
+        this.#arm(open, drained.wait_ms ?? 0);
         return "more";
       }
       for (let i = 0; ; i++) {
@@ -955,10 +967,10 @@ export class BoardHost {
           this.#arm(open, RETRY_MS);
           return "failed";
         }
-        const after = open.board.drain(SWEEP_BATCH);
+        const after = paced ? open.board.drainPaced() : open.board.drain(SWEEP_BATCH);
         if (after.error) throw new Error(`cascade failed: ${JSON.stringify(after.error)}`);
         if (after.more) {
-          this.#arm(open, 0);
+          this.#arm(open, after.wait_ms ?? 0);
           return "more";
         }
       }
@@ -970,6 +982,12 @@ export class BoardHost {
     if (next) this.#arm(open, Math.max(0, next.at - now()));
     else this.#disarm(open);
     return "done";
+  }
+
+  /** A read refused by the board's read limit, or undefined to go ahead. */
+  #limitRead(open: Open, agent: string): Json | undefined {
+    const limited = open.admission?.read(open.id, agent);
+    return limited ? rateLimited(limited) : undefined;
   }
 
   #rearm(open: Open): void {

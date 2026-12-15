@@ -27,7 +27,7 @@ The step is the [write path](https://github.com/The-40-Thieves/caravanserai/blob
 | `wrong_board` | 400 | 2 | | The envelope or tool call names another board, or a tool call reaches a board not hosted here. The token-free routes (home record, Agent Card) answer HTTP 404 for such a board instead. |
 | `sender_mismatch` | 403 | 2 | | `sender` differs from the token's agent. |
 | `conflict` | 409 | 4 | `stored` | Same `message_id`, different bytes. `stored` is the stored envelope's hash. |
-| `rate_limited` | 429 | 5 | `retry_after_ms` | Admission policy refused the write for now. |
+| `rate_limited` | 429 | 5 | `retry_after_ms`, `limit`? | Admission policy refused the write for now. `limit` names the limit, such as `writes_per_sender` or `stored_bytes`. |
 | `no_edge` | 403 | 6 | `agent`? | Policy does not allow this sender, recipient and kind. `agent` names the agent when a `card.notify` edge is missing. |
 | `approval_denied` | 403 | 7 | | The approval gate denied the envelope. |
 | `approval_pending` | 202 | 7 | `approval` | Held for approval. Retry the identical envelope after approval. |

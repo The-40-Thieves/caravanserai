@@ -191,6 +191,11 @@ export function wakeHandler(options: WakeOptions): WakeHandler {
         return;
       }
       if (refused) {
+        // Too many streams for this agent: 1013, try again later.
+        if (refused.error === "rate_limited") {
+          ws.close(1013, "too many wake streams");
+          return;
+        }
         // The board moved, or stopped serving, since the upgrade.
         ws.close("error" in refused ? CLOSE.forbidden : 1011, "board unavailable");
         return;

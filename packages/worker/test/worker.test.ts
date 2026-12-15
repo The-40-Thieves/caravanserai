@@ -246,6 +246,24 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
     fetch(new URL(`${prefix}/test/boards/${b}/${what}`, base), { method: "POST", ...(body !== undefined && { body: JSON.stringify(body) }) });
   const homeB = (b: string) => `https://b.home.test/boards/${b}`;
 
+  test("admission limits: reads per agent and wake streams per agent (THE-2002)", async () => {
+    const { board: b } = await newBoard();
+    expect((await hook(b, "limits", { readsPerAgent: { perSecond: 0.001, burst: 1 }, wakeConnections: 1 })).status).toBe(204);
+    const bob = await client("tok-bob", b);
+    expect((await bob.call("inbox", { board: b })).error).toBe(false);
+    expect(await bob.call("ready", { board: b })).toMatchObject({
+      error: true,
+      out: { error: "rate_limited", details: { limit: "reads_per_agent" } },
+    });
+    await bob.close();
+
+    const url = `ws://${base.host}/boards/${b}/partyline/wake/bob?v=1&token=tok-bob`;
+    const first = partyline(url);
+    await first.until(() => first.frames.length > 0, "hello");
+    expect(await partyline(url).closedWith()).toMatchObject({ code: 1013 });
+    first.close();
+  }, 30_000);
+
   test("the home record needs no token, and an unknown board has none", async () => {
     const { board: b, key, locator } = await newBoard();
     expect(locator).toBe(`https://a.home.test/boards/${b}`);
@@ -375,11 +393,11 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
     const { board: b } = await newBoard();
     const version = async (prefix = "") =>
       ((await (await fetch(new URL(`${prefix}/test/boards/${b}/schema`, base))).json()) as { version: string | null }).version;
-    expect(await version()).toBe("1");
+    expect(await version()).toBe("2");
     const moved = (await (await hook(b, "move", { locator: homeB(b) })).json()) as { export: string; seed: string };
     expect(await version("/b")).toBeNull();
     expect((await hook(b, "import", { ...moved, locator: homeB(b) }, "/b")).status).toBe(200);
-    expect(await version("/b")).toBe("1");
+    expect(await version("/b")).toBe("2");
   });
 
   test("a store a newer build stamped is refused untouched, naming both versions", async () => {
@@ -388,7 +406,7 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
     const res = await hook(b, "newer", { version: "9" });
     expect(res.status).toBe(200);
     const out = (await res.json()) as { error: string | null; tables: string[]; meta: [string, string][] };
-    expect(out.error).toContain("store schema version 9 is newer than this build's 1");
+    expect(out.error).toContain("store schema version 9 is newer than this build's 2");
     // No board table was created, and meta holds only the newer version.
     expect(out.tables).not.toContain("messages");
     expect(out.tables).not.toContain("receipts");

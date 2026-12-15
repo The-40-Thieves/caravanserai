@@ -12,6 +12,8 @@
 //
 //   POST /test/boards                 create a board
 //   POST /test/boards/{id}/knobs      set its policy knobs
+//   POST /test/boards/{id}/limits     turn on admission limits: a partial Limits in
+//                                     (every limit not named is off)
 //   GET  /test/boards/{id}/dump       its receipts and envelopes (404: no store)
 //   POST /test/boards/{id}/move       move it: { locator } in, the move out
 //                                     (repeated for the same locator: the export again)
@@ -32,6 +34,7 @@ import { createPrivateKey, sign } from "node:crypto";
 import { type Span, type SpanOptions, trace, type Tracer } from "@opentelemetry/api";
 import wasm from "../../../../target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm";
 import { type Knobs, THROWING_TOKEN, TOKENS, testPolicy } from "@caravanserai/conformance/policy";
+import { Admission, type HostLimits, type Limits } from "@caravanserai/core/admission";
 import { boardObject, boardWorker, createBoard, parseRefusal, type BoardRpc } from "../../src";
 
 type Namespace = DurableObjectNamespace<BoardRpc & Rpc.DurableObjectBranded>;
@@ -98,6 +101,20 @@ export const SignedBoard = boardObject<Env>({
   }),
 });
 
+/** Every limit that can be off. */
+const OFF: Partial<Limits> = {
+  writesPerSender: null,
+  writesPerBoard: null,
+  heartbeatDivisor: null,
+  createsPerHour: null,
+  waitingDeliveries: null,
+  storedBytes: null,
+  leaseMsMax: null,
+  cascades: null,
+  readsPerAgent: null,
+  wakeConnections: null,
+};
+
 /**
  * A home's board class, with test-only hooks: policy knobs and a store
  * dump. Each home keeps its own knobs, set only through the board object's
@@ -106,10 +123,38 @@ export const SignedBoard = boardObject<Env>({
  */
 function testBoard() {
   const knobs = new Map<string, Knobs>();
-  const Base = boardObject<Env>({ wasm, policy: (board) => testPolicy(() => knobs.get(board)) });
+  // Admission limits per board, set at run time: the policy reaches them
+  // through `admission`, which looks the board's up on every call.
+  const limits = new Map<string, Admission>();
+  const Base = boardObject<Env>({
+    wasm,
+    policy: (board) => {
+      const base = testPolicy(() => knobs.get(board));
+      const admission: HostLimits = {
+        read: (b, agent) => limits.get(board)?.read(b, agent),
+        wake: (open) => limits.get(board)?.wake(open),
+        pacer: (b) => {
+          const p = () => limits.get(board)?.pacer(b);
+          return {
+            get batch() {
+              return p()?.batch ?? 64;
+            },
+            wait: () => p()?.wait() ?? 0,
+            took: () => p()?.took(),
+          };
+        },
+      };
+      return { ...base, admit: (r) => limits.get(board)?.admit(r) ?? base.admit(r), admission };
+    },
+  });
   return class extends Base {
     async knobs(board: string, k: Knobs): Promise<void> {
       knobs.set(board, k);
+    }
+
+    async limits(board: string, l: Partial<Limits>): Promise<void> {
+      const off = Object.fromEntries(Object.keys(OFF).map((k) => [k, null]));
+      limits.set(board, new Admission({ ...off, ...l }));
     }
 
     /** The store's receipts and envelopes; null where no board was ever stored. */
@@ -221,11 +266,15 @@ export default {
       const created = await createBoard(boards);
       return Response.json({ ...created, locator: locator(created.board) });
     }
-    const hook = /^\/test\/boards\/([^/]+)\/(knobs|dump|move|import|release|schema|newer)$/.exec(url.pathname);
+    const hook = /^\/test\/boards\/([^/]+)\/(knobs|limits|dump|move|import|release|schema|newer)$/.exec(url.pathname);
     if (hook) {
       const [, board, what] = hook as unknown as [string, string, string];
       const stub = boards.getByName(board) as unknown as TestBoard;
       try {
+        if (what === "limits" && request.method === "POST") {
+          await stub.limits(board, (await request.json()) as Partial<Limits>);
+          return new Response(null, { status: 204 });
+        }
         if (what === "knobs" && request.method === "POST") {
           await stub.knobs(board, (await request.json()) as Knobs);
           return new Response(null, { status: 204 });

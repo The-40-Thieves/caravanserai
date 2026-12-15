@@ -3,6 +3,7 @@
 // does no I/O: the core makes them inside the write transaction. No Bun or
 // Workers APIs, so both hosts run this file unchanged.
 
+import { Admission, DEFAULT_LIMITS, HOSTED_LIMITS, type Limits, type Rate } from "@caravanserai/core/admission";
 import type { Policy } from "@caravanserai/core/board";
 import { parse, PlainJsonError } from "@caravanserai/jcs";
 import { isAgentId } from "./tokens";
@@ -47,6 +48,11 @@ export interface StandaloneConfig {
   edges: EdgeRule[];
   /** Kinds the approval gate denies; absent allows every kind. */
   approval?: { deny?: string[] };
+  /**
+   * Admission limits that replace the defaults (`DEFAULT_LIMITS`, or
+   * `HOSTED_LIMITS` for a hosted board). `null` turns a limit off.
+   */
+  limits?: Partial<Limits>;
 }
 
 /** A config that failed validation. The message starts with the JSON path. */
@@ -104,6 +110,47 @@ function rule(value: unknown, path: string): EdgeRule {
   return { subject, action, resource };
 }
 
+const RATE_LIMITS = ["writesPerSender", "writesPerBoard", "cascades", "readsPerAgent"] as const;
+const COUNT_LIMITS = [
+  "heartbeatDivisor",
+  "createsPerHour",
+  "waitingDeliveries",
+  "storedBytes",
+  "leaseMsMax",
+  "cascadeBatch",
+  "wakeConnections",
+] as const;
+
+function positive(value: unknown, path: string, integer: boolean): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0 || (integer && !Number.isSafeInteger(value))) {
+    throw new ConfigError(path, integer ? "must be a positive integer" : "must be a positive number");
+  }
+  return value;
+}
+
+function rate(value: unknown, path: string): Rate {
+  const o = object(value, path, ["perSecond", "burst"], ["perSecond", "burst"]);
+  const perSecond = positive(o.perSecond, `${path}.perSecond`, false);
+  const burst = positive(o.burst, `${path}.burst`, false);
+  if (burst < 1) throw new ConfigError(`${path}.burst`, "must be at least 1");
+  return { perSecond, burst };
+}
+
+function limits(value: unknown, path: string): Partial<Limits> {
+  const o = object(value, path, [...RATE_LIMITS, ...COUNT_LIMITS], []);
+  const out: Record<string, unknown> = {};
+  for (const k of RATE_LIMITS) {
+    if (k in o) out[k] = o[k] === null ? null : rate(o[k], `${path}.${k}`);
+  }
+  for (const k of COUNT_LIMITS) {
+    if (!(k in o)) continue;
+    // The batch size is not a limit that can be off.
+    if (o[k] === null && k !== "cascadeBatch") out[k] = null;
+    else out[k] = positive(o[k], `${path}.${k}`, true);
+  }
+  return out as Partial<Limits>;
+}
+
 function denyList(value: unknown, path: string): string[] {
   return array(value, path).map((k, i) => {
     const kind = string(k, `${path}[${i}]`);
@@ -118,12 +165,16 @@ function denyList(value: unknown, path: string): string[] {
  * so a typo never silently opens or closes an edge.
  */
 export function parseConfig(value: unknown): StandaloneConfig {
-  const o = object(value, "config", ["edges", "approval"], ["edges"]);
+  const o = object(value, "config", ["edges", "approval", "limits"], ["edges"]);
   const edges = array(o.edges, "edges").map((r, i) => rule(r, `edges[${i}]`));
+  const out: StandaloneConfig = { edges };
   // An absent approval (or one left undefined in code) allows every kind.
-  if (o.approval === undefined) return { edges };
-  const a = object(o.approval, "approval", ["deny"], []);
-  return { edges, approval: "deny" in a ? { deny: denyList(a.deny, "approval.deny") } : {} };
+  if (o.approval !== undefined) {
+    const a = object(o.approval, "approval", ["deny"], []);
+    out.approval = "deny" in a ? { deny: denyList(a.deny, "approval.deny") } : {};
+  }
+  if (o.limits !== undefined) out.limits = limits(o.limits, "limits");
+  return out;
 }
 
 /**
@@ -246,21 +297,42 @@ export function approvalGate(config: { deny?: string[] } = {}): Policy["approve"
   };
 }
 
-/** The admission default: admit everything. Quotas are THE-1934. */
-export const admitAll: Policy["admit"] = (_sender: string, _kind: string) => undefined;
+/** Admission that admits everything: for tests, or a host that limits writes elsewhere. */
+export const admitAll: Policy["admit"] = () => undefined;
+
+/** Options for standalonePolicy. */
+export interface PolicyOptions {
+  /** The board clock. Default: the wall clock. */
+  now?: () => number;
+  /** Replaces admission of writes. Reads, wake streams and cascades then go unlimited unless `admission` is also given. */
+  admit?: Policy["admit"];
+  /** Replaces the admission limits, or `false` for none at all. */
+  admission?: Admission | false;
+  /** A hosted board (the Durable Object host): leases of at most 30 minutes by default. */
+  hosted?: boolean;
+}
 
 /**
- * The standalone policy: config edges, the config approval gate, admit-all
- * admission (unless `admit` is given) and the wall clock (unless `now` is).
- * The config is validated again here, so one built in code is held to the
- * same rules as one read from a file.
+ * The standalone policy: config edges, the config approval gate, the
+ * admission limits of the threat model (`DEFAULT_LIMITS`, or
+ * `HOSTED_LIMITS` when `hosted`, with the config's `limits` on top) and
+ * the wall clock, each replaceable through `options`. The config is
+ * validated again here, so one built in code is held to the same rules as
+ * one read from a file. Call it once per board: the limits keep their
+ * counts per board either way.
  */
-export function standalonePolicy(config: StandaloneConfig, options: { now?: () => number; admit?: Policy["admit"] } = {}): Policy {
+export function standalonePolicy(config: StandaloneConfig, options: PolicyOptions = {}): Policy & { admission?: Admission } {
   const c = parseConfig(config);
+  const now = options.now ?? (() => Date.now());
+  const admission =
+    options.admission === false
+      ? undefined
+      : (options.admission ?? (options.admit ? undefined : new Admission({ ...(options.hosted ? HOSTED_LIMITS : DEFAULT_LIMITS), ...c.limits }, now)));
   return {
-    now: options.now ?? (() => Date.now()),
+    now,
     edge: edgePolicy(configEvaluator(c.edges)),
-    admit: options.admit ?? admitAll,
+    admit: options.admit ?? (admission ? (request) => admission.admit(request) : admitAll),
     approve: approvalGate(c.approval),
+    admission,
   };
 }

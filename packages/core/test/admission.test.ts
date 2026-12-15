@@ -1,0 +1,185 @@
+// The admission limits of design/0002-threat-model.md section 6, one by one,
+// on a clock the test moves.
+
+import { describe, expect, test } from "bun:test";
+import { Admission, type AdmitRequest, DEFAULT_LIMITS, HOSTED_LIMITS, type Limits } from "../src/admission";
+
+const BOARD = "01JF3Q2Z8X5V7W9Y0A1B2C3D4E";
+const OTHER = "01JF3Q2Z8X5V7W9Y0A1B2C3D4F";
+
+function request(over: Partial<AdmitRequest> = {}): AdmitRequest {
+  return {
+    board: BOARD,
+    sender: "alice",
+    kind: "message",
+    recipient: "bob",
+    card: null,
+    bytes: 200,
+    lease_ms: null,
+    waiting: 0,
+    stored_bytes: 0,
+    renewed_at: null,
+    held_lease_ms: null,
+    finishing: false,
+    ...over,
+  };
+}
+
+/** An Admission whose limits are all off except the ones given. */
+function only(limits: Partial<Limits>, clock: { t: number }): Admission {
+  const off: Partial<Limits> = {
+    writesPerSender: null,
+    writesPerBoard: null,
+    heartbeatDivisor: null,
+    createsPerHour: null,
+    waitingDeliveries: null,
+    storedBytes: null,
+    leaseMsMax: null,
+    cascades: null,
+    readsPerAgent: null,
+    wakeConnections: null,
+  };
+  return new Admission({ ...off, ...limits }, () => clock.t);
+}
+
+describe("Admission", () => {
+  test("the defaults are the threat model's", () => {
+    expect(DEFAULT_LIMITS).toEqual({
+      writesPerSender: { perSecond: 20, burst: 100 },
+      writesPerBoard: { perSecond: 200, burst: 1_000 },
+      heartbeatDivisor: 10,
+      createsPerHour: 1_000,
+      waitingDeliveries: 10_000,
+      storedBytes: 1024 ** 3,
+      leaseMsMax: null,
+      cascades: { perSecond: 100, burst: 100 },
+      cascadeBatch: 10,
+      readsPerAgent: { perSecond: 20, burst: 50 },
+      wakeConnections: 4,
+    });
+    expect(HOSTED_LIMITS.leaseMsMax).toBe(1_800_000);
+    expect(new Admission().limits).toEqual(DEFAULT_LIMITS);
+  });
+
+  test("writes per sender: a burst, then the sustained rate", () => {
+    const clock = { t: 0 };
+    const a = only({ writesPerSender: { perSecond: 20, burst: 100 } }, clock);
+    for (let i = 0; i < 100; i++) expect(a.admit(request())).toBeUndefined();
+    expect(a.admit(request())).toEqual({ retry_after_ms: 50, limit: "writes_per_sender" });
+    // Another sender, and the same sender on another board, have their own buckets.
+    expect(a.admit(request({ sender: "carol" }))).toBeUndefined();
+    expect(a.admit(request({ board: OTHER }))).toBeUndefined();
+    clock.t = 50;
+    expect(a.admit(request())).toBeUndefined();
+    expect(a.admit(request())?.limit).toBe("writes_per_sender");
+  });
+
+  test("writes per board count every sender", () => {
+    const clock = { t: 0 };
+    const a = only({ writesPerBoard: { perSecond: 200, burst: 3 } }, clock);
+    for (const sender of ["a1", "a2", "a3"]) expect(a.admit(request({ sender }))).toBeUndefined();
+    expect(a.admit(request({ sender: "a4" }))).toEqual({ retry_after_ms: 5, limit: "writes_per_board" });
+  });
+
+  test("a write one limit refuses costs nothing against the others", () => {
+    const clock = { t: 0 };
+    const a = only({ writesPerSender: { perSecond: 1, burst: 1 }, writesPerBoard: { perSecond: 1, burst: 2 } }, clock);
+    expect(a.admit(request())).toBeUndefined();
+    // alice's bucket is empty, so the board's token is not spent...
+    expect(a.admit(request())?.limit).toBe("writes_per_sender");
+    expect(a.admit(request())?.limit).toBe("writes_per_sender");
+    // ...and carol still gets the board's second one.
+    expect(a.admit(request({ sender: "carol" }))).toBeUndefined();
+    expect(a.admit(request({ sender: "dave" }))?.limit).toBe("writes_per_board");
+  });
+
+  test("card.create per hour", () => {
+    const clock = { t: 0 };
+    const a = only({ createsPerHour: 2 }, clock);
+    const create = (sender = "alice") => a.admit(request({ kind: "card.create", recipient: "@board", card: "T", waiting: null, sender }));
+    expect(create()).toBeUndefined();
+    expect(create()).toBeUndefined();
+    expect(create()).toEqual({ retry_after_ms: 1_800_000, limit: "creates_per_hour" });
+    // Other kinds and other senders are not counted.
+    expect(a.admit(request())).toBeUndefined();
+    expect(create("carol")).toBeUndefined();
+    clock.t = 1_800_000;
+    expect(create()).toBeUndefined();
+  });
+
+  test("heartbeats at most every lease_ms / 10", () => {
+    const clock = { t: 10_000 };
+    const a = only({ heartbeatDivisor: 10 }, clock);
+    const hb = { kind: "card.heartbeat", recipient: "@board", card: "T", waiting: null, lease_ms: 60_000, held_lease_ms: 60_000, finishing: true };
+    expect(a.admit(request({ ...hb, renewed_at: 5_000 }))).toEqual({ retry_after_ms: 1_000, limit: "heartbeat" });
+    expect(a.admit(request({ ...hb, renewed_at: 4_000 }))).toBeUndefined();
+    // A heartbeat on a card with no lease to renew is the core's to refuse.
+    expect(a.admit(request({ ...hb, renewed_at: null, held_lease_ms: null }))).toBeUndefined();
+  });
+
+  test("deliveries waiting refuse agent kinds only", () => {
+    const a = only({ waitingDeliveries: 3 }, { t: 0 });
+    expect(a.admit(request({ waiting: 2 }))).toBeUndefined();
+    expect(a.admit(request({ waiting: 3 }))).toEqual({ retry_after_ms: 5_000, limit: "waiting_deliveries" });
+    // Card kinds carry no backlog and still commit.
+    expect(a.admit(request({ kind: "card.transition", recipient: "@board", card: "T", waiting: null }))).toBeUndefined();
+  });
+
+  test("a full board refuses all but finishing writes", () => {
+    const a = only({ storedBytes: 1_000 }, { t: 0 });
+    expect(a.admit(request({ stored_bytes: 800, bytes: 200 }))).toBeUndefined();
+    expect(a.admit(request({ stored_bytes: 801, bytes: 200 }))).toEqual({ retry_after_ms: 60_000, limit: "stored_bytes" });
+    expect(a.admit(request({ stored_bytes: 5_000, finishing: true }))).toBeUndefined();
+  });
+
+  test("a lease longer than the cap is refused", () => {
+    const a = only({ leaseMsMax: 1_800_000 }, { t: 0 });
+    const claim = { kind: "card.claim", recipient: "@board", card: "T", waiting: null };
+    expect(a.admit(request({ ...claim, lease_ms: 1_800_000 }))).toBeUndefined();
+    expect(a.admit(request({ ...claim, lease_ms: 1_800_001 }))).toEqual({ retry_after_ms: 60_000, limit: "lease_ms" });
+  });
+
+  test("reads per agent", () => {
+    const clock = { t: 0 };
+    const a = only({ readsPerAgent: { perSecond: 20, burst: 2 } }, clock);
+    expect(a.read(BOARD, "bob")).toBeUndefined();
+    expect(a.read(BOARD, "bob")).toBeUndefined();
+    expect(a.read(BOARD, "bob")).toEqual({ retry_after_ms: 50, limit: "reads_per_agent" });
+    expect(a.read(BOARD, "carol")).toBeUndefined();
+    expect(a.read(OTHER, "bob")).toBeUndefined();
+    clock.t = 50;
+    expect(a.read(BOARD, "bob")).toBeUndefined();
+  });
+
+  test("wake connections", () => {
+    const a = only({ wakeConnections: 4 }, { t: 0 });
+    expect(a.wake(3)).toBeUndefined();
+    expect(a.wake(4)).toEqual({ retry_after_ms: 1_000, limit: "wake_connections" });
+    expect(only({}, { t: 0 }).wake(1_000)).toBeUndefined();
+  });
+
+  test("the cascade pacer spends one token per cascade written, per board", () => {
+    const clock = { t: 0 };
+    const a = only({ cascades: { perSecond: 100, burst: 2 }, cascadeBatch: 5 }, clock);
+    const p = a.pacer(BOARD);
+    expect(p.batch).toBe(5);
+    expect(p.wait()).toBe(0);
+    p.took();
+    // Asking is free.
+    expect(p.wait()).toBe(0);
+    p.took();
+    expect(p.wait()).toBe(10);
+    expect(a.pacer(OTHER).wait()).toBe(0);
+    clock.t = 10;
+    expect(p.wait()).toBe(0);
+    // With cascades off, nothing waits.
+    expect(only({}, clock).pacer(BOARD).wait()).toBe(0);
+  });
+
+  test("refuses limits that make no sense", () => {
+    expect(() => new Admission({ writesPerSender: { perSecond: 0, burst: 1 } })).toThrow("writesPerSender.perSecond");
+    expect(() => new Admission({ cascades: { perSecond: 1, burst: 0 } })).toThrow("cascades.burst");
+    expect(() => new Admission({ storedBytes: -1 })).toThrow("storedBytes");
+    expect(() => new Admission({ cascadeBatch: 0 })).toThrow("cascadeBatch");
+  });
+});

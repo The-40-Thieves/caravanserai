@@ -5,7 +5,7 @@
 //   Interface         Default
 //   token check       staticTokens (hashed key list) or jwtTokens (any OAuth issuer)
 //   edge-kind policy  a config file of AuthZEN-shaped rows (loadConfig, configEvaluator)
-//   admission         admitAll (quotas are THE-1934)
+//   admission         Admission with the threat model's limits (THE-2002)
 //   approval gate     allow all, or deny listed kinds (approvalGate)
 //   receipt signer    the board's own Ed25519 seed, kept by the host (no code
 //                     needed); a host-held key goes in the hosts' `signer` option

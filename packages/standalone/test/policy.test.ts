@@ -7,6 +7,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import { BunBoard } from "@caravanserai/core/bun";
 import { Core } from "@caravanserai/core";
+import { type AdmitRequest, DEFAULT_LIMITS } from "@caravanserai/core/admission";
 import {
   type AccessRequest,
   admitAll,
@@ -19,6 +20,25 @@ import {
   type StandaloneConfig,
   standalonePolicy,
 } from "../src/policy";
+
+/** An admission request for a plain message, with `over` on top. */
+function request(over: Partial<AdmitRequest> = {}): AdmitRequest {
+  return {
+    board: "01JF3Q2Z8X5V7W9Y0A1B2C3D4E",
+    sender: "alice",
+    kind: "message",
+    recipient: "bob",
+    card: null,
+    bytes: 200,
+    lease_ms: null,
+    waiting: 0,
+    stored_bytes: 0,
+    renewed_at: null,
+    held_lease_ms: null,
+    finishing: false,
+    ...over,
+  };
+}
 
 const FULL: StandaloneConfig = {
   edges: [
@@ -231,7 +251,7 @@ describe("approvalGate and admitAll", () => {
   });
 
   test("admitAll admits", () => {
-    expect(admitAll("alice", "message")).toBeUndefined();
+    expect(admitAll(request())).toBeUndefined();
   });
 });
 
@@ -259,7 +279,8 @@ describe("standalonePolicy", () => {
     expect(p.edge("carol", "anyone", "card.notify")).toBe(true);
     expect(p.approve({ kind: "card.handoff" })).toEqual({ approval: "deny" });
     expect(p.approve({ kind: "assign" })).toEqual({ approval: "allow" });
-    expect(p.admit("alice", "message")).toBeUndefined();
+    expect(p.admit(request())).toBeUndefined();
+    expect(p.admission?.limits).toEqual(DEFAULT_LIMITS);
   });
 
   test("defaults the clock to Date.now and takes an admission override", () => {
@@ -268,7 +289,32 @@ describe("standalonePolicy", () => {
     const t = p.now();
     expect(t).toBeGreaterThanOrEqual(before);
     expect(t).toBeLessThanOrEqual(Date.now());
-    expect(p.admit("alice", "message")).toBe(500);
+    expect(p.admit(request())).toBe(500);
+    // A replaced admit replaces the limits too, unless they are given.
+    expect(p.admission).toBeUndefined();
+  });
+
+  test("applies the threat model's limits, hosted ones for a hosted board, and the config's on top", () => {
+    expect(standalonePolicy({ edges: [] }, { hosted: true }).admission?.limits.leaseMsMax).toBe(1_800_000);
+    const p = standalonePolicy({ edges: [], limits: { leaseMsMax: 60_000, wakeConnections: null } }, { hosted: true, now: () => 0 });
+    expect(p.admission?.limits).toEqual({ ...DEFAULT_LIMITS, leaseMsMax: 60_000, wakeConnections: null });
+    expect(p.admit(request({ kind: "card.claim", card: "T1", lease_ms: 60_001 }))).toEqual({ retry_after_ms: 60_000, limit: "lease_ms" });
+    expect(p.admit(request({ kind: "card.claim", card: "T1", lease_ms: 60_000 }))).toBeUndefined();
+    expect(standalonePolicy({ edges: [] }, { admission: false }).admission).toBeUndefined();
+  });
+
+  test("validates its limits", () => {
+    const bad: [unknown, string][] = [
+      [{ writesPerSender: { perSecond: 0, burst: 1 } }, "limits.writesPerSender.perSecond: must be a positive number"],
+      [{ writesPerSender: { perSecond: 1 } }, "limits.writesPerSender.burst: missing"],
+      [{ readsPerAgent: { perSecond: 1, burst: 0.5 } }, "limits.readsPerAgent.burst: must be at least 1"],
+      [{ storedBytes: 1.5 }, "limits.storedBytes: must be a positive integer"],
+      [{ cascadeBatch: null }, "limits.cascadeBatch: must be a positive integer"],
+      [{ leaseMs: 1 }, "limits.leaseMs: unknown member"],
+      [[], "limits: must be an object"],
+    ];
+    for (const [limits, message] of bad) expect(() => parseConfig({ edges: [], limits })).toThrow(message);
+    expect(parseConfig({ edges: [], limits: { writesPerBoard: null, createsPerHour: 10 } }).limits).toEqual({ writesPerBoard: null, createsPerHour: 10 });
   });
 
   test("validates a config built in code", () => {

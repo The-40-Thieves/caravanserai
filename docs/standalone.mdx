@@ -9,7 +9,7 @@ The host interfaces of [spec section 14](https://github.com/The-40-Thieves/carav
 | -- | -- |
 | Token check | `staticTokens` (a hashed list) or `jwtTokens` (any OAuth issuer) |
 | Edge-kind policy | A config file of AuthZEN-shaped rows (`loadConfig`, `standalonePolicy`) |
-| Admission | `admitAll`. Quotas and rate limits are not set yet (THE-1934). |
+| Admission | `Admission` with the threat model's limits (`DEFAULT_LIMITS`, or `HOSTED_LIMITS` for hosted boards), tuned by the config's `limits` |
 | Approval gate | Allow every kind, or deny the kinds you list |
 | Receipt signer | The board's own Ed25519 seed, kept by the host. No code needed. |
 | Peer policy | Not used yet: it applies to federation, which is not built (THE-1929). |
@@ -73,7 +73,48 @@ Each row in `edges` allows one thing. Anything no row allows is denied.
 - a row that can never match (card kind to an agent, agent kind to `@board`);
 - an unknown kind in `approval.deny`.
 
-`standalonePolicy` validates again, so a config built in code is held to the same rules. It also takes `{ now, admit }` options to replace the wall clock or the admit-all admission.
+`standalonePolicy` validates again, so a config built in code is held to the same rules. Its second argument takes options:
+
+| Option | Effect |
+| -- | -- |
+| `now` | Replaces the wall clock. |
+| `hosted` | `true` starts from `HOSTED_LIMITS`, which caps `lease_ms` at 30 minutes. Use it for Durable Object boards. |
+| `admission` | An `Admission` to use instead of building one, or `false` to turn the limits off. |
+| `admit` | A whole `admit` function. Reads, wake streams and cascades are then not limited. |
+
+### Limits
+
+The optional `limits` member overrides the defaults of the [threat model, section 6](https://github.com/The-40-Thieves/caravanserai/blob/main/design/0002-threat-model.md). Leave a member out to keep its default.
+
+```json
+{
+  "edges": [],
+  "limits": {
+    "writesPerSender": { "perSecond": 20, "burst": 100 },
+    "writesPerBoard": { "perSecond": 200, "burst": 1000 },
+    "heartbeatDivisor": 10,
+    "createsPerHour": 1000,
+    "waitingDeliveries": 10000,
+    "storedBytes": 1073741824,
+    "leaseMsMax": null,
+    "cascades": { "perSecond": 100, "burst": 100 },
+    "cascadeBatch": 10,
+    "readsPerAgent": { "perSecond": 20, "burst": 50 },
+    "wakeConnections": 4
+  }
+}
+```
+
+- Writes per sender, per board and card.create per hour are token buckets keyed by board (and sender).
+- A heartbeat sooner than `lease_ms / heartbeatDivisor` after the last renewal is refused.
+- Any member except `cascadeBatch` may be `null` to turn that limit off.
+- `waitingDeliveries` counts a recipient's unacknowledged deliveries and refuses agent kinds sent to it.
+- Past `storedBytes`, the board refuses every write except a terminal `card.transition`, a `card.heartbeat`, or a reply to an open assign.
+- `leaseMsMax` caps `lease_ms` on claims and heartbeats. `null` keeps the spec's one hour.
+- Cascades drain `cascadeBatch` at a time at the `cascades` rate, so client writes interleave between batches.
+- `readsPerAgent` limits `inbox` and `ready` per agent. `wakeConnections` limits open wake streams per agent; a stream over the limit closes with 1013.
+
+A refusal is `rate_limited` with `retry_after_ms` and `limit`, the name of the limit that refused.
 
 The policy runs inside the write transaction. It must stay synchronous and do no I/O. To plug in another evaluator (Cedar or OpenFGA, say), write an `AccessEvaluator` and wrap it with `edgePolicy(evaluate)`.
 

@@ -8,6 +8,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./a2a": "./src/a2a.ts",
+    "./admission": "./src/admission.ts",
     "./board": "./src/board.ts",
     "./bun": "./src/bun.ts",
     "./home": "./src/home.ts",

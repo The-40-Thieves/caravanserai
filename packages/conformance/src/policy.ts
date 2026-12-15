@@ -73,7 +73,7 @@ const BASE = new Set(BASE_EDGES.map(key));
 export interface TestPolicy {
   now(): number;
   edge(sender: string, recipient: string, action: string): boolean;
-  admit(sender: string, kind: string): number | undefined;
+  admit(request: { sender: string; kind: string }): number | undefined;
   approve(stored: unknown): { approval: "allow" | "deny" } | { approval: "hold"; ref: string };
 }
 
@@ -87,7 +87,7 @@ export function testPolicy(knobs: () => Knobs | undefined): TestPolicy {
       if (k?.deny?.some((d) => key(d) === e)) return false;
       return BASE.has(e) || (k?.allow?.some((a) => key(a) === e) ?? false);
     },
-    admit(sender) {
+    admit({ sender }) {
       return knobs()?.rate?.[sender];
     },
     approve(stored) {

@@ -4,10 +4,11 @@
 import { describe, expect, test } from "bun:test";
 import { RETRY_MS, settle, type Open } from "../src/settle";
 
-function fake(expire: unknown): { open: Open; writes: unknown[] } {
+function fake(expire: unknown, paced: Record<string, unknown> = { drained: 0 }): { open: Open; writes: unknown[] } {
   const writes: unknown[] = [];
   const board = {
     drain: () => ({ drained: 0 }),
+    drainPaced: () => paced,
     read: () => ({ ok: { at: 500, card: "C1" } }),
     write: (req: unknown) => {
       writes.push(req);
@@ -40,5 +41,14 @@ describe("settle", () => {
     expect(settle(open, (e) => reported.push(e))).toEqual({ state: "done", at: null });
     expect(writes).toEqual([{ op: "expire", card: "C1" }]);
     expect(reported).toHaveLength(0);
+  });
+
+  test("a paced pass comes back once the cascade pacer allows; an unpaced one drains on", () => {
+    const { open, writes } = fake({ ok: null }, { drained: 3, more: true, wait_ms: 40 });
+    expect(settle(open, () => {})).toEqual({ state: "more", at: 1_040 });
+    expect(writes).toEqual([]);
+    // Unpaced (a sweep): the plain drain runs, finds nothing, and expiry goes on.
+    expect(settle(open, () => {}, false).state).toBe("failed");
+    expect(writes).toEqual([{ op: "expire", card: "C1" }]);
   });
 });
