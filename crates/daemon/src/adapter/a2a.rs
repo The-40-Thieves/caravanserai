@@ -134,6 +134,21 @@ impl Adapter for A2aAdapter {
                 }
                 bytes.extend_from_slice(&chunk);
             }
+            // An empty 2xx (202 Accepted, 204) took the request and says
+            // nothing more: the wake reached the agent. A non-empty body
+            // that is not JSON still fails, since that is what a wrong URL
+            // (a login or index page) answers.
+            if bytes.trim_ascii().is_empty() {
+                tracing::info!(
+                    agent = %wake.agent,
+                    card = wake.card.as_deref().unwrap_or("none"),
+                    through = wake.highest(),
+                    %url,
+                    %status,
+                    "sent an A2A wake; the endpoint accepted it with an empty answer"
+                );
+                return Ok(Box::pin(async {}) as Run);
+            }
             let answer: Value = serde_json::from_slice(&bytes)
                 .map_err(|_| format!("POST {url}: the answer is not JSON"))?;
             // Some servers send `"error": null` beside a result.

@@ -224,13 +224,18 @@ impl Adapter for CommandAdapter {
             }
             let mut stdin = group.child.stdin.take().ok_or("the program has no stdin")?;
             let prompt = wake.prompt();
-            // A program that closes stdin without reading it is not an
-            // error: it may take its work from the environment, which
-            // carries the card. The wake still counts as reached.
-            if let Err(e) = stdin.write_all(prompt.as_bytes()).await {
-                tracing::info!(program = %cfg.program, error = %e, "the wake command closed stdin before reading the prompt");
-            }
-            drop(stdin);
+            // Written beside the run rather than before it: a program that
+            // keeps stdin open without reading would otherwise block the
+            // wake on a full pipe, past any timeout. The write ends when the
+            // program reads, closes stdin or is killed. A program that
+            // closes stdin unread is not an error: it may take its work from
+            // the environment, which carries the card.
+            let program = cfg.program.clone();
+            tokio::spawn(async move {
+                if let Err(e) = stdin.write_all(prompt.as_bytes()).await {
+                    tracing::info!(%program, error = %e, "the wake command closed stdin before reading the prompt");
+                }
+            });
             tracing::info!(
                 agent = %wake.agent,
                 card = card.as_deref().unwrap_or("none"),

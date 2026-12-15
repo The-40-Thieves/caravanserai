@@ -333,6 +333,24 @@ fn names_board(text: &str) -> bool {
 
 /// Log a notification. True when it reports that the board's MCP server
 /// did not start.
+/// True when a notice's text says something did not work.
+fn reports_failure(text: &str) -> bool {
+    const WORDS: [&str; 10] = [
+        "fail",
+        "error",
+        "could not",
+        "couldn't",
+        "cannot",
+        "can't",
+        "unable",
+        "refused",
+        "denied",
+        "unavailable",
+    ];
+    let text = text.to_ascii_lowercase();
+    WORDS.iter().any(|w| text.contains(w))
+}
+
 fn on_notification(ctx: &ReaderCtx, method: &str, params: Option<&Value>) -> bool {
     if method != "session/update" {
         return false;
@@ -357,9 +375,12 @@ fn on_notification(ctx: &ReaderCtx, method: &str, params: Option<&Value>) -> boo
                 .get("_meta")
                 .map(Value::to_string)
                 .unwrap_or_default();
+            // A warning about the board's server counts only when it reports
+            // a failure; an error-level one always does.
             severity != "info"
                 && title.to_ascii_lowercase().contains("mcp")
                 && (names_board(description) || names_board(&meta) || names_board(title))
+                && (severity == "error" || reports_failure(&format!("{title} {description}")))
         }
         Some("agent_message_chunk") => {
             // claude-agent-acp without notices: a quoted chunk whose
@@ -436,7 +457,7 @@ impl Drop for Turn {
             if map.get(&self.card).is_some_and(|x| Arc::ptr_eq(x, s)) {
                 map.remove(&self.card);
             }
-            tracing::warn!(session = %s.id, card = self.card.as_deref().unwrap_or("none"), "acp: a turn's run was dropped before it ended; ending the session");
+            tracing::warn!(session = %s.id, card = self.card.as_deref().unwrap_or("none"), "acp: a wake's prompt or turn was cut short; ending the session");
         }
         *lock(&s.last) = Instant::now();
         s.busy.store(false, Ordering::SeqCst);
@@ -661,6 +682,14 @@ impl Adapter for AcpAdapter {
                 }
             };
             session.busy.store(true, Ordering::SeqCst);
+            // From here the guard clears `busy`, even if this start is
+            // dropped while the prompt is being sent.
+            let mut turn = Turn {
+                session: session.clone(),
+                sessions: self.sessions.clone(),
+                card: wake.card.clone(),
+                finished: false,
+            };
             let rx = session
                 .conn
                 .request(
@@ -673,11 +702,8 @@ impl Adapter for AcpAdapter {
                 .await;
             let rx = match rx {
                 Ok(rx) => rx,
-                Err(e) => {
-                    session.busy.store(false, Ordering::SeqCst);
-                    lock(&self.sessions).remove(&wake.card);
-                    return Err(format!("session/prompt: {e}"));
-                }
+                // The guard, unfinished, ends the session as it drops.
+                Err(e) => return Err(format!("session/prompt: {e}")),
             };
             tracing::info!(
                 agent = %wake.agent,
@@ -686,12 +712,6 @@ impl Adapter for AcpAdapter {
                 through = wake.highest(),
                 "acp: sent a wake prompt"
             );
-            let mut turn = Turn {
-                session,
-                sessions: self.sessions.clone(),
-                card: wake.card.clone(),
-                finished: false,
-            };
             let run: Run = Box::pin(async move {
                 let (session, card) = (turn.session.clone(), turn.card.clone());
                 match rx.await {
@@ -794,6 +814,11 @@ mod tests {
         assert!(on_notification(&c, "session/update", Some(&notice)));
         let other = json!({ "update": { "sessionUpdate": "notice", "severity": "warning", "title": "MCP server unavailable", "description": "github failed" } });
         assert!(!on_notification(&c, "session/update", Some(&other)));
+        // A warning naming the board that reports no failure is not a refusal.
+        let fine = json!({ "update": { "sessionUpdate": "notice", "severity": "warning", "title": "MCP token refreshed", "description": "caravanserai reconnected" } });
+        assert!(!on_notification(&c, "session/update", Some(&fine)));
+        let error = json!({ "update": { "sessionUpdate": "notice", "severity": "error", "title": "MCP", "description": "caravanserai" } });
+        assert!(on_notification(&c, "session/update", Some(&error)));
         let chunk = json!({ "update": { "sessionUpdate": "agent_message_chunk", "_meta": { "claudeCode": { "servers": ["caravanserai"] } } } });
         assert!(on_notification(&c, "session/update", Some(&chunk)));
     }

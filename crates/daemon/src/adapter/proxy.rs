@@ -443,6 +443,9 @@ async fn handle(
     };
     let mut headers = HeaderMap::new();
     copy_headers(&parts.headers, &mut headers);
+    // Answers must come back readable: the proxy reads the `initialize`
+    // answer as it passes, and does not decompress.
+    headers.remove(header::ACCEPT_ENCODING);
     let upstream = client
         .request(parts.method, route.upstream.as_str())
         .headers(headers)

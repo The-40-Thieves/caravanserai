@@ -178,6 +178,7 @@ async fn the_router_reports_a_wake_that_cannot_start_and_queues_the_rest() {
 /// Hands on wakes up to `upto`, then fails.
 struct FailAfter {
     upto: i64,
+    handed: Mutex<Vec<i64>>,
 }
 
 impl Dispatcher for FailAfter {
@@ -187,6 +188,10 @@ impl Dispatcher for FailAfter {
         items: &'a [caravanserai_daemon::api::InboxItem],
     ) -> BoxFut<'a, Result<(), caravanserai_daemon::sync::DispatchError>> {
         Box::pin(async move {
+            self.handed
+                .lock()
+                .unwrap()
+                .extend(items.iter().map(|i| i.dseq).filter(|&d| d <= self.upto));
             if items.iter().any(|i| i.dseq > self.upto) {
                 return Err(caravanserai_daemon::sync::DispatchError {
                     through: Some(self.upto),
@@ -208,13 +213,18 @@ async fn a_sync_keeps_the_items_handed_on_before_a_failure() {
             item(2, "assign", Some("BAD")),
         ],
     );
-    let dispatcher = FailAfter { upto: 1 };
+    let dispatcher = FailAfter {
+        upto: 1,
+        handed: Mutex::default(),
+    };
     let r =
         caravanserai_daemon::sync::sync(&store, board.as_ref(), &dispatcher, BOARD, AGENT, HOME)
             .await;
     assert!(r.is_err());
     let d = store.dispatched(BOARD, AGENT).unwrap().unwrap();
     assert_eq!((d.epoch.as_str(), d.dseq), (EPOCH, 1));
+    // Item 1 was handed on before the failure, and the cursor keeps it.
+    assert_eq!(*dispatcher.handed.lock().unwrap(), [1]);
 }
 
 #[tokio::test]
@@ -423,7 +433,13 @@ async fn serve(answer: Answer) -> (String, Arc<Seen>) {
                         let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                         let (status, reply) = answer(&value);
                         seen.requests.lock().unwrap().push((headers, value));
-                        let mut r = Response::new(Full::new(Bytes::from(reply.to_string())));
+                        // A bare null answers with an empty body.
+                        let text = if reply.is_null() {
+                            String::new()
+                        } else {
+                            reply.to_string()
+                        };
+                        let mut r = Response::new(Full::new(Bytes::from(text)));
                         *r.status_mut() = hyper::StatusCode::from_u16(status).unwrap();
                         r.headers_mut()
                             .insert("content-type", "application/json".parse().unwrap());
@@ -548,6 +564,16 @@ async fn the_a2a_adapter_sends_one_message_per_wake() {
     assert!(large.start(&wake(&[5], None)).await.is_ok());
     assert_eq!(seen.requests.lock().unwrap().len(), 1);
 
+    // An empty 2xx answer (202 Accepted) took the wake.
+    let (url, _seen) = serve(Arc::new(|_: &Value| (202, Value::Null))).await;
+    let accepted = A2aAdapter::new(A2aWake {
+        url,
+        token: None,
+        timeout: Duration::from_secs(5),
+    })
+    .unwrap();
+    assert!(accepted.start(&wake(&[6], None)).await.is_ok());
+
     // A JSON-RPC error past the read limit still fails the wake.
     let (url, _seen) = serve(Arc::new(|req: &Value| {
         let filler = "x".repeat(2 * 1024 * 1024);
@@ -611,6 +637,7 @@ fn fake_agent(log: Arc<AgentLog>, connect: bool, http: bool) -> Spawner {
                                 .post(url)
                                 .header("authorization", header)
                                 .header("accept", "application/json, text/event-stream")
+                                .header("accept-encoding", "gzip, br")
                                 .body(json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {} }).to_string())
                                 .send()
                                 .await
@@ -736,6 +763,8 @@ async fn an_acp_session_reaches_the_board_through_the_proxy_and_is_reused() {
         "application/json, text/event-stream"
     );
     assert_eq!(requests[0].1["method"], "initialize");
+    // The board is never asked for a compressed answer the proxy could not read.
+    assert!(!requests[0].0.contains_key("accept-encoding"));
     let given = log.mcp_headers.lock().unwrap()[0].clone();
     assert!(given.starts_with("Bearer ") && !given.contains("board-token"));
 
@@ -867,18 +896,21 @@ async fn the_proxy_refuses_unknown_secrets_and_revoked_sessions() {
     assert_eq!(board.requests.lock().unwrap().len(), 1);
 }
 
-/// Read what the peer sends until it pauses or closes.
-async fn read_some(stream: &mut tokio::net::TcpStream) -> Option<String> {
+/// Read what the peer sends until it pauses or closes; true when it closed.
+async fn read_some(stream: &mut tokio::net::TcpStream) -> (String, bool) {
     let mut out = Vec::new();
     let mut buf = [0u8; 4096];
     loop {
-        match tokio::time::timeout(Duration::from_millis(300), stream.read(&mut buf)).await {
-            Ok(Ok(0)) | Ok(Err(_)) => {
-                return (!out.is_empty()).then(|| String::from_utf8_lossy(&out).into_owned());
-            }
-            Ok(Ok(n)) => out.extend_from_slice(&buf[..n]),
-            Err(_) => return Some(String::from_utf8_lossy(&out).into_owned()),
-        }
+        let closed =
+            match tokio::time::timeout(Duration::from_millis(300), stream.read(&mut buf)).await {
+                Ok(Ok(0)) | Ok(Err(_)) => true,
+                Ok(Ok(n)) => {
+                    out.extend_from_slice(&buf[..n]);
+                    continue;
+                }
+                Err(_) => false,
+            };
+        return (String::from_utf8_lossy(&out).into_owned(), closed);
     }
 }
 
@@ -897,19 +929,22 @@ async fn dropping_the_proxy_closes_connections_already_open() {
     );
     let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
     stream.write_all(request.as_bytes()).await.unwrap();
-    let first = read_some(&mut stream).await.unwrap_or_default();
+    let (first, _) = read_some(&mut stream).await;
     assert!(first.starts_with("HTTP/1.1 200"), "{first}");
 
     drop(proxy);
     settle().await;
     // The kept-alive connection is closed: a second request gets nothing.
     let _ = stream.write_all(request.as_bytes()).await;
-    let second = tokio::time::timeout(Duration::from_secs(3), read_some(&mut stream))
-        .await
-        .expect("the connection closes");
-    assert_eq!(
-        second.as_deref().unwrap_or(""),
-        "",
-        "no answer after the drop"
-    );
+    // A pause without a close (a connection left open and silent) fails.
+    let mut closed = false;
+    let mut second = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !closed && tokio::time::Instant::now() < deadline {
+        let (got, c) = read_some(&mut stream).await;
+        second.push_str(&got);
+        closed = c;
+    }
+    assert!(closed, "the connection closes");
+    assert_eq!(second, "", "no answer after the drop");
 }
