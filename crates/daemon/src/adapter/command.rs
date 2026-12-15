@@ -73,28 +73,27 @@ impl Group {
 impl Drop for Group {
     fn drop(&mut self) {
         let Some(pid) = self.pid else { return };
-        // Drop may run on a runtime thread, so nothing here waits: one
-        // signal syscall on Unix, a taskkill started but not waited for on
-        // Windows.
+        // Drop may run on a runtime thread, so nothing here waits: the kill
+        // command is started, not waited for. (The crate forbids unsafe
+        // code, so there is no direct killpg.)
         #[cfg(unix)]
-        {
-            let sent = i32::try_from(pid).is_ok_and(|pgid| {
-                // SAFETY: killpg only sends a signal; the group is the one
-                // the program leads (process_group(0) at spawn).
-                unsafe { libc::killpg(pgid, libc::SIGTERM) == 0 }
-            });
-            if sent {
-                tracing::info!(
-                    pid,
-                    "sent SIGTERM to a wake command's process group; its run ended early"
-                );
-            } else {
-                tracing::warn!(pid, error = %std::io::Error::last_os_error(), "cannot signal a wake command's process group; its run ended early");
-            }
-        }
+        let (tool, args) = (
+            "kill",
+            ["-TERM".to_owned(), "--".to_owned(), format!("-{pid}")],
+        );
         #[cfg(windows)]
-        match std::process::Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &pid.to_string()])
+        let (tool, args) = (
+            "taskkill",
+            [
+                "/T".to_owned(),
+                "/F".to_owned(),
+                "/PID".to_owned(),
+                pid.to_string(),
+            ],
+        );
+        #[cfg(any(unix, windows))]
+        match std::process::Command::new(tool)
+            .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -102,10 +101,11 @@ impl Drop for Group {
         {
             Ok(_) => tracing::info!(
                 pid,
-                "started taskkill for a wake command's process tree; its run ended early"
+                tool,
+                "started a kill for a wake command's processes; its run ended early"
             ),
             Err(e) => {
-                tracing::warn!(pid, error = %e, "cannot start taskkill for a wake command; its run ended early")
+                tracing::warn!(pid, tool, error = %e, "cannot start a kill for a wake command's processes; its run ended early")
             }
         }
     }
