@@ -54,6 +54,31 @@ fn taskkill(pid: u32) -> std::process::Command {
     cmd
 }
 
+/// How long a dropped run waits for `taskkill` on Windows before it gives up
+/// on the tree and kills the program alone.
+#[cfg(windows)]
+const TASKKILL_WAIT: Duration = Duration::from_secs(2);
+
+/// Run `taskkill /T /F` on the program's tree and wait for it, at most
+/// [`TASKKILL_WAIT`], without a runtime: it is called from Drop. Err when
+/// taskkill cannot start, fails, or does not finish in time.
+#[cfg(windows)]
+fn end_tree_briefly(pid: u32) -> Result<(), String> {
+    let mut taskkill = taskkill(pid).spawn().map_err(|e| e.to_string())?;
+    let deadline = std::time::Instant::now() + TASKKILL_WAIT;
+    loop {
+        match taskkill.try_wait().map_err(|e| e.to_string())? {
+            Some(status) if status.success() => return Ok(()),
+            Some(status) => return Err(format!("taskkill exited with {status}")),
+            None if std::time::Instant::now() >= deadline => {
+                let _ = taskkill.kill();
+                return Err("taskkill did not finish in time".to_owned());
+            }
+            None => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+}
+
 /// Kill a timed-out program and the processes it started: its process
 /// group on Unix, its process tree on Windows (waiting for `taskkill`,
 /// which finds the tree through the program, before killing the program).
@@ -81,12 +106,12 @@ async fn kill_tree(child: &mut tokio::process::Child) {
 /// in its own process group on Unix, so a Ctrl-C at the daemon's terminal
 /// does not reach it; this is how it is stopped instead.
 ///
-/// Nothing here waits, since Drop may run on a runtime thread. On Unix it
-/// sends SIGTERM to the group, and `kill_on_drop` then kills the program
-/// itself. On Windows the program is spawned without `kill_on_drop`, so
-/// `taskkill /T /F` (started, not waited for) finds the whole tree through
-/// the still-running program and ends all of it; if taskkill cannot start,
-/// the program alone is killed.
+/// On Unix it sends SIGTERM to the group without waiting, and `kill_on_drop`
+/// then kills the program itself. On Windows the program is spawned without
+/// `kill_on_drop`, so `taskkill /T /F` finds the whole tree through the
+/// still-running program and ends all of it. Drop waits for taskkill, for
+/// at most two seconds, then kills the program directly whatever taskkill
+/// managed, so the program never outlives the run.
 struct Group {
     pid: Option<u32>,
     child: tokio::process::Child,
@@ -105,10 +130,13 @@ impl Drop for Group {
         #[cfg(unix)]
         let ended = signal_group(pid, nix::sys::signal::Signal::SIGTERM);
         #[cfg(windows)]
-        let ended = taskkill(pid).spawn().map(drop).map_err(|e| {
+        let ended = {
+            let tree = end_tree_briefly(pid);
+            // Whatever taskkill managed, the program itself must not outlive
+            // the run: a no-op when taskkill already ended it.
             let _ = self.child.start_kill();
-            e.to_string()
-        });
+            tree
+        };
         #[cfg(not(any(unix, windows)))]
         let ended: Result<(), String> = self.child.start_kill().map_err(|e| e.to_string());
         match ended {
