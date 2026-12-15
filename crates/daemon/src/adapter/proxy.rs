@@ -280,6 +280,8 @@ fn init_outcome(v: &serde_json::Value, id: &serde_json::Value) -> Option<bool> {
 /// by nesting until its top-level value closes, then parsed once. Without
 /// an SSE content type, the first byte that is not white space decides:
 /// `{` or `[` starts JSON, anything else an SSE stream.
+const BOM: &[u8] = b"\xef\xbb\xbf";
+
 struct InitScan {
     id: serde_json::Value,
     /// `Some(true)` for SSE, `Some(false)` for JSON, `None` until known.
@@ -324,6 +326,21 @@ impl InitScan {
             let sse = match self.sse {
                 Some(sse) => sse,
                 None if b.is_ascii_whitespace() => continue,
+                // A UTF-8 BOM is skipped before the first byte decides the
+                // kind, so a JSON body that opens with one is still JSON.
+                None if b == 0xEF => {
+                    let rest = &self.buf[i..];
+                    if rest.len() < BOM.len() && BOM.starts_with(rest) {
+                        self.pos = i; // wait for the rest of it
+                        return None;
+                    }
+                    if rest.starts_with(BOM) {
+                        self.pos = i + BOM.len();
+                        continue;
+                    }
+                    self.line = i;
+                    *self.sse.insert(true)
+                }
                 None => {
                     // Leading white space before an untyped SSE stream is
                     // only blank lines: start the first line here.
@@ -354,7 +371,9 @@ impl InitScan {
                     if self.depth == 0 {
                         // The whole answer is here: no result for initialize
                         // in it (or not JSON) is not a connection.
-                        let v = serde_json::from_slice(&self.buf[..=i]).ok();
+                        // From the first byte that is not white space or a
+                        // BOM, where the scan decided on JSON.
+                        let v = serde_json::from_slice(&self.buf[self.line..=i]).ok();
                         return Some(v.and_then(|v| init_outcome(&v, &self.id)).unwrap_or(false));
                     }
                 }
@@ -381,7 +400,7 @@ impl InitScan {
         if self.line == 0 {
             // A stream may open with one UTF-8 BOM, which is not part of
             // the first field.
-            line = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line);
+            line = line.strip_prefix(BOM).unwrap_or(line);
         }
         self.line = i + 1;
         if line.is_empty() {
@@ -574,6 +593,11 @@ mod tests {
             Some(true)
         );
         // Untyped SSE after leading blank lines.
+        // A BOM before a JSON body is skipped, even when split across chunks.
+        let json_bom = b"\xef\xbb\xbf{\"id\":1,\"result\":{}}";
+        assert_eq!(scan(one.clone(), false, json_bom), Some(true));
+        let mut s = InitScan::new(one.clone(), false);
+        assert_eq!(json_bom.chunks(1).find_map(|c| s.feed(c)), Some(true));
         let late = b"\r\n\ndata: {\"id\":1,\"result\":{}}\n\n";
         assert_eq!(scan(one, false, late), Some(true));
     }

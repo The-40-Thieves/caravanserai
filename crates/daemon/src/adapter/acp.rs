@@ -419,7 +419,9 @@ fn on_notification(ctx: &ReaderCtx, method: &str, params: Option<&Value>) -> boo
             // A warning about the board's server counts only when it reports
             // a failure; an error-level one always does.
             severity != "info"
-                && title.to_ascii_lowercase().contains("mcp")
+                && format!("{title} {description}")
+                    .to_ascii_lowercase()
+                    .contains("mcp")
                 && (names_board(description) || names_board(&meta) || names_board(title))
                 && (severity == "error" || reports_failure(&format!("{title} {description}")))
         }
@@ -874,6 +876,9 @@ mod tests {
             let n = json!({ "update": { "sessionUpdate": "notice", "severity": "warning", "title": "MCP server", "description": said } });
             assert!(on_notification(&c, "session/update", Some(&n)), "{said}");
         }
+        // MCP may be named in the description rather than the title.
+        let untitled = json!({ "update": { "sessionUpdate": "notice", "severity": "warning", "title": "Server error", "description": "The Mcp server caravanserai failed to start" } });
+        assert!(on_notification(&c, "session/update", Some(&untitled)));
         let error = json!({ "update": { "sessionUpdate": "notice", "severity": "error", "title": "MCP", "description": "caravanserai" } });
         assert!(on_notification(&c, "session/update", Some(&error)));
         let chunk = json!({ "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "MCP server \"caravanserai\" failed to start" }, "_meta": { "claudeCode": { "servers": ["caravanserai"] } } } });

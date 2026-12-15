@@ -312,6 +312,8 @@ impl Adapter for CommandAdapter {
                             tracing::warn!(%agent, card = card.as_deref().unwrap_or("none"), %program, timeout = ?t, "the wake command ran too long; killing it and what it started");
                             kill_tree(&mut group.child).await;
                             group.disarm();
+                            // Close the run's log as every other outcome does.
+                            tracing::warn!(%agent, card = card.as_deref().unwrap_or("none"), %program, timeout = ?t, "the wake command was killed after its timeout");
                             return;
                         }
                     },

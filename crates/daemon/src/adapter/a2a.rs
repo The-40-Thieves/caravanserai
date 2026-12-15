@@ -120,7 +120,14 @@ impl Adapter for A2aAdapter {
                     // fails the wake.
                     let room = ANSWER_LIMIT.saturating_sub(bytes.len());
                     bytes.extend_from_slice(&chunk[..room.min(chunk.len())]);
-                    match top_level_outcome(&bytes) {
+                    let glimpse = top_level_glimpse(&bytes);
+                    match glimpse.outcome {
+                        // A result counts only as the answer to this request.
+                        Some(Outcome::Result) if glimpse.id.as_ref() != Some(&id) => {
+                            return Err(format!(
+                                "POST {url}: the answer's id does not match the request's (or is not in its first {ANSWER_LIMIT} bytes)"
+                            ));
+                        }
                         Some(Outcome::Result) => {}
                         Some(Outcome::Error) => {
                             return Err(format!(
@@ -199,19 +206,29 @@ enum Outcome {
     Error,
 }
 
-/// Which of a non-null `result` or `error` the top-level JSON object in
-/// `prefix` (the start of an answer, possibly cut off) carries first, read
-/// without parsing the whole: a key counts once its value starts.
-fn top_level_outcome(prefix: &[u8]) -> Option<Outcome> {
+/// What the start of a large answer shows: which of a non-null `result` or
+/// `error` its top-level JSON object carries first (a key counts once its
+/// value starts), and the top-level `id`, if it is in `prefix` whole.
+#[derive(Debug, Default, PartialEq)]
+struct Glimpse {
+    outcome: Option<Outcome>,
+    id: Option<Value>,
+}
+
+/// Read the top level of the JSON object at the start of `prefix` (an answer
+/// possibly cut off) without parsing the whole.
+fn top_level_glimpse(prefix: &[u8]) -> Glimpse {
+    let mut seen = Glimpse::default();
     // Only an answer that is itself a JSON object counts: a page with an
     // object somewhere inside it (an inline script, say) does not.
     if prefix.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
-        return None;
+        return seen;
     }
     let (mut depth, mut in_string, mut escaped) = (0usize, false, false);
     let mut expect_key = false;
     let (mut start, mut key): (usize, Option<&[u8]>) = (0, None);
     let mut after_colon = false;
+    let mut id_start: Option<usize> = None;
     for (i, &b) in prefix.iter().enumerate() {
         if in_string {
             if escaped {
@@ -231,10 +248,23 @@ fn top_level_outcome(prefix: &[u8]) -> Option<Outcome> {
             after_colon = false;
             let value_null = b == b'n';
             match key.take() {
-                Some(b"error") if !value_null => return Some(Outcome::Error),
-                Some(b"result") if !value_null => return Some(Outcome::Result),
+                Some(b"error") if !value_null => {
+                    seen.outcome = Some(Outcome::Error);
+                    return seen;
+                }
+                Some(b"result") if !value_null && seen.outcome.is_none() => {
+                    seen.outcome = Some(Outcome::Result);
+                }
+                Some(b"id") => id_start = Some(i),
                 _ => {}
             }
+        }
+        let ends_value = depth == 1 && (b == b',' || b == b'}');
+        if ends_value && let Some(s) = id_start.take() {
+            seen.id = serde_json::from_slice(prefix[s..i].trim_ascii()).ok();
+        }
+        if seen.outcome == Some(Outcome::Result) && seen.id.is_some() {
+            return seen;
         }
         match b {
             b'"' => {
@@ -251,7 +281,13 @@ fn top_level_outcome(prefix: &[u8]) -> Option<Outcome> {
             _ => {}
         }
     }
-    None
+    seen
+}
+
+/// Which of `result` and `error` the start of a large answer shows.
+#[cfg(test)]
+fn top_level_outcome(prefix: &[u8]) -> Option<Outcome> {
+    top_level_glimpse(prefix).outcome
 }
 
 #[cfg(test)]
@@ -275,5 +311,16 @@ mod tests {
         assert_eq!(top_level_outcome(page.as_bytes()), None);
         let script = format!(r#"<html><script>var x = {{"result":{{"ok":1}}}}</script>{big}"#);
         assert_eq!(top_level_outcome(script.as_bytes()), None);
+        // The top-level id is read, not one nested in the result.
+        let with_id = format!(r#"{{"jsonrpc":"2.0","id":"m-1","result":{{"id":"x","s":"{big}"#);
+        assert_eq!(
+            top_level_glimpse(with_id.as_bytes()),
+            Glimpse {
+                outcome: Some(Outcome::Result),
+                id: Some(json!("m-1"))
+            }
+        );
+        let late_id = format!(r#"{{"result":{{"s":"{big}"}},"id":7}}"#);
+        assert_eq!(top_level_glimpse(late_id.as_bytes()).id, Some(json!(7)));
     }
 }

@@ -601,6 +601,24 @@ async fn the_a2a_adapter_sends_one_message_per_wake() {
     let err = empty_ok.start(&wake(&[6], None)).await.err().unwrap();
     assert!(err.contains("not JSON"), "{err}");
 
+    // A large result answering some other request does not confirm this wake.
+    let (url, _seen) = serve(Arc::new(|_: &Value| {
+        let filler = "x".repeat(2 * 1024 * 1024);
+        (
+            200,
+            json!({ "jsonrpc": "2.0", "id": "someone-else", "result": { "filler": filler } }),
+        )
+    }))
+    .await;
+    let large_other = A2aAdapter::new(A2aWake {
+        url,
+        token: None,
+        timeout: Duration::from_secs(10),
+    })
+    .unwrap();
+    let err = large_other.start(&wake(&[5], None)).await.err().unwrap();
+    assert!(err.contains("id does not match"), "{err}");
+
     // A JSON-RPC error past the read limit still fails the wake.
     let (url, _seen) = serve(Arc::new(|req: &Value| {
         let filler = "x".repeat(2 * 1024 * 1024);
