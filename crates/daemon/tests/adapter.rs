@@ -301,9 +301,10 @@ async fn the_command_adapter_passes_the_card_and_the_prompt() {
     );
 }
 
+/// A command that starts a background `sleep` and writes its pid to a file
+/// in a new temp directory.
 #[cfg(unix)]
-#[tokio::test]
-async fn a_timeout_kills_the_processes_the_command_started() {
+fn sleeper(timeout: Option<Duration>) -> (CommandAdapter, PathBuf) {
     let dir = std::env::temp_dir().join(format!("cvs-kill-{}", ulid::Ulid::new()));
     std::fs::create_dir_all(&dir).unwrap();
     let pidfile = dir.join("pid");
@@ -315,34 +316,75 @@ async fn a_timeout_kills_the_processes_the_command_started() {
         ],
         cwd: None,
         env: vec![],
-        timeout: Some(Duration::from_secs(1)),
+        timeout,
     });
-    adapter.start(&wake(&[1], None)).await.unwrap().await;
-    let pid = std::fs::read_to_string(&pidfile).unwrap().trim().to_owned();
-    // A killed process nobody reaped yet (a zombie) counts as dead.
-    let alive = async || {
-        if std::path::Path::new("/proc/self/stat").exists() {
-            return std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| {
+    (adapter, dir)
+}
+
+/// The pid the sleeper wrote, once it has.
+#[cfg(unix)]
+async fn sleeper_pid(dir: &std::path::Path) -> String {
+    for _ in 0..100 {
+        if let Ok(pid) = std::fs::read_to_string(dir.join("pid"))
+            && !pid.trim().is_empty()
+        {
+            return pid.trim().to_owned();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the sleeper wrote no pid");
+}
+
+/// True once `pid` is gone, waiting up to 2 seconds. A killed process
+/// nobody reaped yet (a zombie) counts as gone.
+#[cfg(unix)]
+async fn gone(pid: &str) -> bool {
+    for _ in 0..40 {
+        let alive = if std::path::Path::new("/proc/self/stat").exists() {
+            std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| {
                 !s.rsplit_once(')')
                     .is_some_and(|(_, r)| r.trim_start().starts_with('Z'))
-            });
-        }
-        tokio::process::Command::new("kill")
-            .args(["-0", &pid])
-            .stderr(std::process::Stdio::null())
-            .status()
-            .await
-            .is_ok_and(|s| s.success())
-    };
-    for _ in 0..40 {
-        if !alive().await {
-            break;
+            })
+        } else {
+            tokio::process::Command::new("kill")
+                .args(["-0", pid])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .await
+                .is_ok_and(|s| s.success())
+        };
+        if !alive {
+            return true;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    false
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_timeout_kills_the_processes_the_command_started() {
+    let (adapter, dir) = sleeper(Some(Duration::from_secs(1)));
+    adapter.start(&wake(&[1], None)).await.unwrap().await;
+    let pid = sleeper_pid(&dir).await;
     assert!(
-        !alive().await,
+        gone(&pid).await,
         "the grandchild sleep {pid} outlived the timeout"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_run_dropped_on_shutdown_stops_the_processes_the_command_started() {
+    let (adapter, dir) = sleeper(None);
+    let run = adapter.start(&wake(&[1], None)).await.unwrap();
+    let pid = sleeper_pid(&dir).await;
+    // The daemon shutting down drops the run before the program exits.
+    drop(run);
+    assert!(
+        gone(&pid).await,
+        "the grandchild sleep {pid} outlived the run"
     );
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -487,6 +529,24 @@ async fn the_a2a_adapter_sends_one_message_per_wake() {
     })
     .unwrap();
     assert!(null_error.start(&wake(&[4], None)).await.is_ok());
+
+    // An accepted answer past the read limit counts as reached, unread.
+    let (url, seen) = serve(Arc::new(|req: &Value| {
+        let filler = "x".repeat(2 * 1024 * 1024);
+        (
+            200,
+            json!({ "jsonrpc": "2.0", "id": req["id"], "result": { "filler": filler } }),
+        )
+    }))
+    .await;
+    let large = A2aAdapter::new(A2aWake {
+        url,
+        token: None,
+        timeout: Duration::from_secs(10),
+    })
+    .unwrap();
+    assert!(large.start(&wake(&[5], None)).await.is_ok());
+    assert_eq!(seen.requests.lock().unwrap().len(), 1);
 
     // A retry of the same wake carries the same message ID; another wake
     // does not.

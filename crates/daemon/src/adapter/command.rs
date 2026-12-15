@@ -48,6 +48,40 @@ async fn kill_tree(child: &mut tokio::process::Child) {
     let _ = child.kill().await;
 }
 
+/// Ends a wake command's processes if its run is dropped before the program
+/// exits: on daemon shutdown, say. The program runs in its own process group
+/// on Unix, so a Ctrl-C at the daemon's terminal does not reach it; this is
+/// how it and what it started are stopped instead. `kill_on_drop` alone
+/// would end only the program itself.
+struct Group(Option<u32>);
+
+impl Group {
+    /// The program exited, or was killed with its group: nothing to do.
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        let Some(pid) = self.0 else { return };
+        // A blocking call is fine here: Drop is not async, and the kill
+        // command returns at once.
+        #[cfg(unix)]
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", "--", &format!("-{pid}")])
+            .stderr(Stdio::null())
+            .status();
+        #[cfg(windows)]
+        let _ = std::process::Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        tracing::info!(pid, "stopped a wake command whose run ended early");
+    }
+}
+
 /// Runs a program per wake.
 #[derive(Debug, Clone)]
 pub struct CommandAdapter {
@@ -120,6 +154,7 @@ impl Adapter for CommandAdapter {
                 "started a wake command"
             );
             let (program, timeout, agent) = (cfg.program.clone(), cfg.timeout, wake.agent.clone());
+            let mut group = Group(child.id());
             let run: Run = Box::pin(async move {
                 let status = match timeout {
                     // No limit: say so now and then, since the agent's later
@@ -137,10 +172,14 @@ impl Adapter for CommandAdapter {
                         Err(_) => {
                             tracing::warn!(%agent, card = card.as_deref().unwrap_or("none"), %program, timeout = ?t, "the wake command ran too long; killing it and what it started");
                             kill_tree(&mut child).await;
+                            group.disarm();
                             return;
                         }
                     },
                 };
+                // The program exited; anything it left running in the
+                // background is its own.
+                group.disarm();
                 match status {
                     Ok(s) if s.success() => {
                         tracing::info!(%agent, card = card.as_deref().unwrap_or("none"), %program, "the wake command finished");

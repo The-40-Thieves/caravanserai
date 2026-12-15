@@ -110,9 +110,19 @@ impl Adapter for A2aAdapter {
                 .map_err(|e| format!("POST {url}: {e}"))?
             {
                 if bytes.len().saturating_add(chunk.len()) > ANSWER_LIMIT {
-                    return Err(format!(
-                        "POST {url}: the answer is larger than {ANSWER_LIMIT} bytes"
-                    ));
+                    // The endpoint accepted the request (2xx) and a JSON-RPC
+                    // error is never this large, so the wake reached the
+                    // agent. Failing it would send the same message again on
+                    // every sync.
+                    tracing::warn!(
+                        agent = %wake.agent,
+                        card = wake.card.as_deref().unwrap_or("none"),
+                        through = wake.highest(),
+                        %url,
+                        limit = ANSWER_LIMIT,
+                        "sent an A2A wake; its answer is too large to read, so it counts as reached"
+                    );
+                    return Ok(Box::pin(async {}) as Run);
                 }
                 bytes.extend_from_slice(&chunk);
             }

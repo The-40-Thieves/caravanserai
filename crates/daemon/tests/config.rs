@@ -326,7 +326,7 @@ fn each_wake_adapter_parses_with_its_defaults() {
     );
 
     let c =
-        with_wake("adapter = \"a2a\"\nurl = \"http://127.0.0.1:9900/\"\ntoken_env = \"HERMES\"")
+        with_wake("adapter = \"a2a\"\nurl = \"HTTP://127.0.0.1:9900/\"\ntoken_env = \"HERMES\"")
             .unwrap()
             .config;
     let WakeConfig::A2a(a2a) = &c.boards[0].agents[0].wake else {
@@ -377,7 +377,15 @@ fn bad_wake_tables_are_refused() {
             "adapter = \"a2a\"\nurl = \"https://h\"\ntoken_env = \"HERMES=part\"",
             "is not a variable name",
         ),
+        (
+            "adapter = \"a2a\"\nurl = \"https://h\"\ntoken_env = \"CARAVANSERAI_CARD\"",
+            "set by the daemon for each wake",
+        ),
         ("adapter = \"a2a\"\nurl = \"https:///\"", "not a URL"),
+        (
+            "adapter = \"a2a\"\nurl = \"ftp://h/\"",
+            "must start with https://",
+        ),
         ("adapter = \"a2a\"\nurl = \"https://\"", "not a URL"),
         (
             "adapter = \"stdout\"\ncommand = \"x\"",

@@ -395,9 +395,7 @@ fn parse_wake(raw: RawWake, base: &Path, at: &str) -> Result<WakeConfig, String>
                     Some(TokenSource::File(resolve(base, f.trim())))
                 }
                 (None, Some(n)) if !n.trim().is_empty() => {
-                    if !is_env_name(n.trim()) {
-                        return Err(format!("{at}.token_env: {n:?} is not a variable name"));
-                    }
+                    token_env_name(n.trim()).map_err(|e| format!("{at}.token_env: {e}"))?;
                     Some(TokenSource::Env(n.trim().to_owned()))
                 }
                 (Some(_), Some(_)) => {
@@ -422,6 +420,19 @@ fn is_env_name(name: &str) -> bool {
     !name.is_empty() && !name.contains(['=', '\0'])
 }
 
+/// Check a `token_env` name. It may not be one the daemon sets for a wake:
+/// the token variables are removed from every process it starts, which would
+/// remove that wake variable too.
+fn token_env_name(name: &str) -> Result<(), String> {
+    if !is_env_name(name) {
+        return Err(format!("{name:?} is not a variable name"));
+    }
+    if WAKE_ENV.contains(&name) {
+        return Err(format!("{name} is set by the daemon for each wake"));
+    }
+    Ok(())
+}
+
 /// Check an A2A endpoint: `https` anywhere, or `http` on a loopback host
 /// only, so a token never crosses the network in plain text.
 pub fn a2a_url(url: &str) -> Result<(), String> {
@@ -429,14 +440,18 @@ pub fn a2a_url(url: &str) -> Result<(), String> {
     if parsed.host_str().is_none_or(str::is_empty) {
         return Err(format!("{url:?} has no host"));
     }
-    if parsed.scheme() == "https" {
-        return Ok(());
+    // The parsed scheme and host are lowercase, so HTTP:// is http://.
+    match parsed.scheme() {
+        "https" => return Ok(()),
+        "http" => {}
+        _ => return Err("must start with https:// (or http:// on a loopback host)".into()),
     }
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or("must start with https:// (or http:// on a loopback host)")?;
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    dial_origin(&format!("http://{}", &rest[..end]))
+    let host = parsed.host_str().unwrap_or_default();
+    let authority = match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    };
+    dial_origin(&format!("http://{authority}"))
         .map(|_| ())
         .map_err(|e| format!("an http:// endpoint must be on a loopback host: {e}"))
 }
@@ -483,9 +498,7 @@ impl Config {
                         TokenSource::File(resolve(base, file.trim()))
                     }
                     (None, Some(name)) if !name.trim().is_empty() => {
-                        if !is_env_name(name.trim()) {
-                            return Err(format!("{at}.token_env: {name:?} is not a variable name"));
-                        }
+                        token_env_name(name.trim()).map_err(|e| format!("{at}.token_env: {e}"))?;
                         TokenSource::Env(name.trim().to_owned())
                     }
                     (Some(_), Some(_)) => {
