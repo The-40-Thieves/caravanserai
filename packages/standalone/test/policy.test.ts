@@ -325,10 +325,15 @@ describe("standalonePolicy", () => {
     expect(run(wildcard())[0]).toContain("pass `tokens`");
     // No subject * row: nothing to warn about.
     expect(run({ edges: [{ subject: "alice", action: "send:message", resource: "bob" }] })).toEqual([]);
-    // A policy built per board from one config warns once.
+    // A policy built per board from one config warns each sink once.
     const config = wildcard();
+    const first: string[] = [];
+    const sink = (m: string) => first.push(m);
+    standalonePolicy(config, { warn: sink });
+    standalonePolicy(config, { warn: sink });
+    expect(first).toHaveLength(1);
+    // A board with its own sink still hears it.
     expect(run(config)).toHaveLength(1);
-    expect(run(config)).toEqual([]);
   });
 
   test("refuses config limits or a clock that the given admission would ignore", () => {

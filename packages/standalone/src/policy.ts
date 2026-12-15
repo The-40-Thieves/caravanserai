@@ -323,8 +323,14 @@ export interface PolicyOptions {
   warn?: Warn;
 }
 
-/** Configs already warned about, so a policy built per board warns once. */
-const WARNED = new WeakSet<object>();
+/** The default warning sink: one function, so warn-once can key on it. */
+const consoleWarn: Warn = (message) => console.warn(message);
+
+/**
+ * The sinks each config has already warned, so a policy built per board
+ * warns each sink once: a board with its own `warn` still hears it.
+ */
+const WARNED = new WeakMap<object, WeakSet<Warn>>();
 
 /** The F-05 warning for a subject `*` row, or undefined when the tokens make it safe. */
 function wildcardWarning(c: StandaloneConfig, tokens: TokenCheck | undefined): string | undefined {
@@ -363,9 +369,14 @@ export function standalonePolicy(config: StandaloneConfig, options: PolicyOption
     throw new ConfigError("now", "not applied to a given `admission`, which keeps its own clock; pass the clock to its constructor instead");
   }
   const warning = wildcardWarning(c, options.tokens);
-  if (warning !== undefined && !WARNED.has(config)) {
-    WARNED.add(config);
-    (options.warn ?? ((m: string) => console.warn(m)))(warning);
+  if (warning !== undefined) {
+    const sink = options.warn ?? consoleWarn;
+    let sinks = WARNED.get(config);
+    if (sinks === undefined) WARNED.set(config, (sinks = new WeakSet()));
+    if (!sinks.has(sink)) {
+      sinks.add(sink);
+      sink(warning);
+    }
   }
   const now = options.now ?? (() => Date.now());
   const admission =

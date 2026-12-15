@@ -87,7 +87,7 @@ A subject `*` row grants every token the token check accepts. Use it only when t
 | `admission` | An `Admission` to use instead of building one, or `false` to turn the limits off. |
 | `admit` | A whole `admit` function. Reads, wake streams and cascades are then not limited. |
 | `tokens` | The board's token check, so a subject `*` row is checked against it (see Edges). |
-| `warn` | Where load-time warnings go. Default `console.warn`. A policy built per board from one config warns once. |
+| `warn` | Where load-time warnings go. Default `console.warn`. A policy built per board from one config warns each sink once. |
 
 ### Limits
 
