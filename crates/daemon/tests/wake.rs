@@ -193,6 +193,7 @@ fn start_on(ticket_home: String, key: &str, follow_up: Duration, board: Arc<Fake
         agents: vec![AgentConfig {
             id: AGENT.into(),
             token: TokenSource::File(token.clone()),
+            wake: Default::default(),
         }],
         dial: None,
     };
@@ -538,6 +539,7 @@ async fn one_board_that_stops_stops_the_daemon() {
         agents: vec![AgentConfig {
             id: AGENT.into(),
             token: TokenSource::File(token.clone()),
+            wake: Default::default(),
         }],
         dial: None,
     };

@@ -1,8 +1,9 @@
 mod common;
 
 use std::path::Path;
+use std::time::Duration;
 
-use caravanserai_daemon::config::{Config, TokenSource};
+use caravanserai_daemon::config::{Config, Permission, TokenSource, WakeConfig};
 use common::{B, board_key};
 
 fn ticket(home: &str) -> String {
@@ -261,4 +262,118 @@ fn boards_on_one_authority_must_agree_on_dial() {
     // Agreeing is fine.
     parse(board(B, loop1), board(B2, loop1)).unwrap();
     parse(board(B, None), board(B2, None)).unwrap();
+}
+
+fn with_wake(wake: &str) -> Result<caravanserai_daemon::config::Loaded, String> {
+    let text = format!(
+        "state = \"d.sqlite\"\n\n[[boards]]\nticket = \"{}\"\n\n[[boards.agents]]\nid = \"codex@cave\"\ntoken_file = \"t\"\n\n[boards.agents.wake]\n{wake}\n",
+        ticket(&https())
+    );
+    Config::parse(&text, Path::new("/etc/cv"))
+}
+
+#[test]
+fn an_agent_without_wake_gets_the_stdout_line() {
+    let text = format!(
+        "state = \"d.sqlite\"\n[[boards]]\nticket = \"{}\"\n[[boards.agents]]\nid = \"a@b\"\ntoken_env = \"T\"\n",
+        ticket(&https())
+    );
+    let c = Config::parse(&text, Path::new("/etc/cv")).unwrap().config;
+    assert_eq!(c.boards[0].agents[0].wake, WakeConfig::Stdout);
+}
+
+#[test]
+fn each_wake_adapter_parses_with_its_defaults() {
+    let c = with_wake(
+        "adapter = \"command\"\ncommand = \"codex\"\nargs = [\"exec\", \"--remote\", \"unix://\", \"-\"]\ntimeout_s = 900\nenv = { RUST_LOG = \"info\" }",
+    )
+    .unwrap()
+    .config;
+    let WakeConfig::Command(cmd) = &c.boards[0].agents[0].wake else {
+        panic!("not a command")
+    };
+    assert_eq!(cmd.program, "codex");
+    assert_eq!(cmd.args, ["exec", "--remote", "unix://", "-"]);
+    assert_eq!(cmd.timeout, Some(Duration::from_secs(900)));
+    assert_eq!(cmd.env, [("RUST_LOG".to_owned(), "info".to_owned())]);
+
+    let c = with_wake("adapter = \"acp\"\ncommand = \"bin/claude-agent-acp\"\ncwd = \"work\"")
+        .unwrap()
+        .config;
+    let WakeConfig::Acp(acp) = &c.boards[0].agents[0].wake else {
+        panic!("not acp")
+    };
+    assert_eq!(
+        Path::new(&acp.program),
+        Path::new("/etc/cv").join("bin/claude-agent-acp")
+    );
+    assert!(acp.cwd.ends_with("work") && acp.cwd.is_absolute());
+    assert_eq!(acp.permission, Permission::Reject);
+    assert!(acp.mcp_check);
+    assert_eq!(
+        (acp.connect_timeout, acp.idle_timeout),
+        (Duration::from_secs(60), Duration::from_secs(600))
+    );
+
+    let c =
+        with_wake("adapter = \"a2a\"\nurl = \"http://127.0.0.1:9900/\"\ntoken_env = \"HERMES\"")
+            .unwrap()
+            .config;
+    let WakeConfig::A2a(a2a) = &c.boards[0].agents[0].wake else {
+        panic!("not a2a")
+    };
+    assert_eq!(a2a.token, Some(TokenSource::Env("HERMES".into())));
+    assert_eq!(a2a.timeout, Duration::from_secs(30));
+}
+
+#[test]
+fn bad_wake_tables_are_refused() {
+    let cases = [
+        ("adapter = \"telepathy\"", "is not an adapter"),
+        ("adapter = \"command\"", "needs a command"),
+        (
+            "adapter = \"command\"\ncommand = \"x\"\nurl = \"https://a\"",
+            "does not take url",
+        ),
+        (
+            "adapter = \"acp\"\ncommand = \"x\"",
+            "needs a working directory",
+        ),
+        (
+            "adapter = \"acp\"\ncommand = \"x\"\ncwd = \"w\"\npermission = \"maybe\"",
+            "is not reject or allow",
+        ),
+        (
+            "adapter = \"acp\"\ncommand = \"x\"\ncwd = \"w\"\nconnect_timeout_s = 0",
+            "must be at least 1",
+        ),
+        (
+            "adapter = \"command\"\ncommand = \"x\"\nenv = { CARAVANSERAI_CARD = \"y\" }",
+            "is set by the daemon",
+        ),
+        (
+            "adapter = \"a2a\"\nurl = \"http://hermes.example:9900/\"",
+            "loopback host",
+        ),
+        (
+            "adapter = \"a2a\"\nurl = \"https://h\"\ntoken = \"s\"",
+            "never written in the config",
+        ),
+        (
+            "adapter = \"a2a\"\nurl = \"https://h\"\ntoken_file = \"f\"\ntoken_env = \"E\"",
+            "not both",
+        ),
+        (
+            "adapter = \"stdout\"\ncommand = \"x\"",
+            "does not take command",
+        ),
+        (
+            "adapter = \"command\"\ncommand = \"x\"\nwhatever = 1",
+            "unknown field",
+        ),
+    ];
+    for (wake, want) in cases {
+        let err = with_wake(wake).err().unwrap_or_default();
+        assert!(err.contains(want), "{wake:?}: {err}");
+    }
 }

@@ -247,6 +247,7 @@ impl Daemon {
         let mut syncer = tokio::spawn(self.clone().syncer(
             board.clone(),
             agent.id.clone(),
+            home.clone(),
             api,
             wake.clone(),
             done_rx,
@@ -315,10 +316,12 @@ impl Daemon {
     ///   up to eight times that, while nothing new turns up.
     /// * A read refused as `moved`. If the supervisor finds the board did
     ///   move, it stops this task; if not, the read is retried with backoff.
+    #[allow(clippy::too_many_arguments)] // One task's whole state, set once.
     async fn syncer(
         self,
         board: String,
         agent: String,
+        home: String,
         api: Arc<dyn BoardApi>,
         wake: Arc<Notify>,
         mut done: watch::Receiver<bool>,
@@ -347,6 +350,7 @@ impl Daemon {
                 self.dispatcher.as_ref(),
                 &board,
                 &agent,
+                &home,
             )
             .await
             {

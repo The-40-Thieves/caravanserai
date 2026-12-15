@@ -20,17 +20,45 @@ use crate::BoxFut;
 use crate::api::{ApiError, BoardApi, InboxItem};
 use crate::store::{Store, StoreError};
 
+/// Whose deliveries a dispatch carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Recipient<'a> {
+    pub board: &'a str,
+    pub agent: &'a str,
+    /// The delivery epoch the items belong to.
+    pub epoch: &'a str,
+    /// The board's home the inbox was read from.
+    pub home: &'a str,
+}
+
+/// Why a dispatch failed, and how far it got first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispatchError {
+    /// The highest `dseq` handed on before the failure, if any. The sync
+    /// stores it, so those items are not handed on again.
+    pub through: Option<i64>,
+    pub message: String,
+}
+
+impl From<String> for DispatchError {
+    fn from(message: String) -> Self {
+        DispatchError {
+            through: None,
+            message,
+        }
+    }
+}
+
 /// Where new deliveries go.
 pub trait Dispatcher: Send + Sync {
-    /// Hand on deliveries for `agent`, in `dseq` order. An error leaves the
-    /// stored `dseq` unchanged, so the same items come again on the next sync.
+    /// Hand on deliveries in `dseq` order. An error leaves the stored `dseq`
+    /// at [`DispatchError::through`], so the items after it come again on
+    /// the next sync.
     fn deliver<'a>(
         &'a self,
-        board: &'a str,
-        agent: &'a str,
-        epoch: &'a str,
+        to: Recipient<'a>,
         items: &'a [InboxItem],
-    ) -> BoxFut<'a, Result<(), String>>;
+    ) -> BoxFut<'a, Result<(), DispatchError>>;
 }
 
 /// The default dispatcher: one JSON line per delivery on stdout, and
@@ -67,23 +95,22 @@ impl<'a> DispatchLine<'a> {
 impl Dispatcher for StdoutDispatcher {
     fn deliver<'a>(
         &'a self,
-        board: &'a str,
-        agent: &'a str,
-        epoch: &'a str,
+        to: Recipient<'a>,
         items: &'a [InboxItem],
-    ) -> BoxFut<'a, Result<(), String>> {
+    ) -> BoxFut<'a, Result<(), DispatchError>> {
         Box::pin(async move {
             let mut text = String::new();
             for item in items {
-                let line = serde_json::to_string(&DispatchLine::new(board, agent, epoch, item))
-                    .map_err(|e| e.to_string())?;
+                let line =
+                    serde_json::to_string(&DispatchLine::new(to.board, to.agent, to.epoch, item))
+                        .map_err(|e| e.to_string())?;
                 text.push_str(&line);
                 text.push('\n');
             }
             let mut out = std::io::stdout().lock();
             out.write_all(text.as_bytes())
                 .and_then(|()| out.flush())
-                .map_err(|e| format!("stdout: {e}"))
+                .map_err(|e| DispatchError::from(format!("stdout: {e}")))
         })
     }
 }
@@ -136,13 +163,15 @@ impl From<StoreError> for SyncError {
 /// The most deliveries one `inbox` call returns: the schema's maximum.
 pub const INBOX_LIMIT: u32 = 200;
 
-/// Read `agent`'s inbox on `board` and dispatch what is new.
+/// Read `agent`'s inbox on `board`, through the board's home `home`, and
+/// dispatch what is new.
 pub async fn sync(
     store: &Store,
     api: &dyn BoardApi,
     dispatcher: &dyn Dispatcher,
     board: &str,
     agent: &str,
+    home: &str,
 ) -> Result<SyncReport, SyncError> {
     let page = api.inbox(Some(INBOX_LIMIT)).await.map_err(SyncError::Api)?;
     let pending = page.items.len();
@@ -179,18 +208,37 @@ pub async fn sync(
             "the inbox page is full of unacked deliveries; newer ones reach the dispatcher only after the agent acks"
         );
     }
+    let base = highest;
+    let mut failed = None;
     if let Some(last) = fresh.last() {
-        dispatcher
-            .deliver(board, agent, &page.epoch, &fresh)
-            .await
-            .map_err(SyncError::Dispatch)?;
-        highest = last.dseq;
+        let to = Recipient {
+            board,
+            agent,
+            epoch: &page.epoch,
+            home,
+        };
+        match dispatcher.deliver(to, &fresh).await {
+            Ok(()) => highest = last.dseq,
+            Err(e) => {
+                // Keep what was handed on before the failure.
+                if let Some(t) = e.through.filter(|t| *t > highest && *t <= last.dseq) {
+                    highest = t;
+                }
+                failed = Some(e.message);
+            }
+        }
     }
-    if dispatched > 0 || new_epoch {
+    // Store what was handed on. A new epoch is stored even with nothing new,
+    // unless the dispatch failed before handing anything on: then nothing
+    // changes, and the next sync starts over.
+    if highest > base || (new_epoch && failed.is_none()) {
         let (b, a, e) = (board.to_owned(), agent.to_owned(), page.epoch.clone());
         store
             .call(move |s| s.set_dispatched(&b, &a, &e, highest))
             .await?;
+    }
+    if let Some(message) = failed {
+        return Err(SyncError::Dispatch(message));
     }
     Ok(SyncReport {
         epoch: page.epoch,

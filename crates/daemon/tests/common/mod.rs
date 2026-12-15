@@ -15,7 +15,7 @@ use caravanserai_daemon::api::{
 use caravanserai_daemon::config::AgentConfig;
 use caravanserai_daemon::daemon::ApiFactory;
 use caravanserai_daemon::home::HomeFetcher;
-use caravanserai_daemon::sync::Dispatcher;
+use caravanserai_daemon::sync::{DispatchError, Dispatcher, Recipient};
 use ed25519_dalek::{Signer as _, SigningKey};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -201,18 +201,16 @@ impl Recorder {
 impl Dispatcher for Recorder {
     fn deliver<'a>(
         &'a self,
-        _board: &'a str,
-        agent: &'a str,
-        epoch: &'a str,
+        to: Recipient<'a>,
         items: &'a [InboxItem],
-    ) -> BoxFut<'a, Result<(), String>> {
+    ) -> BoxFut<'a, Result<(), DispatchError>> {
         Box::pin(async move {
             if *self.fail.lock().unwrap() {
-                return Err("dispatcher down".into());
+                return Err(DispatchError::from("dispatcher down".to_owned()));
             }
             let mut lines = self.lines.lock().unwrap();
             for i in items {
-                lines.push((agent.into(), epoch.into(), i.dseq));
+                lines.push((to.agent.into(), to.epoch.into(), i.dseq));
             }
             Ok(())
         })
