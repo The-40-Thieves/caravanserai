@@ -193,6 +193,7 @@ fn start_on(ticket_home: String, key: &str, follow_up: Duration, board: Arc<Fake
         agents: vec![AgentConfig {
             id: AGENT.into(),
             token: TokenSource::File(token.clone()),
+            wake: Default::default(),
         }],
         dial: None,
     };
@@ -356,8 +357,10 @@ async fn a_4403_without_a_move_is_retried_after_a_wait() {
     // A 4403 may be passing (a board not open yet, a move under way), so
     // the subscription checks the home and then reconnects to the same one.
     let conn = next(&mut conns).await;
-    conn.close(4403).await;
+    // Timed from before the close is sent: the daemon's delay starts when
+    // it reads the close, before this side's close handshake completes.
     let closed = std::time::Instant::now();
+    conn.close(4403).await;
     let again = next(&mut conns).await;
     // Not at once: after restart_delay (50 ms in this rig).
     assert!(
@@ -538,6 +541,7 @@ async fn one_board_that_stops_stops_the_daemon() {
         agents: vec![AgentConfig {
             id: AGENT.into(),
             token: TokenSource::File(token.clone()),
+            wake: Default::default(),
         }],
         dial: None,
     };

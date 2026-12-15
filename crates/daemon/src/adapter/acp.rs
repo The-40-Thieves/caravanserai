@@ -1,0 +1,902 @@
+//! `adapter = "acp"`: spawn an Agent Client Protocol agent and prompt it.
+//!
+//! The daemon is the ACP client. It speaks protocol version 1: JSON-RPC 2.0
+//! over the agent's stdin and stdout, one message per line. Agents that
+//! speak it include `claude-agent-acp`, `codex-acp` and `agy acp`.
+//!
+//! For the first wake on a card the adapter:
+//!
+//! 1. starts the agent with the `CARAVANSERAI_*` variables set,
+//! 2. sends `initialize`, and refuses an agent that cannot take an HTTP MCP
+//!    server (`agentCapabilities.mcpCapabilities.http`),
+//! 3. registers the session with the loopback [`McpProxy`] and sends
+//!    `session/new` with the board as an HTTP MCP server named
+//!    [`MCP_SERVER_NAME`],
+//! 4. with `mcp_check` on (the default), waits until the board accepted the
+//!    session's MCP `initialize` through the proxy. An agent can start a
+//!    session without a server it was given (claude-agent-acp 0.111+ does,
+//!    and says so only in a notice), so the daemon checks for itself. A
+//!    session that never connects is ended and the wake fails,
+//! 5. sends the wake prompt with `session/prompt`.
+//!
+//! Later wakes on the card go to the same session as new prompts, one turn
+//! at a time ([`super::Slots`]). A session idle for `idle_timeout` is ended,
+//! as is one whose board home changed.
+//!
+//! The daemon offers no file system or terminal to the agent, and answers
+//! permission requests by policy: `reject_once` by default, or `allow_once`
+//! with `permission = "allow"`. It never picks an `*_always` option, so it
+//! never leaves a lasting rule behind.
+
+use std::collections::HashMap;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::process::{Child, Command};
+use tokio::sync::{oneshot, watch};
+
+use super::proxy::{McpProxy, Registration};
+use super::{Adapter, MCP_SERVER_NAME, Run, Wake, log_lines};
+use crate::config::{AcpWake, Permission, TokenSource};
+use crate::{BoxFut, Endpoint};
+
+/// The ACP protocol version the daemon speaks.
+pub const PROTOCOL_VERSION: i64 = 1;
+
+type Reader = Box<dyn AsyncRead + Send + Unpin>;
+type Writer = Box<dyn AsyncWrite + Send + Unpin>;
+
+/// A started agent: its stdout, its stdin and, for a real process, the
+/// child (killed when dropped).
+pub struct Spawned {
+    pub reader: Reader,
+    pub writer: Writer,
+    pub child: Option<Child>,
+}
+
+/// Starts an agent for a wake. The default runs the configured program.
+pub type Spawner = Arc<dyn Fn(&AcpWake, &Wake) -> Result<Spawned, String> + Send + Sync>;
+
+/// Run the configured program, its stderr into the log. The variables in
+/// `scrub` (the ones holding board tokens) are left out of its environment.
+pub fn process_spawner(scrub: Vec<String>) -> Spawner {
+    Arc::new(move |cfg: &AcpWake, wake: &Wake| {
+        let mut cmd = Command::new(&cfg.program);
+        cmd.args(&cfg.args)
+            .current_dir(&cfg.cwd)
+            .envs(cfg.env.iter().map(|(k, v)| (k, v)))
+            .envs(wake.env());
+        // Last, so no configured variable can put a token back.
+        for name in &scrub {
+            cmd.env_remove(name);
+        }
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| format!("cannot start {}: {e}", cfg.program))?;
+        if let Some(err) = child.stderr.take() {
+            log_lines(err, wake.agent.clone(), wake.card.clone(), "stderr");
+        }
+        let reader = child.stdout.take().ok_or("the agent has no stdout")?;
+        let writer = child.stdin.take().ok_or("the agent has no stdin")?;
+        Ok(Spawned {
+            reader: Box::new(reader),
+            writer: Box::new(writer),
+            child: Some(child),
+        })
+    })
+}
+
+/// A JSON-RPC error from the agent.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RpcError {
+    pub code: i64,
+    pub message: String,
+}
+
+impl std::fmt::Display for RpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({})", self.message, self.code)
+    }
+}
+
+type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, RpcError>>>>>;
+
+/// One ACP connection, as the client.
+pub struct AcpConn {
+    writer: tokio::sync::Mutex<Writer>,
+    pending: Pending,
+    next: AtomicU64,
+    closed: watch::Receiver<bool>,
+    /// Turns true when the agent reports that the board's MCP server did
+    /// not start.
+    refused: watch::Receiver<bool>,
+}
+
+/// Context the reader task logs with and answers by.
+#[derive(Clone)]
+struct ReaderCtx {
+    agent: String,
+    card: Option<String>,
+    permission: Permission,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl AcpConn {
+    fn start(spawned_reader: Reader, writer: Writer, ctx: ReaderCtx) -> Arc<AcpConn> {
+        let pending: Pending = Arc::default();
+        let (closed_tx, closed) = watch::channel(false);
+        let (refused_tx, refused) = watch::channel(false);
+        let conn = Arc::new(AcpConn {
+            writer: tokio::sync::Mutex::new(writer),
+            pending: pending.clone(),
+            next: AtomicU64::new(1),
+            closed,
+            refused,
+        });
+        let weak = Arc::downgrade(&conn);
+        tokio::spawn(async move {
+            // A line that is not UTF-8 is read with its bad bytes replaced
+            // (and then skipped as not JSON) rather than ending the session.
+            let mut reader = BufReader::new(spawned_reader);
+            let mut buf = Vec::new();
+            while let Some(line) = super::next_line_lossy(&mut reader, &mut buf).await {
+                let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+                    tracing::debug!(agent = %ctx.agent, "acp: a line that is not JSON");
+                    continue;
+                };
+                let method = msg.get("method").and_then(Value::as_str);
+                let id = msg.get("id").cloned();
+                match (method, id) {
+                    (None, Some(id)) => {
+                        let Some(n) = id.as_u64() else { continue };
+                        let Some(tx) = lock(&pending).remove(&n) else {
+                            continue;
+                        };
+                        let result = match msg.get("error") {
+                            Some(e) => Err(RpcError {
+                                code: e.get("code").and_then(Value::as_i64).unwrap_or(0),
+                                message: e
+                                    .get("message")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("no message")
+                                    .to_owned(),
+                            }),
+                            None => Ok(msg.get("result").cloned().unwrap_or(Value::Null)),
+                        };
+                        let _ = tx.send(result);
+                    }
+                    (Some(method), Some(id)) => {
+                        let answer = answer_request(&ctx, method, msg.get("params"));
+                        let reply = match answer {
+                            Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                            Err((code, message)) => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": code, "message": message },
+                            }),
+                        };
+                        let Some(conn) = weak.upgrade() else { break };
+                        // Written in its own task: if the agent's stdin is
+                        // full, the reader keeps draining its stdout, so the
+                        // two cannot block each other. A failed write means
+                        // the agent is gone, which the reader sees as EOF.
+                        tokio::spawn(async move {
+                            let _ = conn.send_line(&reply).await;
+                        });
+                    }
+                    (Some(method), None) => {
+                        if on_notification(&ctx, method, msg.get("params")) {
+                            refused_tx.send_replace(true);
+                        }
+                    }
+                    (None, None) => {}
+                }
+            }
+            // Closed is set under the pending lock, so `request` either sees
+            // it or registers before the drain below answers every entry.
+            let mut waiting = lock(&pending);
+            closed_tx.send_replace(true);
+            for (_, tx) in waiting.drain() {
+                let _ = tx.send(Err(RpcError {
+                    code: 0,
+                    message: "the agent closed its output".into(),
+                }));
+            }
+        });
+        conn
+    }
+
+    async fn send_line(&self, msg: &Value) -> Result<(), String> {
+        let mut line = serde_json::to_string(msg).map_err(|e| e.to_string())?;
+        line.push('\n');
+        let mut w = self.writer.lock().await;
+        w.write_all(line.as_bytes())
+            .await
+            .map_err(|e| format!("cannot write to the agent: {e}"))?;
+        w.flush()
+            .await
+            .map_err(|e| format!("cannot write to the agent: {e}"))
+    }
+
+    /// Send a request. The receiver gets the answer.
+    pub async fn request(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<oneshot::Receiver<Result<Value, RpcError>>, String> {
+        self.send_request(method, params).await.map(|(_, rx)| rx)
+    }
+
+    /// Send a request; its id and the receiver for its answer.
+    async fn send_request(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<(u64, oneshot::Receiver<Result<Value, RpcError>>), String> {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        {
+            // Checked under the lock the reader drains under, so an entry
+            // is never added after the drain and left unanswered.
+            let mut pending = lock(&self.pending);
+            if self.is_closed() {
+                return Err("the agent has exited".into());
+            }
+            pending.insert(id, tx);
+        }
+        let msg = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        if let Err(e) = self.send_line(&msg).await {
+            lock(&self.pending).remove(&id);
+            return Err(e);
+        }
+        Ok((id, rx))
+    }
+
+    /// Send a request and wait up to `limit` for its answer.
+    pub async fn call(
+        &self,
+        method: &str,
+        params: Value,
+        limit: Duration,
+    ) -> Result<Value, String> {
+        let (id, rx) = self.send_request(method, params).await?;
+        match tokio::time::timeout(limit, rx).await {
+            Err(_) => {
+                // Nothing will wait for a late answer: forget the request.
+                lock(&self.pending).remove(&id);
+                Err(format!("{method}: no answer within {limit:?}"))
+            }
+            Ok(Err(_)) => Err(format!("{method}: the agent closed its output")),
+            Ok(Ok(Err(e))) => Err(format!("{method}: {e}")),
+            Ok(Ok(Ok(v))) => Ok(v),
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        *self.closed.borrow()
+    }
+}
+
+/// Answer a request from the agent.
+fn answer_request(
+    ctx: &ReaderCtx,
+    method: &str,
+    params: Option<&Value>,
+) -> Result<Value, (i64, String)> {
+    match method {
+        "session/request_permission" => {
+            let options = params
+                .and_then(|p| p.get("options"))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let kinds: &[&str] = match ctx.permission {
+                Permission::Allow => &["allow_once", "reject_once"],
+                Permission::Reject => &["reject_once"],
+            };
+            let chosen = kinds.iter().find_map(|kind| {
+                options
+                    .iter()
+                    .find(|o| o.get("kind").and_then(Value::as_str) == Some(kind))
+            });
+            let title = params
+                .and_then(|p| p.get("toolCall"))
+                .and_then(|t| t.get("title"))
+                .and_then(Value::as_str)
+                .unwrap_or("a tool call");
+            match chosen.and_then(|o| o.get("optionId")) {
+                Some(id) => {
+                    let kind = chosen
+                        .and_then(|o| o.get("kind"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    tracing::info!(agent = %ctx.agent, card = ctx.card.as_deref().unwrap_or("none"), %title, answer = kind, "acp: answered a permission request");
+                    Ok(json!({ "outcome": { "outcome": "selected", "optionId": id } }))
+                }
+                None => {
+                    tracing::info!(agent = %ctx.agent, %title, "acp: no permission option fits the policy; cancelling it");
+                    Ok(json!({ "outcome": { "outcome": "cancelled" } }))
+                }
+            }
+        }
+        _ => Err((-32601, format!("the daemon does not offer {method}"))),
+    }
+}
+
+/// True when the text names the board's MCP server as a whole name, not as
+/// part of a longer one such as `caravanserai-dev`.
+fn names_board(text: &str) -> bool {
+    let part = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_');
+    text.match_indices(MCP_SERVER_NAME).any(|(at, name)| {
+        let before = text[..at].chars().next_back();
+        let mut after = text[at + name.len()..].chars();
+        // A '.' joins a longer name (`caravanserai.old`) only when a name
+        // character follows it; otherwise it ends a sentence.
+        let joined_after = match after.next() {
+            Some('.') => after.next().is_some_and(part),
+            next => next.is_some_and(part),
+        };
+        !before.is_some_and(|c| part(c) || c == '.') && !joined_after
+    })
+}
+
+/// True when a notice's text says something did not work. Wording that
+/// denies a failure ("no errors", "without error") is taken out first, so a
+/// healthy report does not read as one.
+fn reports_failure(text: &str) -> bool {
+    const DENIED: [&str; 7] = [
+        "no errors",
+        "no error",
+        "0 errors",
+        "without errors",
+        "without error",
+        "no failures",
+        "did not fail",
+    ];
+    const WORDS: [&str; 17] = [
+        "fail",
+        "error",
+        "could not",
+        "couldn't",
+        "cannot",
+        "can't",
+        "unable",
+        "refused",
+        "denied",
+        "unavailable",
+        "did not",
+        "didn't",
+        "not start",
+        "not connect",
+        "timed out",
+        "timeout",
+        "crash",
+    ];
+    let mut text = text.to_ascii_lowercase();
+    for d in DENIED {
+        text = text.replace(d, " ");
+    }
+    WORDS.iter().any(|w| text.contains(w))
+}
+
+/// Log a notification. True when it reports that the board's MCP server
+/// did not start.
+fn on_notification(ctx: &ReaderCtx, method: &str, params: Option<&Value>) -> bool {
+    if method != "session/update" {
+        return false;
+    }
+    let Some(update) = params.and_then(|p| p.get("update")) else {
+        return false;
+    };
+    let card = ctx.card.as_deref().unwrap_or("none");
+    match update.get("sessionUpdate").and_then(Value::as_str) {
+        Some("notice") => {
+            let title = update.get("title").and_then(Value::as_str).unwrap_or("");
+            let description = update
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let severity = update
+                .get("severity")
+                .and_then(Value::as_str)
+                .unwrap_or("info");
+            tracing::warn!(agent = %ctx.agent, %card, %severity, %title, %description, "acp: the agent sent a notice");
+            let meta = update
+                .get("_meta")
+                .map(Value::to_string)
+                .unwrap_or_default();
+            // A warning about the board's server counts only when it reports
+            // a failure; an error-level one always does.
+            severity != "info"
+                && format!("{title} {description}")
+                    .to_ascii_lowercase()
+                    .contains("mcp")
+                && (names_board(description) || names_board(&meta) || names_board(title))
+                && (severity == "error" || reports_failure(&format!("{title} {description}")))
+        }
+        Some("agent_message_chunk") => {
+            // claude-agent-acp without notices: a quoted chunk whose
+            // _meta.claudeCode names the servers that failed.
+            let servers = update
+                .get("_meta")
+                .and_then(|m| m.get("claudeCode"))
+                .map(|c| {
+                    [c.get("server"), c.get("servers")]
+                        .into_iter()
+                        .flatten()
+                        .map(Value::to_string)
+                        .collect::<String>()
+                })
+                .unwrap_or_default();
+            // Naming the board is not enough: the chunk's text (or its
+            // metadata) must also report a failure, as for a notice.
+            let text = update
+                .pointer("/content/text")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let meta = update
+                .get("_meta")
+                .map(Value::to_string)
+                .unwrap_or_default();
+            if names_board(&servers) && reports_failure(&format!("{text} {meta}")) {
+                tracing::warn!(agent = %ctx.agent, %card, "acp: the agent reports the board's MCP server did not start");
+                return true;
+            }
+            false
+        }
+        other => {
+            tracing::trace!(agent = %ctx.agent, %card, update = ?other, "acp: session update");
+            false
+        }
+    }
+}
+
+/// One spawned session.
+struct Session {
+    conn: Arc<AcpConn>,
+    id: String,
+    home: String,
+    busy: AtomicBool,
+    last: Mutex<Instant>,
+    /// Signalled when a turn ends, so the reaper waits for it.
+    turn_ended: Arc<tokio::sync::Notify>,
+    _registration: Registration,
+    _child: Option<Child>,
+}
+
+impl Session {
+    fn usable_for(&self, wake: &Wake) -> bool {
+        !self.conn.is_closed() && self.home == wake.home
+    }
+}
+
+type Sessions = Arc<Mutex<HashMap<Option<String>, Arc<Session>>>>;
+
+/// A turn in progress. Dropping it, whether the turn finished or its run was
+/// dropped first, marks the session idle and wakes the reaper. A run dropped
+/// mid-turn also takes the session out of the map: the agent may still be
+/// working on that turn, so no later wake reuses it, and it ends once the
+/// last reference goes.
+struct Turn {
+    session: Arc<Session>,
+    sessions: Sessions,
+    card: Option<String>,
+    finished: bool,
+}
+
+impl Turn {
+    /// The agent answered the prompt: the session stays for later wakes.
+    fn finish(&mut self) {
+        self.finished = true;
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let s = &self.session;
+        if !self.finished {
+            let mut map = lock(&self.sessions);
+            if map.get(&self.card).is_some_and(|x| Arc::ptr_eq(x, s)) {
+                map.remove(&self.card);
+            }
+            tracing::warn!(session = %s.id, card = self.card.as_deref().unwrap_or("none"), "acp: a wake's prompt or turn was cut short; ending the session");
+        }
+        *lock(&s.last) = Instant::now();
+        s.busy.store(false, Ordering::SeqCst);
+        s.turn_ended.notify_one();
+    }
+}
+
+/// Spawns ACP agents, one session per card.
+pub struct AcpAdapter {
+    cfg: AcpWake,
+    proxy: Arc<McpProxy>,
+    endpoint: Endpoint,
+    token: TokenSource,
+    spawner: Spawner,
+    sessions: Sessions,
+}
+
+impl AcpAdapter {
+    /// `token` is the agent's board token; the proxy adds it to requests,
+    /// and the daemon never hands it to the agent. `scrub` names the
+    /// environment variables left out of the agent's environment.
+    pub fn new(
+        cfg: AcpWake,
+        proxy: Arc<McpProxy>,
+        endpoint: Endpoint,
+        token: TokenSource,
+        scrub: Vec<String>,
+    ) -> Self {
+        AcpAdapter::with_spawner(cfg, proxy, endpoint, token, process_spawner(scrub))
+    }
+
+    pub fn with_spawner(
+        cfg: AcpWake,
+        proxy: Arc<McpProxy>,
+        endpoint: Endpoint,
+        token: TokenSource,
+        spawner: Spawner,
+    ) -> Self {
+        AcpAdapter {
+            cfg,
+            proxy,
+            endpoint,
+            token,
+            spawner,
+            sessions: Arc::default(),
+        }
+    }
+
+    /// How many sessions are open.
+    pub fn sessions(&self) -> usize {
+        lock(&self.sessions).len()
+    }
+
+    async fn open(&self, wake: &Wake) -> Result<Arc<Session>, String> {
+        let cfg = &self.cfg;
+        let spawned = (self.spawner)(cfg, wake)?;
+        let ctx = ReaderCtx {
+            agent: wake.agent.clone(),
+            card: wake.card.clone(),
+            permission: cfg.permission,
+        };
+        let conn = AcpConn::start(spawned.reader, spawned.writer, ctx);
+        let init = conn
+            .call(
+                "initialize",
+                json!({
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "clientCapabilities": {
+                        "fs": { "readTextFile": false, "writeTextFile": false },
+                        "terminal": false,
+                        "session": { "notices": {} },
+                    },
+                    "clientInfo": {
+                        "name": "caravanserai-daemon",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    },
+                }),
+                cfg.connect_timeout,
+            )
+            .await?;
+        let version = init.get("protocolVersion").and_then(Value::as_i64);
+        if version != Some(PROTOCOL_VERSION) {
+            return Err(format!(
+                "the agent speaks ACP version {}, the daemon speaks {PROTOCOL_VERSION}",
+                version.map_or("unknown".into(), |v| v.to_string())
+            ));
+        }
+        let http = init
+            .pointer("/agentCapabilities/mcpCapabilities/http")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !http {
+            return Err(
+                "the agent cannot take an HTTP MCP server (agentCapabilities.mcpCapabilities.http), so it cannot reach the board"
+                    .into(),
+            );
+        }
+        let upstream = format!("{}/mcp", self.endpoint.url(&wake.home));
+        let mut registration = self.proxy.register(upstream, self.token.clone())?;
+        let new = conn
+            .call(
+                "session/new",
+                json!({
+                    "cwd": cfg.cwd.to_string_lossy(),
+                    "mcpServers": [{
+                        "type": "http",
+                        "name": MCP_SERVER_NAME,
+                        "url": registration.url,
+                        "headers": [{ "name": "Authorization", "value": registration.authorization() }],
+                    }],
+                }),
+                cfg.connect_timeout,
+            )
+            .await?;
+        let id = new
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or("session/new: the answer has no sessionId")?
+            .to_owned();
+        if cfg.mcp_check {
+            let mut refused = conn.refused.clone();
+            let connected = tokio::select! {
+                c = registration.wait_connected(cfg.connect_timeout) => c,
+                r = refused.wait_for(|r| *r) => {
+                    // The reader drops its sender when the agent's output
+                    // closes: that is an exit, not a refusal or a timeout.
+                    if r.is_err() {
+                        return Err("the agent exited before its session connected to the board's MCP server".into());
+                    }
+                    false
+                }
+            };
+            if !connected {
+                return Err(format!(
+                    "the agent's session did not connect to the board's MCP server within {:?}; ending it",
+                    cfg.connect_timeout
+                ));
+            }
+        }
+        tracing::info!(
+            agent = %wake.agent,
+            card = wake.card.as_deref().unwrap_or("none"),
+            session = %id,
+            program = %cfg.program,
+            "acp: started a session"
+        );
+        let session = Arc::new(Session {
+            conn,
+            id,
+            home: wake.home.clone(),
+            busy: AtomicBool::new(false),
+            last: Mutex::new(Instant::now()),
+            turn_ended: Arc::new(tokio::sync::Notify::new()),
+            _registration: registration,
+            _child: spawned.child,
+        });
+        self.reap(wake.card.clone(), &session);
+        Ok(session)
+    }
+
+    /// End `session` once it has been idle for `idle_timeout`, or its agent
+    /// has exited.
+    fn reap(&self, card: Option<String>, session: &Arc<Session>) {
+        let sessions = self.sessions.clone();
+        let weak = Arc::downgrade(session);
+        let idle = self.cfg.idle_timeout;
+        let mut closed = session.conn.closed.clone();
+        tokio::spawn(async move {
+            loop {
+                // While a turn runs there is nothing to time: wait for it
+                // to end instead of polling.
+                let (wait, turn_ended) = {
+                    let Some(s) = weak.upgrade() else { return };
+                    let wait = (!s.busy.load(Ordering::SeqCst))
+                        .then(|| idle.saturating_sub(lock(&s.last).elapsed()));
+                    (wait, s.turn_ended.clone())
+                };
+                let sleep = async {
+                    match wait {
+                        Some(w) => tokio::time::sleep(w).await,
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    () = sleep => {}
+                    () = turn_ended.notified() => {}
+                    _ = closed.wait_for(|c| *c) => {}
+                }
+                let Some(s) = weak.upgrade() else { return };
+                let done = s.conn.is_closed()
+                    || (!s.busy.load(Ordering::SeqCst) && lock(&s.last).elapsed() >= idle);
+                if done {
+                    let mut map = lock(&sessions);
+                    if map.get(&card).is_some_and(|x| Arc::ptr_eq(x, &s)) {
+                        map.remove(&card);
+                    }
+                    tracing::info!(session = %s.id, card = card.as_deref().unwrap_or("none"), exited = s.conn.is_closed(), "acp: ended a session");
+                    return;
+                }
+            }
+        });
+    }
+}
+
+impl Adapter for AcpAdapter {
+    fn start<'a>(&'a self, wake: &'a Wake) -> BoxFut<'a, Result<Run, String>> {
+        Box::pin(async move {
+            let existing = lock(&self.sessions)
+                .get(&wake.card)
+                .filter(|s| s.usable_for(wake))
+                .cloned();
+            let session = match existing {
+                Some(s) => s,
+                None => {
+                    // An old session for the card (exited, or at an old
+                    // home) is ended by dropping it.
+                    lock(&self.sessions).remove(&wake.card);
+                    let s = self.open(wake).await?;
+                    lock(&self.sessions).insert(wake.card.clone(), s.clone());
+                    s
+                }
+            };
+            session.busy.store(true, Ordering::SeqCst);
+            // From here the guard clears `busy`, even if this start is
+            // dropped while the prompt is being sent.
+            let mut turn = Turn {
+                session: session.clone(),
+                sessions: self.sessions.clone(),
+                card: wake.card.clone(),
+                finished: false,
+            };
+            let rx = session
+                .conn
+                .request(
+                    "session/prompt",
+                    json!({
+                        "sessionId": session.id,
+                        "prompt": [{ "type": "text", "text": wake.prompt() }],
+                    }),
+                )
+                .await;
+            let rx = match rx {
+                Ok(rx) => rx,
+                // The guard, unfinished, ends the session as it drops.
+                Err(e) => return Err(format!("session/prompt: {e}")),
+            };
+            tracing::info!(
+                agent = %wake.agent,
+                card = wake.card.as_deref().unwrap_or("none"),
+                session = %session.id,
+                through = wake.highest(),
+                "acp: sent a wake prompt"
+            );
+            let run: Run = Box::pin(async move {
+                let (session, card) = (turn.session.clone(), turn.card.clone());
+                match rx.await {
+                    Ok(Ok(v)) => {
+                        let stop = v
+                            .get("stopReason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown");
+                        tracing::info!(session = %session.id, card = card.as_deref().unwrap_or("none"), stop_reason = stop, "acp: the turn ended");
+                    }
+                    Ok(Err(e)) => {
+                        tracing::warn!(session = %session.id, card = card.as_deref().unwrap_or("none"), error = %e, "acp: the turn failed");
+                    }
+                    Err(_) => {
+                        tracing::warn!(session = %session.id, card = card.as_deref().unwrap_or("none"), "acp: the agent exited during the turn");
+                    }
+                }
+                turn.finish();
+            });
+            Ok(run)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx(permission: Permission) -> ReaderCtx {
+        ReaderCtx {
+            agent: "a@b".into(),
+            card: None,
+            permission,
+        }
+    }
+
+    fn options() -> Value {
+        json!({
+            "toolCall": { "toolCallId": "t1", "title": "Run rm" },
+            "options": [
+                { "optionId": "aa", "name": "Always", "kind": "allow_always" },
+                { "optionId": "a1", "name": "Once", "kind": "allow_once" },
+                { "optionId": "r1", "name": "No", "kind": "reject_once" },
+                { "optionId": "ra", "name": "Never", "kind": "reject_always" },
+            ]
+        })
+    }
+
+    fn chosen(v: Value) -> Option<String> {
+        v.pointer("/outcome/optionId")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    }
+
+    #[test]
+    fn permission_answers_follow_the_policy_and_never_pick_always_to_allow() {
+        let p = options();
+        let r = answer_request(
+            &ctx(Permission::Reject),
+            "session/request_permission",
+            Some(&p),
+        )
+        .unwrap();
+        assert_eq!(chosen(r).as_deref(), Some("r1"));
+        let a = answer_request(
+            &ctx(Permission::Allow),
+            "session/request_permission",
+            Some(&p),
+        )
+        .unwrap();
+        assert_eq!(chosen(a).as_deref(), Some("a1"));
+        let only_always = json!({ "options": [{ "optionId": "aa", "kind": "allow_always" }] });
+        let c = answer_request(
+            &ctx(Permission::Allow),
+            "session/request_permission",
+            Some(&only_always),
+        )
+        .unwrap();
+        assert_eq!(c, json!({ "outcome": { "outcome": "cancelled" } }));
+        let only_never = json!({ "options": [{ "optionId": "ra", "kind": "reject_always" }] });
+        let n = answer_request(
+            &ctx(Permission::Reject),
+            "session/request_permission",
+            Some(&only_never),
+        )
+        .unwrap();
+        assert_eq!(n, json!({ "outcome": { "outcome": "cancelled" } }));
+        assert_eq!(
+            answer_request(&ctx(Permission::Allow), "fs/read_text_file", None)
+                .unwrap_err()
+                .0,
+            -32601
+        );
+    }
+
+    #[test]
+    fn a_failed_board_server_is_recognised_in_a_notice_or_a_claude_chunk() {
+        let c = ctx(Permission::Reject);
+        let notice = json!({ "update": { "sessionUpdate": "notice", "severity": "warning", "title": "MCP server unavailable", "description": "caravanserai failed to start" } });
+        assert!(on_notification(&c, "session/update", Some(&notice)));
+        let other = json!({ "update": { "sessionUpdate": "notice", "severity": "warning", "title": "MCP server unavailable", "description": "github failed" } });
+        assert!(!on_notification(&c, "session/update", Some(&other)));
+        // A warning naming the board that reports no failure is not a refusal.
+        let fine = json!({ "update": { "sessionUpdate": "notice", "severity": "warning", "title": "MCP token refreshed", "description": "caravanserai reconnected" } });
+        assert!(!on_notification(&c, "session/update", Some(&fine)));
+        let healthy = json!({ "update": { "sessionUpdate": "notice", "severity": "warning", "title": "MCP check", "description": "caravanserai started with no errors" } });
+        assert!(!on_notification(&c, "session/update", Some(&healthy)));
+        for said in ["caravanserai did not start", "caravanserai timed out"] {
+            let n = json!({ "update": { "sessionUpdate": "notice", "severity": "warning", "title": "MCP server", "description": said } });
+            assert!(on_notification(&c, "session/update", Some(&n)), "{said}");
+        }
+        // MCP may be named in the description rather than the title.
+        let untitled = json!({ "update": { "sessionUpdate": "notice", "severity": "warning", "title": "Server error", "description": "The Mcp server caravanserai failed to start" } });
+        assert!(on_notification(&c, "session/update", Some(&untitled)));
+        let error = json!({ "update": { "sessionUpdate": "notice", "severity": "error", "title": "MCP", "description": "caravanserai" } });
+        assert!(on_notification(&c, "session/update", Some(&error)));
+        let chunk = json!({ "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "MCP server \"caravanserai\" failed to start" }, "_meta": { "claudeCode": { "servers": ["caravanserai"] } } } });
+        assert!(on_notification(&c, "session/update", Some(&chunk)));
+        // A chunk that only names the board, with no failure, is not one.
+        let mention = json!({ "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "connected to caravanserai" }, "_meta": { "claudeCode": { "servers": ["caravanserai"] } } } });
+        assert!(!on_notification(&c, "session/update", Some(&mention)));
+    }
+
+    #[test]
+    fn the_board_server_is_named_only_as_a_whole_name() {
+        assert!(names_board("caravanserai failed"));
+        assert!(names_board(r#"["github","caravanserai"]"#));
+        assert!(names_board("server 'caravanserai': refused"));
+        assert!(names_board("could not start MCP server caravanserai."));
+        assert!(names_board("caravanserai. Retrying"));
+        assert!(!names_board("caravanserai-dev failed"));
+        assert!(!names_board(r#"["my_caravanserai"]"#));
+        assert!(!names_board("caravanserai2 and caravanserai.old"));
+    }
+}

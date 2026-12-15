@@ -10,6 +10,7 @@ use common::{B, EPOCH, EPOCH2, FakeBoard, Recorder, item};
 use serde_json::json;
 
 const AGENT: &str = "codex@cave";
+const HOME: &str = "https://a.example/boards/01JF3Q2Z8X5V7W9Y0A1B2C3D4E";
 
 #[tokio::test]
 async fn only_new_dseqs_are_dispatched_and_nothing_is_acked() {
@@ -20,7 +21,9 @@ async fn only_new_dseqs_are_dispatched_and_nothing_is_acked() {
     );
     let rec = Recorder::default();
 
-    let r = sync(&store, board.as_ref(), &rec, B, AGENT).await.unwrap();
+    let r = sync(&store, board.as_ref(), &rec, B, AGENT, HOME)
+        .await
+        .unwrap();
     assert_eq!((r.dispatched, r.highest), (2, 2));
     assert_eq!(rec.dseqs(), [1, 2]);
 
@@ -33,12 +36,16 @@ async fn only_new_dseqs_are_dispatched_and_nothing_is_acked() {
             item(3, "card.transition", Some("THE-1")),
         ],
     );
-    let r = sync(&store, board.as_ref(), &rec, B, AGENT).await.unwrap();
+    let r = sync(&store, board.as_ref(), &rec, B, AGENT, HOME)
+        .await
+        .unwrap();
     assert_eq!((r.dispatched, r.highest, r.new_epoch), (1, 3, false));
     assert_eq!(rec.dseqs(), [1, 2, 3]);
 
     // Nothing new: nothing dispatched.
-    let r = sync(&store, board.as_ref(), &rec, B, AGENT).await.unwrap();
+    let r = sync(&store, board.as_ref(), &rec, B, AGENT, HOME)
+        .await
+        .unwrap();
     assert_eq!(r.dispatched, 0);
     assert_eq!(rec.dseqs(), [1, 2, 3]);
 
@@ -52,7 +59,9 @@ async fn a_full_page_is_reported_even_when_some_of_it_is_new() {
     let limit = i64::from(INBOX_LIMIT);
     let board = FakeBoard::with_page(EPOCH, (1..=limit).map(|d| item(d, "note", None)).collect());
     let rec = Recorder::default();
-    let r = sync(&store, board.as_ref(), &rec, B, AGENT).await.unwrap();
+    let r = sync(&store, board.as_ref(), &rec, B, AGENT, HOME)
+        .await
+        .unwrap();
     assert_eq!((r.dispatched, r.pending, r.full), (200, 200, true));
     assert_eq!(*board.last_limit.lock().unwrap(), Some(INBOX_LIMIT));
 
@@ -61,7 +70,9 @@ async fn a_full_page_is_reported_even_when_some_of_it_is_new() {
         EPOCH,
         (1..=limit + 50).map(|d| item(d, "note", None)).collect(),
     );
-    let r = sync(&store, board.as_ref(), &rec, B, AGENT).await.unwrap();
+    let r = sync(&store, board.as_ref(), &rec, B, AGENT, HOME)
+        .await
+        .unwrap();
     assert_eq!((r.dispatched, r.pending, r.full), (0, 200, true));
 
     // The agent acked half; the page fills again with 100 new items.
@@ -69,12 +80,16 @@ async fn a_full_page_is_reported_even_when_some_of_it_is_new() {
         EPOCH,
         (101..=limit + 100).map(|d| item(d, "note", None)).collect(),
     );
-    let r = sync(&store, board.as_ref(), &rec, B, AGENT).await.unwrap();
+    let r = sync(&store, board.as_ref(), &rec, B, AGENT, HOME)
+        .await
+        .unwrap();
     assert_eq!((r.dispatched, r.pending, r.full), (100, 200, true));
 
     // An empty inbox: nothing pending, nothing to read again.
     board.set_page(EPOCH, vec![]);
-    let r = sync(&store, board.as_ref(), &rec, B, AGENT).await.unwrap();
+    let r = sync(&store, board.as_ref(), &rec, B, AGENT, HOME)
+        .await
+        .unwrap();
     assert_eq!((r.pending, r.full), (0, false));
 }
 
@@ -83,11 +98,15 @@ async fn a_new_epoch_resets_the_stored_dseq() {
     let store = Store::open_in_memory().unwrap();
     let board = FakeBoard::with_page(EPOCH, vec![item(1, "assign", None), item(2, "note", None)]);
     let rec = Recorder::default();
-    sync(&store, board.as_ref(), &rec, B, AGENT).await.unwrap();
+    sync(&store, board.as_ref(), &rec, B, AGENT, HOME)
+        .await
+        .unwrap();
 
     // The board's delivery store was rebuilt: dseq starts over.
     board.set_page(EPOCH2, vec![item(1, "note", None)]);
-    let r = sync(&store, board.as_ref(), &rec, B, AGENT).await.unwrap();
+    let r = sync(&store, board.as_ref(), &rec, B, AGENT, HOME)
+        .await
+        .unwrap();
     assert!(r.new_epoch);
     assert_eq!((r.dispatched, r.highest), (1, 1));
     let lines = rec.lines.lock().unwrap().clone();
@@ -100,7 +119,9 @@ async fn a_new_epoch_resets_the_stored_dseq() {
 
     // A new epoch with an empty inbox is stored too.
     board.set_page(EPOCH, vec![]);
-    let r = sync(&store, board.as_ref(), &rec, B, AGENT).await.unwrap();
+    let r = sync(&store, board.as_ref(), &rec, B, AGENT, HOME)
+        .await
+        .unwrap();
     assert!(r.new_epoch);
     assert_eq!(store.dispatched(B, AGENT).unwrap().unwrap().dseq, 0);
 }
@@ -112,17 +133,19 @@ async fn a_failed_dispatch_is_retried_on_the_next_sync() {
     let rec = Recorder::default();
     *rec.fail.lock().unwrap() = true;
     assert!(matches!(
-        sync(&store, board.as_ref(), &rec, B, AGENT).await,
+        sync(&store, board.as_ref(), &rec, B, AGENT, HOME).await,
         Err(SyncError::Dispatch(_))
     ));
     assert_eq!(store.dispatched(B, AGENT).unwrap(), None);
     *rec.fail.lock().unwrap() = false;
-    sync(&store, board.as_ref(), &rec, B, AGENT).await.unwrap();
+    sync(&store, board.as_ref(), &rec, B, AGENT, HOME)
+        .await
+        .unwrap();
     assert_eq!(rec.dseqs(), [1]);
 
     *board.inbox_error.lock().unwrap() = Some(ApiError::Transport("down".into()));
     assert!(matches!(
-        sync(&store, board.as_ref(), &rec, B, AGENT).await,
+        sync(&store, board.as_ref(), &rec, B, AGENT, HOME).await,
         Err(SyncError::Api(ApiError::Transport(_)))
     ));
 }

@@ -72,7 +72,83 @@ impl BoardConfig {
 pub struct AgentConfig {
     pub id: String,
     pub token: TokenSource,
+    /// How the daemon wakes the agent. The default prints a line on stdout.
+    pub wake: WakeConfig,
 }
+
+/// How the daemon reaches an agent when it has new deliveries (THE-1927).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum WakeConfig {
+    /// One JSON line per delivery on stdout.
+    #[default]
+    Stdout,
+    /// Run a program with the wake prompt on stdin.
+    Command(CommandWake),
+    /// Spawn an ACP agent with the board's MCP server, one session per card.
+    Acp(AcpWake),
+    /// Send the wake prompt as an A2A `SendMessage`.
+    A2a(A2aWake),
+}
+
+/// `adapter = "command"`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommandWake {
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: Option<PathBuf>,
+    pub env: Vec<(String, String)>,
+    /// Kill the program if it runs longer than this.
+    pub timeout: Option<std::time::Duration>,
+}
+
+/// `adapter = "acp"`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AcpWake {
+    pub program: String,
+    pub args: Vec<String>,
+    /// The session's working directory. Absolute.
+    pub cwd: PathBuf,
+    pub env: Vec<(String, String)>,
+    /// How the daemon answers the agent's permission requests.
+    pub permission: Permission,
+    /// The wait for `initialize`, `session/new` and the MCP connection.
+    pub connect_timeout: std::time::Duration,
+    /// How long an idle session is kept for the next wake on its card.
+    pub idle_timeout: std::time::Duration,
+    /// Refuse a session whose agent does not connect to the board's MCP
+    /// server within `connect_timeout`.
+    pub mcp_check: bool,
+}
+
+/// The answer to an ACP `session/request_permission`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Permission {
+    /// Pick the agent's `reject_once` option.
+    #[default]
+    Reject,
+    /// Pick the agent's `allow_once` option.
+    Allow,
+}
+
+/// `adapter = "a2a"`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct A2aWake {
+    /// The agent's A2A JSON-RPC endpoint.
+    pub url: String,
+    /// A bearer token for the endpoint.
+    pub token: Option<TokenSource>,
+    pub timeout: std::time::Duration,
+}
+
+/// The environment variables the daemon sets itself on every wake. A
+/// config `env` table may not name them.
+pub const WAKE_ENV: [&str; 5] = [
+    "CARAVANSERAI_BOARD",
+    "CARAVANSERAI_AGENT",
+    "CARAVANSERAI_CARD",
+    "CARAVANSERAI_EPOCH",
+    "CARAVANSERAI_DSEQ",
+];
 
 /// Where an agent's token comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,6 +237,229 @@ struct RawAgent {
     token_env: Option<String>,
     /// Only here to refuse it with a clear message.
     token: Option<toml::Value>,
+    wake: Option<RawWake>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawWake {
+    adapter: String,
+    command: Option<String>,
+    args: Option<Vec<String>>,
+    cwd: Option<String>,
+    env: Option<std::collections::BTreeMap<String, String>>,
+    timeout_s: Option<u64>,
+    permission: Option<String>,
+    connect_timeout_s: Option<u64>,
+    idle_timeout_s: Option<u64>,
+    mcp_check: Option<bool>,
+    url: Option<String>,
+    token_file: Option<String>,
+    token_env: Option<String>,
+    token: Option<toml::Value>,
+}
+
+impl RawWake {
+    /// The keys given, by name, for refusing ones an adapter does not take.
+    fn given(&self) -> Vec<&'static str> {
+        let all = [
+            ("command", self.command.is_some()),
+            ("args", self.args.is_some()),
+            ("cwd", self.cwd.is_some()),
+            ("env", self.env.is_some()),
+            ("timeout_s", self.timeout_s.is_some()),
+            ("permission", self.permission.is_some()),
+            ("connect_timeout_s", self.connect_timeout_s.is_some()),
+            ("idle_timeout_s", self.idle_timeout_s.is_some()),
+            ("mcp_check", self.mcp_check.is_some()),
+            ("url", self.url.is_some()),
+            ("token_file", self.token_file.is_some()),
+            ("token_env", self.token_env.is_some()),
+        ];
+        all.into_iter()
+            .filter(|(_, g)| *g)
+            .map(|(k, _)| k)
+            .collect()
+    }
+}
+
+fn parse_wake(raw: RawWake, base: &Path, at: &str) -> Result<WakeConfig, String> {
+    use std::time::Duration;
+    if raw.token.is_some() {
+        return Err(format!(
+            "{at}: tokens are never written in the config; use token_file or token_env"
+        ));
+    }
+    let allowed: &[&str] = match raw.adapter.as_str() {
+        "stdout" => &[],
+        "command" => &["command", "args", "cwd", "env", "timeout_s"],
+        "acp" => &[
+            "command",
+            "args",
+            "cwd",
+            "env",
+            "permission",
+            "connect_timeout_s",
+            "idle_timeout_s",
+            "mcp_check",
+        ],
+        "a2a" => &["url", "token_file", "token_env", "timeout_s"],
+        other => {
+            return Err(format!(
+                "{at}.adapter: {other:?} is not an adapter (stdout, command, acp or a2a)"
+            ));
+        }
+    };
+    if let Some(key) = raw.given().into_iter().find(|k| !allowed.contains(k)) {
+        return Err(format!(
+            "{at}.{key}: the {} adapter does not take {key}",
+            raw.adapter
+        ));
+    }
+    let seconds = |v: Option<u64>, key: &str, default: u64| -> Result<Duration, String> {
+        match v.unwrap_or(default) {
+            0 => Err(format!("{at}.{key}: must be at least 1")),
+            s => Ok(Duration::from_secs(s)),
+        }
+    };
+    let env = |env: Option<std::collections::BTreeMap<String, String>>| -> Result<Vec<(String, String)>, String> {
+        let env = env.unwrap_or_default();
+        for name in env.keys() {
+            if WAKE_ENV.contains(&name.as_str()) {
+                return Err(format!("{at}.env: {name} is set by the daemon"));
+            }
+            if !is_env_name(name) {
+                return Err(format!("{at}.env: {name:?} is not a variable name"));
+            }
+        }
+        Ok(env.into_iter().collect())
+    };
+    let program = |command: Option<String>| -> Result<String, String> {
+        let c = command.map(|c| c.trim().to_owned()).unwrap_or_default();
+        if c.is_empty() {
+            return Err(format!(
+                "{at}.command: the {} adapter needs a command",
+                raw.adapter
+            ));
+        }
+        // A relative path with a separator is relative to the config file;
+        // a bare name is looked up on PATH.
+        if c.contains(['/', '\\']) {
+            Ok(resolve(base, &c).to_string_lossy().into_owned())
+        } else {
+            Ok(c)
+        }
+    };
+    match raw.adapter.as_str() {
+        "stdout" => Ok(WakeConfig::Stdout),
+        "command" => Ok(WakeConfig::Command(CommandWake {
+            program: program(raw.command)?,
+            args: raw.args.unwrap_or_default(),
+            cwd: raw.cwd.map(|c| resolve(base, c.trim())),
+            env: env(raw.env)?,
+            timeout: match raw.timeout_s {
+                None => None,
+                Some(s) => Some(seconds(Some(s), "timeout_s", s)?),
+            },
+        })),
+        "acp" => {
+            let cwd = raw
+                .cwd
+                .map(|c| resolve(base, c.trim()))
+                .ok_or_else(|| format!("{at}.cwd: the acp adapter needs a working directory"))?;
+            let cwd = std::path::absolute(&cwd)
+                .map_err(|e| format!("{at}.cwd: {}: {e}", cwd.display()))?;
+            let permission = match raw.permission.as_deref() {
+                None | Some("reject") => Permission::Reject,
+                Some("allow") => Permission::Allow,
+                Some(other) => {
+                    return Err(format!("{at}.permission: {other:?} is not reject or allow"));
+                }
+            };
+            Ok(WakeConfig::Acp(AcpWake {
+                program: program(raw.command)?,
+                args: raw.args.unwrap_or_default(),
+                cwd,
+                env: env(raw.env)?,
+                permission,
+                connect_timeout: seconds(raw.connect_timeout_s, "connect_timeout_s", 60)?,
+                idle_timeout: seconds(raw.idle_timeout_s, "idle_timeout_s", 600)?,
+                mcp_check: raw.mcp_check.unwrap_or(true),
+            }))
+        }
+        _ => {
+            let url = raw.url.map(|u| u.trim().to_owned()).unwrap_or_default();
+            let token = match (raw.token_file, raw.token_env) {
+                (None, None) => None,
+                (Some(f), None) if !f.trim().is_empty() => {
+                    Some(TokenSource::File(resolve(base, f.trim())))
+                }
+                (None, Some(n)) if !n.trim().is_empty() => {
+                    token_env_name(n.trim()).map_err(|e| format!("{at}.token_env: {e}"))?;
+                    Some(TokenSource::Env(n.trim().to_owned()))
+                }
+                (Some(_), Some(_)) => {
+                    return Err(format!(
+                        "{at}: give at most one of token_file or token_env, not both"
+                    ));
+                }
+                _ => return Err(format!("{at}: token_file or token_env is empty")),
+            };
+            a2a_url(&url).map_err(|e| format!("{at}.url: {e}"))?;
+            Ok(WakeConfig::A2a(A2aWake {
+                url,
+                token,
+                timeout: seconds(raw.timeout_s, "timeout_s", 30)?,
+            }))
+        }
+    }
+}
+
+/// True when `name` can name an environment variable.
+fn is_env_name(name: &str) -> bool {
+    !name.is_empty() && !name.contains(['=', '\0'])
+}
+
+/// Check a `token_env` name. It may not be one the daemon sets for a wake:
+/// the token variables are removed from every process it starts, which would
+/// remove that wake variable too.
+fn token_env_name(name: &str) -> Result<(), String> {
+    if !is_env_name(name) {
+        return Err(format!("{name:?} is not a variable name"));
+    }
+    if WAKE_ENV.contains(&name) {
+        return Err(format!("{name} is set by the daemon for each wake"));
+    }
+    Ok(())
+}
+
+/// Check an A2A endpoint: `https` anywhere, or `http` on a loopback host
+/// only, so a token never crosses the network in plain text.
+pub fn a2a_url(url: &str) -> Result<(), String> {
+    // No message here repeats the URL: it may carry a secret, and these
+    // errors reach logs and terminals.
+    let parsed = reqwest::Url::parse(url).map_err(|e| format!("not a URL: {e}"))?;
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err("the URL has no host".into());
+    }
+    // A secret in the URL would sit in the config and in every request log.
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("the URL must not carry credentials; use token_file or token_env".into());
+    }
+    // The parsed scheme and host are lowercase, so HTTP:// is http://.
+    match parsed.scheme() {
+        "https" => return Ok(()),
+        "http" => {}
+        _ => return Err("must start with https:// (or http:// on a loopback host)".into()),
+    }
+    let host = parsed.host_str().unwrap_or_default();
+    let authority = match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    };
+    dial_origin(&format!("http://{authority}"))
+        .map(|_| ())
+        .map_err(|e| format!("an http:// endpoint must be on a loopback host: {e}"))
 }
 
 impl Config {
@@ -205,6 +504,7 @@ impl Config {
                         TokenSource::File(resolve(base, file.trim()))
                     }
                     (None, Some(name)) if !name.trim().is_empty() => {
+                        token_env_name(name.trim()).map_err(|e| format!("{at}.token_env: {e}"))?;
                         TokenSource::Env(name.trim().to_owned())
                     }
                     (Some(_), Some(_)) => {
@@ -216,7 +516,15 @@ impl Config {
                         return Err(format!("{at}: give exactly one of token_file or token_env"));
                     }
                 };
-                agents.push(AgentConfig { id: a.id, token });
+                let wake = match a.wake {
+                    None => WakeConfig::Stdout,
+                    Some(w) => parse_wake(w, base, &format!("{at}.wake"))?,
+                };
+                agents.push(AgentConfig {
+                    id: a.id,
+                    token,
+                    wake,
+                });
             }
             if agents.is_empty() {
                 return Err(format!("{at}: board {} has no agents", ticket.board));

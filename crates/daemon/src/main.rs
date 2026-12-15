@@ -4,6 +4,9 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+
+use caravanserai_daemon::adapter::router_for;
 
 use caravanserai_core::Ticket;
 use caravanserai_daemon::api::{ApiError, RmcpBoardApi};
@@ -135,7 +138,9 @@ async fn run(path: &Path) -> Result<(), String> {
     if config.boards.is_empty() {
         return Err("the config has no boards this daemon can serve".into());
     }
-    let daemon = Daemon::new(store.clone(), config.endpoint())?;
+    let endpoint = config.endpoint();
+    let mut daemon = Daemon::new(store.clone(), endpoint.clone())?;
+    daemon.dispatcher = Arc::new(router_for(&config.boards, &endpoint).await?);
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
         stop_signal().await;
