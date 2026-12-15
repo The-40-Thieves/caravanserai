@@ -328,7 +328,7 @@ fn parse_wake(raw: RawWake, base: &Path, at: &str) -> Result<WakeConfig, String>
             if WAKE_ENV.contains(&name.as_str()) {
                 return Err(format!("{at}.env: {name} is set by the daemon"));
             }
-            if name.is_empty() || name.contains(['=', '\0']) {
+            if !is_env_name(name) {
                 return Err(format!("{at}.env: {name:?} is not a variable name"));
             }
         }
@@ -395,6 +395,9 @@ fn parse_wake(raw: RawWake, base: &Path, at: &str) -> Result<WakeConfig, String>
                     Some(TokenSource::File(resolve(base, f.trim())))
                 }
                 (None, Some(n)) if !n.trim().is_empty() => {
+                    if !is_env_name(n.trim()) {
+                        return Err(format!("{at}.token_env: {n:?} is not a variable name"));
+                    }
                     Some(TokenSource::Env(n.trim().to_owned()))
                 }
                 (Some(_), Some(_)) => {
@@ -414,10 +417,19 @@ fn parse_wake(raw: RawWake, base: &Path, at: &str) -> Result<WakeConfig, String>
     }
 }
 
+/// True when `name` can name an environment variable.
+fn is_env_name(name: &str) -> bool {
+    !name.is_empty() && !name.contains(['=', '\0'])
+}
+
 /// Check an A2A endpoint: `https` anywhere, or `http` on a loopback host
 /// only, so a token never crosses the network in plain text.
 pub fn a2a_url(url: &str) -> Result<(), String> {
-    if url.starts_with("https://") && url.len() > "https://".len() {
+    let parsed = reqwest::Url::parse(url).map_err(|e| format!("{url:?} is not a URL: {e}"))?;
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err(format!("{url:?} has no host"));
+    }
+    if parsed.scheme() == "https" {
         return Ok(());
     }
     let rest = url
@@ -471,6 +483,9 @@ impl Config {
                         TokenSource::File(resolve(base, file.trim()))
                     }
                     (None, Some(name)) if !name.trim().is_empty() => {
+                        if !is_env_name(name.trim()) {
+                            return Err(format!("{at}.token_env: {name:?} is not a variable name"));
+                        }
                         TokenSource::Env(name.trim().to_owned())
                     }
                     (Some(_), Some(_)) => {

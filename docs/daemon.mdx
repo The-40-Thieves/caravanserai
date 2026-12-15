@@ -221,9 +221,9 @@ timeout_s = 3600
 | `args` | no | Its arguments. |
 | `cwd` | no | Its working directory. |
 | `env` | no | Extra environment variables, as a table. It may not set the `CARAVANSERAI_*` variables. |
-| `timeout_s` | no | Kill the program after this many seconds. Without it, the program runs until it exits. |
+| `timeout_s` | no | Kill the program, and the processes it started, after this many seconds. Without it, the program runs until it exits, and the agent's later wakes wait for it; the daemon logs a warning every 10 minutes while it runs. |
 
-The wake has reached the agent once the program started and took the prompt. Its stdout and stderr go to the daemon's log, never to its stdout.
+The wake has reached the agent once the program started. A program that closes stdin without reading the prompt still counts as reached (the daemon logs it), since the environment carries the card. Its stdout and stderr go to the daemon's log, never to its stdout.
 
 The example runs one Codex turn on a running Codex app server (`codex exec --remote` needs Codex 0.171 or later; `-` reads the prompt from stdin). A remote exec does not pass the daemon's environment to the session, so the card ID reaches it only through the prompt line. The working directory, sandbox and approvals come from the app server's own settings.
 

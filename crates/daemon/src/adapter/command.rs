@@ -2,14 +2,17 @@
 //!
 //! The program gets the wake prompt on stdin and the `CARAVANSERAI_*`
 //! variables in its environment. The wake has reached the agent once the
-//! program has started and taken the prompt; its run lasts until it exits
-//! (or is killed at `timeout_s`). Its stdout and stderr go to the log, never
-//! to the daemon's stdout.
+//! program has started; a program that closes stdin without reading the
+//! prompt still counts, since the environment carries the card. Its run
+//! lasts until it exits, or until `timeout_s`, when it is killed with the
+//! processes it started. Its stdout and stderr go to the log, never to the
+//! daemon's stdout.
 //!
 //! An example: `codex exec --remote unix:// -` reads the prompt from stdin
 //! and runs one turn on a running Codex app server.
 
 use std::process::Stdio;
+use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -17,6 +20,33 @@ use tokio::process::Command;
 use super::{Adapter, Run, Wake, log_lines};
 use crate::BoxFut;
 use crate::config::CommandWake;
+
+/// How often a run with no `timeout_s` is logged as still going.
+const STILL_RUNNING: Duration = Duration::from_secs(600);
+
+/// Kill a timed-out program and the processes it started: its process
+/// group on Unix, its process tree on Windows.
+async fn kill_tree(child: &mut tokio::process::Child) {
+    if let Some(pid) = child.id() {
+        #[cfg(unix)]
+        let killer = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{pid}")])
+            .status()
+            .await;
+        #[cfg(windows)]
+        let killer = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        #[cfg(any(unix, windows))]
+        if let Err(e) = killer {
+            tracing::warn!(pid, error = %e, "cannot kill the wake command's processes");
+        }
+    }
+    let _ = child.kill().await;
+}
 
 /// Runs a program per wake.
 #[derive(Debug, Clone)]
@@ -46,13 +76,17 @@ impl Adapter for CommandAdapter {
         Box::pin(async move {
             let cfg = &self.cfg;
             let mut cmd = Command::new(&cfg.program);
+            cmd.args(&cfg.args)
+                .envs(cfg.env.iter().map(|(k, v)| (k, v)))
+                .envs(wake.env());
+            // Last, so no configured variable can put a token back.
             for name in &self.scrub {
                 cmd.env_remove(name);
             }
-            cmd.args(&cfg.args)
-                .envs(cfg.env.iter().map(|(k, v)| (k, v)))
-                .envs(wake.env())
-                .stdin(Stdio::piped())
+            // Its own process group, so a timeout can end what it started.
+            #[cfg(unix)]
+            cmd.process_group(0);
+            cmd.stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
@@ -71,10 +105,11 @@ impl Adapter for CommandAdapter {
             }
             let mut stdin = child.stdin.take().ok_or("the program has no stdin")?;
             let prompt = wake.prompt();
-            // A program that exits without reading stdin is not an error:
-            // it may take its work from the environment.
+            // A program that closes stdin without reading it is not an
+            // error: it may take its work from the environment, which
+            // carries the card. The wake still counts as reached.
             if let Err(e) = stdin.write_all(prompt.as_bytes()).await {
-                tracing::debug!(program = %cfg.program, error = %e, "the program did not read the prompt");
+                tracing::info!(program = %cfg.program, error = %e, "the wake command closed stdin before reading the prompt");
             }
             drop(stdin);
             tracing::info!(
@@ -87,12 +122,21 @@ impl Adapter for CommandAdapter {
             let (program, timeout, agent) = (cfg.program.clone(), cfg.timeout, wake.agent.clone());
             let run: Run = Box::pin(async move {
                 let status = match timeout {
-                    None => child.wait().await,
+                    // No limit: say so now and then, since the agent's later
+                    // wakes wait for this run.
+                    None => loop {
+                        match tokio::time::timeout(STILL_RUNNING, child.wait()).await {
+                            Ok(status) => break status,
+                            Err(_) => {
+                                tracing::warn!(%agent, card = card.as_deref().unwrap_or("none"), %program, "the wake command is still running; the agent's later wakes wait for it (set timeout_s to limit it)");
+                            }
+                        }
+                    },
                     Some(t) => match tokio::time::timeout(t, child.wait()).await {
                         Ok(status) => status,
                         Err(_) => {
-                            tracing::warn!(%agent, card = card.as_deref().unwrap_or("none"), %program, timeout = ?t, "the wake command ran too long; killing it");
-                            let _ = child.kill().await;
+                            tracing::warn!(%agent, card = card.as_deref().unwrap_or("none"), %program, timeout = ?t, "the wake command ran too long; killing it and what it started");
+                            kill_tree(&mut child).await;
                             return;
                         }
                     },

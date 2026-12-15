@@ -91,6 +91,16 @@ fn bad_tickets_agents_and_fields_are_refused() {
         one_agent("id = \"codex@cave\"\ntoken_env = \"T\"").replace("https://", "http://");
     assert!(Config::parse(&http_home, Path::new(".")).is_err());
 
+    let bad_env = Config::parse(
+        &one_agent("id = \"a@b\"\ntoken_env = \"T=1\""),
+        Path::new("."),
+    );
+    assert!(
+        bad_env
+            .err()
+            .unwrap_or_default()
+            .contains("is not a variable name")
+    );
     let bad_agent = one_agent("id = \"@board\"\ntoken_env = \"T\"");
     let err = Config::parse(&bad_agent, Path::new(".")).unwrap_err();
     assert!(err.contains("not an agent id"), "{err}");
@@ -363,6 +373,12 @@ fn bad_wake_tables_are_refused() {
             "adapter = \"a2a\"\nurl = \"https://h\"\ntoken_file = \"f\"\ntoken_env = \"E\"",
             "not both",
         ),
+        (
+            "adapter = \"a2a\"\nurl = \"https://h\"\ntoken_env = \"HERMES=part\"",
+            "is not a variable name",
+        ),
+        ("adapter = \"a2a\"\nurl = \"https:///\"", "not a URL"),
+        ("adapter = \"a2a\"\nurl = \"https://\"", "not a URL"),
         (
             "adapter = \"stdout\"\ncommand = \"x\"",
             "does not take command",

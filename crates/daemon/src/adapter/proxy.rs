@@ -137,8 +137,14 @@ impl McpProxy {
             let mut conns = tokio::task::JoinSet::new();
             loop {
                 while conns.try_join_next().is_some() {}
-                let Ok((stream, _)) = listener.accept().await else {
-                    continue;
+                let stream = match listener.accept().await {
+                    Ok((stream, _)) => stream,
+                    Err(e) => {
+                        // Out of file handles, say: wait rather than spin.
+                        tracing::warn!(error = %e, "mcp proxy: cannot accept a connection");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
                 };
                 let (routes, client) = state.clone();
                 conns.spawn(async move {

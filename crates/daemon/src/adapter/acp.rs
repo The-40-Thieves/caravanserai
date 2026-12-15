@@ -66,14 +66,15 @@ pub type Spawner = Arc<dyn Fn(&AcpWake, &Wake) -> Result<Spawned, String> + Send
 pub fn process_spawner(scrub: Vec<String>) -> Spawner {
     Arc::new(move |cfg: &AcpWake, wake: &Wake| {
         let mut cmd = Command::new(&cfg.program);
+        cmd.args(&cfg.args)
+            .current_dir(&cfg.cwd)
+            .envs(cfg.env.iter().map(|(k, v)| (k, v)))
+            .envs(wake.env());
+        // Last, so no configured variable can put a token back.
         for name in &scrub {
             cmd.env_remove(name);
         }
         let mut child = cmd
-            .args(&cfg.args)
-            .current_dir(&cfg.cwd)
-            .envs(cfg.env.iter().map(|(k, v)| (k, v)))
-            .envs(wake.env())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

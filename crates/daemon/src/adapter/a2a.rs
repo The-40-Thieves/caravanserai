@@ -16,6 +16,9 @@ use super::{Adapter, Run, Wake};
 use crate::BoxFut;
 use crate::config::A2aWake;
 
+/// The largest answer read. A `SendMessage` answer is a task or a message.
+const ANSWER_LIMIT: usize = 1024 * 1024;
+
 /// Sends wakes as A2A messages.
 #[derive(Debug, Clone)]
 pub struct A2aAdapter {
@@ -35,6 +38,21 @@ impl A2aAdapter {
         Ok(A2aAdapter { cfg, client })
     }
 
+    /// The message ID for a wake. It is derived from the deliveries the wake
+    /// names, so a retry of the same wake (say, after its answer was lost)
+    /// carries the same ID and the agent can recognise the duplicate.
+    pub fn message_id(wake: &Wake) -> String {
+        let first = wake.items.first().map_or(0, |p| p.dseq);
+        format!(
+            "caravanserai:{}:{}:{}:{}-{}",
+            wake.board,
+            wake.agent,
+            wake.epoch,
+            first,
+            wake.highest()
+        )
+    }
+
     /// The JSON-RPC request for a wake.
     pub fn request(wake: &Wake) -> Value {
         json!({
@@ -43,7 +61,7 @@ impl A2aAdapter {
             "method": "SendMessage",
             "params": {
                 "message": {
-                    "messageId": crate::pickup::message_id(),
+                    "messageId": A2aAdapter::message_id(wake),
                     "role": "ROLE_USER",
                     "parts": [{ "text": wake.prompt() }],
                     "metadata": {
@@ -79,12 +97,24 @@ impl Adapter for A2aAdapter {
             }
             let response = req.send().await.map_err(|e| format!("POST {url}: {e}"))?;
             let status = response.status();
-            let bytes = response
-                .bytes()
-                .await
-                .map_err(|e| format!("POST {url}: {e}"))?;
             if !status.is_success() {
                 return Err(format!("POST {url}: HTTP {status}"));
+            }
+            // Read in chunks and stop past the limit, so a large (or
+            // endless chunked) answer is never buffered whole.
+            let mut response = response;
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|e| format!("POST {url}: {e}"))?
+            {
+                if bytes.len().saturating_add(chunk.len()) > ANSWER_LIMIT {
+                    return Err(format!(
+                        "POST {url}: the answer is larger than {ANSWER_LIMIT} bytes"
+                    ));
+                }
+                bytes.extend_from_slice(&chunk);
             }
             let answer: Value = serde_json::from_slice(&bytes)
                 .map_err(|_| format!("POST {url}: the answer is not JSON"))?;

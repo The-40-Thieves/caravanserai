@@ -99,18 +99,22 @@ impl Dispatcher for StdoutDispatcher {
         items: &'a [InboxItem],
     ) -> BoxFut<'a, Result<(), DispatchError>> {
         Box::pin(async move {
-            let mut text = String::new();
-            for item in items {
-                let line =
-                    serde_json::to_string(&DispatchLine::new(to.board, to.agent, to.epoch, item))
-                        .map_err(|e| e.to_string())?;
-                text.push_str(&line);
-                text.push('\n');
-            }
+            // One line at a time, so a failure reports the lines already
+            // written and the next sync does not write them again.
             let mut out = std::io::stdout().lock();
-            out.write_all(text.as_bytes())
-                .and_then(|()| out.flush())
-                .map_err(|e| DispatchError::from(format!("stdout: {e}")))
+            let mut through = None;
+            for item in items {
+                let fail = |message: String| DispatchError { through, message };
+                let mut line =
+                    serde_json::to_string(&DispatchLine::new(to.board, to.agent, to.epoch, item))
+                        .map_err(|e| fail(e.to_string()))?;
+                line.push('\n');
+                out.write_all(line.as_bytes())
+                    .and_then(|()| out.flush())
+                    .map_err(|e| fail(format!("stdout: {e}")))?;
+                through = Some(item.dseq);
+            }
+            Ok(())
         })
     }
 }

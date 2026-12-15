@@ -219,23 +219,22 @@ async fn a_sync_keeps_the_items_handed_on_before_a_failure() {
 
 #[tokio::test]
 async fn the_command_adapter_passes_the_card_and_the_prompt() {
-    let dir = std::env::temp_dir().join(format!("cvs-cmd-{}", ulid::Ulid::new()));
+    // A space in the path, as under a Windows profile directory.
+    let dir = std::env::temp_dir().join(format!("cvs cmd-{}", ulid::Ulid::new()));
     std::fs::create_dir_all(&dir).unwrap();
     let out = dir.join("out.txt");
     let (program, args) = if cfg!(windows) {
-        (
-            "cmd".to_owned(),
-            vec![
-                "/C".to_owned(),
-                // No quotes: Rust's argument quoting escapes them in a way
-                // cmd does not read. The temp path has no spaces.
-                format!(
-                    "echo card=%CARAVANSERAI_CARD% extra=%EXTRA% secret=%USERNAME%> {} & more >> {}",
-                    out.display(),
-                    out.display()
-                ),
-            ],
+        // A script quotes its own paths; cmd /C would not read the quotes
+        // Rust's argument quoting writes.
+        let script = dir.join("run.cmd");
+        std::fs::write(
+            &script,
+            "@echo off\r\n\
+             echo card=%CARAVANSERAI_CARD% extra=%EXTRA% secret=%USERNAME%> \"%~dp0out.txt\"\r\n\
+             more >> \"%~dp0out.txt\"\r\n",
         )
+        .unwrap();
+        (script.to_string_lossy().into_owned(), vec![])
     } else {
         (
             "sh".to_owned(),
@@ -255,7 +254,11 @@ async fn the_command_adapter_passes_the_card_and_the_prompt() {
         program,
         args,
         cwd: Some(dir.clone()),
-        env: vec![("EXTRA".into(), "yes".into())],
+        // Even a configured variable cannot put a token variable back.
+        env: vec![
+            ("EXTRA".into(), "yes".into()),
+            (secret_var.into(), "leaked".into()),
+        ],
         timeout: Some(Duration::from_secs(30)),
     })
     // A variable that holds a board token is left out of the environment.
@@ -296,6 +299,48 @@ async fn the_command_adapter_passes_the_card_and_the_prompt() {
         err.starts_with("cannot start caravanserai-no-such-program"),
         "{err}"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_timeout_kills_the_processes_the_command_started() {
+    let dir = std::env::temp_dir().join(format!("cvs-kill-{}", ulid::Ulid::new()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pidfile = dir.join("pid");
+    let adapter = CommandAdapter::new(CommandWake {
+        program: "sh".into(),
+        args: vec![
+            "-c".into(),
+            format!("sleep 30 & echo $! > '{}'; wait", pidfile.display()),
+        ],
+        cwd: None,
+        env: vec![],
+        timeout: Some(Duration::from_secs(1)),
+    });
+    adapter.start(&wake(&[1], None)).await.unwrap().await;
+    let pid = std::fs::read_to_string(&pidfile).unwrap().trim().to_owned();
+    // A killed process nobody reaped yet (a zombie) counts as dead.
+    let alive = || {
+        if std::path::Path::new("/proc/self/stat").exists() {
+            return std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| {
+                !s.rsplit_once(')')
+                    .is_some_and(|(_, r)| r.trim_start().starts_with('Z'))
+            });
+        }
+        std::process::Command::new("kill")
+            .args(["-0", &pid])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    for _ in 0..40 {
+        if !alive() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!alive(), "the grandchild sleep {pid} outlived the timeout");
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// What a fake HTTP server saw.
@@ -438,6 +483,12 @@ async fn the_a2a_adapter_sends_one_message_per_wake() {
     })
     .unwrap();
     assert!(null_error.start(&wake(&[4], None)).await.is_ok());
+
+    // A retry of the same wake carries the same message ID; another wake
+    // does not.
+    let id = |w: &Wake| A2aAdapter::request(w)["params"]["message"]["messageId"].clone();
+    assert_eq!(id(&wake(&[5, 6], None)), id(&wake(&[5, 6], None)));
+    assert_ne!(id(&wake(&[5, 6], None)), id(&wake(&[5, 7], None)));
 }
 
 /// What the fake ACP agent did.
