@@ -40,6 +40,10 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "std"] }
 ulid = "1"
 
+[target.'cfg(unix)'.dependencies]
+# killpg: signal a wake command's process group from Drop without blocking.
+libc = "0.2"
+
 [dev-dependencies]
 ed25519-dalek = { version = "3", default-features = false, features = ["fast"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }

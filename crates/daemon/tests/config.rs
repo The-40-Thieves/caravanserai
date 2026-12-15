@@ -383,6 +383,14 @@ fn bad_wake_tables_are_refused() {
         ),
         ("adapter = \"a2a\"\nurl = \"https:///\"", "not a URL"),
         (
+            "adapter = \"a2a\"\nurl = \"http://user:pw@127.0.0.1:9900/\"",
+            "must not carry credentials",
+        ),
+        (
+            "adapter = \"a2a\"\nurl = \"https://user@h/\"",
+            "must not carry credentials",
+        ),
+        (
             "adapter = \"a2a\"\nurl = \"ftp://h/\"",
             "must start with https://",
         ),

@@ -440,6 +440,11 @@ pub fn a2a_url(url: &str) -> Result<(), String> {
     if parsed.host_str().is_none_or(str::is_empty) {
         return Err(format!("{url:?} has no host"));
     }
+    // A secret in the URL would sit in the config and in every error that
+    // names the URL. (The message leaves the URL out for the same reason.)
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("the URL must not carry credentials; use token_file or token_env".into());
+    }
     // The parsed scheme and host are lowercase, so HTTP:// is http://.
     match parsed.scheme() {
         "https" => return Ok(()),

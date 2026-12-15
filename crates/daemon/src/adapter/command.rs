@@ -53,32 +53,61 @@ async fn kill_tree(child: &mut tokio::process::Child) {
 /// on Unix, so a Ctrl-C at the daemon's terminal does not reach it; this is
 /// how it and what it started are stopped instead. `kill_on_drop` alone
 /// would end only the program itself.
-struct Group(Option<u32>);
+///
+/// It owns the program's `Child`, so its `drop` signals the group or tree
+/// while the program is still alive, and only then does the `Child` field
+/// drop and `kill_on_drop` end the program. (`taskkill /T` finds the tree
+/// through the program, so the order matters on Windows.)
+struct Group {
+    pid: Option<u32>,
+    child: tokio::process::Child,
+}
 
 impl Group {
     /// The program exited, or was killed with its group: nothing to do.
     fn disarm(&mut self) {
-        self.0 = None;
+        self.pid = None;
     }
 }
 
 impl Drop for Group {
     fn drop(&mut self) {
-        let Some(pid) = self.0 else { return };
-        // A blocking call is fine here: Drop is not async, and the kill
-        // command returns at once.
+        let Some(pid) = self.pid else { return };
+        // Drop may run on a runtime thread, so nothing here waits: one
+        // signal syscall on Unix, a taskkill started but not waited for on
+        // Windows.
         #[cfg(unix)]
-        let _ = std::process::Command::new("kill")
-            .args(["-TERM", "--", &format!("-{pid}")])
-            .stderr(Stdio::null())
-            .status();
+        {
+            let sent = i32::try_from(pid).is_ok_and(|pgid| {
+                // SAFETY: killpg only sends a signal; the group is the one
+                // the program leads (process_group(0) at spawn).
+                unsafe { libc::killpg(pgid, libc::SIGTERM) == 0 }
+            });
+            if sent {
+                tracing::info!(
+                    pid,
+                    "sent SIGTERM to a wake command's process group; its run ended early"
+                );
+            } else {
+                tracing::warn!(pid, error = %std::io::Error::last_os_error(), "cannot signal a wake command's process group; its run ended early");
+            }
+        }
         #[cfg(windows)]
-        let _ = std::process::Command::new("taskkill")
+        match std::process::Command::new("taskkill")
             .args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
-        tracing::info!(pid, "stopped a wake command whose run ended early");
+            .spawn()
+        {
+            Ok(_) => tracing::info!(
+                pid,
+                "started taskkill for a wake command's process tree; its run ended early"
+            ),
+            Err(e) => {
+                tracing::warn!(pid, error = %e, "cannot start taskkill for a wake command; its run ended early")
+            }
+        }
     }
 }
 
@@ -154,24 +183,27 @@ impl Adapter for CommandAdapter {
                 "started a wake command"
             );
             let (program, timeout, agent) = (cfg.program.clone(), cfg.timeout, wake.agent.clone());
-            let mut group = Group(child.id());
+            let mut group = Group {
+                pid: child.id(),
+                child,
+            };
             let run: Run = Box::pin(async move {
                 let status = match timeout {
                     // No limit: say so now and then, since the agent's later
                     // wakes wait for this run.
                     None => loop {
-                        match tokio::time::timeout(STILL_RUNNING, child.wait()).await {
+                        match tokio::time::timeout(STILL_RUNNING, group.child.wait()).await {
                             Ok(status) => break status,
                             Err(_) => {
                                 tracing::warn!(%agent, card = card.as_deref().unwrap_or("none"), %program, "the wake command is still running; the agent's later wakes wait for it (set timeout_s to limit it)");
                             }
                         }
                     },
-                    Some(t) => match tokio::time::timeout(t, child.wait()).await {
+                    Some(t) => match tokio::time::timeout(t, group.child.wait()).await {
                         Ok(status) => status,
                         Err(_) => {
                             tracing::warn!(%agent, card = card.as_deref().unwrap_or("none"), %program, timeout = ?t, "the wake command ran too long; killing it and what it started");
-                            kill_tree(&mut child).await;
+                            kill_tree(&mut group.child).await;
                             group.disarm();
                             return;
                         }

@@ -139,6 +139,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "libc",
  "partyline-client",
  "reqwest",
  "rmcp",
