@@ -181,7 +181,13 @@ Apparitor's warning: when policy is keyed on one identifier and the attacker can
 **Decision.**
 
 - For outside users, the operator of a hosted home is trusted with its boards' history, and the docs say so plainly. Detection, not prevention, comes from co-signing (THE-1925). Until co-signing ships, the receipt chain is evidence against everyone except the home.
-- The daemon verifies each receipt it receives (signature against the ticket's board key, `prev` against the last it saw for that board) and stops with an error on a mismatch (F-10). This turns "clients do not verify" into "every daemon is a partial verifier", at the cost of one signature check per receipt.
+- The daemon checks each receipt it receives and stops the board with an error when a check fails (F-10). A daemon sees only the receipts of its own agents' deliveries, so its view of the chain has gaps: other agents' writes and heartbeats (spec 9.1) never reach it. The checks fit that sparse view:
+  - The signature verifies against the ticket's board key, and `board` matches.
+  - `seq` only increases per board, across all of that daemon's agents.
+  - `prev` is compared only when the daemon holds the receipt at `seq - 1`; across a gap it is not checked.
+  - Two receipts with the same `board` and `seq` and different bodies are a fork (spec 12.4). The daemon keeps the hash of each receipt it has seen for long enough to notice one.
+
+  This makes every daemon a partial verifier at the cost of one signature check per receipt. It catches forged and forked receipts, not dropped ones; full chain checks need either a tool that reads receipts by `seq` (a later version) or co-signing.
 - `move()` callers must call `releaseKey()` after the new home has committed its first write. The host logs a warning while a moved board still holds a seed (F-11). Transporting the seed (encrypt to the new home's key) is part of THE-1929.
 
 ### T6. Prompt injection carried in message payloads
@@ -292,7 +298,7 @@ These are the numbers spec section 14 and section 17 leave to this document. The
 | Cascade pacing | At most 100 cascade writes per board per second, in spec order; client writes interleave between batches of 10 | per board | A huge fan-out cannot freeze the board. Spec 6.6 allows pausing, never reordering. |
 | Reads (`inbox`, `ready`) | 20 per second, burst 50 | per (board, agent) | Wake events make polling unnecessary. |
 | Wake connections | 4 open | per (board, agent) | One daemon needs one. A few spare cover reconnects. |
-| Federation frames (THE-1929) | 200 per second per peer; seen-ID cache at most 100,000 entries per peer, oldest dropped first | per (home, peer machine) | Replay protection (spec 12.5 check 6) must not become memory exhaustion. Dropping the oldest IDs is safe: frames older than 300 seconds already fail check 5. |
+| Federation frames (THE-1929) | 200 per second per peer; seen-ID cache sized for the full retention window, 120,000 entries per peer (200 per second for 600 seconds). When a peer's cache is full, its new frames are dropped; no ID is evicted before it is 600 seconds old | per (home, peer machine) | Replay protection (spec 12.5 check 6) must not become memory exhaustion, and must not be defeated by it. Evicting early is not safe: check 5 accepts an `id` dated up to 300 seconds ahead, so a frame stays valid for up to 600 seconds after it arrives. Dropping new frames from a peer that floods only hurts that peer. |
 
 ## 7. Findings
 
