@@ -65,6 +65,33 @@ fn a_newer_schema_is_refused() {
     assert!(err.0.contains("99"), "{err}");
 }
 
+#[cfg(unix)]
+#[test]
+fn the_state_directory_is_created_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = common::temp_dir("store-private");
+    let state = dir.join("state");
+    drop(Store::open(&state.join("daemon.sqlite")).unwrap());
+    let mode = std::fs::metadata(&state).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_state_directory_open_to_others_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = common::temp_dir("store-open");
+    let state = dir.join("state");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o750)).unwrap();
+    let err = Store::open(&state.join("daemon.sqlite")).unwrap_err();
+    assert!(err.0.contains("chmod 700"), "{err}");
+    assert!(!state.join("daemon.sqlite").exists());
+
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    Store::open(&state.join("daemon.sqlite")).unwrap();
+}
+
 #[test]
 fn homes_round_trip() {
     let s = Store::open_in_memory().unwrap();

@@ -31,7 +31,8 @@ pub fn temp_dir(name: &str) -> PathBuf {
         std::process::id(),
         ulid::Ulid::new()
     ));
-    std::fs::create_dir_all(&dir).unwrap();
+    // Private, as the daemon requires of its state directory.
+    caravanserai_daemon::store::private_dir(&dir).unwrap();
     dir
 }
 

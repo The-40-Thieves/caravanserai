@@ -1,7 +1,7 @@
 //! The daemon's TOML config.
 //!
 //! ```toml
-//! state = "daemon.sqlite"
+//! state = "state/daemon.sqlite"
 //!
 //! [[boards]]
 //! ticket = "caravanserai:1/01JF3Q2Z8X5V7W9Y0A1B2C3D4E?key=ed25519:...&home=https://..."

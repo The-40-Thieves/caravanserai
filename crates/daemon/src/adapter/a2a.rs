@@ -24,6 +24,9 @@ const ANSWER_LIMIT: usize = 1024 * 1024;
 pub struct A2aAdapter {
     cfg: A2aWake,
     client: reqwest::Client,
+    /// The endpoint as logs and errors show it: scheme, host and port. The
+    /// path and query may carry a secret, so no message prints them.
+    origin: String,
 }
 
 impl A2aAdapter {
@@ -35,7 +38,12 @@ impl A2aAdapter {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| format!("http client: {e}"))?;
-        Ok(A2aAdapter { cfg, client })
+        let origin = redacted_origin(&cfg.url);
+        Ok(A2aAdapter {
+            cfg,
+            client,
+            origin,
+        })
     }
 
     /// The message ID for a wake. It is derived from the deliveries the wake
@@ -83,6 +91,8 @@ impl Adapter for A2aAdapter {
     fn start<'a>(&'a self, wake: &'a Wake) -> BoxFut<'a, Result<Run, String>> {
         Box::pin(async move {
             let url = &self.cfg.url;
+            // Every message below names `origin`, never `url`.
+            let origin = &self.origin;
             let request = A2aAdapter::request(wake);
             let id = request["id"].clone();
             let body = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
@@ -97,10 +107,13 @@ impl Adapter for A2aAdapter {
                 let token = source.read()?;
                 req = req.bearer_auth(token.secret());
             }
-            let response = req.send().await.map_err(|e| format!("POST {url}: {e}"))?;
+            let response = req
+                .send()
+                .await
+                .map_err(|e| format!("POST {origin}: {}", e.without_url()))?;
             let status = response.status();
             if !status.is_success() {
-                return Err(format!("POST {url}: HTTP {status}"));
+                return Err(format!("POST {origin}: HTTP {status}"));
             }
             // Read in chunks and stop past the limit, so a large (or
             // endless chunked) answer is never buffered whole.
@@ -109,7 +122,7 @@ impl Adapter for A2aAdapter {
             while let Some(chunk) = response
                 .chunk()
                 .await
-                .map_err(|e| format!("POST {url}: {e}"))?
+                .map_err(|e| format!("POST {origin}: {}", e.without_url()))?
             {
                 if bytes.len().saturating_add(chunk.len()) > ANSWER_LIMIT {
                     // Too large to parse: look at the start for which of
@@ -125,18 +138,18 @@ impl Adapter for A2aAdapter {
                         // A result counts only as the answer to this request.
                         Some(Outcome::Result) if glimpse.id.as_ref() != Some(&id) => {
                             return Err(format!(
-                                "POST {url}: the answer's id does not match the request's (or is not in its first {ANSWER_LIMIT} bytes)"
+                                "POST {origin}: the answer's id does not match the request's (or is not in its first {ANSWER_LIMIT} bytes)"
                             ));
                         }
                         Some(Outcome::Result) => {}
                         Some(Outcome::Error) => {
                             return Err(format!(
-                                "POST {url}: A2A error (the answer is too large to read)"
+                                "POST {origin}: A2A error (the answer is too large to read)"
                             ));
                         }
                         None => {
                             return Err(format!(
-                                "POST {url}: the answer is too large to read and shows no result in its first {ANSWER_LIMIT} bytes"
+                                "POST {origin}: the answer is too large to read and shows no result in its first {ANSWER_LIMIT} bytes"
                             ));
                         }
                     }
@@ -144,7 +157,7 @@ impl Adapter for A2aAdapter {
                         agent = %wake.agent,
                         card = wake.card.as_deref().unwrap_or("none"),
                         through = wake.highest(),
-                        %url,
+                        %origin,
                         limit = ANSWER_LIMIT,
                         "sent an A2A wake; its answer is too large to read, so it counts as reached"
                     );
@@ -162,14 +175,14 @@ impl Adapter for A2aAdapter {
                     agent = %wake.agent,
                     card = wake.card.as_deref().unwrap_or("none"),
                     through = wake.highest(),
-                    %url,
+                    %origin,
                     %status,
                     "sent an A2A wake; the endpoint accepted it with an empty answer"
                 );
                 return Ok(Box::pin(async {}) as Run);
             }
             let answer: Value = serde_json::from_slice(&bytes)
-                .map_err(|_| format!("POST {url}: the answer is not JSON"))?;
+                .map_err(|_| format!("POST {origin}: the answer is not JSON"))?;
             // Some servers send `"error": null` beside a result.
             if let Some(err) = answer.get("error").filter(|e| !e.is_null()) {
                 let message = err
@@ -177,26 +190,41 @@ impl Adapter for A2aAdapter {
                     .and_then(Value::as_str)
                     .unwrap_or("no message");
                 let code = err.get("code").and_then(Value::as_i64).unwrap_or(0);
-                return Err(format!("POST {url}: A2A error {code}: {message}"));
+                return Err(format!("POST {origin}: A2A error {code}: {message}"));
             }
             if answer.get("result").is_none_or(Value::is_null) {
-                return Err(format!("POST {url}: the answer has no result"));
+                return Err(format!("POST {origin}: the answer has no result"));
             }
             // A result counts only as the answer to this request.
             if answer.get("id") != Some(&id) {
                 return Err(format!(
-                    "POST {url}: the answer's id does not match the request's"
+                    "POST {origin}: the answer's id does not match the request's"
                 ));
             }
             tracing::info!(
                 agent = %wake.agent,
                 card = wake.card.as_deref().unwrap_or("none"),
                 through = wake.highest(),
-                %url,
+                %origin,
                 "sent an A2A wake"
             );
             Ok(Box::pin(async {}) as Run)
         })
+    }
+}
+
+/// `scheme://host[:port]` of `url`, for logs and errors. Anything that does
+/// not parse shows as `the A2A endpoint`, so a malformed URL is never echoed.
+pub fn redacted_origin(url: &str) -> String {
+    match reqwest::Url::parse(url) {
+        Ok(u) if u.host_str().is_some() => {
+            let host = u.host_str().unwrap_or_default();
+            match u.port() {
+                Some(port) => format!("{}://{host}:{port}", u.scheme()),
+                None => format!("{}://{host}", u.scheme()),
+            }
+        }
+        _ => "the A2A endpoint".to_owned(),
     }
 }
 
