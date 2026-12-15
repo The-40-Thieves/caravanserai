@@ -237,13 +237,23 @@ impl Slots {
             Ok(run) => (run, Ok(())),
             Err(e) => {
                 let mut lanes = lock_lanes(&self.lanes);
-                if lanes.get(&key).is_none_or(VecDeque::is_empty) {
+                let Some(waiting) = lanes.get_mut(&key).filter(|w| !w.is_empty()) else {
                     lanes.remove(&key);
                     return Err(e);
-                }
-                // Wakes queued meanwhile were reported as handed on: keep
-                // the lane going for them.
-                (Box::pin(async {}) as Run, Err(e))
+                };
+                // Later wakes queued meanwhile: this one waits at the front
+                // of the lane, so it is retried before them and dseq order
+                // holds. Like any waiting wake it counts as handed on.
+                tracing::error!(
+                    board = %wake.board,
+                    agent = %wake.agent,
+                    card = wake.card.as_deref().unwrap_or("none"),
+                    through = wake.highest(),
+                    error = %e,
+                    "a wake could not start; it waits ahead of the agent's later wakes"
+                );
+                waiting.push_front(wake);
+                (Box::pin(async {}) as Run, Ok(()))
             }
         };
         tokio::spawn(drain(
@@ -428,16 +438,38 @@ impl Dispatcher for Router {
     }
 }
 
+/// The next line of `reader`, without its line ending, with bytes that are
+/// not UTF-8 replaced, so one bad line does not end the read. `None` at the
+/// end of the stream or on a read error.
+pub(crate) async fn next_line_lossy<R>(
+    reader: &mut tokio::io::BufReader<R>,
+    buf: &mut Vec<u8>,
+) -> Option<String>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncBufReadExt;
+    buf.clear();
+    match reader.read_until(b'\n', buf).await {
+        Ok(0) | Err(_) => None,
+        Ok(_) => {
+            let line = buf.strip_suffix(b"\n").unwrap_or(buf);
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            Some(String::from_utf8_lossy(line).into_owned())
+        }
+    }
+}
+
 /// Read a pipe line by line into the log, so a child's output never mixes
 /// with the daemon's stdout.
 pub(crate) fn log_lines<R>(pipe: R, agent: String, card: Option<String>, stream: &'static str)
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
-    use tokio::io::AsyncBufReadExt;
     tokio::spawn(async move {
-        let mut lines = tokio::io::BufReader::new(pipe).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
+        let mut reader = tokio::io::BufReader::new(pipe);
+        let mut buf = Vec::new();
+        while let Some(line) = next_line_lossy(&mut reader, &mut buf).await {
             tracing::info!(
                 target: "caravanserai_daemon::wake",
                 %agent,
@@ -452,6 +484,18 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_line_that_is_not_utf8_does_not_end_the_read() {
+        let input: &[u8] = b"ok\r\nbad \xff\xfe line\nafter\nlast";
+        let mut reader = tokio::io::BufReader::new(input);
+        let mut buf = Vec::new();
+        let mut lines = Vec::new();
+        while let Some(l) = next_line_lossy(&mut reader, &mut buf).await {
+            lines.push(l);
+        }
+        assert_eq!(lines, ["ok", "bad \u{fffd}\u{fffd} line", "after", "last"]);
+    }
     use serde_json::json;
 
     fn item(dseq: i64, kind: &str, card: Option<&str>) -> InboxItem {

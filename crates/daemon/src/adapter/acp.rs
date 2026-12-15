@@ -35,7 +35,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{oneshot, watch};
 
@@ -146,8 +146,11 @@ impl AcpConn {
         });
         let weak = Arc::downgrade(&conn);
         tokio::spawn(async move {
-            let mut lines = BufReader::new(spawned_reader).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            // A line that is not UTF-8 is read with its bad bytes replaced
+            // (and then skipped as not JSON) rather than ending the session.
+            let mut reader = BufReader::new(spawned_reader);
+            let mut buf = Vec::new();
+            while let Some(line) = super::next_line_lossy(&mut reader, &mut buf).await {
                 let Ok(msg) = serde_json::from_str::<Value>(&line) else {
                     tracing::debug!(agent = %ctx.agent, "acp: a line that is not JSON");
                     continue;
@@ -184,9 +187,13 @@ impl AcpConn {
                             }),
                         };
                         let Some(conn) = weak.upgrade() else { break };
-                        if conn.send_line(&reply).await.is_err() {
-                            break;
-                        }
+                        // Written in its own task: if the agent's stdin is
+                        // full, the reader keeps draining its stdout, so the
+                        // two cannot block each other. A failed write means
+                        // the agent is gone, which the reader sees as EOF.
+                        tokio::spawn(async move {
+                            let _ = conn.send_line(&reply).await;
+                        });
                     }
                     (Some(method), None) => {
                         if on_notification(&ctx, method, msg.get("params")) {

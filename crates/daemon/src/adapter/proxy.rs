@@ -324,7 +324,12 @@ impl InitScan {
             let sse = match self.sse {
                 Some(sse) => sse,
                 None if b.is_ascii_whitespace() => continue,
-                None => *self.sse.insert(b != b'{' && b != b'['),
+                None => {
+                    // Leading white space before an untyped SSE stream is
+                    // only blank lines: start the first line here.
+                    self.line = i;
+                    *self.sse.insert(b != b'{' && b != b'[')
+                }
             };
             if sse {
                 if let Some(o) = self.sse_byte(i, b) {
@@ -565,8 +570,11 @@ mod tests {
         let untyped = b"event: message\ndata: {\"id\":1,\"error\":{\"code\":1}}\n\n";
         assert_eq!(scan(one.clone(), false, untyped), Some(false));
         assert_eq!(
-            scan(one, false, b"  \n{\"id\":1,\"result\":{}}"),
+            scan(one.clone(), false, b"  \n{\"id\":1,\"result\":{}}"),
             Some(true)
         );
+        // Untyped SSE after leading blank lines.
+        let late = b"\r\n\ndata: {\"id\":1,\"result\":{}}\n\n";
+        assert_eq!(scan(one, false, late), Some(true));
     }
 }

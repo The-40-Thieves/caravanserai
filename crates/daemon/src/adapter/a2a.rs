@@ -111,16 +111,25 @@ impl Adapter for A2aAdapter {
             {
                 if bytes.len().saturating_add(chunk.len()) > ANSWER_LIMIT {
                     // Too large to parse: look at the start for which of
-                    // `error` and `result` the answer carries. An error
-                    // fails the wake; otherwise the endpoint accepted the
-                    // request (2xx) and the wake reached the agent, since
-                    // failing it would send the same message on every sync.
+                    // `error` and a non-null `result` the answer carries.
+                    // Only a result counts as reached, as for a small
+                    // answer; an error, a null result, or a start that is
+                    // not a JSON-RPC object (a large login or index page)
+                    // fails the wake.
                     let room = ANSWER_LIMIT.saturating_sub(bytes.len());
                     bytes.extend_from_slice(&chunk[..room.min(chunk.len())]);
-                    if top_level_outcome(&bytes) == Some(Outcome::Error) {
-                        return Err(format!(
-                            "POST {url}: A2A error (the answer is too large to read)"
-                        ));
+                    match top_level_outcome(&bytes) {
+                        Some(Outcome::Result) => {}
+                        Some(Outcome::Error) => {
+                            return Err(format!(
+                                "POST {url}: A2A error (the answer is too large to read)"
+                            ));
+                        }
+                        None => {
+                            return Err(format!(
+                                "POST {url}: the answer is too large to read and shows no result in its first {ANSWER_LIMIT} bytes"
+                            ));
+                        }
                     }
                     tracing::warn!(
                         agent = %wake.agent,
@@ -246,5 +255,10 @@ mod tests {
         let tricky = format!(r#"{{"id":"\"error\":1","result":{{"x":"{big}"#);
         assert_eq!(top_level_outcome(tricky.as_bytes()), Some(Outcome::Result));
         assert_eq!(top_level_outcome(br#"{"jsonrpc":"2.0","id":"m"#), None);
+        // A null result, or a page that is not a JSON-RPC object, shows none.
+        let null = format!(r#"{{"id":"m","result":null,"pad":"{big}"#);
+        assert_eq!(top_level_outcome(null.as_bytes()), None);
+        let page = format!("<!doctype html><html><body>{big}");
+        assert_eq!(top_level_outcome(page.as_bytes()), None);
     }
 }

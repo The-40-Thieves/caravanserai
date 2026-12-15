@@ -237,9 +237,17 @@ pub async fn sync(
     // changes, and the next sync starts over.
     if highest > base || (new_epoch && failed.is_none()) {
         let (b, a, e) = (board.to_owned(), agent.to_owned(), page.epoch.clone());
-        store
+        let stored = store
             .call(move |s| s.set_dispatched(&b, &a, &e, highest))
-            .await?;
+            .await;
+        if let Err(e) = stored {
+            // The store error is returned; a dispatch failure in the same
+            // sync is logged so it is not lost behind it.
+            if let Some(message) = &failed {
+                tracing::error!(%board, %agent, error = %message, "a dispatch also failed in this sync");
+            }
+            return Err(e.into());
+        }
     }
     if let Some(message) = failed {
         return Err(SyncError::Dispatch(message));
