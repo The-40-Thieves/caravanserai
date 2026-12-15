@@ -136,8 +136,13 @@ impl McpProxy {
             // the proxy) drops the set, which aborts every open connection.
             let mut conns = tokio::task::JoinSet::new();
             loop {
-                while conns.try_join_next().is_some() {}
-                let stream = match listener.accept().await {
+                // Reap finished connections as they end, not only when the
+                // next one arrives.
+                let accepted = tokio::select! {
+                    Some(_) = conns.join_next(), if !conns.is_empty() => continue,
+                    accepted = listener.accept() => accepted,
+                };
+                let stream = match accepted {
                     Ok((stream, _)) => stream,
                     Err(e) => {
                         // Out of file handles, say: wait rather than spin.

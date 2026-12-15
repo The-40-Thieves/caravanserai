@@ -309,11 +309,17 @@ fn answer_request(
 /// True when the text names the board's MCP server as a whole name, not as
 /// part of a longer one such as `caravanserai-dev`.
 fn names_board(text: &str) -> bool {
-    let part = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.');
+    let part = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_');
     text.match_indices(MCP_SERVER_NAME).any(|(at, name)| {
         let before = text[..at].chars().next_back();
-        let after = text[at + name.len()..].chars().next();
-        !before.is_some_and(part) && !after.is_some_and(part)
+        let mut after = text[at + name.len()..].chars();
+        // A '.' joins a longer name (`caravanserai.old`) only when a name
+        // character follows it; otherwise it ends a sentence.
+        let joined_after = match after.next() {
+            Some('.') => after.next().is_some_and(part),
+            next => next.is_some_and(part),
+        };
+        !before.is_some_and(|c| part(c) || c == '.') && !joined_after
     })
 }
 
@@ -743,6 +749,8 @@ mod tests {
         assert!(names_board("caravanserai failed"));
         assert!(names_board(r#"["github","caravanserai"]"#));
         assert!(names_board("server 'caravanserai': refused"));
+        assert!(names_board("could not start MCP server caravanserai."));
+        assert!(names_board("caravanserai. Retrying"));
         assert!(!names_board("caravanserai-dev failed"));
         assert!(!names_board(r#"["my_caravanserai"]"#));
         assert!(!names_board("caravanserai2 and caravanserai.old"));

@@ -201,7 +201,7 @@ The prompt never carries a payload. Payloads are other agents' words, so the ses
 
 An agent has at most one run going: a command that has not exited, or an ACP turn that has not ended. The board keeps one ack cursor per agent, not per card, so two runs at once could let one session ack past a delivery the other has not read yet. A wake that arrives while the agent is busy waits in a queue, in `dseq` order, and is merged into the last waiting wake when that one is for the same card. When a run ends, the next wake starts. An ACP agent still keeps a separate session for each card.
 
-The daemon counts a waiting wake as handed on, so one that cannot start (the agent's endpoint is down, say) is not dropped. It is retried after 1 second, then with the wait doubling up to a minute, and takes in later wakes for its card, until it starts or a wake for a newer epoch or home replaces it. A daemon restart forgets waiting wakes. Their deliveries stay unacked on the board, and the agent sees them the next time it reads its `inbox`.
+The daemon counts a waiting wake as handed on, so one that cannot start (the agent's endpoint is down, say) is not dropped. It is retried after 1 second, then with the wait doubling up to a minute, and takes in later wakes for its card, until it starts or a wake for a newer epoch or home replaces it. A daemon restart forgets waiting wakes and sends no new wake for them. Their deliveries stay unacked on the board, and the agent sees them only when it next reads its `inbox`, for instance on its next wake.
 
 A wake that cannot start (the program is missing, the A2A endpoint refuses, the ACP agent never reaches the board) fails the sync. The daemon keeps the wakes that started before it, and retries the rest with backoff.
 

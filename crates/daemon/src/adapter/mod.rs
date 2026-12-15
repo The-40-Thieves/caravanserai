@@ -203,8 +203,10 @@ impl Slots {
     }
 
     /// Retry a waiting wake that cannot start after `first`, doubling up
-    /// to `max`.
+    /// to `max`. A `first` under a millisecond is taken as a millisecond,
+    /// so retries never spin.
     pub fn with_backoff(adapter: Arc<dyn Adapter>, first: Duration, max: Duration) -> Self {
+        let first = first.max(Duration::from_millis(1));
         Slots {
             adapter,
             lanes: Arc::default(),
@@ -292,7 +294,7 @@ async fn drain(
                 "a waiting wake could not start; retrying"
             );
             tokio::time::sleep(delay).await;
-            delay = (delay * 2).min(max);
+            delay = delay.saturating_mul(2).min(max);
             let mut map = lock_lanes(&lanes);
             let Some(waiting) = map.get_mut(&key) else {
                 break Box::pin(async {});
