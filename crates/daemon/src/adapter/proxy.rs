@@ -275,16 +275,24 @@ fn init_outcome(v: &serde_json::Value, id: &serde_json::Value) -> Option<bool> {
 }
 
 /// Reads an `initialize` answer as it streams through the proxy, looking at
-/// each byte once: an SSE stream line by line, a JSON body by tracking its
-/// nesting until the top-level value closes, then parsing that once.
+/// each byte once. An SSE stream is read line by line (CR, LF or CRLF), its
+/// `data:` lines joined into one payload per event; a JSON body is tracked
+/// by nesting until its top-level value closes, then parsed once. Without
+/// an SSE content type, the first byte that is not white space decides:
+/// `{` or `[` starts JSON, anything else an SSE stream.
 struct InitScan {
     id: serde_json::Value,
-    sse: bool,
+    /// `Some(true)` for SSE, `Some(false)` for JSON, `None` until known.
+    sse: Option<bool>,
     buf: Vec<u8>,
     /// Bytes of `buf` already looked at.
     pos: usize,
     /// Start of the SSE line in progress.
     line: usize,
+    /// The last line ended with CR, so an LF right after belongs to it.
+    after_cr: bool,
+    /// The data of the SSE event in progress.
+    data: Option<Vec<u8>>,
     depth: usize,
     in_string: bool,
     escaped: bool,
@@ -294,10 +302,12 @@ impl InitScan {
     fn new(id: serde_json::Value, sse: bool) -> InitScan {
         InitScan {
             id,
-            sse,
+            sse: sse.then_some(true),
             buf: Vec::new(),
             pos: 0,
             line: 0,
+            after_cr: false,
+            data: None,
             depth: 0,
             in_string: false,
             escaped: false,
@@ -311,16 +321,14 @@ impl InitScan {
         while self.pos < self.buf.len() {
             let (i, b) = (self.pos, self.buf[self.pos]);
             self.pos += 1;
-            if self.sse {
-                if b == b'\n' {
-                    let line = &self.buf[self.line..i];
-                    self.line = i + 1;
-                    let data = line.strip_prefix(b"data:").map(<[u8]>::trim_ascii);
-                    if let Some(v) = data.and_then(|d| serde_json::from_slice(d).ok())
-                        && let Some(o) = init_outcome(&v, &self.id)
-                    {
-                        return Some(o);
-                    }
+            let sse = match self.sse {
+                Some(sse) => sse,
+                None if b.is_ascii_whitespace() => continue,
+                None => *self.sse.insert(b != b'{' && b != b'['),
+            };
+            if sse {
+                if let Some(o) = self.sse_byte(i, b) {
+                    return Some(o);
                 }
                 continue;
             }
@@ -347,6 +355,41 @@ impl InitScan {
                 }
                 _ => {}
             }
+        }
+        None
+    }
+
+    /// One byte of an SSE stream at `i`: ends a line at CR, LF or CRLF, and
+    /// an event at a blank line, when its joined data is checked.
+    fn sse_byte(&mut self, i: usize, b: u8) -> Option<bool> {
+        if b != b'\r' && b != b'\n' {
+            self.after_cr = false;
+            return None;
+        }
+        if b == b'\n' && std::mem::take(&mut self.after_cr) {
+            // The LF of a CRLF: the line already ended at the CR.
+            self.line = i + 1;
+            return None;
+        }
+        self.after_cr = b == b'\r';
+        let line = &self.buf[self.line..i];
+        self.line = i + 1;
+        if line.is_empty() {
+            let mut data = self.data.take()?;
+            data.pop(); // the LF after the last data line
+            let v = serde_json::from_slice::<serde_json::Value>(&data).ok()?;
+            return init_outcome(&v, &self.id);
+        }
+        let (field, value) = match line.iter().position(|&c| c == b':') {
+            Some(0) => return None, // a comment
+            Some(n) => (&line[..n], &line[n + 1..]),
+            None => (line, &[][..]),
+        };
+        if field == b"data" {
+            let value = value.strip_prefix(b" ").unwrap_or(value);
+            let data = self.data.get_or_insert_with(Vec::new);
+            data.extend_from_slice(value);
+            data.push(b'\n');
         }
         None
     }
@@ -421,7 +464,11 @@ async fn handle(
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.starts_with("text/event-stream"));
+        .is_some_and(|v| {
+            v.trim_start()
+                .get(..17)
+                .is_some_and(|t| t.eq_ignore_ascii_case("text/event-stream"))
+        });
     let mut scan = init_id
         .filter(|_| status.is_success())
         .map(|id| InitScan::new(id, sse));
@@ -494,6 +541,20 @@ mod tests {
             scan(one.clone(), false, br#"{"jsonrpc":"2.0","id":1,"res"#),
             None
         );
-        assert_eq!(scan(one, true, b"data: {\"jsonrpc\""), None);
+        assert_eq!(scan(one.clone(), true, b"data: {\"jsonrpc\""), None);
+
+        // CR alone ends a line, and CRLF ends one line, not two.
+        let cr = b"event: message\rdata: {\"id\":1,\"result\":{}}\r\r";
+        assert_eq!(scan(one.clone(), true, cr), Some(true));
+        // An event's data lines are joined before parsing.
+        let split = b": hi\ndata: {\"id\":1,\ndata:\"result\":{}}\n\n";
+        assert_eq!(scan(one.clone(), true, split), Some(true));
+        // SSE without an SSE content type is recognised by its first byte.
+        let untyped = b"event: message\ndata: {\"id\":1,\"error\":{\"code\":1}}\n\n";
+        assert_eq!(scan(one.clone(), false, untyped), Some(false));
+        assert_eq!(
+            scan(one, false, b"  \n{\"id\":1,\"result\":{}}"),
+            Some(true)
+        );
     }
 }
