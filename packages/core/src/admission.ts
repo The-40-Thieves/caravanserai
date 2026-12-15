@@ -226,8 +226,9 @@ export interface HostLimits {
   /**
    * Called by the board after every write, with whether it committed, so
    * capacity shared by every sender is spent only by writes that commit.
+   * Required: the board-wide write limit is spent here.
    */
-  finish?(committed: boolean): void;
+  finish(committed: boolean): void;
 }
 
 /**

@@ -127,6 +127,22 @@ describe.skipIf(!present)("admission limits on the Bun host", () => {
     expect(await host.send("bob", cardEnv(board, "c2", "card.claim", { id: "T1", generation: 1 }, { lease_ms: 1_800_000 }))).toHaveProperty("ok");
   });
 
+  test("the board-wide limit counts committed writes from every sender, and no refused ones", async () => {
+    const { host, board, time } = await start({ writesPerBoard: { perSecond: 1, burst: 2 } });
+    const message = (id: string) => ({ v: 1, board, message_id: id, kind: "message", recipient: "bob", payload: {} });
+    // No assign edge: each passes admission, then the edge check refuses it,
+    // so it spends mallory's tokens but not the board's.
+    for (let i = 0; i < 3; i++) {
+      const assign = { v: 1, board, message_id: `x${i}`, kind: "assign", recipient: "bob", payload: { task: "t" } };
+      expect(await host.send("mallory", assign)).toMatchObject({ error: "no_edge" });
+    }
+    expect(await host.send("alice", message("m1"))).toHaveProperty("ok");
+    expect(await host.send("carol", message("m2"))).toHaveProperty("ok");
+    expect(await host.send("dave", message("m3"))).toMatchObject({ error: "rate_limited", details: { limit: "writes_per_board" } });
+    await time.advance(1_000);
+    expect(await host.send("dave", message("m3"))).toHaveProperty("ok");
+  });
+
   test("a recipient with too many unacknowledged deliveries gets no more messages", async () => {
     const { host, board } = await start({ waitingDeliveries: 2 });
     const message = (id: string) => ({ v: 1, board, message_id: id, kind: "message", recipient: "bob", payload: {} });

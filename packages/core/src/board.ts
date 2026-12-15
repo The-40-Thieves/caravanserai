@@ -180,7 +180,7 @@ export class Board {
       if (e instanceof Rollback) return e.response;
       throw e;
     } finally {
-      this.#admission?.finish?.(done);
+      this.#admission?.finish(done);
     }
     const ok = res.ok;
     if (this.#onCommit && committed(ok)) {
