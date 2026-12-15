@@ -4,13 +4,18 @@
 // ctx.storage.sql and transactionSync.
 
 import { checkPlain, PlainJsonError } from "@caravanserai/jcs";
+import type { HostLimits, Pacer } from "./admission";
 import type { Core, Host, SqlValue } from "./index";
 import { type Telemetry, traceWrite } from "./telemetry";
 
 type Json = Record<string, unknown>;
 
-/** Policy the shell supplies: everything in Host except SQL. */
-export type Policy = Omit<Host, "sql">;
+/**
+ * Policy the shell supplies: everything in Host except SQL, and the
+ * admission limits the host also applies outside writes (reads, wake
+ * streams, cascade pacing) when the policy has them.
+ */
+export type Policy = Omit<Host, "sql"> & { admission?: HostLimits };
 
 /** The SQLite store a board runs on. Both calls are synchronous. */
 export interface Store {
@@ -48,6 +53,12 @@ export interface Options {
   onCommitError?: (error: unknown, committed: Committed) => void;
   /** The board id, for span attributes (telemetry.ts). */
   id?: string;
+  /**
+   * Paces cascades (admission.ts): a send drains at most `pacer.batch`,
+   * and `drainPaced` stops when the pacer says to wait. Without one, a
+   * send drains DRAIN_BATCH and nothing waits.
+   */
+  pacer?: Pacer;
   /**
    * Where writes are counted and traced. Spans go to the global OpenTelemetry
    * tracer when no tracer is given; nothing is counted without `metrics`.
@@ -120,6 +131,8 @@ export class Board {
   readonly #onCommitError: (error: unknown, c: Committed) => void;
   readonly #id: string | undefined;
   readonly #telemetry: Telemetry | undefined;
+  readonly #pacer: Pacer | undefined;
+  readonly #admission: HostLimits | undefined;
 
   constructor(
     readonly core: Core,
@@ -133,6 +146,8 @@ export class Board {
     this.#onCommitError = options.onCommitError ?? ((e) => console.error("onCommit failed", e));
     this.#id = options.id;
     this.#telemetry = options.telemetry;
+    this.#pacer = options.pacer;
+    this.#admission = policy.admission;
     this.#host = { ...policy, sql: (statement, params) => store.sql(statement, params) };
   }
 
@@ -151,6 +166,8 @@ export class Board {
 
   #write(request: Json): Json {
     let res: Json;
+    // Whether this write committed, for admission's shared capacity.
+    let done = false;
     try {
       res = this.#store.transaction(() => {
         const r = this.core.call(this.#host, request);
@@ -158,9 +175,12 @@ export class Board {
         if (this.#beforeCommit && committed(r.ok)) this.#beforeCommit(r.ok);
         return r;
       });
+      done = committed(res.ok);
     } catch (e) {
       if (e instanceof Rollback) return e.response;
       throw e;
+    } finally {
+      this.#admission?.finish(done);
     }
     const ok = res.ok;
     if (this.#onCommit && committed(ok)) {
@@ -233,9 +253,9 @@ export class Board {
       // drain retries it); the caller learns of it here. Cascades past the
       // first batch are left for the next drain (the hosts' settle pass),
       // and `cascades_pending` says so to a caller driving the board directly.
-      let drained: ReturnType<Board["drain"]>;
+      let drained: Drained;
       try {
-        drained = this.drain(DRAIN_BATCH);
+        drained = this.drainPaced();
       } catch (e) {
         return { ...res, cascade_error: { host_error: e instanceof Error ? e.message : String(e) } };
       }
@@ -264,6 +284,11 @@ export class Board {
    * fails is returned as is and nothing moves. `from` is this home's own
    * locator, when the host knows it, so a move to where the board already
    * lives is refused even before its first home record.
+   *
+   * The drain is unpaced on purpose: section 12.4 has queued cascades commit
+   * before the move, and the old home refuses every write after it, so a
+   * cascade the pacer held back would never commit. A move is an operator
+   * action, not a client write, so admission does not limit it.
    */
   move(locator: string, from?: string): Json {
     const drained = this.drain();
@@ -292,16 +317,40 @@ export class Board {
    * and `more` is set only if a cascade is still queued (one whose dependent
    * has since gone terminal counts, so the next drain may run none).
    */
-  drain(limit = Number.POSITIVE_INFINITY): { drained: number; error?: Json; more?: true } {
+  drain(limit = Number.POSITIVE_INFINITY, pacer?: Pacer): Drained {
     let drained = 0;
     while (drained < limit) {
+      const wait = pacer?.wait() ?? 0;
+      if (wait > 0) {
+        const queued = this.read({ op: "cascades_queued" });
+        if (!("ok" in queued)) return { drained, error: queued };
+        return queued.ok === true ? { drained, more: true, wait_ms: wait } : { drained };
+      }
       const res = this.write({ op: "cascade_next" });
       if (!("ok" in res)) return { drained, error: res };
       if (res.ok === null) return { drained };
+      pacer?.took();
       drained++;
     }
     const queued = this.read({ op: "cascades_queued" });
     if (!("ok" in queued)) return { drained, error: queued };
     return queued.ok === true ? { drained, more: true } : { drained };
   }
+
+  /**
+   * One batch of cascades as the board's pacer allows: at most its batch,
+   * stopping early with `wait_ms` when the pacer says to wait. Without a
+   * pacer, DRAIN_BATCH with no waiting.
+   */
+  drainPaced(): Drained {
+    return this.#pacer ? this.drain(this.#pacer.batch, this.#pacer) : this.drain(DRAIN_BATCH);
+  }
+}
+
+/** How a drain ended. `more`: cascades are still queued; `wait_ms`: the pacer asked to wait that long first. */
+export interface Drained {
+  drained: number;
+  error?: Json;
+  more?: true;
+  wait_ms?: number;
 }

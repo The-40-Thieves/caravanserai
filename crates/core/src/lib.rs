@@ -115,6 +115,52 @@ pub enum Approval {
     Hold { approval: String },
 }
 
+/// What admission policy (section 7 step 5) sees for one client write: the
+/// envelope's own facts, and the board state the threat model's admission
+/// limits need (design/0002-threat-model.md section 6). The core gathers it
+/// because the core owns the schema; the host decides.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Admission {
+    pub board: String,
+    pub sender: String,
+    pub kind: String,
+    pub recipient: String,
+    pub card: Option<String>,
+    /// Length of the canonical stored envelope, in bytes.
+    pub bytes: i64,
+    /// For `card.claim` and `card.heartbeat`: the lease asked for, the
+    /// default when the payload has none.
+    pub lease_ms: Option<i64>,
+    /// For agent kinds: deliveries to `recipient` it has not acknowledged.
+    pub waiting: Option<i64>,
+    /// Canonical bytes of every envelope the board stores.
+    pub stored_bytes: i64,
+    /// For `card.heartbeat` on a held card: when its lease was last set (by
+    /// a claim or heartbeat) and that lease's length.
+    pub renewed_at: Option<i64>,
+    pub held_lease_ms: Option<i64>,
+    /// The write lets work in flight finish: a heartbeat, a transition to a
+    /// terminal state, or a reply to an open `assign` sent to the sender.
+    pub finishing: bool,
+}
+
+/// An admission refusal: `rate_limited` with `retry_after_ms`, and the
+/// name of the limit that refused when the host gives one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Limited {
+    pub retry_after_ms: u64,
+    pub limit: Option<String>,
+}
+
+impl From<u64> for Limited {
+    fn from(retry_after_ms: u64) -> Self {
+        Limited {
+            retry_after_ms,
+            limit: None,
+        }
+    }
+}
+
 /// A host failure that is not a refusal (SQL error, broken import). The host
 /// MUST roll back the transaction.
 #[derive(Debug, Clone, PartialEq)]
@@ -137,8 +183,8 @@ pub trait Host {
     /// Edge-kind policy: may `sender` perform `action` toward `recipient`?
     /// `action` is a kind or `card.notify`. The core adds implied edges.
     fn edge(&mut self, sender: &str, recipient: &str, action: &str) -> bool;
-    /// Admission policy: `Err(retry_after_ms)` to refuse with `rate_limited`.
-    fn admit(&mut self, sender: &str, kind: &str) -> Result<(), u64>;
+    /// Admission policy: `Err` to refuse with `rate_limited`.
+    fn admit(&mut self, request: &Admission) -> Result<(), Limited>;
     /// Approval gate over the stored envelope.
     fn approve(&mut self, stored: &Value) -> Approval;
     /// Receipt signer (section 14): the 64-byte Ed25519 signature by the
@@ -219,7 +265,10 @@ impl<S: Signer> Board<S> {
     /// transaction. A store at a newer version, or one that belongs to
     /// another board, is refused unchanged.
     pub fn init(&self, host: &mut dyn Host, nonce: &[u8; 16]) -> Result<()> {
-        schema::init(host, &self.id, nonce)
+        schema::init(host, &self.id, nonce)?;
+        // As in `init_with`: count a missing stored-bytes total now.
+        write::stored_bytes(host)?;
+        Ok(())
     }
 
     /// [`Board::init`] over another migration list, which must start with
@@ -245,7 +294,12 @@ impl<S: Signer> Board<S> {
             )
             .into());
         }
-        schema::init_with(host, &self.id, nonce, migrations)
+        schema::init_with(host, &self.id, nonce, migrations)?;
+        // Count a missing stored-bytes total now, in the open's own
+        // transaction, so admission never counts it inside a write that
+        // it then refuses (and rolls back).
+        write::stored_bytes(host)?;
+        Ok(())
     }
 }
 

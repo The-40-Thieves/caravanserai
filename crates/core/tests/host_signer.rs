@@ -41,8 +41,11 @@ impl Host for SigningHost {
     fn edge(&mut self, s: &str, r: &str, a: &str) -> bool {
         self.inner.edge(s, r, a)
     }
-    fn admit(&mut self, s: &str, k: &str) -> Result<(), u64> {
-        self.inner.admit(s, k)
+    fn admit(
+        &mut self,
+        a: &caravanserai_core::Admission,
+    ) -> Result<(), caravanserai_core::Limited> {
+        self.inner.admit(a)
     }
     fn approve(&mut self, v: &Value) -> Approval {
         self.inner.approve(v)

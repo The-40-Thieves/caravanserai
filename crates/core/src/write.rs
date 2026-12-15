@@ -6,7 +6,7 @@ use crate::envelope::{self, BOARD, Envelope, Kind, LEASE_MS_DEFAULT, TERMINAL, i
 use crate::json::{canonical, get, get_str, n, obj, s, sha_hex};
 use crate::receipt::{self, ReceiptCard, ReceiptInput};
 use crate::schema::{meta, set_meta};
-use crate::{Approval, Board, Error, Host, Refusal, Result, Signer, Sql};
+use crate::{Admission, Approval, Board, Error, Host, Refusal, Result, Signer, Sql};
 use caravanserai_jcs::Value;
 
 /// One wake event per delivery, emitted by the host after commit (section 9.3).
@@ -188,6 +188,74 @@ fn stored_message(host: &mut dyn Host, sender: &str, message_id: &str) -> Result
     }))
 }
 
+/// The `board_usage` key holding the canonical bytes of every stored envelope.
+const STORED_BYTES: &str = "stored_bytes";
+
+/// Canonical bytes of every envelope the board stores. Counted by schema
+/// migration 2 and by an import, then kept in `board_usage` as each message
+/// commits; counted again only if the row has gone missing.
+pub(crate) fn stored_bytes(host: &mut dyn Host) -> Result<i64> {
+    let read = |host: &mut dyn Host| -> Result<Option<i64>> {
+        let rows = host.sql(
+            "SELECT v FROM board_usage WHERE k = ?",
+            &[STORED_BYTES.into()],
+        )?;
+        Ok(rows.first().and_then(|r| r.first()).and_then(Sql::int))
+    };
+    if let Some(v) = read(host)? {
+        return Ok(v);
+    }
+    host.sql(crate::schema::COUNT_STORED_BYTES, &[])?;
+    Ok(read(host)?.unwrap_or(0))
+}
+
+/// Deliveries to `recipient` past its acknowledged cursor. Each recipient's
+/// dseq counts up from 1 with no gaps, so this is the highest dseq minus
+/// the cursor.
+fn waiting(host: &mut dyn Host, recipient: &str) -> Result<i64> {
+    let int = |rows: Vec<Vec<Sql>>| {
+        rows.first()
+            .and_then(|r| r.first())
+            .and_then(Sql::int)
+            .unwrap_or(0)
+    };
+    let top = int(host.sql(
+        "SELECT COALESCE(MAX(dseq), 0) FROM deliveries WHERE recipient = ?",
+        &[recipient.into()],
+    )?);
+    let cursor = int(host.sql(
+        "SELECT cursor FROM cursors WHERE agent = ?",
+        &[recipient.into()],
+    )?);
+    Ok((top - cursor).max(0))
+}
+
+/// The lease length the card's latest claim or heartbeat set.
+fn held_lease_ms(host: &mut dyn Host, card: &str) -> Result<Option<i64>> {
+    let mut latest: Option<(i64, String)> = None;
+    for kind in ["card.claim", "card.heartbeat"] {
+        let rows = host.sql(
+            "SELECT seq, envelope FROM messages WHERE card = ? AND kind = ? ORDER BY seq DESC LIMIT 1",
+            &[card.into(), kind.into()],
+        )?;
+        if let Some(r) = rows.into_iter().next() {
+            let seq = r[0].int().unwrap_or_default();
+            if latest.as_ref().is_none_or(|(s, _)| seq > *s) {
+                latest = Some((seq, r[1].text().unwrap_or_default().to_owned()));
+            }
+        }
+    }
+    let Some((_, text)) = latest else {
+        return Ok(None);
+    };
+    let stored = crate::json::parse_stored(&text)?;
+    let lease = get(&stored, "payload")
+        .and_then(|p| get(p, "lease_ms"))
+        .and_then(crate::json::as_int)
+        .unwrap_or(LEASE_MS_DEFAULT);
+    Ok(Some(lease))
+}
+
 impl<S: Signer> Board<S> {
     /// Run a client envelope through the write path. `agent` is the token
     /// subject (step 1 is the host's). Call inside one host transaction.
@@ -215,12 +283,15 @@ impl<S: Signer> Board<S> {
             }
 
             // 5. admission
-            if let Err(retry_after_ms) = host.admit(&env.sender, env.kind.as_str()) {
-                return Err(
+            let request = self.admission(host, &env)?;
+            if let Err(limited) = host.admit(&request) {
+                let mut refusal =
                     Refusal::new("rate_limited", "admission policy refused this write")
-                        .detail("retry_after_ms", retry_after_ms)
-                        .into(),
-                );
+                        .detail("retry_after_ms", limited.retry_after_ms);
+                if let Some(limit) = limited.limit {
+                    refusal = refusal.detail("limit", limit);
+                }
+                return Err(refusal.into());
             }
 
             // 6. edge check
@@ -245,6 +316,47 @@ impl<S: Signer> Board<S> {
             // 8. kind rules, 9. commit
             self.apply(host, &env, now).map(Sent::Committed)
         })
+    }
+
+    /// The facts admission policy decides on (see [`Admission`]).
+    fn admission(&self, host: &mut dyn Host, env: &Envelope) -> Result<Admission> {
+        let leased = matches!(env.kind, Kind::Claim | Kind::Heartbeat);
+        let mut a = Admission {
+            board: self.id.clone(),
+            sender: env.sender.clone(),
+            kind: env.kind.as_str().to_owned(),
+            recipient: env.recipient.clone(),
+            card: env.card_id.clone(),
+            bytes: env.canonical.len() as i64,
+            lease_ms: leased.then(|| env.payload_int("lease_ms").unwrap_or(LEASE_MS_DEFAULT)),
+            stored_bytes: stored_bytes(host)?,
+            ..Admission::default()
+        };
+        if env.kind.is_agent() {
+            a.waiting = Some(waiting(host, &env.recipient)?);
+        }
+        if env.kind == Kind::Heartbeat
+            && let Some(id) = &env.card_id
+            && let Some(card) = Card::load(host, id)?
+            && card.holder.is_some()
+            && let Some(expires) = card.lease_expires_at
+            && let Some(held) = held_lease_ms(host, id)?
+        {
+            a.renewed_at = Some(expires - held);
+            a.held_lease_ms = Some(held);
+        }
+        a.finishing = match env.kind {
+            Kind::Heartbeat => true,
+            Kind::Transition => env
+                .payload_str("to")
+                .is_some_and(|to| TERMINAL.contains(&to)),
+            _ => match &env.reply_to {
+                Some(reply_to) => stored_message(host, &env.recipient, reply_to)?
+                    .is_some_and(|m| m.kind == "assign" && !m.closed && m.recipient == env.sender),
+                None => false,
+            },
+        };
+        Ok(a)
     }
 
     /// Commit `card.expire` for a card whose lease has passed, in its own
@@ -786,6 +898,12 @@ impl<S: Signer> Board<S> {
                 env.hash.as_str().into(),
                 env.canonical.as_str().into(),
             ],
+        )?;
+        // Counted from the row when missing, so this only adds to a total
+        // that already holds every earlier message.
+        host.sql(
+            "UPDATE board_usage SET v = v + ? WHERE k = ?",
+            &[(env.canonical.len() as i64).into(), STORED_BYTES.into()],
         )?;
         if env.kind == Kind::Result
             && let Some(req) = stored_message(

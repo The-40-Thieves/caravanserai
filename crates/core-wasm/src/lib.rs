@@ -20,8 +20,8 @@
 
 use caravanserai_core::jcs::{self, Value};
 use caravanserai_core::{
-    Approval, Board, CardQuery, Committed, Ed25519Signer, Error, Host, HostError, HostSigner,
-    Refusal, Sent, Signer, Sql, b64url, b64url_decode, ready_value,
+    Admission, Approval, Board, CardQuery, Committed, Ed25519Signer, Error, Host, HostError,
+    HostSigner, Limited, Refusal, Sent, Signer, Sql, b64url, b64url_decode, ready_value,
 };
 use std::cell::RefCell;
 
@@ -192,22 +192,49 @@ impl<F: FnMut(&str) -> String> Host for JsonHost<F> {
         self.ask(req).ok().and_then(|v| field(&v, "allow").cloned()) == Some(Value::Bool(true))
     }
 
-    fn admit(&mut self, sender: &str, kind: &str) -> Result<(), u64> {
+    fn admit(&mut self, a: &Admission) -> Result<(), Limited> {
+        let opt = |v: Option<i64>| v.map_or(Value::Null, num);
+        let request = o(vec![
+            ("board", st(&a.board)),
+            ("sender", st(&a.sender)),
+            ("kind", st(&a.kind)),
+            ("recipient", st(&a.recipient)),
+            ("card", a.card.as_deref().map_or(Value::Null, st)),
+            ("bytes", num(a.bytes)),
+            ("lease_ms", opt(a.lease_ms)),
+            ("waiting", opt(a.waiting)),
+            ("stored_bytes", num(a.stored_bytes)),
+            ("renewed_at", opt(a.renewed_at)),
+            ("held_lease_ms", opt(a.held_lease_ms)),
+            ("finishing", Value::Bool(a.finishing)),
+        ]);
         let v = self
-            .ask(o(vec![("admit", Value::Array(vec![st(sender), st(kind)]))]))
-            .map_err(|_| 1_000u64)?;
-        // `{}` admits; `{"retry_after_ms": n}` limits. A retry_after_ms that
-        // is present but not a non-negative integer is a broken reply: the
-        // call fails (host_error) rather than letting the request through.
+            .ask(o(vec![("admit", request)]))
+            .map_err(|_| Limited::from(1_000))?;
+        // `{}` admits; `{"retry_after_ms": n}` limits, with an optional
+        // `limit` naming which. A retry_after_ms that is present but not a
+        // non-negative integer, or a limit that is not a short string, is a
+        // broken reply: the call fails (host_error) rather than letting the
+        // request through.
+        let malformed = |host: &mut Self, what: &str| {
+            host.failed
+                .get_or_insert_with(|| format!("host sent a malformed {what}"));
+            Err(Limited::from(1_000))
+        };
         match field(&v, "retry_after_ms") {
             None => Ok(()),
             Some(_) => match field_int(&v, "retry_after_ms") {
-                Some(ms) if ms >= 0 => Err(ms as u64),
-                _ => {
-                    self.failed
-                        .get_or_insert_with(|| "host sent a malformed retry_after_ms".to_owned());
-                    Err(1_000)
-                }
+                Some(ms) if ms >= 0 => match field(&v, "limit") {
+                    None => Err(Limited::from(ms as u64)),
+                    Some(Value::String(name)) if !name.is_empty() && name.len() <= 64 => {
+                        Err(Limited {
+                            retry_after_ms: ms as u64,
+                            limit: Some(name.clone()),
+                        })
+                    }
+                    Some(_) => malformed(self, "limit"),
+                },
+                _ => malformed(self, "retry_after_ms"),
             },
         }
     }

@@ -401,6 +401,9 @@ impl<S: Signer> Board<S> {
                     host.sql(&statement, row)?;
                 }
             }
+            // Admission's running totals are counted again from the imported
+            // messages, in the import's own transaction.
+            host.sql(crate::schema::COUNT_STORED_BYTES, &[])?;
             let head = receipts[count - 1][1]
                 .text()
                 .ok_or_else(|| Error::Host(HostError("receipt hash vanished".to_owned())))?

@@ -29,7 +29,7 @@ use crate::{Error, Host, HostError, Refusal, Result, Sql};
 pub const VERSION_KEY: &str = "schema_version";
 
 /// The schema version this build writes, and the newest it can open.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// One forward step of the store schema.
 #[derive(Debug, Clone, Copy)]
@@ -45,11 +45,28 @@ pub struct Migration {
 }
 
 /// Every migration, oldest first. The last one's version is [`SCHEMA_VERSION`].
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "baseline",
-    statements: DDL,
-}];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "baseline",
+        statements: DDL,
+    },
+    Migration {
+        version: 2,
+        name: "board usage",
+        // Running totals admission policy reads (threat model section 6).
+        // Opening the board counts a missing total (`init_with`), so a
+        // refused write never has to count it.
+        statements: &[
+            "CREATE TABLE IF NOT EXISTS board_usage (k TEXT PRIMARY KEY, v INTEGER NOT NULL)",
+        ],
+    },
+];
+
+/// Count the canonical bytes of every stored envelope into `board_usage`,
+/// replacing any total there.
+pub(crate) const COUNT_STORED_BYTES: &str = "INSERT OR REPLACE INTO board_usage (k, v) \
+     SELECT 'stored_bytes', COALESCE(SUM(length(CAST(envelope AS BLOB))), 0) FROM messages";
 
 const DDL: &[&str] = &[
     // Board identity, chain head, delivery epoch.

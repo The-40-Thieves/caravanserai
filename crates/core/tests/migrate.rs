@@ -14,10 +14,12 @@ use common::*;
 const A: &str = "alice";
 const B: &str = "bob";
 
-/// A test-only version 2: a new index on receipts, a column on messages
+/// A test-only next version: a new index on receipts, a column on messages
 /// and on cards, and a new table. Nothing a receipt covers changes.
+const NEXT: i64 = SCHEMA_VERSION + 1;
+
 const V2: Migration = Migration {
-    version: 2,
+    version: NEXT,
     name: "test-only",
     statements: &[
         "CREATE INDEX IF NOT EXISTS receipts_by_hash ON receipts (hash)",
@@ -156,7 +158,7 @@ fn an_unversioned_store_is_stamped_as_the_baseline_without_rewriting_data() {
     let schema = rows(&mut f, "SELECT name, sql FROM sqlite_master ORDER BY name");
 
     init(&mut f, MIGRATIONS).unwrap();
-    assert_eq!(version(&mut f), Some("1".to_owned()));
+    assert_eq!(version(&mut f), Some(SCHEMA_VERSION.to_string()));
     assert_eq!(covered(&mut f), before, "byte for byte");
     assert_eq!(
         rows(&mut f, "SELECT name, sql FROM sqlite_master ORDER BY name"),
@@ -166,6 +168,27 @@ fn an_unversioned_store_is_stamped_as_the_baseline_without_rewriting_data() {
     // And the board still writes, continuing the chain.
     f.send(A, &env("m3", B, "message", "", "{}")).receipt();
     verify(&mut f);
+}
+
+#[test]
+fn migration_2_counts_the_stored_bytes_of_a_version_1_store() {
+    let mut f = chain();
+    // A version 1 store: no usage table yet.
+    f.host.sql("DROP TABLE board_usage", &[]).unwrap();
+    f.host
+        .sql("UPDATE meta SET v = '1' WHERE k = ?", &[VERSION_KEY.into()])
+        .unwrap();
+
+    init(&mut f, MIGRATIONS).unwrap();
+    assert_eq!(version(&mut f), Some(SCHEMA_VERSION.to_string()));
+    // Counted by the migration, so no write (or refused write) counts it.
+    assert_eq!(
+        rows(&mut f, "SELECT v FROM board_usage WHERE k = 'stored_bytes'"),
+        rows(
+            &mut f,
+            "SELECT SUM(length(CAST(envelope AS BLOB))) FROM messages"
+        )
+    );
 }
 
 #[test]
@@ -201,7 +224,7 @@ fn every_migration_keeps_the_receipt_chain_verifiable_byte_for_byte() {
         }
         let before = covered(&mut f);
         init(&mut f, &with_v2()).unwrap();
-        assert_eq!(version(&mut f), Some("2".to_owned()));
+        assert_eq!(version(&mut f), Some(NEXT.to_string()));
         assert_eq!(covered(&mut f), before, "byte for byte");
         verify(&mut f);
         // The migration did run.
@@ -224,12 +247,12 @@ fn a_newer_store_is_refused_and_never_touched() {
     let mut f = chain();
     init(&mut f, &with_v2()).unwrap();
     let before = layout(&mut f);
-    // This build only knows version 1. Run init outside any transaction, so
+    // This build does not know the next version. Run init outside any transaction, so
     // anything it wrote would stay.
     let board = &f.board;
     let e = board.init(&mut f.host, &[7; 16]).unwrap_err();
     let message = refusal_message(e);
-    assert!(message.contains("version 2"), "{message}");
+    assert!(message.contains(&format!("version {NEXT}")), "{message}");
     assert!(
         message.contains(&format!("build's {SCHEMA_VERSION}")),
         "{message}"
@@ -261,7 +284,7 @@ fn a_migration_that_would_rewrite_a_receipt_is_refused_and_rolled_back() {
     let before = layout(&mut f);
     let covered_before = covered(&mut f);
     let bad = Migration {
-        version: 2,
+        version: NEXT,
         name: "rewrites receipts",
         statements: &[
             "CREATE TABLE IF NOT EXISTS scratch (x INTEGER)",
@@ -284,8 +307,8 @@ fn migrations_out_of_order_are_refused() {
     let mut f = chain();
     let before = layout(&mut f);
     let skipped = Migration {
-        version: 3,
-        name: "skips 2",
+        version: NEXT + 1,
+        name: "skips a version",
         statements: &["CREATE TABLE IF NOT EXISTS scratch (x INTEGER)"],
     };
     let mut list = MIGRATIONS.to_vec();

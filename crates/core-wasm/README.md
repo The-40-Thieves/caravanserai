@@ -73,7 +73,7 @@ expiries and cascades included, carries `wake` events for the shell to send;
 | `{"sql", "params"}` | `{"rows": [[...], ...]}`; values are `null`, integers or strings |
 | `{"now": true}` | `{"now": <ms>}` |
 | `{"edge": [sender, recipient, action]}` | `{"allow": bool}` |
-| `{"admit": [sender, kind]}` | `{}` to admit, `{"retry_after_ms": n}` to rate-limit |
+| `{"admit": {board, sender, kind, recipient, card, bytes, lease_ms, waiting, stored_bytes, renewed_at, held_lease_ms, finishing}}` | `{}` to admit, `{"retry_after_ms": n, "limit"?: name}` to rate-limit |
 | `{"approve": <stored envelope>}` | `{"approval": "allow" \| "deny"}` or `{"approval": "hold", "ref": ...}` |
 | `{"sign": <base64url message>}` | `{"sig": <base64url of the 64-byte Ed25519 signature>}` |
 

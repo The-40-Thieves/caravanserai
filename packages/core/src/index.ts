@@ -1,6 +1,10 @@
 // Loader for the board core: one wasm module, a JSON request in and a JSON
 // response out. See crates/core-wasm/src/lib.rs for the ABI.
 
+import type { AdmitRequest, Limited } from "./admission";
+
+export type { AdmitRequest, Limited } from "./admission";
+
 /** A value bound to or read from SQLite through the host. */
 export type SqlValue = null | number | string;
 
@@ -9,8 +13,11 @@ export interface Host {
   sql(statement: string, params: SqlValue[]): SqlValue[][];
   now(): number;
   edge(sender: string, recipient: string, action: string): boolean;
-  /** Return a retry delay in ms to rate-limit, or undefined to admit. */
-  admit(sender: string, kind: string): number | undefined;
+  /**
+   * Admission (section 7 step 5): undefined to admit; a retry delay in ms,
+   * or one with the name of the limit, to refuse with `rate_limited`.
+   */
+  admit(request: AdmitRequest): number | Limited | undefined;
   approve(stored: unknown): { approval: "allow" | "deny" } | { approval: "hold"; ref: string };
   /**
    * Receipt signer (spec/v1.md section 14). Synchronous: returns the 64-byte
@@ -62,9 +69,9 @@ function hostAnswer(host: Host, req: Json): Json {
     return { allow: host.edge(s, r, a) };
   }
   if ("admit" in req) {
-    const [s, k] = req.admit as [string, string];
-    const ms = host.admit(s, k);
-    return ms === undefined ? {} : { retry_after_ms: ms };
+    const out = host.admit(req.admit as AdmitRequest);
+    if (out === undefined) return {};
+    return typeof out === "number" ? { retry_after_ms: out } : { retry_after_ms: out.retry_after_ms, limit: out.limit };
   }
   if ("approve" in req) return host.approve(req.approve);
   if ("sign" in req) {

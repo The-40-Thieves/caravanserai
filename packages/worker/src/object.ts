@@ -8,6 +8,7 @@
 
 import { Board, checkKey, type Committed, movedTo, type Policy, type Store, storedHomeRecord } from "@caravanserai/core/board";
 import { Core, type Signer, type SqlValue } from "@caravanserai/core";
+import { type HostLimits, rateLimited } from "@caravanserai/core/admission";
 import { ULID } from "@caravanserai/core/ulid";
 import { Lifecycle, type LifecycleJobContext, type LifecycleJobOutcome } from "agents/lifecycle";
 import { DurableObject } from "cloudflare:workers";
@@ -22,6 +23,8 @@ type Json = Record<string, unknown>;
 interface Open {
   board: Board;
   now: () => number;
+  /** The policy's admission limits, for reads and wake streams. */
+  admission?: HostLimits;
 }
 
 /** The one job that expires leases: re-timed to the next lease on every change. */
@@ -167,7 +170,7 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
     }
 
     async inbox(agent: string, limit?: number): Promise<Json> {
-      return this.#with((o) => o.board.read(limit === undefined ? { op: "inbox", agent } : { op: "inbox", agent, limit }));
+      return this.#with((o) => this.#limitRead(o, agent) ?? o.board.read(limit === undefined ? { op: "inbox", agent } : { op: "inbox", agent, limit }));
     }
 
     async ack(agent: string, epoch: string, through: number): Promise<Json> {
@@ -175,7 +178,7 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
     }
 
     async ready(agent: string, limit?: number): Promise<Json> {
-      return this.#with((o) => o.board.read(limit === undefined ? { op: "ready", agent } : { op: "ready", agent, limit }));
+      return this.#with((o) => this.#limitRead(o, agent) ?? o.board.read(limit === undefined ? { op: "ready", agent } : { op: "ready", agent, limit }));
     }
 
     async cards(agent: string, query: { card?: string; state?: string; after_updated?: number; after?: string; limit?: number }): Promise<Json> {
@@ -196,7 +199,8 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
       if (!opened.open) return opened.refused;
       const open = opened.open;
       let settled: Settled;
-      do settled = this.#settle(open);
+      // Unpaced: the caller asked for everything now.
+      do settled = this.#settle(open, false);
       while (settled.state === "more");
       await this.#schedule(settled.at);
       return settled.state === "done" ? { ok: {} } : { host_error: "lease expiry failed; see onError" };
@@ -370,6 +374,8 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
       const opened = this.#opened();
       // 1011: a server error, which a client retries with backoff.
       if (!opened.open) return closedSocket("error" in opened.refused ? CLOSE.forbidden : 1011, "board unavailable");
+      // Too many streams for this agent: 1013, try again later.
+      if (opened.open.admission?.wake(this.ctx.getWebSockets(agent).length)) return closedSocket(1013, "too many wake streams");
       const params = new URL(request.url).searchParams;
       const v = params.get("v");
       if (v === null) return closedSocket(CLOSE.malformed, "v is required");
@@ -423,7 +429,8 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
       // A board that cannot open now is looked at again later.
       if (!opened.open) return "host_error" in opened.refused ? { rescheduleAt: Date.now() + RETRY_MS } : undefined;
       const settled = this.#settle(opened.open);
-      if (settled.state === "more") return "yield";
+      // More to do: right away, or when the cascade pacer allows.
+      if (settled.state === "more") return settled.at !== null && settled.at > Date.now() ? { rescheduleAt: settled.at } : "yield";
       return settled.at === null ? undefined : { rescheduleAt: settled.at };
     }
 
@@ -474,11 +481,12 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
         onCommit: (c) => this.#wake(c),
         onCommitError: (e) => report(e, { board, during: "wake" }),
         id: board,
+        pacer: policy.admission?.pacer(board),
       });
       const init = shell.init();
       if (!("ok" in init)) throw new Error(`board ${board} store refused: ${JSON.stringify(init)}`);
       checkKey(board, opened.ok.key, shell.lastReceipt());
-      const loaded = { board: shell, now: () => policy.now() };
+      const loaded: Open = { board: shell, now: () => policy.now(), admission: policy.admission };
       this.#open = loaded;
       return { ...loaded, key: opened.ok.key };
     }
@@ -538,8 +546,14 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
     }
 
     /** One settle pass (settle.ts), its failures reported as lease expiry. */
-    #settle(open: Open): Settled {
-      return settle(open, (e) => report(e, { board: this.#name(), during: "lease expiry" }));
+    #settle(open: Open, paced = true): Settled {
+      return settle(open, (e) => report(e, { board: this.#name(), during: "lease expiry" }), paced);
+    }
+
+    /** A read refused by the board's read limit, or undefined to go ahead. */
+    #limitRead(open: Open, agent: string): Json | undefined {
+      const limited = open.admission?.read(this.#name(), agent);
+      return limited ? rateLimited(limited) : undefined;
     }
 
     /** Point the expiry job at `at`, or cancel it when no lease is held. */

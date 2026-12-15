@@ -5,8 +5,8 @@
 
 use caravanserai_core::jcs::{self, Value};
 use caravanserai_core::{
-    Approval, Board, Committed, Ed25519Signer, Error, Host, HostError, Refusal, Sent, Signer, Sql,
-    WakeEvent,
+    Admission, Approval, Board, Committed, Ed25519Signer, Error, Host, HostError, Limited, Refusal,
+    Sent, Signer, Sql, WakeEvent,
 };
 use rusqlite::types::ValueRef;
 use std::collections::{HashMap, HashSet};
@@ -19,6 +19,10 @@ pub struct TestHost {
     pub now: i64,
     pub edges: HashSet<(String, String, String)>,
     pub rate_limited: HashMap<String, u64>,
+    /// Every admission request, in order.
+    pub admitted: Vec<Admission>,
+    /// The limit a rate_limited refusal names.
+    pub limit_name: Option<String>,
     pub approvals: HashMap<String, Approval>,
     pub sql_calls: usize,
 }
@@ -30,6 +34,8 @@ impl TestHost {
             now: T0,
             edges: HashSet::new(),
             rate_limited: HashMap::new(),
+            admitted: Vec::new(),
+            limit_name: None,
             approvals: HashMap::new(),
             sql_calls: 0,
         }
@@ -94,9 +100,13 @@ impl Host for TestHost {
             .contains(&(sender.into(), recipient.into(), action.into()))
     }
 
-    fn admit(&mut self, sender: &str, _kind: &str) -> Result<(), u64> {
-        match self.rate_limited.get(sender) {
-            Some(ms) => Err(*ms),
+    fn admit(&mut self, request: &Admission) -> Result<(), Limited> {
+        self.admitted.push(request.clone());
+        match self.rate_limited.get(&request.sender) {
+            Some(ms) => Err(Limited {
+                retry_after_ms: *ms,
+                limit: self.limit_name.clone(),
+            }),
             None => Ok(()),
         }
     }
