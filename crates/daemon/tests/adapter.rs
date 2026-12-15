@@ -644,6 +644,86 @@ async fn the_a2a_adapter_sends_one_message_per_wake() {
     assert_ne!(id(&wake(&[5, 6], None)), id(&wake(&[5, 7], None)));
 }
 
+#[tokio::test]
+async fn a2a_errors_show_only_the_endpoint_origin() {
+    // A secret in the path or query must reach no error message.
+    let secret = "s3cr3t-path-part";
+    let query = "k3y-in-query";
+    let (url, _seen) = serve(Arc::new(|req: &Value| {
+        (200, json!({ "jsonrpc": "2.0", "id": req["id"], "error": { "code": -32001, "message": "busy" } }))
+    }))
+    .await;
+    let adapter = A2aAdapter::new(A2aWake {
+        url: format!("{url}/a2a/{secret}?key={query}"),
+        token: None,
+        timeout: Duration::from_secs(5),
+    })
+    .unwrap();
+    let err = adapter.start(&wake(&[3], None)).await.err().unwrap();
+    assert!(err.starts_with(&format!("POST {url}: ")), "{err}");
+    assert!(!err.contains(secret) && !err.contains(query), "{err}");
+
+    // An HTTP failure status.
+    let (url, _seen) = serve(Arc::new(|_: &Value| (500, json!({})))).await;
+    let adapter = A2aAdapter::new(A2aWake {
+        url: format!("{url}/a2a/{secret}?key={query}"),
+        token: None,
+        timeout: Duration::from_secs(5),
+    })
+    .unwrap();
+    let err = adapter.start(&wake(&[3], None)).await.err().unwrap();
+    assert!(err.contains("HTTP 500"), "{err}");
+    assert!(!err.contains(secret) && !err.contains(query), "{err}");
+
+    // A connection that fails: reqwest's own error names the URL unless
+    // it is stripped.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let adapter = A2aAdapter::new(A2aWake {
+        url: format!("http://127.0.0.1:{port}/a2a/{secret}?key={query}"),
+        token: None,
+        timeout: Duration::from_secs(5),
+    })
+    .unwrap();
+    let err = adapter.start(&wake(&[3], None)).await.err().unwrap();
+    assert!(
+        err.starts_with(&format!("POST http://127.0.0.1:{port}: ")),
+        "{err}"
+    );
+    assert!(!err.contains(secret) && !err.contains(query), "{err}");
+}
+
+#[test]
+fn debug_output_shows_only_the_endpoint_origin() {
+    let cfg = A2aWake {
+        url: "https://agent.example:8443/a2a/s3cr3t-path-part?key=k3y-in-query".into(),
+        token: None,
+        timeout: Duration::from_secs(5),
+    };
+    let adapter = A2aAdapter::new(cfg.clone()).unwrap();
+    for shown in [format!("{cfg:?}"), format!("{adapter:?}")] {
+        assert!(shown.contains("https://agent.example:8443"), "{shown}");
+        assert!(!shown.contains("s3cr3t-path-part"), "{shown}");
+        assert!(!shown.contains("k3y-in-query"), "{shown}");
+    }
+}
+
+#[test]
+fn the_redacted_origin_keeps_scheme_host_and_port_only() {
+    use caravanserai_daemon::adapter::a2a::redacted_origin;
+    assert_eq!(
+        redacted_origin("https://agent.example/a2a/secret?token=x"),
+        "https://agent.example"
+    );
+    assert_eq!(
+        redacted_origin("http://127.0.0.1:8080/x?y=z"),
+        "http://127.0.0.1:8080"
+    );
+    assert_eq!(redacted_origin("http://[::1]:9/p"), "http://[::1]:9");
+    assert_eq!(redacted_origin("not a url secret"), "the A2A endpoint");
+}
+
 /// What the fake ACP agent did.
 #[derive(Default)]
 struct AgentLog {

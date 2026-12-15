@@ -130,13 +130,57 @@ CREATE INDEX pickups_by_card ON pickups (board, card);
 CREATE INDEX pickups_by_session ON pickups (session);
 ";
 
+/// Create `dir` private to this user, or check that an existing one is.
+/// Missing parents are created with the default mode; only `dir` itself is
+/// made private.
+#[cfg(unix)]
+pub fn private_dir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let cannot_create =
+        |e: std::io::Error| StoreError(format!("cannot create {}: {e}", dir.display()));
+    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(cannot_create)?;
+    }
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => {}
+        Err(e) => return Err(cannot_create(e)),
+    }
+    let mode = std::fs::metadata(dir)
+        .map_err(|e| StoreError(format!("cannot read {}: {e}", dir.display())))?
+        .permissions()
+        .mode();
+    if mode & 0o077 != 0 {
+        return Err(StoreError(format!(
+            "the state directory {} is open to other users (mode {:o}); it will hold keys, so make it private: chmod 700 {}",
+            dir.display(),
+            mode & 0o777,
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Create `dir`. On Windows it inherits its parent's ACL, which inside the
+/// user profile is private to the user.
+#[cfg(not(unix))]
+pub fn private_dir(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| StoreError(format!("cannot create {}: {e}", dir.display())))
+}
+
 impl Store {
     /// Open or create the store at `path`, in WAL mode.
+    ///
+    /// The state directory must be private: on Unix it is created with mode
+    /// 0700, and an existing one that group or others can use is refused.
+    /// On Windows it inherits its ACL, so it belongs inside the user profile.
     pub fn open(path: &Path) -> Result<Store> {
-        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir)
-                .map_err(|e| StoreError(format!("cannot create {}: {e}", dir.display())))?;
-        }
+        let dir = path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        private_dir(dir)?;
         let conn = Connection::open(path)?;
         // Before anything that takes a lock, so a second process opening the
         // store waits instead of failing at once on the switch to WAL.
