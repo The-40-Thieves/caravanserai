@@ -9,7 +9,7 @@ use caravanserai_core::federation::{
     check_time, frame, ulid_ms, verify_reply,
 };
 use caravanserai_core::jcs::Value;
-use caravanserai_core::{Board, Ed25519Signer, Error, Refusal, obj};
+use caravanserai_core::{Board, Ed25519Signer, Error, ReadyCard, Refusal, obj, ready_value};
 use common::*;
 
 const A: &str = "alice";
@@ -694,4 +694,71 @@ fn the_deepest_envelope_still_crosses_in_a_forward_and_an_answer() {
         "]".repeat(federation::FRAME_DEPTH)
     );
     assert_eq!(dropped(&past, asker.key_id(), T0).check, 1);
+}
+
+#[test]
+fn a_ready_answer_keeps_every_card_that_fits_with_one_wrapper() {
+    let mut f = messaging();
+    let asker = machine(2);
+    f.host.peer_allow(asker.key_id(), B);
+    for k in ["card.create", "card.claim"] {
+        f.host.allow(A, "@board", k);
+        f.host.allow(B, "@board", k);
+    }
+    // Pick the second title so the whole answer result is 5 bytes under
+    // the budget: both cards fit, but only if the wrapper counts once.
+    let card = |id: &str, len: usize| ReadyCard {
+        id: id.into(),
+        generation: 1,
+        title: "t".repeat(len),
+        owner: A.into(),
+    };
+    let size = |b: usize| {
+        caravanserai_core::jcs::canonicalize(&ready_value(&[card("T1", 200_000), card("T2", b)]))
+            .unwrap()
+            .len()
+    };
+    let second = 1 + (federation::QUERY_INBOX_BYTES - 5 - size(1));
+    assert_eq!(size(second), federation::QUERY_INBOX_BYTES - 5);
+    for (id, len) in [("T1", 200_000), ("T2", second)] {
+        f.send(
+            A,
+            &card_env(
+                &format!("create-{id}"),
+                "card.create",
+                &format!(r#"{{"id":"{id}"}}"#),
+                &format!(r#"{{"title":"{}","owner":"alice"}}"#, "t".repeat(len)),
+            ),
+        )
+        .receipt();
+    }
+    let ready = query(&mut f, asker.key_id(), B, QueryTool::Ready, "{}").unwrap();
+    match get(&ready, &["cards"]) {
+        Value::Array(c) => assert_eq!(c.len(), 2),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn the_largest_inbox_item_fits_an_answer() {
+    // The longest sender and message_id, and a payload of characters that
+    // escape to six canonical bytes each, close to the envelope limit.
+    let sender = "a".repeat(256);
+    let mut f = Fixture::new();
+    f.host.allow(&sender, B, "message");
+    let (home, asker) = (machine(1), machine(2));
+    f.host.peer_allow(asker.key_id(), B);
+    let id = "m".repeat(128);
+    let text = "\\u0001".repeat(43_000);
+    f.send(
+        &sender,
+        &env(&id, B, "message", "", &format!(r#"{{"text":"{text}"}}"#)),
+    )
+    .receipt();
+    let inbox = query(&mut f, asker.key_id(), B, QueryTool::Inbox, "{}").unwrap();
+    assert_eq!(items(&inbox), 1);
+    let answer = answer_frame(&home, asker.key_id(), inbox);
+    assert!(answer.len() > 258_000, "{} bytes", answer.len());
+    assert!(answer.len() <= MAX_FRAME_BYTES, "{} bytes", answer.len());
+    check_frame(answer.as_bytes(), asker.key_id(), T0).unwrap();
 }

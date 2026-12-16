@@ -667,11 +667,15 @@ impl<S: Signer> Board<S> {
                 // answer within the frame as inbox does, measured on each
                 // card's canonical bytes (escapes included). One card always
                 // fits.
-                let mut wire = 0;
+                // `{"cards":[a,b]}`: the wrapper once, each card's own bytes,
+                // and a comma between cards.
+                let wrapper = canonical(&read::ready_value(&[])).len();
+                let mut wire = wrapper - 1;
                 let fit = cards
                     .iter()
                     .position(|c| {
-                        wire += canonical(&read::ready_value(std::slice::from_ref(c))).len();
+                        let one = canonical(&read::ready_value(std::slice::from_ref(c))).len();
+                        wire += one - wrapper + 1;
                         wire > QUERY_INBOX_BYTES
                     })
                     .unwrap_or(cards.len())
