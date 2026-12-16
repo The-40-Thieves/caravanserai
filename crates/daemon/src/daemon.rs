@@ -420,6 +420,7 @@ impl Daemon {
         let mut driver_done = false;
         let mut stopping = false;
         let mut end = None;
+        let mut refusals = Refusals::default();
         loop {
             tokio::select! {
                 biased;
@@ -430,6 +431,7 @@ impl Daemon {
                 event = events.next() => match event {
                     None => break,
                     Some(event) => {
+                        refusals.observe(&event, board, &agent.id);
                         if let Some(e) = self.on_event(event, board, home, &agent.id, &handle, wake).await {
                             end = Some(e);
                         }
@@ -495,13 +497,8 @@ impl Daemon {
                     tracing::debug!(%board, %agent, ?retry_in, attempt, ?last_code, "wake stream waiting to reconnect");
                     None
                 }
-                Status::Unauthorized { retry_in, attempt } => {
-                    tracing::warn!(
-                        %board, %agent, ?retry_in, attempt,
-                        "the board refused the token (4401); reading it again before the next connect"
-                    );
-                    None
-                }
+                // Logged by [`Refusals`].
+                Status::Unauthorized { .. } => None,
                 Status::Stopped { reason } => Some(match reason {
                     StopReason::App => SessionEnd::Shutdown,
                     StopReason::Closed(close::FORBIDDEN) => SessionEnd::Forbidden,
@@ -523,6 +520,69 @@ impl Daemon {
             .await
         {
             tracing::warn!(%board, %agent, error = %e, "cannot store the wake cursor");
+        }
+    }
+}
+
+/// How many 4401s in a row before the daemon logs an error (F-14).
+const REFUSALS_BEFORE_ERROR: u32 = 10;
+
+/// Counts the board's 4401 refusals of one agent's token in a row, and logs
+/// them: a warning for each of the first few, one error when the run reaches
+/// [`REFUSALS_BEFORE_ERROR`], and `debug` after that. The client keeps
+/// retrying at its backoff ceiling, so a token replaced at the issuer is
+/// picked up without a restart. A received event, or a failure that is not
+/// a 4401, ends the run.
+#[derive(Debug, Default)]
+struct Refusals {
+    count: u32,
+}
+
+/// What [`Refusals::observe`] logged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Logged {
+    Nothing,
+    Warn,
+    Error,
+    Debug,
+}
+
+impl Refusals {
+    fn observe(&mut self, event: &ClientEvent<Box<RawValue>>, board: &str, agent: &str) -> Logged {
+        let ClientEvent::Status(status) = event else {
+            self.count = 0;
+            return Logged::Nothing;
+        };
+        let (retry_in, attempt) = match status {
+            Status::Unauthorized { retry_in, attempt } => (*retry_in, *attempt),
+            // A socket that opens and is then closed with 4401 reports
+            // both; neither ends the run.
+            Status::Open | Status::Connecting => return Logged::Nothing,
+            _ => {
+                self.count = 0;
+                return Logged::Nothing;
+            }
+        };
+        self.count = self.count.saturating_add(1);
+        match self.count.cmp(&REFUSALS_BEFORE_ERROR) {
+            std::cmp::Ordering::Less => {
+                tracing::warn!(
+                    %board, %agent, ?retry_in, attempt,
+                    "the board refused the token (4401); reading it again before the next connect"
+                );
+                Logged::Warn
+            }
+            std::cmp::Ordering::Equal => {
+                tracing::error!(
+                    %board, %agent, refusals = self.count,
+                    "the board keeps refusing this agent's token (4401): it may be revoked or expired. Replace the token, or remove the agent from this daemon's config"
+                );
+                Logged::Error
+            }
+            std::cmp::Ordering::Greater => {
+                tracing::debug!(%board, %agent, ?retry_in, refusals = self.count, "the board refused the token again (4401)");
+                Logged::Debug
+            }
         }
     }
 }
@@ -565,4 +625,60 @@ enum SessionEnd {
     Forbidden,
     Fatal(String),
     Retry(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refused(attempt: u32) -> ClientEvent<Box<RawValue>> {
+        ClientEvent::Status(Status::Unauthorized {
+            retry_in: Duration::from_secs(30),
+            attempt,
+        })
+    }
+
+    fn observe_run(r: &mut Refusals, n: u32) -> Vec<Logged> {
+        (1..=n)
+            .flat_map(|i| {
+                // Each try opens, then is closed with 4401.
+                [
+                    r.observe(&ClientEvent::Status(Status::Connecting), "b", "a"),
+                    r.observe(&ClientEvent::Status(Status::Open), "b", "a"),
+                    r.observe(&refused(i), "b", "a"),
+                ]
+            })
+            .filter(|l| *l != Logged::Nothing)
+            .collect()
+    }
+
+    #[test]
+    fn a_run_of_refusals_logs_one_error() {
+        let mut r = Refusals::default();
+        let logged = observe_run(&mut r, 15);
+        let errors = logged.iter().filter(|l| **l == Logged::Error).count();
+        assert_eq!(errors, 1);
+        assert_eq!(logged[..9], [Logged::Warn; 9]);
+        assert_eq!(logged[9], Logged::Error);
+        assert_eq!(logged[10..], [Logged::Debug; 5]);
+    }
+
+    #[test]
+    fn another_failure_or_an_event_ends_the_run() {
+        let mut r = Refusals::default();
+        observe_run(&mut r, 9);
+        r.observe(
+            &ClientEvent::Status(Status::Waiting {
+                retry_in: Duration::from_secs(1),
+                attempt: 10,
+                last_code: None,
+            }),
+            "b",
+            "a",
+        );
+        // The count started over: nine more refusals are warnings only.
+        assert!(observe_run(&mut r, 9).iter().all(|l| *l == Logged::Warn));
+        r.observe(&ClientEvent::Reset, "b", "a");
+        assert_eq!(observe_run(&mut r, 10).last(), Some(&Logged::Error));
+    }
 }

@@ -110,6 +110,8 @@ When the daemon dials a home whose host is the ticket home's, it uses `dial`'s o
 
 Logs go to stderr. Set the filter with `RUST_LOG` (default `info`). Stdout carries only results.
 
+What the agent programs print (`command` stdout and stderr, `acp` stderr) is logged at `debug`, not `info`: it can hold file contents and paths, so the default log carries only the daemon's own events. Set `RUST_LOG=caravanserai_daemon::wake=debug` to see it. Each line is cut at 64 KiB.
+
 ### run
 
 ```bash
@@ -132,9 +134,11 @@ For an agent with no `wake` table, it prints one JSON line per new delivery:
 
 The line is a pointer, not the delivery. The session reads the full envelope and receipt with the `inbox` tool.
 
-The daemon remembers the highest `dseq` it printed per agent, so a restart prints nothing already printed. When the delivery epoch changes, it treats local state as stale and prints again from the inbox.
+The daemon remembers the highest `dseq` it printed per agent, so a restart prints nothing already printed. When the delivery epoch changes, it treats local state as stale and prints again from the inbox. An inbox page whose epoch is not a ULID is skipped with an error, since the epoch is quoted in wake prompts.
 
 It follows moves: a wake socket closed with 4403, or a call refused with `moved`, makes it fetch the newest home record, check it against the ticket's board key, and reconnect to the new home. Two valid home records with the same `since` (a fork) stop the board.
+
+A wake socket refused with 4401 reads the token again before the next try, so a rotated token file is picked up. After 10 refusals in a row the daemon logs one error naming the agent and board: the token is probably revoked or expired. It keeps retrying, at most 30 seconds apart, so a fixed token needs no restart.
 
 If any board stops for a reason other than shutdown, the daemon stops the others and exits with a failure, so a service manager notices.
 
@@ -258,6 +262,7 @@ cwd = "C:/work/caravanserai"
 | `permission` | no | How the daemon answers the agent's permission requests: `reject` (default) or `allow`. |
 | `connect_timeout_s` | no | The wait for `initialize`, `session/new` and the board connection. Default 60. |
 | `idle_timeout_s` | no | How long an idle session is kept for the next wake on its card. Default 600. |
+| `turn_timeout_s` | no | End the session, with the processes the agent started, when one prompt turn runs longer than this. Without it, a turn runs until the agent ends it. |
 | `mcp_check` | no | Refuse a session that never connects to the board. Default `true`. |
 
 <Warning>
@@ -271,7 +276,7 @@ For the first wake on a card, the daemon:
 3. Waits until the board accepted the session's MCP connection. An agent can start a session without a server it was given (`claude-agent-acp` 0.111 and later does, and reports it only in a notice), so the daemon checks for itself. A session that never connects is ended, and the wake fails.
 4. Sends the wake prompt with `session/prompt`.
 
-Later wakes on the card go to the same session as new prompts. A session idle for `idle_timeout_s`, or whose agent exited, is ended. After the board moves to a new home, the next wake on the card ends the old session and starts one at the new home.
+Later wakes on the card go to the same session as new prompts. A session idle for `idle_timeout_s`, or whose agent exited, is ended. Ending a session ends the agent and the processes it started: its process group on Unix, its process tree on Windows, the same as for `command`. After the board moves to a new home, the next wake on the card ends the old session and starts one at the new home.
 
 **The daemon never hands the agent a board token.** It serves the board's MCP server to the session through a proxy on a loopback port, with a random secret for that session. The proxy swaps the secret for the agent's board token on each request. Ending the session revokes the secret. This is also how the daemon sees the session connect.
 

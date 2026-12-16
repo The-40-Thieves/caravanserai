@@ -22,6 +22,7 @@
 pub mod a2a;
 pub mod acp;
 pub mod command;
+pub mod group;
 pub mod proxy;
 
 use std::collections::{HashMap, VecDeque};
@@ -439,30 +440,104 @@ impl Dispatcher for Router {
     }
 }
 
+/// The longest child output line the daemon logs (F-16). The rest of a
+/// longer line is dropped, and the line is marked as cut.
+pub(crate) const LOG_LINE_MAX: usize = 64 * 1024;
+
+/// One line read by [`next_line_lossy`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Line {
+    pub text: String,
+    /// The line was longer than the limit and `text` is only its start.
+    pub cut: bool,
+}
+
 /// The next line of `reader`, without its line ending, with bytes that are
-/// not UTF-8 replaced, so one bad line does not end the read. `None` at the
-/// end of the stream or on a read error.
+/// not UTF-8 replaced, so one bad line does not end the read. At most `max`
+/// bytes of a line are kept: the rest is read and dropped, so a child that
+/// never prints a newline cannot grow the daemon's memory. `None` at the end
+/// of the stream or on a read error.
 pub(crate) async fn next_line_lossy<R>(
     reader: &mut tokio::io::BufReader<R>,
     buf: &mut Vec<u8>,
-) -> Option<String>
+    max: usize,
+) -> Option<Line>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
     use tokio::io::AsyncBufReadExt;
     buf.clear();
-    match reader.read_until(b'\n', buf).await {
-        Ok(0) | Err(_) => None,
-        Ok(_) => {
-            let line = buf.strip_suffix(b"\n").unwrap_or(buf);
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
-            Some(String::from_utf8_lossy(line).into_owned())
+    // One byte more than `max`, so a line of exactly `max` bytes ending in
+    // CRLF still fits once its `\r` is stripped.
+    let keep = max.saturating_add(1);
+    let mut read_any = false;
+    let mut dropped = false;
+    loop {
+        let chunk = match reader.fill_buf().await {
+            Ok(c) => c,
+            Err(_) => return None,
+        };
+        if chunk.is_empty() {
+            if !read_any {
+                return None;
+            }
+            break;
+        }
+        read_any = true;
+        let (take, done) = match chunk.iter().position(|b| *b == b'\n') {
+            Some(i) => (i, true),
+            None => (chunk.len(), false),
+        };
+        let room = keep.saturating_sub(buf.len());
+        if take > room {
+            dropped = true;
+        }
+        buf.extend_from_slice(&chunk[..take.min(room)]);
+        reader.consume(if done { take + 1 } else { take });
+        if done {
+            break;
         }
     }
+    if !dropped && buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    let cut = dropped || buf.len() > max;
+    if cut {
+        buf.truncate(max);
+        // Do not end on part of a character: it would show as U+FFFD.
+        let whole = complete_utf8_prefix(buf);
+        buf.truncate(whole);
+    }
+    Some(Line {
+        text: String::from_utf8_lossy(buf).into_owned(),
+        cut,
+    })
 }
 
+/// The length of `bytes` without a trailing UTF-8 sequence that was cut
+/// short. Bytes that are not UTF-8 at all are left for the lossy decode.
+fn complete_utf8_prefix(bytes: &[u8]) -> usize {
+    let n = bytes.len();
+    // A sequence is at most 4 bytes: look back at most 3 for its lead byte.
+    for back in 1..=n.min(3) {
+        let b = bytes[n - back];
+        if b & 0xC0 == 0x80 {
+            continue; // a continuation byte
+        }
+        let len = match b {
+            0xC0..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF7 => 4,
+            _ => return n,
+        };
+        return if back < len { n - back } else { n };
+    }
+    n
+}
 /// Read a pipe line by line into the log, so a child's output never mixes
-/// with the daemon's stdout.
+/// with the daemon's stdout. Child output is logged at `debug` (F-13): it is
+/// whatever the agent prints, file contents and paths included, so the
+/// default log carries only the daemon's own events.
 pub(crate) fn log_lines<R>(pipe: R, agent: String, card: Option<String>, stream: &'static str)
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -470,18 +545,19 @@ where
     tokio::spawn(async move {
         let mut reader = tokio::io::BufReader::new(pipe);
         let mut buf = Vec::new();
-        while let Some(line) = next_line_lossy(&mut reader, &mut buf).await {
-            tracing::info!(
+        while let Some(line) = next_line_lossy(&mut reader, &mut buf, LOG_LINE_MAX).await {
+            tracing::debug!(
                 target: "caravanserai_daemon::wake",
                 %agent,
                 card = card.as_deref().unwrap_or("none"),
                 stream,
-                "{line}"
+                cut = line.cut,
+                "{}",
+                line.text
             );
         }
     });
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -492,10 +568,53 @@ mod tests {
         let mut reader = tokio::io::BufReader::new(input);
         let mut buf = Vec::new();
         let mut lines = Vec::new();
-        while let Some(l) = next_line_lossy(&mut reader, &mut buf).await {
-            lines.push(l);
+        while let Some(l) = next_line_lossy(&mut reader, &mut buf, LOG_LINE_MAX).await {
+            lines.push(l.text);
         }
         assert_eq!(lines, ["ok", "bad \u{fffd}\u{fffd} line", "after", "last"]);
+    }
+
+    #[tokio::test]
+    async fn a_long_line_is_cut_and_the_next_line_still_reads() {
+        let mut input = vec![b'x'; 40];
+        input.extend_from_slice(b"\nshort\r\n");
+        input.extend(std::iter::repeat_n(b'y', 25));
+        // A small buffer, so the long line spans several reads.
+        let mut reader = tokio::io::BufReader::with_capacity(7, &input[..]);
+        let mut buf = Vec::new();
+        let mut lines = Vec::new();
+        while let Some(l) = next_line_lossy(&mut reader, &mut buf, 16).await {
+            lines.push((l.text, l.cut));
+        }
+        assert_eq!(
+            lines,
+            [
+                ("x".repeat(16), true),
+                ("short".to_owned(), false),
+                ("y".repeat(16), true),
+            ]
+        );
+        assert!(buf.capacity() < 64, "the buffer grew past the limit");
+    }
+
+    #[tokio::test]
+    async fn a_crlf_line_of_exactly_the_limit_is_not_cut() {
+        let input = b"abcd\r\nabcde\r\nabc\xc3\xa9";
+        let mut reader = tokio::io::BufReader::new(&input[..]);
+        let mut buf = Vec::new();
+        let mut lines = Vec::new();
+        while let Some(l) = next_line_lossy(&mut reader, &mut buf, 4).await {
+            lines.push((l.text, l.cut));
+        }
+        assert_eq!(
+            lines,
+            [
+                ("abcd".to_owned(), false),
+                ("abcd".to_owned(), true),
+                // Cut inside the two-byte 'é': it is dropped whole.
+                ("abc".to_owned(), true),
+            ]
+        );
     }
     use serde_json::json;
 

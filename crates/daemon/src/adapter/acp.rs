@@ -36,9 +36,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 use tokio::sync::{oneshot, watch};
 
+use super::group::ProcessGroup;
 use super::proxy::{McpProxy, Registration};
 use super::{Adapter, MCP_SERVER_NAME, Run, Wake, log_lines};
 use crate::config::{AcpWake, Permission, TokenSource};
@@ -47,15 +48,21 @@ use crate::{BoxFut, Endpoint};
 /// The ACP protocol version the daemon speaks.
 pub const PROTOCOL_VERSION: i64 = 1;
 
+/// The longest ACP message the daemon reads from an agent's stdout (F-16).
+/// Larger than the log cap, because one message can carry a whole diff or
+/// tool result. A longer message is dropped; if it was the answer to a
+/// request, `turn_timeout_s` is what ends the wait.
+pub const ACP_LINE_MAX: usize = 16 * 1024 * 1024;
+
 type Reader = Box<dyn AsyncRead + Send + Unpin>;
 type Writer = Box<dyn AsyncWrite + Send + Unpin>;
 
 /// A started agent: its stdout, its stdin and, for a real process, the
-/// child (killed when dropped).
+/// child with its process group (ended, with what it started, when dropped).
 pub struct Spawned {
     pub reader: Reader,
     pub writer: Writer,
-    pub child: Option<Child>,
+    pub child: Option<ProcessGroup>,
 }
 
 /// Starts an agent for a wake. The default runs the configured program.
@@ -74,11 +81,16 @@ pub fn process_spawner(scrub: Vec<String>) -> Spawner {
         for name in &scrub {
             cmd.env_remove(name);
         }
+        // Its own process group, so ending the session ends what the agent
+        // started too (F-16), the same way as the command adapter.
+        #[cfg(unix)]
+        cmd.process_group(0);
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
+            // On Windows the ProcessGroup ends the program with its tree.
+            .kill_on_drop(cfg!(not(windows)))
             .spawn()
             .map_err(|e| format!("cannot start {}: {e}", cfg.program))?;
         if let Some(err) = child.stderr.take() {
@@ -89,7 +101,7 @@ pub fn process_spawner(scrub: Vec<String>) -> Spawner {
         Ok(Spawned {
             reader: Box::new(reader),
             writer: Box::new(writer),
-            child: Some(child),
+            child: Some(ProcessGroup::new(child)),
         })
     })
 }
@@ -150,8 +162,13 @@ impl AcpConn {
             // (and then skipped as not JSON) rather than ending the session.
             let mut reader = BufReader::new(spawned_reader);
             let mut buf = Vec::new();
-            while let Some(line) = super::next_line_lossy(&mut reader, &mut buf).await {
-                let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+            while let Some(line) = super::next_line_lossy(&mut reader, &mut buf, ACP_LINE_MAX).await
+            {
+                if line.cut {
+                    tracing::warn!(agent = %ctx.agent, max = ACP_LINE_MAX, "acp: skipped a message longer than the limit");
+                    continue;
+                }
+                let Ok(msg) = serde_json::from_str::<Value>(&line.text) else {
                     tracing::debug!(agent = %ctx.agent, "acp: a line that is not JSON");
                     continue;
                 };
@@ -472,7 +489,7 @@ struct Session {
     /// Signalled when a turn ends, so the reaper waits for it.
     turn_ended: Arc<tokio::sync::Notify>,
     _registration: Registration,
-    _child: Option<Child>,
+    _child: Option<ProcessGroup>,
 }
 
 impl Session {
@@ -765,9 +782,22 @@ impl Adapter for AcpAdapter {
                 through = wake.highest(),
                 "acp: sent a wake prompt"
             );
+            let limit = self.cfg.turn_timeout;
             let run: Run = Box::pin(async move {
                 let (session, card) = (turn.session.clone(), turn.card.clone());
-                match rx.await {
+                let answer = match limit {
+                    None => rx.await,
+                    Some(limit) => match tokio::time::timeout(limit, rx).await {
+                        Ok(answer) => answer,
+                        Err(_) => {
+                            // Left unfinished, the guard ends the session and,
+                            // with it, the agent's processes (F-16).
+                            tracing::warn!(session = %session.id, card = card.as_deref().unwrap_or("none"), ?limit, "acp: the turn ran past turn_timeout_s; ending the session");
+                            return;
+                        }
+                    },
+                };
+                match answer {
                     Ok(Ok(v)) => {
                         let stop = v
                             .get("stopReason")

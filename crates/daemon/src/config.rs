@@ -115,6 +115,10 @@ pub struct AcpWake {
     pub connect_timeout: std::time::Duration,
     /// How long an idle session is kept for the next wake on its card.
     pub idle_timeout: std::time::Duration,
+    /// The longest one prompt turn may run. When it passes, the session is
+    /// ended with the processes the agent started. None (the default): no
+    /// limit.
+    pub turn_timeout: Option<std::time::Duration>,
     /// Refuse a session whose agent does not connect to the board's MCP
     /// server within `connect_timeout`.
     pub mcp_check: bool,
@@ -263,6 +267,7 @@ struct RawWake {
     permission: Option<String>,
     connect_timeout_s: Option<u64>,
     idle_timeout_s: Option<u64>,
+    turn_timeout_s: Option<u64>,
     mcp_check: Option<bool>,
     url: Option<String>,
     token_file: Option<String>,
@@ -282,6 +287,7 @@ impl RawWake {
             ("permission", self.permission.is_some()),
             ("connect_timeout_s", self.connect_timeout_s.is_some()),
             ("idle_timeout_s", self.idle_timeout_s.is_some()),
+            ("turn_timeout_s", self.turn_timeout_s.is_some()),
             ("mcp_check", self.mcp_check.is_some()),
             ("url", self.url.is_some()),
             ("token_file", self.token_file.is_some()),
@@ -312,6 +318,7 @@ fn parse_wake(raw: RawWake, base: &Path, at: &str) -> Result<WakeConfig, String>
             "permission",
             "connect_timeout_s",
             "idle_timeout_s",
+            "turn_timeout_s",
             "mcp_check",
         ],
         "a2a" => &["url", "token_file", "token_env", "timeout_s"],
@@ -395,6 +402,10 @@ fn parse_wake(raw: RawWake, base: &Path, at: &str) -> Result<WakeConfig, String>
                 permission,
                 connect_timeout: seconds(raw.connect_timeout_s, "connect_timeout_s", 60)?,
                 idle_timeout: seconds(raw.idle_timeout_s, "idle_timeout_s", 600)?,
+                turn_timeout: match raw.turn_timeout_s {
+                    None => None,
+                    Some(s) => Some(seconds(Some(s), "turn_timeout_s", s)?),
+                },
                 mcp_check: raw.mcp_check.unwrap_or(true),
             }))
         }
