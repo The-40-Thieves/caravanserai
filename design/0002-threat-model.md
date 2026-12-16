@@ -339,7 +339,7 @@ As of 2026-12-16. Every High finding except the audit is fixed.
 | F-07, F-13, F-14, F-16 | Fixed | THE-2004 |
 | F-08 | Fixed (docs) | THE-2005 |
 | F-09 | Open | THE-1928 |
-| F-10 | Open: the daemon's receipt checks have no ticket yet; co-signing is THE-1925 | THE-1925 |
+| F-10 | Open: the daemon's receipt checks, and co-signing | THE-2006; THE-1925 |
 | F-11 | Warning fixed; encrypted seed transfer open | THE-2005; THE-1929 |
 | F-12, F-15 | Fixed (docs) | THE-2001 |
 | F-17 | Fixed | THE-2002 |
