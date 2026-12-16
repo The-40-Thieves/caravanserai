@@ -87,6 +87,11 @@ export interface HostOptions {
   signer?: (board: string) => Signer;
   /** Called for every failure the host handles on its own (expiry, cascades, wake listeners). */
   onError?: (error: unknown, context: { board: string; during: string }) => void;
+  /**
+   * Called with an operator warning: today, a moved board whose seed is
+   * still here (F-11). Default: `console.warn`. Never given the seed.
+   */
+  warn?: (message: string, context: { board: string }) => void;
   timers?: Timers;
   /**
    * This host's home locator for a board (section 12.2): an
@@ -282,6 +287,7 @@ export class BoardHost {
   readonly #signer: ((board: string) => Signer) | undefined;
   readonly #timers: Timers;
   readonly #onError: (error: unknown, context: { board: string; during: string }) => void;
+  readonly #warn: (message: string, context: { board: string }) => void;
   readonly #locator: ((board: string) => string) | undefined;
   readonly #lock: { path: string; db: Database };
   readonly #boards = new Map<string, Promise<Open>>();
@@ -311,6 +317,7 @@ export class BoardHost {
       clear: (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
     };
     this.#onError = options.onError ?? ((e, c) => console.error(`board ${c.board}: ${c.during} failed`, e));
+    this.#warn = options.warn ?? ((m) => console.warn(m));
     this.#locator = options.locator;
     this.#lock = lockHeld;
     this.#telemetry = { metrics: options.metrics ?? new Metrics(), ...(options.tracer && { tracer: options.tracer }) };
@@ -352,6 +359,7 @@ export class BoardHost {
           const gone = host.#readGone(board);
           if (gone) {
             host.#gone.set(board, gone);
+            host.#warnSeed(board, gone.home);
             continue;
           }
           await host.#open(board);
@@ -443,6 +451,16 @@ export class BoardHost {
    * reopen the store with, so a repeat throws.
    */
   async move(board: string, locator: string): Promise<Moved> {
+    try {
+      return await this.#move(board, locator);
+    } finally {
+      // Once the board has moved here, warn whether the export succeeded,
+      // failed or was made again by a repeat: the seed is still here.
+      if (this.#gone.get(board)?.home === locator) this.#warnSeed(board, locator);
+    }
+  }
+
+  async #move(board: string, locator: string): Promise<Moved> {
     this.#live();
     const gone = this.#gone.get(board);
     if (gone) return this.#reexport(board, locator, gone);
@@ -480,7 +498,28 @@ export class BoardHost {
         this.#closeSockets(board, CLOSE.forbidden, "board moved");
       }
     });
-    return "export" in moved ? moved : this.#reexport(board, locator, moved);
+    return "export" in moved ? moved : await this.#reexport(board, locator, moved);
+  }
+
+  /**
+   * Warn while a moved board's seed is still here (F-11): until releaseKey(),
+   * two homes can sign for the board. Nothing to warn about with a host
+   * signer, which keeps no local seed.
+   */
+  #warnSeed(board: string, home: string): void {
+    // Nothing here may fail the caller: a move has committed, and a moved
+    // board serves its home record without its key. So a key that cannot
+    // be read, a throwing `warn` and a throwing `onError` all stop here.
+    if (this.#signer) return;
+    try {
+      if (this.#keys.load(board) === undefined) return;
+      this.#warn(
+        `board ${board} has moved to ${home}, but this host still holds its seed. Call releaseKey("${board}") once the new home has committed its first write.`,
+        { board },
+      );
+    } catch (e) {
+      this.#report(e, { board, during: "warn" });
+    }
   }
 
   /** Whether this host has the board: live, moved away, or failed to open. */

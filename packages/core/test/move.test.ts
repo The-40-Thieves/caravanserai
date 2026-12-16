@@ -4,7 +4,7 @@
 // release wasm build (see smoke.test.ts).
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Policy } from "../src/bun";
@@ -33,7 +33,7 @@ afterEach(async () => {
 const at = (name: string) => (board: string) => `https://${name}.test/boards/${board}`;
 
 async function start(dir: string, more: Partial<HostOptions> = {}): Promise<BoardHost> {
-  const host = await BoardHost.start({ dir, wasm: readFileSync(WASM), policy: () => policy, onError: () => {}, ...more });
+  const host = await BoardHost.start({ dir, wasm: readFileSync(WASM), policy: () => policy, onError: () => {}, warn: () => {}, ...more });
   hosts.push(host);
   return host;
 }
@@ -91,6 +91,81 @@ describe.skipIf(!present)("Bun host: moving boards", () => {
     expect(again.boards()).toContain(board);
     await check(again);
     expect(record(await again.home(board))).toMatchObject({ home: at("b")(board) });
+  });
+
+  test("a moved board that still holds its seed is warned about, at the move and at start-up, until releaseKey", async () => {
+    const dir = tempDir();
+    const warnings: [string, string][] = [];
+    const warn = (m: string, c: { board: string }) => warnings.push([c.board, m]);
+    const a = await start(dir, { locator: at("a"), warn });
+    const { board } = await a.create();
+    const moved = await a.move(board, at("b")(board));
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]![0]).toBe(board);
+    expect(warnings[0]![1]).toContain("releaseKey");
+    expect(warnings[0]![1]).toContain(at("b")(board));
+    expect(warnings[0]![1]).not.toContain(moved.seed!);
+
+    // A repeat (as after an export that failed) warns again; a refused move
+    // elsewhere does not.
+    await a.move(board, at("b")(board));
+    expect(warnings).toHaveLength(2);
+    await expect(a.move(board, at("c")(board))).rejects.toThrow();
+    expect(warnings).toHaveLength(2);
+
+    // A restart with the seed still here warns again.
+    await stop(a);
+    const again = await start(dir, { locator: at("a"), warn });
+    expect(warnings).toHaveLength(3);
+    expect(warnings[2]![0]).toBe(board);
+
+    // Released: no warning at the next start.
+    await again.releaseKey(board);
+    await stop(again);
+    await start(dir, { locator: at("a"), warn });
+    expect(warnings).toHaveLength(3);
+  });
+
+  test("a warn callback that throws does not undo a move or stop start-up", async () => {
+    const dir = tempDir();
+    const errors: string[] = [];
+    const more = {
+      locator: at("a"),
+      warn: () => {
+        throw new Error("sink down");
+      },
+      onError: (_e: unknown, c: { during: string }) => errors.push(c.during),
+    };
+    const a = await start(dir, more);
+    const { board } = await a.create();
+    const moved = await a.move(board, at("b")(board));
+    expect(moved.seed).toMatch(/^[0-9a-f]{64}$/);
+    expect(errors).toEqual(["warn"]);
+    await stop(a);
+    const again = await start(dir, more);
+    expect(again.unavailable().size).toBe(0);
+    expect(again.moved(board)).toBe(at("b")(board));
+    expect(errors).toEqual(["warn", "warn"]);
+  });
+
+  test("a throwing onError or an unreadable old key does not fail a move or a restart", async () => {
+    const dir = tempDir();
+    const boom = () => {
+      throw new Error("sink down");
+    };
+    const a = await start(dir, { locator: at("a"), warn: boom, onError: boom });
+    const { board } = await a.create();
+    expect((await a.move(board, at("b")(board))).seed).toMatch(/^[0-9a-f]{64}$/);
+    await stop(a);
+
+    // The old copy of the seed is damaged: the moved board still serves.
+    writeFileSync(join(dir, `${board}.key`), "not hex\n");
+    const errors: string[] = [];
+    const again = await start(dir, { locator: at("a"), onError: (_e, c) => errors.push(c.during) });
+    expect(again.unavailable().size).toBe(0);
+    expect(again.moved(board)).toBe(at("b")(board));
+    expect(record(await again.home(board))).toMatchObject({ home: at("b")(board) });
+    expect(errors).toEqual(["warn"]);
   });
 
   test("releaseKey refuses a board that has not moved", async () => {

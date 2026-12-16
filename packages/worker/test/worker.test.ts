@@ -296,6 +296,13 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
     const first = (await moved.json()) as { export: string; record: string; seed?: string };
     const { export: exported, seed } = first;
     expect(seed).toMatch(/^[0-9a-f]{64}$/);
+    // The old home warns that it still holds the seed, without printing it (F-11).
+    const expected = `board ${b} has moved to ${homeB(b)}, but this object still holds its seed`;
+    // The log reaches this process through wrangler's output: wait for it.
+    for (let waited = 0; !wrangler.log().includes(expected) && waited < 10_000; waited += 50) await Bun.sleep(50);
+    const warned = wrangler.log();
+    expect(warned).toContain(expected);
+    expect(warned).not.toContain(seed!);
     // An operator whose export went missing moves again to the same home:
     // nothing new commits, and the same export comes back.
     const again = await hook(b, "move", { locator: homeB(b) });

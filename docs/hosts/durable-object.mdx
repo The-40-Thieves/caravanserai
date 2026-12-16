@@ -124,7 +124,7 @@ The agent ID decides which policy edges apply. `identify`, like `jwtTokens`'s `a
 When the token check throws (an unreachable JWKS, say), the request fails closed with 503, not 401.
 
 <Warning>
-Browsers cannot set headers on a WebSocket, so the wake stream accepts the token in `?token=`. The Worker moves it to the `Authorization` header and strips it before the request reaches the board object. Prefer the header wherever your client can set it: query strings can end up in logs.
+Browsers cannot set headers on a WebSocket, so the wake stream accepts the token in `?token=`. The Worker moves it to the `Authorization` header and strips it before the request reaches the board object. Prefer the header wherever your client can set it. The full URL passes through Cloudflare and any proxy in front of the Worker, and any of them may log it, so a token in `?token=` must be short-lived: a JWT whose `exp` is minutes away, issued for the browser session, never a static token or an agent's long-lived one. Boards for outside users use JWTs with `exp` at most 24 hours away for every client.
 </Warning>
 
 ## Options
@@ -147,6 +147,7 @@ Browsers cannot set headers on a WebSocket, so the wake stream accepts the token
 | `policy` | `(board, env) => Policy`. Standalone default: `standalonePolicy(config, { tokens, hosted: true })`. |
 | `signer` | `(board, env) => Signer`, when the deployment holds board keys itself. Boards created with it refuse to open under any other key. |
 | `onError` | Called for failures the object handles on its own. |
+| `warn` | Called with operator warnings: a move that hands out the seed while the object still holds it. Never given the seed. Default: `console.warn`. |
 
 ## Creating boards
 
@@ -168,7 +169,7 @@ Moves are RPC calls on the board object, never MCP tools:
 
 1. Old home: `move(locator, from)`, where `from` is the old home's own locator. It drains cascades, commits `board.move`, cancels the expiry job, closes the wake sockets, and returns `{ export, record, seed? }`.
 2. New home: `import(board, export, locator, seed?)` on the new home's object. A refused import leaves nothing behind.
-3. Old home: `releaseKey()` deletes the seed. It refuses a board that has not moved.
+3. Old home: `releaseKey()` deletes the seed. It refuses a board that has not moved. Until then two homes can sign for the board, and the object warns about it at each move.
 
 RPC errors carry only a message. `parseRefusal(error)` reads a refusal back out of it. Seeds travel as 64 lowercase hex digits; treat them as private keys.
 
