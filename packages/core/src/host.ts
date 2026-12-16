@@ -87,6 +87,11 @@ export interface HostOptions {
   signer?: (board: string) => Signer;
   /** Called for every failure the host handles on its own (expiry, cascades, wake listeners). */
   onError?: (error: unknown, context: { board: string; during: string }) => void;
+  /**
+   * Called with an operator warning: today, a moved board whose seed is
+   * still here (F-11). Default: `console.warn`. Never given the seed.
+   */
+  warn?: (message: string, context: { board: string }) => void;
   timers?: Timers;
   /**
    * This host's home locator for a board (section 12.2): an
@@ -282,6 +287,7 @@ export class BoardHost {
   readonly #signer: ((board: string) => Signer) | undefined;
   readonly #timers: Timers;
   readonly #onError: (error: unknown, context: { board: string; during: string }) => void;
+  readonly #warn: (message: string, context: { board: string }) => void;
   readonly #locator: ((board: string) => string) | undefined;
   readonly #lock: { path: string; db: Database };
   readonly #boards = new Map<string, Promise<Open>>();
@@ -311,6 +317,7 @@ export class BoardHost {
       clear: (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
     };
     this.#onError = options.onError ?? ((e, c) => console.error(`board ${c.board}: ${c.during} failed`, e));
+    this.#warn = options.warn ?? ((m) => console.warn(m));
     this.#locator = options.locator;
     this.#lock = lockHeld;
     this.#telemetry = { metrics: options.metrics ?? new Metrics(), ...(options.tracer && { tracer: options.tracer }) };
@@ -352,6 +359,7 @@ export class BoardHost {
           const gone = host.#readGone(board);
           if (gone) {
             host.#gone.set(board, gone);
+            host.#warnSeed(board, gone.home);
             continue;
           }
           await host.#open(board);
@@ -480,7 +488,22 @@ export class BoardHost {
         this.#closeSockets(board, CLOSE.forbidden, "board moved");
       }
     });
-    return "export" in moved ? moved : this.#reexport(board, locator, moved);
+    const out = "export" in moved ? moved : await this.#reexport(board, locator, moved);
+    this.#warnSeed(board, locator);
+    return out;
+  }
+
+  /**
+   * Warn while a moved board's seed is still here (F-11): until releaseKey(),
+   * two homes can sign for the board. Nothing to warn about with a host
+   * signer, which keeps no local seed.
+   */
+  #warnSeed(board: string, home: string): void {
+    if (this.#signer || this.#keys.load(board) === undefined) return;
+    this.#warn(
+      `board ${board} has moved to ${home}, but this host still holds its seed. Call releaseKey("${board}") once the new home has committed its first write.`,
+      { board },
+    );
   }
 
   /** Whether this host has the board: live, moved away, or failed to open. */

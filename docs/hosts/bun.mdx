@@ -154,7 +154,7 @@ When the token check throws (a JWKS that cannot be fetched, say), the handler an
 GET /boards/{board}/partyline/wake/{agent}?v=1[&cursor={epoch}.{seq}]
 ```
 
-- **Token.** In the `Authorization` header, or in `?token=` for clients that cannot set headers. Proxies and access logs may record query strings, so prefer the header.
+- **Token.** In the `Authorization` header, or in `?token=` for clients that cannot set headers. Proxies and access logs may record query strings, so prefer the header, and put only a short-lived token in the query: a JWT whose `exp` is minutes away, never a static token.
 - **Storage.** Events are stored in the board's SQLite in the same transaction as the write, and sent once it commits. A refused write sends nothing.
 - **Retention.** Each channel keeps its last 1,000 events or 24 hours, whichever limit is reached first. Trimming happens on append. A reconnect replays the missed events still kept, or gets `reset`.
 - **Heartbeat.** The text `ping` is answered with `pong`.
@@ -183,6 +183,7 @@ GET /boards/{board}/partyline/wake/{agent}?v=1[&cursor={epoch}.{seq}]
 | `keys` | Where board seeds live. Default: `<board>.key` files in `dir`. |
 | `signer` | `(board) => Signer`, when the host holds board keys itself. The signer must return the same key for a board every time. |
 | `onError` | Called for failures the host handles on its own (expiry, cascades, wake listeners). Default: `console.error`. |
+| `warn` | Called with operator warnings: a moved board whose seed is still here, at the move and at every start-up until `releaseKey`. Never given the seed. Default: `console.warn`. |
 | `timers` | Injectable timers, for tests. |
 
 `BoardHost` also has `boards()`, `unavailable()` (boards that failed to open at start-up), `subscribe(listener)` for every wake event, `sweep(board)` to expire passed leases now, and `close()`.
@@ -193,7 +194,7 @@ Moves are operator calls on the host, never MCP tools.
 
 1. On the old home: `const moved = await host.move(board, newLocator)`. It runs queued cascades, commits `board.move`, closes the board's wake sockets, and returns `{ export, record, seed? }`.
 2. On the new home: `await newHost.import(board, moved.export, newLocator, moved.seed)`. When the old host uses a `signer`, `moved.seed` is absent: configure the new host with a signer for the same key and omit the seed. It verifies the whole chain before it accepts the board.
-3. On the old home, once the new home has the board: `await host.releaseKey(board)` deletes the old copy of the seed.
+3. On the old home, once the new home has the board: `await host.releaseKey(board)` deletes the old copy of the seed. Until then two homes can sign for the board, and the host warns about it.
 
 `moved.seed` is the board's private key. Move it between hosts over a channel you trust, and do not log it.
 

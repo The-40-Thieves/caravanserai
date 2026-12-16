@@ -46,6 +46,12 @@ export interface BoardObjectOptions<Env> {
   signer?: (board: string, env: Env) => Signer;
   /** Called for every failure the object handles on its own (expiry, cascades, wake). */
   onError?: (error: unknown, context: { board: string; during: string }) => void;
+  /**
+   * Called with an operator warning: today, a board that moved while its
+   * seed is still in the object (F-11). Default: `console.warn`. Never given
+   * the seed.
+   */
+  warn?: (message: string, context: { board: string }) => void;
 }
 
 /** A board's key row in `_cv_host`. */
@@ -112,6 +118,7 @@ export function closedSocket(code: number, reason: string): Response {
  */
 export function boardObject<Env extends object = Cloudflare.Env>(options: BoardObjectOptions<Env>) {
   const report = options.onError ?? ((e, c) => console.error(`board ${c.board}: ${c.during} failed`, e));
+  const warn = options.warn ?? ((m) => console.warn(m));
 
   return class BoardObject extends DurableObject<Env> implements BoardRpc {
     readonly #lifecycle: Lifecycle<Env>;
@@ -297,6 +304,15 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
     #export(open: Open, record: string, identity: Identity | undefined): { export: string; record: string; seed?: string } {
       const exported = open.board.exportBoard();
       if (!("ok" in exported)) throw refused("export", exported);
+      if (identity?.name === "seed") {
+        // Until releaseKey, two homes can sign for the board (F-11).
+        const board = this.#name();
+        const home = movedTo(this.#store);
+        warn(
+          `board ${board} has moved to ${home}, but this object still holds its seed. Call releaseKey once the new home has committed its first write.`,
+          { board },
+        );
+      }
       return {
         export: JSON.stringify(exported.ok),
         record,

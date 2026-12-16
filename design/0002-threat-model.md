@@ -1,6 +1,6 @@
 # Threat model: board, daemon and federation
 
-Status: **proposed** 2026-12-15 (THE-1934). Written against `main` at 6ec7831 (THE-1927 merged). It must be accepted before the standalone package or the Reliquary-TC integration reaches outside users, and before the federation engine (THE-1929) is built, which this blocks.
+Status: **accepted** 2026-12-16 (THE-2005). Proposed 2026-12-15 (THE-1934), written against `main` at 6ec7831 (THE-1927 merged). Accepting it unblocks the federation engine (THE-1929), which builds against sections 5 and 6. Where each finding stands is in section 7.1.
 
 The protocol is `spec/v1.md`; where this document and the spec disagree, the spec wins. This document sets the numbers the spec leaves to it (section 14, admission policy; section 17, quota and rate numbers, cascade pacing) and lists what has to change before outside users.
 
@@ -325,6 +325,24 @@ Severity is for outside users: **High** means fix before outside users; **Medium
 | F-17 | High | T9 | Admission admits everything. Implement the section 6 defaults in both hosts. | New ticket |
 
 Five findings are High. Two are code changes in the daemon (F-02, F-03). F-17 is a host change. F-04 and F-12 are documentation that must exist before outside users read the setup guides. F-01 is a process step.
+
+### 7.1 Where the findings stand
+
+As of 2026-12-16. Every High finding except the audit is fixed.
+
+| Finding | State | Ticket |
+| -- | -- | -- |
+| F-01 | Open: brief written (`design/0003-audit-brief.md`), reviewer not yet engaged | THE-2003 |
+| F-02, F-03 | Fixed | THE-1998, THE-1999 |
+| F-04, F-05 | Fixed | THE-2000 |
+| F-06 | Open | THE-1929 |
+| F-07, F-13, F-14, F-16 | Fixed | THE-2004 |
+| F-08 | Fixed (docs) | THE-2005 |
+| F-09 | Open | THE-1928 |
+| F-10 | Open: the daemon's receipt checks have no ticket yet; co-signing is THE-1925 | THE-1925 |
+| F-11 | Warning fixed; encrypted seed transfer open | THE-2005; THE-1929 |
+| F-12, F-15 | Fixed (docs) | THE-2001 |
+| F-17 | Fixed | THE-2002 |
 
 ## 8. Not covered here
 

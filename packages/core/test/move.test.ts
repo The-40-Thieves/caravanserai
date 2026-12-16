@@ -33,7 +33,7 @@ afterEach(async () => {
 const at = (name: string) => (board: string) => `https://${name}.test/boards/${board}`;
 
 async function start(dir: string, more: Partial<HostOptions> = {}): Promise<BoardHost> {
-  const host = await BoardHost.start({ dir, wasm: readFileSync(WASM), policy: () => policy, onError: () => {}, ...more });
+  const host = await BoardHost.start({ dir, wasm: readFileSync(WASM), policy: () => policy, onError: () => {}, warn: () => {}, ...more });
   hosts.push(host);
   return host;
 }
@@ -91,6 +91,32 @@ describe.skipIf(!present)("Bun host: moving boards", () => {
     expect(again.boards()).toContain(board);
     await check(again);
     expect(record(await again.home(board))).toMatchObject({ home: at("b")(board) });
+  });
+
+  test("a moved board that still holds its seed is warned about, at the move and at start-up, until releaseKey", async () => {
+    const dir = tempDir();
+    const warnings: [string, string][] = [];
+    const warn = (m: string, c: { board: string }) => warnings.push([c.board, m]);
+    const a = await start(dir, { locator: at("a"), warn });
+    const { board } = await a.create();
+    const moved = await a.move(board, at("b")(board));
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]![0]).toBe(board);
+    expect(warnings[0]![1]).toContain("releaseKey");
+    expect(warnings[0]![1]).toContain(at("b")(board));
+    expect(warnings[0]![1]).not.toContain(moved.seed!);
+
+    // A restart with the seed still here warns again.
+    await stop(a);
+    const again = await start(dir, { locator: at("a"), warn });
+    expect(warnings).toHaveLength(2);
+    expect(warnings[1]![0]).toBe(board);
+
+    // Released: no warning at the next start.
+    await again.releaseKey(board);
+    await stop(again);
+    await start(dir, { locator: at("a"), warn });
+    expect(warnings).toHaveLength(2);
   });
 
   test("releaseKey refuses a board that has not moved", async () => {

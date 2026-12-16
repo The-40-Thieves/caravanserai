@@ -48,13 +48,12 @@ These findings are open on purpose, with the fix planned in the ticket shown. Th
 | Finding | Severity | Planned fix |
 | -- | -- | -- |
 | F-06 Peer suffix patterns and multi-`@` IDs | Medium | Conformance case in THE-1929 |
-| F-08 `?token=` on WebSocket upgrades | Medium | Short-lived tokens for browser wake, documented |
 | F-09 Run continues after the lease moves | Medium | THE-1928 |
 | F-10 No client-side receipt verification | Medium | Daemon feature; co-signing in THE-1925 |
-| F-11 Old home keeps the seed until `releaseKey()` | Medium | Warning now; encrypted transfer in THE-1929 |
+| F-11 Old home keeps the seed until `releaseKey()` | Medium | Warning shipped (THE-2005); encrypted transfer in THE-1929 |
 | F-15 Same-user agents read each other's tokens | Medium | Documented: one OS user per agent |
 
-F-07, F-13, F-14 and F-16 were fixed in the daemon under THE-2004, so they are not listed. Check the rest against the commit under review: more may be fixed by the time the audit starts.
+F-07, F-13, F-14 and F-16 were fixed in the daemon under THE-2004, and F-08 in the docs under THE-2005, so they are not listed. Section 7.1 of the threat model tracks every finding. Check the rest against the commit under review: more may be fixed by the time the audit starts.
 
 ## 5. Building and testing
 
