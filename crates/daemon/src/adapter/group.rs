@@ -91,8 +91,17 @@ const TERM_GRACE: Duration = Duration::from_secs(2);
 #[cfg(unix)]
 fn end_group_briefly(pid: u32, child: &mut tokio::process::Child) -> Result<(), String> {
     use nix::sys::signal::{Signal, killpg};
-    signal_group(pid, Signal::SIGTERM)?;
     let pgid = nix::unistd::Pid::from_raw(i32::try_from(pid).map_err(|e| e.to_string())?);
+    match killpg(pgid, Signal::SIGTERM) {
+        Ok(()) => {}
+        // The group is already empty: the program exited and took its
+        // children with it. Reap it, and there is nothing left to end.
+        Err(nix::errno::Errno::ESRCH) => {
+            let _ = child.try_wait();
+            return Ok(());
+        }
+        Err(e) => return Err(e.to_string()),
+    }
     let deadline = std::time::Instant::now() + TERM_GRACE;
     while std::time::Instant::now() < deadline {
         let _ = child.try_wait();
@@ -128,8 +137,9 @@ pub struct ProcessGroup {
 
 impl ProcessGroup {
     /// Own `child`, which must have been spawned in its own process group on
-    /// Unix (`process_group(0)`) and without `kill_on_drop` on Windows.
-    pub(crate) fn new(child: tokio::process::Child) -> Self {
+    /// Unix (`process_group(0)`) and without `kill_on_drop` on Windows. Public
+    /// so a custom ACP [`super::acp::Spawner`] can hand back its child.
+    pub fn new(child: tokio::process::Child) -> Self {
         ProcessGroup {
             pid: child.id(),
             child,
@@ -169,5 +179,23 @@ impl Drop for ProcessGroup {
                 tracing::warn!(pid, error = %e, "cannot end a wake program's processes; its run ended early")
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ending_a_group_that_already_exited_is_not_an_error() {
+        let mut child = tokio::process::Command::new("true")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        // Let it exit without reaping it, as a run dropped right after the
+        // program ended would.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(end_group_briefly(pid, &mut child), Ok(()));
     }
 }

@@ -335,7 +335,8 @@ fn each_wake_adapter_parses_with_its_defaults() {
     };
     assert_eq!(acp.turn_timeout, Some(Duration::from_secs(1800)));
     // A command or A2A wake does not take it.
-    assert!(with_wake("adapter = \"command\"\ncommand = \"x\"\nturn_timeout_s = 5").is_err());
+    let e = with_wake("adapter = \"command\"\ncommand = \"x\"\nturn_timeout_s = 5").unwrap_err();
+    assert!(e.contains("turn_timeout_s"), "{e}");
 
     let c =
         with_wake("adapter = \"a2a\"\nurl = \"HTTP://127.0.0.1:9900/\"\ntoken_env = \"HERMES\"")

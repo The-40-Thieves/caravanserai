@@ -467,8 +467,11 @@ where
 {
     use tokio::io::AsyncBufReadExt;
     buf.clear();
+    // One byte more than `max`, so a line of exactly `max` bytes ending in
+    // CRLF still fits once its `\r` is stripped.
+    let keep = max.saturating_add(1);
     let mut read_any = false;
-    let mut cut = false;
+    let mut dropped = false;
     loop {
         let chunk = match reader.fill_buf().await {
             Ok(c) => c,
@@ -485,9 +488,9 @@ where
             Some(i) => (i, true),
             None => (chunk.len(), false),
         };
-        let room = max.saturating_sub(buf.len());
+        let room = keep.saturating_sub(buf.len());
         if take > room {
-            cut = true;
+            dropped = true;
         }
         buf.extend_from_slice(&chunk[..take.min(room)]);
         reader.consume(if done { take + 1 } else { take });
@@ -495,17 +498,42 @@ where
             break;
         }
     }
-    let line = if cut {
-        &buf[..]
-    } else {
-        buf.strip_suffix(b"\r").unwrap_or(buf)
-    };
+    if !dropped && buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    let cut = dropped || buf.len() > max;
+    if cut {
+        buf.truncate(max);
+        // Do not end on part of a character: it would show as U+FFFD.
+        let whole = complete_utf8_prefix(buf);
+        buf.truncate(whole);
+    }
     Some(Line {
-        text: String::from_utf8_lossy(line).into_owned(),
+        text: String::from_utf8_lossy(buf).into_owned(),
         cut,
     })
 }
 
+/// The length of `bytes` without a trailing UTF-8 sequence that was cut
+/// short. Bytes that are not UTF-8 at all are left for the lossy decode.
+fn complete_utf8_prefix(bytes: &[u8]) -> usize {
+    let n = bytes.len();
+    // A sequence is at most 4 bytes: look back at most 3 for its lead byte.
+    for back in 1..=n.min(3) {
+        let b = bytes[n - back];
+        if b & 0xC0 == 0x80 {
+            continue; // a continuation byte
+        }
+        let len = match b {
+            0xC0..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF7 => 4,
+            _ => return n,
+        };
+        return if back < len { n - back } else { n };
+    }
+    n
+}
 /// Read a pipe line by line into the log, so a child's output never mixes
 /// with the daemon's stdout. Child output is logged at `debug` (F-13): it is
 /// whatever the agent prints, file contents and paths included, so the
@@ -567,6 +595,26 @@ mod tests {
             ]
         );
         assert!(buf.capacity() < 64, "the buffer grew past the limit");
+    }
+
+    #[tokio::test]
+    async fn a_crlf_line_of_exactly_the_limit_is_not_cut() {
+        let input = b"abcd\r\nabcde\r\nabc\xc3\xa9";
+        let mut reader = tokio::io::BufReader::new(&input[..]);
+        let mut buf = Vec::new();
+        let mut lines = Vec::new();
+        while let Some(l) = next_line_lossy(&mut reader, &mut buf, 4).await {
+            lines.push((l.text, l.cut));
+        }
+        assert_eq!(
+            lines,
+            [
+                ("abcd".to_owned(), false),
+                ("abcd".to_owned(), true),
+                // Cut inside the two-byte 'é': it is dropped whole.
+                ("abc".to_owned(), true),
+            ]
+        );
     }
     use serde_json::json;
 
