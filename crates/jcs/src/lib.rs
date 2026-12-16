@@ -72,19 +72,30 @@ impl std::error::Error for Refusal {}
 
 /// Parse raw JSON bytes, then apply [`check_plain`].
 pub fn parse_plain(bytes: &[u8]) -> Result<Value, Refusal> {
-    let v = parse(bytes)?;
-    check_plain(&v)?;
+    parse_plain_within(bytes, MAX_DEPTH)
+}
+
+/// [`parse_plain`] with another nesting limit, for a container that wraps
+/// plain JSON in a few levels of its own (a federation frame, section 3.1).
+pub fn parse_plain_within(bytes: &[u8], max_depth: usize) -> Result<Value, Refusal> {
+    let v = parse_within(bytes, max_depth)?;
+    check(&v, 1, max_depth)?;
     Ok(v)
 }
 
 /// Parse raw JSON bytes (RFC 8259 grammar, UTF-8, no byte order mark).
 /// Does not apply the integer range rule; see [`parse_plain`].
 pub fn parse(bytes: &[u8]) -> Result<Value, Refusal> {
+    parse_within(bytes, MAX_DEPTH)
+}
+
+fn parse_within(bytes: &[u8], max: usize) -> Result<Value, Refusal> {
     let text = std::str::from_utf8(bytes).map_err(|_| Refusal::InvalidUtf8)?;
     let mut p = Parser {
         s: text.as_bytes(),
         text,
         i: 0,
+        max,
     };
     p.ws();
     let v = p.value(1)?;
@@ -99,6 +110,8 @@ struct Parser<'a> {
     s: &'a [u8],
     text: &'a str,
     i: usize,
+    /// Deepest allowed nesting.
+    max: usize,
 }
 
 impl Parser<'_> {
@@ -145,7 +158,7 @@ impl Parser<'_> {
     }
 
     fn array(&mut self, depth: usize) -> Result<Value, Refusal> {
-        if depth > MAX_DEPTH {
+        if depth > self.max {
             return Err(Refusal::TooDeep);
         }
         self.i += 1;
@@ -171,7 +184,7 @@ impl Parser<'_> {
     }
 
     fn object(&mut self, depth: usize) -> Result<Value, Refusal> {
-        if depth > MAX_DEPTH {
+        if depth > self.max {
             return Err(Refusal::TooDeep);
         }
         self.i += 1;
@@ -330,10 +343,10 @@ impl Parser<'_> {
 /// integer range, finiteness, depth and duplicate names. Lone surrogates
 /// cannot occur in a Rust `String`.
 pub fn check_plain(v: &Value) -> Result<(), Refusal> {
-    check(v, 1)
+    check(v, 1, MAX_DEPTH)
 }
 
-fn check(v: &Value, depth: usize) -> Result<(), Refusal> {
+fn check(v: &Value, depth: usize, max: usize) -> Result<(), Refusal> {
     match v {
         Value::Number(x) => {
             if !x.is_finite() {
@@ -345,13 +358,13 @@ fn check(v: &Value, depth: usize) -> Result<(), Refusal> {
             }
         }
         Value::Array(items) => {
-            if depth > MAX_DEPTH {
+            if depth > max {
                 return Err(Refusal::TooDeep);
             }
-            items.iter().try_for_each(|i| check(i, depth + 1))
+            items.iter().try_for_each(|i| check(i, depth + 1, max))
         }
         Value::Object(members) => {
-            if depth > MAX_DEPTH {
+            if depth > max {
                 return Err(Refusal::TooDeep);
             }
             let mut names = HashSet::new();
@@ -359,7 +372,7 @@ fn check(v: &Value, depth: usize) -> Result<(), Refusal> {
                 if !names.insert(k.as_str()) {
                     return Err(Refusal::DuplicateName);
                 }
-                check(v, depth + 1)?;
+                check(v, depth + 1, max)?;
             }
             Ok(())
         }

@@ -45,6 +45,15 @@ pub const SEEN_MS: i64 = 600_000;
 /// 262,144 bytes and its receipt is far below the rest.
 pub const QUERY_INBOX_BYTES: usize = MAX_FRAME_BYTES - 16_384;
 
+/// What one `ready` card's wire form adds to its id, title and owner.
+const ITEM_OVERHEAD: usize = 96;
+
+/// The nesting limit for a frame (section 3.1): 32, plus the five levels an
+/// `answer` adds around an inbox item's envelope (frame, `body`, `result`,
+/// `items`, item). Every value a frame carries keeps its own limit of 32, so
+/// any envelope the board accepted can cross in a frame.
+pub const FRAME_DEPTH: usize = jcs::MAX_DEPTH + 5;
+
 /// The `type` of a frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameType {
@@ -403,7 +412,8 @@ pub fn check_frame(bytes: &[u8], me: &str, now: i64) -> std::result::Result<Fram
     if bytes.len() > 2 * MAX_FRAME_BYTES {
         return Err(shape("larger than the federation limit"));
     }
-    let v = jcs::parse_plain(bytes).map_err(|e| shape(format!("not plain JSON: {e}")))?;
+    let v = jcs::parse_plain_within(bytes, FRAME_DEPTH)
+        .map_err(|e| shape(format!("not plain JSON: {e}")))?;
     if canonical(&v).len() > MAX_FRAME_BYTES {
         return Err(shape("larger than the federation limit"));
     }
@@ -653,7 +663,20 @@ impl<S: Signer> Board<S> {
             QueryTool::Ready => {
                 only(args, &["limit"])?;
                 let limit = int_arg(args, "limit")?;
-                Ok(read::ready_value(&self.ready(host, agent, limit)?))
+                let mut cards = self.ready(host, agent, limit)?;
+                // Titles are free text up to the envelope limit, so keep the
+                // answer within the frame as inbox does. One card always fits.
+                let mut wire = 0;
+                let fit = cards
+                    .iter()
+                    .position(|c| {
+                        wire += c.id.len() + c.title.len() + c.owner.len() + ITEM_OVERHEAD;
+                        wire > QUERY_INBOX_BYTES
+                    })
+                    .unwrap_or(cards.len())
+                    .max(1);
+                cards.truncate(fit);
+                Ok(read::ready_value(&cards))
             }
             QueryTool::Ack => {
                 only(args, &["epoch", "through"])?;

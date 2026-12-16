@@ -597,3 +597,76 @@ fn a_home_answer_must_carry_a_valid_record() {
     let err = check_frame(text.as_bytes(), asker.key_id(), T0).unwrap();
     verify_reply(&err, &key, true).unwrap();
 }
+
+#[test]
+fn a_ready_answer_stays_within_the_federation_limit() {
+    let mut f = messaging();
+    let (home, asker) = (machine(1), machine(2));
+    f.host.peer_allow(asker.key_id(), B);
+    for k in ["card.create", "card.claim"] {
+        f.host.allow(A, "@board", k);
+        f.host.allow(B, "@board", k);
+    }
+    // Two cards whose titles are each over half the frame limit.
+    let title = "t".repeat(200_000);
+    for id in ["T1", "T2"] {
+        f.send(
+            A,
+            &card_env(
+                &format!("create-{id}"),
+                "card.create",
+                &format!(r#"{{"id":"{id}"}}"#),
+                &format!(r#"{{"title":"{title}","owner":"alice"}}"#),
+            ),
+        )
+        .receipt();
+    }
+    let ready = query(&mut f, asker.key_id(), B, QueryTool::Ready, "{}").unwrap();
+    match get(&ready, &["cards"]) {
+        Value::Array(c) => assert_eq!(c.len(), 1),
+        other => panic!("{other:?}"),
+    }
+    let answer = answer_frame(&home, asker.key_id(), ready);
+    assert!(answer.len() <= MAX_FRAME_BYTES, "{} bytes", answer.len());
+    check_frame(answer.as_bytes(), asker.key_id(), T0).unwrap();
+}
+
+/// A message to bob whose envelope nests 32 deep, the most the board takes.
+fn deepest(id: &str) -> String {
+    // envelope 1, payload 2, d 3 .. 32.
+    let d = format!("{}{{}}{}", r#"{"a":"#.repeat(29), "}".repeat(29));
+    env(id, B, "message", "", &format!(r#"{{"text":"hi","d":{d}}}"#))
+}
+
+#[test]
+fn the_deepest_envelope_still_crosses_in_a_forward_and_an_answer() {
+    let mut f = messaging();
+    let (home, asker) = (machine(1), machine(2));
+    f.host.peer_allow(asker.key_id(), A);
+    f.host.peer_allow(asker.key_id(), B);
+
+    let forward = asker.sign(frame(
+        FrameType::Forward,
+        asker.key_id(),
+        home.key_id(),
+        BOARD_ID,
+        &ulid(T0, 1),
+        federation::forward_body(A, parse(&deepest("m1"))),
+    ));
+    let got = check_frame(forward.as_bytes(), home.key_id(), T0).unwrap();
+    let envelope = caravanserai_core::jcs::canonicalize(got.envelope().unwrap()).unwrap();
+    f.forward(asker.key_id(), A, &envelope).receipt();
+
+    let inbox = query(&mut f, asker.key_id(), B, QueryTool::Inbox, "{}").unwrap();
+    assert_eq!(items(&inbox), 1);
+    let answer = answer_frame(&home, asker.key_id(), inbox);
+    check_frame(answer.as_bytes(), asker.key_id(), T0).unwrap();
+
+    // A frame past its own limit is still dropped.
+    let past = format!(
+        r#"{{"v":1,"pad":{}{{}}{}}}"#,
+        "[".repeat(federation::FRAME_DEPTH),
+        "]".repeat(federation::FRAME_DEPTH)
+    );
+    assert_eq!(dropped(&past, asker.key_id(), T0).check, 1);
+}
