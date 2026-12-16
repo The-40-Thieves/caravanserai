@@ -27,7 +27,8 @@ fn ulid(ms: i64, n: u64) -> String {
         out.push(C[((ms >> (5 * i)) & 31) as usize] as char);
     }
     for i in (0..16).rev() {
-        out.push(C[((n >> (4 * i)) & 31) as usize] as char);
+        // 16 characters of 5 bits: an 80-bit field, so shifts past 63 are 0.
+        out.push(C[(n.checked_shr(5 * i).unwrap_or(0) & 31) as usize] as char);
     }
     out
 }
@@ -507,6 +508,13 @@ fn a_replay_inside_the_window_is_seen() {
     assert!(seen.insert("m", &id, T0 + 600_000));
     assert!(check_time(&id, T0 + 600_000).is_err());
     assert_eq!(seen.len(), 1);
+}
+
+#[test]
+fn the_test_ulid_encodes_its_random_part_in_base_32() {
+    assert!(ulid(T0, 1).ends_with("0001"));
+    assert!(ulid(T0, 32).ends_with("0010"));
+    assert!(ulid(T0, 1025).ends_with("0101"));
 }
 
 #[test]
