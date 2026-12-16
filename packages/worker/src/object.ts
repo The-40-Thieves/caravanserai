@@ -307,14 +307,15 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
       if (identity?.name === "seed") {
         // Until releaseKey, two homes can sign for the board (F-11).
         const board = this.#name();
-        const home = movedTo(this.#store);
         try {
+          const home = movedTo(this.#store);
           warn(
             `board ${board} has moved to ${home}, but this object still holds its seed. Call releaseKey once the new home has committed its first write.`,
             { board },
           );
         } catch (e) {
-          // The move has committed: a failing warning, or a failing report
+          // The move has committed: a failing read of the new home, a
+          // failing warning, or a failing report
           // of it, must not lose the export.
           try {
             report(e, { board, during: "warn" });
