@@ -500,10 +500,16 @@ export class BoardHost {
    */
   #warnSeed(board: string, home: string): void {
     if (this.#signer || this.#keys.load(board) === undefined) return;
-    this.#warn(
-      `board ${board} has moved to ${home}, but this host still holds its seed. Call releaseKey("${board}") once the new home has committed its first write.`,
-      { board },
-    );
+    try {
+      this.#warn(
+        `board ${board} has moved to ${home}, but this host still holds its seed. Call releaseKey("${board}") once the new home has committed its first write.`,
+        { board },
+      );
+    } catch (e) {
+      // The move has committed: a failing warning must not make it look
+      // refused, nor stop start-up.
+      this.#onError(e, { board, during: "warn" });
+    }
   }
 
   /** Whether this host has the board: live, moved away, or failed to open. */

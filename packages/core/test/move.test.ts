@@ -119,6 +119,28 @@ describe.skipIf(!present)("Bun host: moving boards", () => {
     expect(warnings).toHaveLength(2);
   });
 
+  test("a warn callback that throws does not undo a move or stop start-up", async () => {
+    const dir = tempDir();
+    const errors: string[] = [];
+    const more = {
+      locator: at("a"),
+      warn: () => {
+        throw new Error("sink down");
+      },
+      onError: (_e: unknown, c: { during: string }) => errors.push(c.during),
+    };
+    const a = await start(dir, more);
+    const { board } = await a.create();
+    const moved = await a.move(board, at("b")(board));
+    expect(moved.seed).toMatch(/^[0-9a-f]{64}$/);
+    expect(errors).toEqual(["warn"]);
+    await stop(a);
+    const again = await start(dir, more);
+    expect(again.unavailable().size).toBe(0);
+    expect(again.moved(board)).toBe(at("b")(board));
+    expect(errors).toEqual(["warn", "warn"]);
+  });
+
   test("releaseKey refuses a board that has not moved", async () => {
     const dir = tempDir();
     const a = await start(dir, { locator: at("a") });
