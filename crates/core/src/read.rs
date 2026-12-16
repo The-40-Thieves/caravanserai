@@ -10,6 +10,9 @@ use caravanserai_jcs::Value;
 /// `inbox` stops once the items' canonical envelopes total this many bytes.
 pub const INBOX_BYTES: usize = 1_048_576;
 
+/// The bytes one inbox item's wire form adds to its envelope and receipt.
+const ITEM_OVERHEAD: usize = 64;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct InboxItem {
     pub dseq: i64,
@@ -241,6 +244,18 @@ fn cursor(host: &mut dyn Host, agent: &str) -> Result<i64> {
 impl<S: Signer> Board<S> {
     /// Deliveries after the agent's stored cursor. Does not move the cursor.
     pub fn inbox(&self, host: &mut dyn Host, agent: &str, limit_: Option<i64>) -> Result<Inbox> {
+        self.inbox_within(host, agent, limit_, None)
+    }
+
+    /// [`Board::inbox`], stopping early once the items' wire form would
+    /// pass `budget` bytes. At least one item is returned when one waits.
+    pub(crate) fn inbox_within(
+        &self,
+        host: &mut dyn Host,
+        agent: &str,
+        limit_: Option<i64>,
+        budget: Option<usize>,
+    ) -> Result<Inbox> {
         self.not_moved(host)?;
         check_agent(agent)?;
         let limit = limit(limit_)?;
@@ -253,17 +268,22 @@ impl<S: Signer> Board<S> {
             &[agent.into(), cursor.into(), limit.into()],
         )?;
         let mut items = Vec::new();
-        let mut bytes = 0;
+        let (mut bytes, mut wire) = (0, 0);
         for r in rows {
             let envelope = r[1].text().unwrap_or_default().to_owned();
+            let receipt = r[2].text().unwrap_or_default().to_owned();
             bytes += envelope.len();
-            if bytes > INBOX_BYTES && !items.is_empty() {
+            // `{"dseq":N,"envelope":E,"receipt":R},` is at most this much
+            // more than E and R: dseq has at most 16 digits.
+            wire += envelope.len() + receipt.len() + ITEM_OVERHEAD;
+            let over = bytes > INBOX_BYTES || budget.is_some_and(|b| wire > b);
+            if over && !items.is_empty() {
                 break;
             }
             items.push(InboxItem {
                 dseq: r[0].int().unwrap_or_default(),
                 envelope,
-                receipt: r[2].text().unwrap_or_default().to_owned(),
+                receipt,
             });
         }
         Ok(Inbox {
