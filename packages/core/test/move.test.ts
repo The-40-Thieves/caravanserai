@@ -106,17 +106,24 @@ describe.skipIf(!present)("Bun host: moving boards", () => {
     expect(warnings[0]![1]).toContain(at("b")(board));
     expect(warnings[0]![1]).not.toContain(moved.seed!);
 
+    // A repeat (as after an export that failed) warns again; a refused move
+    // elsewhere does not.
+    await a.move(board, at("b")(board));
+    expect(warnings).toHaveLength(2);
+    await expect(a.move(board, at("c")(board))).rejects.toThrow();
+    expect(warnings).toHaveLength(2);
+
     // A restart with the seed still here warns again.
     await stop(a);
     const again = await start(dir, { locator: at("a"), warn });
-    expect(warnings).toHaveLength(2);
-    expect(warnings[1]![0]).toBe(board);
+    expect(warnings).toHaveLength(3);
+    expect(warnings[2]![0]).toBe(board);
 
     // Released: no warning at the next start.
     await again.releaseKey(board);
     await stop(again);
     await start(dir, { locator: at("a"), warn });
-    expect(warnings).toHaveLength(2);
+    expect(warnings).toHaveLength(3);
   });
 
   test("a warn callback that throws does not undo a move or stop start-up", async () => {

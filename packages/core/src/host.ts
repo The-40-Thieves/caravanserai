@@ -451,6 +451,16 @@ export class BoardHost {
    * reopen the store with, so a repeat throws.
    */
   async move(board: string, locator: string): Promise<Moved> {
+    try {
+      return await this.#move(board, locator);
+    } finally {
+      // Once the board has moved here, warn whether the export succeeded,
+      // failed or was made again by a repeat: the seed is still here.
+      if (this.#gone.get(board)?.home === locator) this.#warnSeed(board, locator);
+    }
+  }
+
+  async #move(board: string, locator: string): Promise<Moved> {
     this.#live();
     const gone = this.#gone.get(board);
     if (gone) return this.#reexport(board, locator, gone);
@@ -488,9 +498,7 @@ export class BoardHost {
         this.#closeSockets(board, CLOSE.forbidden, "board moved");
       }
     });
-    const out = "export" in moved ? moved : await this.#reexport(board, locator, moved);
-    this.#warnSeed(board, locator);
-    return out;
+    return "export" in moved ? moved : await this.#reexport(board, locator, moved);
   }
 
   /**
