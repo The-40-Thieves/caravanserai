@@ -62,8 +62,9 @@ Check each against the commit under review: some may be fixed by the time the au
 
 ## 5. Building and testing
 
-- TypeScript: `bun install`, then `bun test`. The conformance suite runs against both hosts.
 - Rust: `cargo test --workspace` (Rust 1.88 or later).
+- The wasm core, which both hosts load: `rustup target add wasm32-unknown-unknown`, then `cargo build --locked -p caravanserai-core-wasm --target wasm32-unknown-unknown --release`. Build it before the TypeScript tests: without `target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm`, both hosts' conformance suites are skipped, not failed.
+- TypeScript: `bun install`, then `bun test`. With the wasm build present, the conformance suite runs against both hosts.
 - The Durable Object host's tests start `wrangler dev` themselves from `packages/worker/test/fixture/wrangler.jsonc`, under Node (wrangler does not forward requests under Bun). Deploying one is in `docs/hosts/durable-object.mdx`.
 - The daemon's setup is in `docs/daemon.mdx`; the Bun host's in `docs/standalone.mdx`.
 
