@@ -334,6 +334,10 @@ describe("standalonePolicy", () => {
     expect(first).toHaveLength(1);
     // A board with its own sink still hears it.
     expect(run(config)).toHaveLength(1);
+    // So does a board whose tokens give another reason, on the same sink.
+    standalonePolicy(config, { warn: sink, tokens: staticTokens([{ agent: "alice", sha256 }]) });
+    expect(first).toHaveLength(2);
+    expect(first[1]).toContain("not restricted to one board");
   });
 
   test("refuses config limits or a clock that the given admission would ignore", () => {

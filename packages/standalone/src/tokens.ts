@@ -242,6 +242,9 @@ export function jwtTokens(options: JwtTokensOptions): TokenCheck {
 
   return tokenCheck(async (token, resource) => {
     if (typeof token !== "string" || token.length === 0) return undefined;
+    // A resource must be a board resource, as for static tokens: the `aud`
+    // it binds then names one board, which is what board-restricted means.
+    if (resource !== undefined && resourceBoard(resource) === undefined) return undefined;
     // Never skip the audience check.
     const audience = resource ?? options.audience;
     if (audience === undefined || (Array.isArray(audience) && audience.length === 0)) return undefined;

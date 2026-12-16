@@ -319,7 +319,10 @@ export interface PolicyOptions {
    * which is safe only when tokens are restricted to their board.
    */
   tokens?: TokenCheck;
-  /** Where load-time warnings go. Default: console.warn. */
+  /**
+   * Where load-time warnings go. Default: console.warn. Pass the same
+   * function for every board: each distinct warning reaches it once.
+   */
   warn?: Warn;
 }
 
@@ -327,10 +330,12 @@ export interface PolicyOptions {
 const consoleWarn: Warn = (message) => console.warn(message);
 
 /**
- * The sinks each config has already warned, so a policy built per board
- * warns each sink once: a board with its own `warn` still hears it.
+ * The warnings each config has already sent to each sink, so a policy built
+ * per board sends each sink each distinct warning once: a board with its
+ * own `warn`, or whose tokens give another reason, still hears it. Sinks
+ * are told apart by identity, so pass one `warn` function for every board.
  */
-const WARNED = new WeakMap<object, WeakSet<Warn>>();
+const WARNED = new WeakMap<object, WeakMap<Warn, Set<string>>>();
 
 /** The F-05 warning for a subject `*` row, or undefined when the tokens make it safe. */
 function wildcardWarning(c: StandaloneConfig, tokens: TokenCheck | undefined): string | undefined {
@@ -372,9 +377,11 @@ export function standalonePolicy(config: StandaloneConfig, options: PolicyOption
   if (warning !== undefined) {
     const sink = options.warn ?? consoleWarn;
     let sinks = WARNED.get(config);
-    if (sinks === undefined) WARNED.set(config, (sinks = new WeakSet()));
-    if (!sinks.has(sink)) {
-      sinks.add(sink);
+    if (sinks === undefined) WARNED.set(config, (sinks = new WeakMap()));
+    let sent = sinks.get(sink);
+    if (sent === undefined) sinks.set(sink, (sent = new Set()));
+    if (!sent.has(warning)) {
+      sent.add(warning);
       sink(warning);
     }
   }

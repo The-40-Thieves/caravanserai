@@ -174,7 +174,7 @@ const check = jwtTokens({
 | -- | -- |
 | `issuer` | Expected `iss`, compared exactly. Required. |
 | `jwks` | A JWKS URL (fetched and cached) or the key set itself. |
-| `audience` | Expected `aud` when the host gives no resource. With a resource, `aud` must include the resource instead. With neither, every token is refused. |
+| `audience` | Expected `aud` when the host gives no resource. With a resource, `aud` must include the resource instead, and the resource must be a board resource (`https://{host}/boards/{board}`). With neither, every token is refused. |
 | `algorithms` | Accepted `alg` values. Default: asymmetric algorithms (RS, PS, ES, EdDSA). `none` and `HS*` are refused, even if listed. |
 | `agentClaim` | The claim holding the agent ID. Default `sub`. Any other claim logs a warning when the check is built. |
 | `clockTolerance` | Leeway for `exp` and `nbf`. |

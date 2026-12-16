@@ -135,6 +135,14 @@ describe("jwtTokens", () => {
     expect(await check(await sign({ aud: "https://elsewhere.test" }), RES_A)).toBeUndefined();
   });
 
+  test("a resource that is not a board resource is refused", async () => {
+    const check = jwtTokens({ issuer: ISSUER, jwks });
+    const elsewhere = "https://board.test/admin";
+    expect(await check(await sign({ aud: elsewhere }), elsewhere)).toBeUndefined();
+    expect(await check(await sign({ aud: "not a url" }), "not a url")).toBeUndefined();
+    expect(await check(await sign({}), RES_A)).toBe("alice");
+  });
+
   test("without a resource the configured audience must match", async () => {
     const check = jwtTokens({ issuer: ISSUER, jwks, audience: "caravanserai" });
     expect(await check(await sign({ aud: "caravanserai" }))).toBe("alice");
