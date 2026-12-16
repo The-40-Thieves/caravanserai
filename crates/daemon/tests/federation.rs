@@ -491,3 +491,64 @@ async fn a_slow_peer_does_not_hold_up_requests_to_another() {
         "healthy {fast:?}, gone {slow:?}"
     );
 }
+
+fn one_delivery(request: &Value) -> Value {
+    match (request["op"].as_str(), request["tool"].as_str()) {
+        (Some("query"), Some("inbox")) => {
+            json!({"ok": {"epoch": common::EPOCH, "cursor": 0, "items": [
+                {"dseq": 1, "envelope": common::envelope("message", None, "m-1"), "receipt": {"seq": 101}}
+            ]}})
+        }
+        _ => Value::String("\n".into()),
+    }
+}
+
+/// A dispatcher that panics, standing in for any bug in a sync.
+struct Panics;
+
+impl caravanserai_daemon::sync::Dispatcher for Panics {
+    fn deliver<'a>(
+        &'a self,
+        _: caravanserai_daemon::sync::Recipient<'a>,
+        _: &'a [caravanserai_daemon::api::InboxItem],
+    ) -> BoxFut<'a, Result<(), caravanserai_daemon::sync::DispatchError>> {
+        Box::pin(async { panic!("a bug in the dispatcher") })
+    }
+}
+
+#[tokio::test]
+async fn an_iroh_agent_whose_reader_dies_stops_its_board() {
+    use caravanserai_daemon::config::Config;
+    use caravanserai_daemon::daemon::{BoardEnd, Daemon, Federated, FederationSlot};
+    use caravanserai_daemon::store::Store;
+
+    let (client, home) = pair().await;
+    let host = fake_host(one_delivery).await;
+    let _home = home.serve(Arc::new(Node {
+        home: Arc::new(HomeService::new(Some(
+            HostClient::new(&host.url, host.secret.clone()).unwrap(),
+        ))),
+        events: Arc::new(EventRouter::new()),
+    }));
+    let dir = common::temp_dir("iroh-panic");
+    let (_, key) = common::board_key(7);
+    let text = format!(
+        "state = \"state.sqlite\"\n[[boards]]\nticket = \"caravanserai:1/{BOARD}?key={key}&home=iroh:{}\"\n[[boards.agents]]\nid = \"codex@cave\"\n",
+        home.key_id()
+    );
+    let config = Config::parse(&text, &dir).unwrap().config;
+    let mut daemon = Daemon::new(Store::open(&config.state).unwrap(), Default::default()).unwrap();
+    daemon.dispatcher = Arc::new(Panics);
+    daemon.federation = FederationSlot::ready(Federated {
+        federation: client.clone(),
+        events: Arc::new(EventRouter::new()),
+        poll: Duration::from_secs(600),
+    });
+    let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    // Before the fix the agent kept polling with nobody reading, and the
+    // daemon ran on until shutdown.
+    let ends = tokio::time::timeout(Duration::from_secs(10), daemon.run(config.boards, stop_rx))
+        .await
+        .expect("the board should stop when its only reader dies");
+    assert_eq!(ends, [(BOARD.to_owned(), BoardEnd::Stopped)]);
+}

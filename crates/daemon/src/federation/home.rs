@@ -287,9 +287,10 @@ impl HomeService {
         };
         let mut failures: u32 = 0;
         loop {
+            let mut opened = None;
             let run = async {
                 let mut response = host.events().await?;
-                failures = 0;
+                opened = Some(tokio::time::Instant::now());
                 let mut line: Vec<u8> = Vec::new();
                 while let Some(chunk) = response
                     .chunk()
@@ -315,8 +316,9 @@ impl HomeService {
                 r = run => r.err().unwrap_or_default(),
                 () = crate::daemon::stopped(&mut stop) => return,
             };
-            failures = failures.saturating_add(1);
-            let wait = Duration::from_millis(500u64 << failures.min(6));
+            let lived = opened.map(|at| at.elapsed());
+            let wait;
+            (failures, wait) = reconnect_wait(failures, lived);
             tracing::warn!(%reason, retry_in = ?wait, "reading the host's wake events again");
             tokio::select! {
                 () = tokio::time::sleep(wait) => {}
@@ -347,6 +349,22 @@ impl HomeService {
             });
         }
     }
+}
+
+/// How long the host's event stream must have stayed open to count as
+/// healthy: several of its keepalive lines (one about every 15 seconds).
+const STREAM_HEALTHY: Duration = Duration::from_secs(60);
+
+/// After the host's event stream ends (or never opened, `lived` `None`):
+/// the new failure count and the wait before reading again. Only a stream
+/// that stayed open a while resets the backoff, so a host that accepts and
+/// at once closes is retried ever more slowly, up to 32 seconds apart.
+fn reconnect_wait(failures: u32, lived: Option<Duration>) -> (u32, Duration) {
+    let failures = match lived {
+        Some(lived) if lived >= STREAM_HEALTHY => 1,
+        _ => failures.saturating_add(1),
+    };
+    (failures, Duration::from_millis(500u64 << failures.min(6)))
 }
 
 /// A reply body: `{re, <ok>: value}` or `{re, error}`.
@@ -401,6 +419,27 @@ pub fn unreachable_error() -> Value {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_stream_that_closes_at_once_backs_off_further_each_time() {
+        let quick = Some(Duration::from_millis(10));
+        let mut failures = 0;
+        let waits: Vec<Duration> = (0..7)
+            .map(|_| {
+                let wait;
+                (failures, wait) = reconnect_wait(failures, quick);
+                wait
+            })
+            .collect();
+        let secs: Vec<f64> = waits.iter().map(Duration::as_secs_f64).collect();
+        assert_eq!(secs, [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 32.0]);
+        // A connect that fails grows it the same way.
+        assert_eq!(reconnect_wait(3, None), (4, Duration::from_secs(8)));
+        // A stream that stayed up starts over.
+        assert_eq!(
+            reconnect_wait(6, Some(STREAM_HEALTHY)),
+            (1, Duration::from_secs(1))
+        );
+    }
     #[test]
     fn readers_expire_and_can_be_forgotten() {
         let home = HomeService::new(None);

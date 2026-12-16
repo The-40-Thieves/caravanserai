@@ -72,9 +72,25 @@ impl std::fmt::Debug for Machine {
 /// Read the machine key in `path`, or create it: 32 random bytes as 64 hex
 /// digits, in a file only the owner can read (on Unix; the daemon's state
 /// directory is already private). An existing key is never replaced.
+///
+/// A new key is written whole to a private file beside `path`, then linked
+/// into place. The link fails if a key appeared meanwhile (another daemon
+/// starting at the same moment), and then that key is read instead. So
+/// `path` never holds a partial key, and a failed write leaves nothing behind.
 pub fn machine_key(path: &Path) -> Result<Machine, String> {
     use std::io::Write;
     let shown = path.display();
+    if let Some(machine) = read_machine_key(path)? {
+        return Ok(machine);
+    }
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "machine.key".into());
+    let temp = path.with_file_name(format!(".{name}.{}.tmp", ulid::Ulid::new()));
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed).map_err(|e| format!("machine key: no randomness: {e}"))?;
+    let text: String = seed.iter().map(|b| format!("{b:02x}")).collect();
     let mut open = std::fs::OpenOptions::new();
     open.write(true).create_new(true);
     #[cfg(unix)]
@@ -82,34 +98,39 @@ pub fn machine_key(path: &Path) -> Result<Machine, String> {
         use std::os::unix::fs::OpenOptionsExt;
         open.mode(0o600);
     }
-    match open.open(path) {
-        Ok(mut file) => {
-            let mut seed = [0u8; 32];
-            getrandom::fill(&mut seed).map_err(|e| format!("machine key: no randomness: {e}"))?;
-            let text: String = seed.iter().map(|b| format!("{b:02x}")).collect();
-            file.write_all(format!("{text}\n").as_bytes())
-                .and_then(|()| file.sync_all())
-                .map_err(|e| format!("cannot write the machine key {shown}: {e}"))?;
-            Ok(Machine::from_seed(seed))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            let text = std::fs::read_to_string(path)
-                .map_err(|e| format!("cannot read the machine key {shown}: {e}"))?;
-            let text = text.trim();
-            let bad = || format!("the machine key {shown} is not 64 hex digits");
-            if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(bad());
-            }
-            let mut seed = [0u8; 32];
-            for (i, byte) in seed.iter_mut().enumerate() {
-                *byte = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).map_err(|_| bad())?;
-            }
-            Ok(Machine::from_seed(seed))
-        }
-        Err(e) => Err(format!("cannot create the machine key {shown}: {e}")),
+    let written = open.open(&temp).and_then(|mut file| {
+        file.write_all(format!("{text}\n").as_bytes())?;
+        file.sync_all()
+    });
+    let linked = written.and_then(|()| std::fs::hard_link(&temp, path));
+    let _ = std::fs::remove_file(&temp);
+    match linked {
+        Ok(()) => Ok(Machine::from_seed(seed)),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => read_machine_key(path)?
+            .ok_or_else(|| format!("the machine key {shown} disappeared while it was read")),
+        Err(e) => Err(format!("cannot write the machine key {shown}: {e}")),
     }
 }
 
+/// The key in `path`, `None` when there is no file.
+fn read_machine_key(path: &Path) -> Result<Option<Machine>, String> {
+    let shown = path.display();
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read the machine key {shown}: {e}")),
+    };
+    let text = text.trim();
+    let bad = || format!("the machine key {shown} is not 64 hex digits");
+    if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(bad());
+    }
+    let mut seed = [0u8; 32];
+    for (i, byte) in seed.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).map_err(|_| bad())?;
+    }
+    Ok(Some(Machine::from_seed(seed)))
+}
 /// The `key_id` of an iroh endpoint.
 pub fn key_id_of(id: &iroh::PublicKey) -> String {
     format!("ed25519:{}", b64url(id.as_bytes()))
@@ -171,6 +192,40 @@ mod tests {
             deep = serde_json::json!([deep]);
         }
         assert!(from_json(&deep).is_none());
+    }
+
+    #[test]
+    fn daemons_starting_together_get_one_whole_key() {
+        let dir = std::env::temp_dir().join(format!("cv-machine-race-{}", ulid::Ulid::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("machine.key");
+        for _ in 0..20 {
+            let _ = std::fs::remove_file(&path);
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+            let ids: Vec<Result<String, String>> = (0..8)
+                .map(|_| {
+                    let (path, barrier) = (path.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        machine_key(&path).map(|m| m.key_id().to_owned())
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect();
+            let first = ids[0].clone().unwrap();
+            assert!(
+                ids.iter().all(|id| id.as_deref() == Ok(first.as_str())),
+                "{ids:?}"
+            );
+        }
+        // No temporary files are left beside the key.
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["machine.key"]);
     }
 
     #[test]

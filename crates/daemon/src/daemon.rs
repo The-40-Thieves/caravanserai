@@ -454,6 +454,18 @@ impl Daemon {
             tokio::select! {
                 () = stopped(&mut stop) => break,
                 () = tokio::time::sleep(fed.poll) => wake.notify_one(),
+                // The syncer ends only when told to, so ending here is a
+                // failure (a panic). Stop the agent loudly rather than poll
+                // with nobody reading: the board then stops, and the daemon.
+                ended = &mut syncer => {
+                    fed.events.unregister(&board, &agent.id);
+                    let why = match ended {
+                        Err(e) => e.to_string(),
+                        Ok(()) => "it returned".into(),
+                    };
+                    tracing::error!(%board, agent = %agent.id, %why, "the inbox reader stopped; the agent is no longer served");
+                    return;
+                }
             }
         }
         fed.events.unregister(&board, &agent.id);

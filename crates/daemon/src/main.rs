@@ -17,7 +17,7 @@ use caravanserai_daemon::federation::client::{EventRouter, FederatedFetcher, Iro
 use caravanserai_daemon::federation::home::{HomeService, HostClient};
 use caravanserai_daemon::federation::transport::{BindOptions, Federation};
 use caravanserai_daemon::federation::{iroh_home, machine_key};
-use caravanserai_daemon::home::{HomeFetcher, HttpFetcher, Refresh, current_home, refresh_home};
+use caravanserai_daemon::home::{HttpFetcher, Refresh, current_home, refresh_home};
 use caravanserai_daemon::install_crypto;
 use caravanserai_daemon::pickup::{self, Claim, ClaimError};
 use caravanserai_daemon::store::Store;
@@ -278,42 +278,41 @@ async fn claim(path: &Path, c: Claim) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
     // An iroh home is reached through this machine's own endpoint, bound for
-    // this one call.
-    let fed = if config.federation.needed(std::slice::from_ref(board)) || home.starts_with("iroh:")
-    {
-        let machine = Arc::new(machine_key(&config.federation.key)?);
-        let options = BindOptions {
-            relay: config.federation.relay,
-        };
-        Some(Federation::bind(machine, options).await?)
-    } else {
-        None
+    // this one call the first time the home is an iroh home: at the start, or
+    // after following a move to one.
+    let slot = {
+        let fc = config.federation.clone();
+        FederationSlot::lazy(Arc::new(move || {
+            let fc = fc.clone();
+            Box::pin(async move {
+                let machine = Arc::new(machine_key(&fc.key)?);
+                let fed = Federation::bind(machine, BindOptions { relay: fc.relay }).await?;
+                Ok(Federated {
+                    federation: fed,
+                    events: Arc::new(EventRouter::new()),
+                    poll: std::time::Duration::from_secs(120),
+                })
+            })
+        }))
     };
-    let http: Arc<dyn HomeFetcher> = Arc::new(HttpFetcher::new(endpoint.clone())?);
-    let fetcher: Arc<dyn HomeFetcher> = match &fed {
-        Some(f) => Arc::new(FederatedFetcher {
-            inner: http,
-            federation: FederationSlot::ready(Federated {
-                federation: f.clone(),
-                events: Arc::new(EventRouter::new()),
-                poll: std::time::Duration::from_secs(120),
-            }),
-        }),
-        None => http,
-    };
-    // One more try after following a move.
+    let fetcher = FederatedFetcher {
+        inner: Arc::new(HttpFetcher::new(endpoint.clone())?),
+        federation: slot.clone(),
+    }; // One more try after following a move.
     let mut followed = false;
     let result = loop {
-        let api: Arc<dyn BoardApi> = match (iroh_home(&home), &fed) {
-            (Some(key), Some(f)) => Arc::new(IrohBoardApi::new(
-                f.clone(),
-                key,
-                &ticket.board,
-                &ticket.key,
-                &c.agent,
-            )),
-            (Some(_), None) => break Err(format!("the board's home {home} is an iroh home")),
-            (None, _) => Arc::new(RmcpBoardApi::new(
+        let api: Arc<dyn BoardApi> = match iroh_home(&home) {
+            Some(key) => match slot.get().await {
+                Some(f) => Arc::new(IrohBoardApi::new(
+                    f.federation,
+                    key,
+                    &ticket.board,
+                    &ticket.key,
+                    &c.agent,
+                )),
+                None => break Err(format!("cannot reach the iroh home {home}")),
+            },
+            None => Arc::new(RmcpBoardApi::new(
                 &endpoint,
                 &home,
                 &ticket.board,
@@ -327,7 +326,7 @@ async fn claim(path: &Path, c: Claim) -> Result<(), String> {
             }
             Err(ClaimError::Api(e)) if e.is_moved() && !followed => {
                 followed = true;
-                match refresh_home(&store, fetcher.as_ref(), &ticket).await {
+                match refresh_home(&store, &fetcher, &ticket).await {
                     Ok(Refresh::Changed { to, .. }) => home = to,
                     Ok(other) => break Err(format!("the board moved, but {other:?}")),
                     Err(e) => break Err(e.to_string()),
@@ -339,8 +338,8 @@ async fn claim(path: &Path, c: Claim) -> Result<(), String> {
             Err(e) => break Err(e.to_string()),
         }
     };
-    if let Some(f) = fed {
-        f.close().await;
+    if let Some(f) = slot.current() {
+        f.federation.close().await;
     }
     result
 }

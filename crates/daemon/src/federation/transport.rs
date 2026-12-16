@@ -240,7 +240,9 @@ impl Federation {
             let (to, board) = (frame.from.clone(), frame.board.clone());
             let body = handler.request(frame).await?;
             let id = ulid::Ulid::new().to_string();
-            let unsigned = frame_value(kind, self.key_id(), &to, &board, &id, body);
+            // Full path: the local `frame` is the request being answered.
+            let unsigned =
+                caravanserai_core::federation::frame(kind, self.key_id(), &to, &board, &id, body);
             Some(self.machine.signer().sign(unsigned))
         }
         .await;
@@ -334,7 +336,7 @@ impl Federation {
         let mut last = String::new();
         for attempt in 0..2 {
             let id = ulid::Ulid::new().to_string();
-            let unsigned = frame_value(kind, self.key_id(), to, board, &id, body.clone());
+            let unsigned = frame(kind, self.key_id(), to, board, &id, body.clone());
             let text = self.machine.signer().sign(unsigned);
             let exchange = async {
                 let conn = self.connection(peer, attempt > 0).await?;
@@ -381,7 +383,7 @@ impl Federation {
     pub async fn event(&self, to: &str, board: &str, body: jcs::Value) -> Result<(), String> {
         let peer = endpoint_of(to).ok_or_else(|| format!("{to} is not a machine key_id"))?;
         let id = ulid::Ulid::new().to_string();
-        let text = self.machine.signer().sign(frame_value(
+        let text = self.machine.signer().sign(frame(
             FrameType::Event,
             self.key_id(),
             to,
@@ -411,17 +413,6 @@ impl Federation {
     pub async fn close(&self) {
         self.endpoint.close().await;
     }
-}
-
-fn frame_value(
-    kind: FrameType,
-    from: &str,
-    to: &str,
-    board: &str,
-    id: &str,
-    body: jcs::Value,
-) -> jcs::Value {
-    frame(kind, from, to, board, id, body)
 }
 
 fn body_str<'a>(body: &'a jcs::Value, name: &str) -> Option<&'a str> {

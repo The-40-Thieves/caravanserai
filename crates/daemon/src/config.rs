@@ -62,8 +62,7 @@ use serde::Deserialize;
 pub struct Config {
     /// The daemon's SQLite file.
     pub state: PathBuf,
-    /// The boards to serve. Boards the daemon cannot serve yet are left out
-    /// and named in [`Loaded::warnings`].
+    /// The boards to serve: every board in the file.
     pub boards: Vec<BoardConfig>,
     /// The machine key and this machine's role as a home (THE-1929).
     pub federation: FederationConfig,
@@ -275,11 +274,12 @@ impl TokenSource {
     }
 }
 
-/// A config and what was skipped while reading it.
+/// A config and any warnings from reading it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Loaded {
     pub config: Config,
-    /// One line per skipped board.
+    /// One line per warning, for the log. None today: since iroh homes are
+    /// served, no board is skipped.
     pub warnings: Vec<String>,
 }
 
