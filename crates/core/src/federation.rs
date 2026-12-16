@@ -45,9 +45,6 @@ pub const SEEN_MS: i64 = 600_000;
 /// 262,144 bytes and its receipt is far below the rest.
 pub const QUERY_INBOX_BYTES: usize = MAX_FRAME_BYTES - 16_384;
 
-/// What one `ready` card's wire form adds to its id, title and owner.
-const ITEM_OVERHEAD: usize = 96;
-
 /// The nesting limit for a frame (section 3.1): 32, plus the five levels an
 /// `answer` adds around an inbox item's envelope (frame, `body`, `result`,
 /// `items`, item). Every value a frame carries keeps its own limit of 32, so
@@ -520,7 +517,9 @@ impl Seen {
     /// window: drop the frame.
     pub fn insert(&mut self, from: &str, id: &str, now: i64) -> bool {
         while let Some((at, ..)) = self.order.front() {
-            if now - *at < SEEN_MS {
+            // Kept through exactly SEEN_MS: an id dated FRAME_SKEW_MS ahead
+            // still passes check 5 at that moment.
+            if now - *at <= SEEN_MS {
                 break;
             }
             if let Some((_, f, i)) = self.order.pop_front() {
@@ -665,12 +664,14 @@ impl<S: Signer> Board<S> {
                 let limit = int_arg(args, "limit")?;
                 let mut cards = self.ready(host, agent, limit)?;
                 // Titles are free text up to the envelope limit, so keep the
-                // answer within the frame as inbox does. One card always fits.
+                // answer within the frame as inbox does, measured on each
+                // card's canonical bytes (escapes included). One card always
+                // fits.
                 let mut wire = 0;
                 let fit = cards
                     .iter()
                     .position(|c| {
-                        wire += c.id.len() + c.title.len() + c.owner.len() + ITEM_OVERHEAD;
+                        wire += canonical(&read::ready_value(std::slice::from_ref(c))).len();
                         wire > QUERY_INBOX_BYTES
                     })
                     .unwrap_or(cards.len())

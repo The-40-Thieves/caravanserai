@@ -504,10 +504,25 @@ fn a_replay_inside_the_window_is_seen() {
     assert!(seen.insert("m", &id, T0));
     assert!(!seen.insert("m", &id, T0 + 599_999));
     assert!(seen.insert("other", &id, T0));
-    // After 600 seconds the pair is forgotten; check 5 refuses it by then.
-    assert!(seen.insert("m", &id, T0 + 600_000));
-    assert!(check_time(&id, T0 + 600_000).is_err());
+    // Remembered through 600 seconds, forgotten after; check 5 refuses the
+    // id by then.
+    assert!(!seen.insert("m", &id, T0 + 600_000));
+    assert!(seen.insert("m", &id, T0 + 600_001));
+    assert!(check_time(&id, T0 + 600_001).is_err());
     assert_eq!(seen.len(), 1);
+}
+
+#[test]
+fn a_future_dated_id_is_remembered_while_check_5_still_takes_it() {
+    let mut seen = Seen::new();
+    // Dated 300 seconds ahead of the clock that receives it.
+    let id = ulid(T0 + 300_000, 1);
+    check_time(&id, T0).unwrap();
+    assert!(seen.insert("m", &id, T0));
+    // 600 seconds later the id is exactly 300 seconds old: check 5 still
+    // takes it, so the replay table must not have forgotten it.
+    check_time(&id, T0 + 600_000).unwrap();
+    assert!(!seen.insert("m", &id, T0 + 600_000));
 }
 
 #[test]
@@ -615,8 +630,10 @@ fn a_ready_answer_stays_within_the_federation_limit() {
         f.host.allow(A, "@board", k);
         f.host.allow(B, "@board", k);
     }
-    // Two cards whose titles are each over half the frame limit.
-    let title = "t".repeat(200_000);
+    // Two cards whose titles are each over half the frame limit once
+    // escaped, though each is only 40,000 characters.
+    // Each \u0001 is one character but six canonical bytes.
+    let title = "\\u0001".repeat(40_000);
     for id in ["T1", "T2"] {
         f.send(
             A,
