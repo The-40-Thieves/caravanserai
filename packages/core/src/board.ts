@@ -218,6 +218,29 @@ export class Board {
    * instead (`cascade_error`), because a throw would hide the receipt.
    */
   send(agent: string, envelope: unknown): Json {
+    return this.#deliver({ op: "send", agent }, envelope);
+  }
+
+  /**
+   * Serve a federated `forward` frame (spec/v1.md section 12.5) that the
+   * home machine's daemon has checked: machine `machine` (its key_id) speaks
+   * for `agent`. Peer policy (`Policy.peer`) takes the place of the token
+   * check; otherwise this is `send`, expire-first and cascades included.
+   */
+  forward(machine: string, agent: string, envelope: unknown): Json {
+    return this.#deliver({ op: "forward", machine, agent }, envelope);
+  }
+
+  /**
+   * Serve a federated `query` frame: `inbox`, `ack` or `ready` for
+   * `agent`, asked by machine `machine`. Peer policy runs first, and an
+   * `inbox` or `ready` answer stays within the frame limit.
+   */
+  query(machine: string, agent: string, tool: string, args: Json = {}): Json {
+    return this.write({ op: "query", machine, agent, tool, args });
+  }
+
+  #deliver(request: Json, envelope: unknown): Json {
     // Raw JSON text (an HTTP body) goes to the core as is, so it sees
     // duplicate names. A parsed value is checked first: JSON.stringify would
     // otherwise turn NaN into null and drop undefined members silently.
@@ -239,7 +262,7 @@ export class Board {
       text = JSON.stringify(envelope);
     }
     for (let attempt = 0; attempt < 8; attempt++) {
-      const res = this.write({ op: "send", agent, envelope: text });
+      const res = this.write({ ...request, envelope: text });
       if (typeof res.expire_first === "string") {
         // A failed expiry rolled back: report it instead of retrying a
         // write that would meet the same lapsed lease.

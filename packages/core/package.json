@@ -11,6 +11,7 @@
     "./admission": "./src/admission.ts",
     "./board": "./src/board.ts",
     "./bun": "./src/bun.ts",
+    "./federation-endpoint": "./src/federation-endpoint.ts",
     "./home": "./src/home.ts",
     "./host": "./src/host.ts",
     "./hub": "./src/hub.ts",

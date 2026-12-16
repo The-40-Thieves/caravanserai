@@ -18,6 +18,7 @@
 //! one transaction, commits on a response without `host_error`, and rolls
 //! back otherwise. See `README.md` in this crate for every message.
 
+use caravanserai_core::federation::QueryTool;
 use caravanserai_core::jcs::{self, Value};
 use caravanserai_core::{
     Admission, Approval, Board, CardQuery, Committed, Ed25519Signer, Error, Host, HostError,
@@ -189,6 +190,12 @@ impl<F: FnMut(&str) -> String> Host for JsonHost<F> {
             "edge",
             Value::Array(vec![st(sender), st(recipient), st(action)]),
         )]);
+        self.ask(req).ok().and_then(|v| field(&v, "allow").cloned()) == Some(Value::Bool(true))
+    }
+
+    fn peer(&mut self, machine: &str, agent: &str) -> bool {
+        // Deny unless the host answers exactly `{"allow": true}`.
+        let req = o(vec![("peer", Value::Array(vec![st(machine), st(agent)]))]);
         self.ask(req).ok().and_then(|v| field(&v, "allow").cloned()) == Some(Value::Bool(true))
     }
 
@@ -373,7 +380,7 @@ pub fn dispatch(host: &mut dyn Host, request: &str) -> String {
                 };
                 board.init(host, &nonce).map(|_| o(vec![]))
             }
-            "send" => {
+            "send" | "forward" => {
                 // The envelope travels as its raw JSON text, so duplicate
                 // names are still visible and its depth limit is its own,
                 // not shared with this request's wrapper.
@@ -382,6 +389,20 @@ pub fn dispatch(host: &mut dyn Host, request: &str) -> String {
                         "envelope",
                         "send needs the envelope as JSON text",
                     ));
+                };
+                // `forward` (section 12.5): a machine speaks for the agent,
+                // and peer policy takes the place of the token check.
+                let machine = match op {
+                    "forward" => match field_str(&req, "machine") {
+                        Some(m) => Some(m),
+                        None => {
+                            return to_text(&bad_request(
+                                "machine",
+                                "forward needs the machine's key_id",
+                            ));
+                        }
+                    },
+                    _ => None,
                 };
                 let parsed = match jcs::parse(text.as_bytes()) {
                     Ok(v) => v,
@@ -393,12 +414,26 @@ pub fn dispatch(host: &mut dyn Host, request: &str) -> String {
                     }
                 };
                 let envelope = &parsed;
-                return match board.send(host, agent, envelope) {
+                let sent = match machine {
+                    Some(machine) => board.forward(host, machine, agent, envelope),
+                    None => board.send(host, agent, envelope),
+                };
+                return match sent {
                     Ok(Sent::Committed(c)) => to_text(&ok(committed(c, &id))),
                     Ok(Sent::Duplicate(r)) => to_text(&o(vec![("duplicate", st(&r))])),
                     Ok(Sent::ExpireFirst(card)) => to_text(&o(vec![("expire_first", st(&card))])),
                     Err(e) => error_text(e),
                 };
+            }
+            "query" => {
+                let Some(machine) = field_str(&req, "machine") else {
+                    return to_text(&bad_request("machine", "query needs the machine's key_id"));
+                };
+                let Some(tool) = field_str(&req, "tool").and_then(QueryTool::parse) else {
+                    return to_text(&bad_request("tool", "tool must be inbox, ack or ready"));
+                };
+                let args = field(&req, "args").cloned().unwrap_or(o(vec![]));
+                board.query(host, machine, agent, tool, &args)
             }
             "expire" => board
                 .expire(host, field_str(&req, "card").unwrap_or_default())

@@ -27,6 +27,12 @@ export interface Host {
    * receipt, and a failure rolls the write back.
    */
   sign?(message: Uint8Array): Uint8Array;
+  /**
+   * Peer policy (spec/v1.md section 12.5): may the machine whose key_id is
+   * `machine` speak for `agent` on this board? Asked only for a federated
+   * `forward` or `query`. Absent, or anything but `true`, denies.
+   */
+  peer?(machine: string, agent: string): boolean;
 }
 
 /** A board key held by the host, for boards opened with `key`. */
@@ -67,6 +73,10 @@ function hostAnswer(host: Host, req: Json): Json {
   if ("edge" in req) {
     const [s, r, a] = req.edge as [string, string, string];
     return { allow: host.edge(s, r, a) };
+  }
+  if ("peer" in req) {
+    const [m, a] = req.peer as [string, string];
+    return { allow: host.peer?.(m, a) === true };
   }
   if ("admit" in req) {
     const out = host.admit(req.admit as AdmitRequest);

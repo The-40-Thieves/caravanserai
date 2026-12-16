@@ -54,7 +54,7 @@ function hostOnly(header: string): string {
 }
 
 /** A host name as compared: lowercase, no port, no IPv6 brackets. */
-function hostName(value: string): string {
+export function hostName(value: string): string {
   return hostOnly(value.trim()).toLowerCase().replace(/^\[(.*)\]$/, "$1");
 }
 

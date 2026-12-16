@@ -36,6 +36,14 @@ cargo build -p caravanserai-core-wasm --target wasm32-unknown-unknown --release
 | `inbox` | `agent`, optional `limit` | `{epoch, cursor, items}` |
 | `ack` | `agent`, `epoch`, `through` | `{epoch, cursor}` |
 | `ready` | `agent`, optional `limit` | ready cards |
+| `forward` | `machine` (the asking machine's key_id), `agent`, `envelope` (raw JSON text) | as `send` |
+| `query` | `machine`, `agent`, `tool` (`inbox`, `ack` or `ready`), optional `args` object | what the tool returns |
+
+`forward` and `query` serve a federation frame (section 12.5) the home
+machine's daemon has already checked. Peer policy (the `peer` host request)
+takes the place of the token check and runs after the `moved` check, before
+anything else. A `query` keeps an `inbox` or `ready` answer within the
+federation frame limit; `ack` writes, so run it in a transaction like `send`.
 
 The envelope travels as text so the core sees duplicate member names and
 applies the depth limit to the envelope alone, not to this request. A shell
@@ -73,6 +81,7 @@ expiries and cascades included, carries `wake` events for the shell to send;
 | `{"sql", "params"}` | `{"rows": [[...], ...]}`; values are `null`, integers or strings |
 | `{"now": true}` | `{"now": <ms>}` |
 | `{"edge": [sender, recipient, action]}` | `{"allow": bool}` |
+| `{"peer": [machine, agent]}` | `{"allow": bool}`; only `forward` and `query` ask it, and anything but `true` denies |
 | `{"admit": {board, sender, kind, recipient, card, bytes, lease_ms, waiting, stored_bytes, renewed_at, held_lease_ms, finishing}}` | `{}` to admit, `{"retry_after_ms": n, "limit"?: name}` to rate-limit |
 | `{"approve": <stored envelope>}` | `{"approval": "allow" \| "deny"}` or `{"approval": "hold", "ref": ...}` |
 | `{"sign": <base64url message>}` | `{"sig": <base64url of the 64-byte Ed25519 signature>}` |

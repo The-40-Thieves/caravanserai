@@ -190,6 +190,8 @@ interface Open {
   moved?: Gone;
   /** The policy's admission limits, for reads and wake streams (writes and cascades get them through the board). */
   admission?: HostLimits;
+  /** The policy's peer policy (section 12.5), for federated queries. */
+  peer?: Policy["peer"];
 }
 
 /** A board that has moved away: where to, and the home record it serves. */
@@ -204,6 +206,21 @@ function refusal(error: string, message: string, status: number, details?: Json)
 
 function movedRefusal(board: string, home: string): Json {
   return refusal("moved", `board ${board} has moved`, 409, { home });
+}
+
+/** The board an envelope names, or the refusal for one that names none. */
+function envelopeBoard(envelope: unknown): string | Json {
+  let board: unknown;
+  if (typeof envelope === "string") {
+    try {
+      board = (JSON.parse(envelope) as Json)?.board;
+    } catch {
+      return refusal("not_plain_json", "envelope is not plain JSON", 400, { reason: "syntax" });
+    }
+  } else if (envelope !== null && typeof envelope === "object" && !Array.isArray(envelope)) {
+    board = (envelope as Json).board;
+  }
+  return typeof board === "string" ? board : refusal("bad_envelope", "envelope needs a board", 400, { path: "board" });
 }
 
 function goneRecord(board: string, gone: Gone): string {
@@ -644,20 +661,49 @@ export class BoardHost {
    * envelope itself; the core checks it again against its own id.
    */
   async send(agent: string, envelope: unknown): Promise<Json> {
-    let board: unknown;
-    if (typeof envelope === "string") {
-      try {
-        board = (JSON.parse(envelope) as Json)?.board;
-      } catch {
-        return refusal("not_plain_json", "envelope is not plain JSON", 400, { reason: "syntax" });
-      }
-    } else if (envelope !== null && typeof envelope === "object" && !Array.isArray(envelope)) {
-      board = (envelope as Json).board;
-    }
-    if (typeof board !== "string") {
-      return refusal("bad_envelope", "envelope needs a board", 400, { path: "board" });
-    }
+    const board = envelopeBoard(envelope);
+    if (typeof board !== "string") return board;
     return this.#with(board, (o) => o.board.send(agent, envelope));
+  }
+
+  /**
+   * Serve a federated `forward` frame (spec/v1.md section 12.5) that the
+   * home machine's daemon has already checked: machine `machine` (its
+   * key_id) speaks for `agent`. The board's `Policy.peer` takes the place of
+   * the token check. A board this host never served is refused with
+   * `wrong_board` and a moved one with `moved` (check 7).
+   */
+  async forward(machine: string, agent: string, envelope: unknown): Promise<Json> {
+    const board = envelopeBoard(envelope);
+    if (typeof board !== "string") return board;
+    return this.#with(board, (o) => o.board.forward(machine, agent, envelope));
+  }
+
+  /**
+   * Serve a federated `query` frame: `inbox`, `ack` or `ready` for `agent`
+   * on `board`, asked by machine `machine`, with the tool's own arguments.
+   * Peer policy runs first; the reads count against the agent's read limit
+   * as the MCP tools do. A `home` query names no agent: answer it with
+   * home().
+   */
+  query(board: string, machine: string, agent: string, tool: string, args: Json = {}): Promise<Json> {
+    return this.#with(board, (o) => {
+      // Only a machine peer policy allows spends the agent's read budget, so
+      // a denied machine cannot throttle another agent's reads. The core
+      // asks peer policy again and gives the refusal (or the host error of a
+      // policy that throws).
+      const read = tool !== "ack" && this.#peerAllows(o, machine, agent);
+      return (read ? this.#limitRead(o, agent) : undefined) ?? o.board.query(machine, agent, tool, args);
+    });
+  }
+
+  /** Whether the board's peer policy allows `machine` for `agent`; a throw is no. */
+  #peerAllows(open: Open, machine: string, agent: string): boolean {
+    try {
+      return open.peer?.(machine, agent) === true;
+    } catch {
+      return false;
+    }
   }
 
   inbox(board: string, agent: string, limit?: number): Promise<Json> {
@@ -901,7 +947,7 @@ export class BoardHost {
       else if (recorded !== opened.ok.key) {
         throw new Error(`board ${board} key ${opened.ok.key} is not its recorded key ${String(recorded)}`);
       }
-      return { id: board, board: bunBoard, now: () => policy.now(), db, hub, queue: new Queue(), timer: undefined, armed: 0, key: opened.ok.key, admission: policy.admission };
+      return { id: board, board: bunBoard, now: () => policy.now(), db, hub, queue: new Queue(), timer: undefined, armed: 0, key: opened.ok.key, admission: policy.admission, peer: policy.peer };
     } catch (e) {
       db.close();
       throw e;

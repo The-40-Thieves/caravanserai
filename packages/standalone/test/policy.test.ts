@@ -17,6 +17,7 @@ import {
   edgePolicy,
   loadConfig,
   parseConfig,
+  peerPolicy,
   type StandaloneConfig,
   standalonePolicy,
 } from "../src/policy";
@@ -229,6 +230,54 @@ describe("edge evaluation", () => {
     rules[0]!.resource = "carol";
     expect(e("alice", "bob", "message")).toBe(true);
     expect(e("alice", "carol", "message")).toBe(false);
+  });
+});
+
+describe("peer policy", () => {
+  const key = (fill: number) => `ed25519:${Buffer.alloc(32, fill).toString("base64url")}`;
+  const laptop = key(1);
+  const desk = key(2);
+
+  test("allows exact agents and *@suffix patterns for the named machine only", () => {
+    const peer = peerPolicy([
+      { machine: laptop, agents: ["alice", "*@laptop"] },
+      { machine: desk, agents: ["bob"] },
+    ]);
+    expect(peer(laptop, "alice")).toBe(true);
+    expect(peer(laptop, "coder@laptop")).toBe(true);
+    expect(peer(laptop, "a@b@laptop")).toBe(true);
+    expect(peer(laptop, "@laptop")).toBe(false);
+    expect(peer(laptop, "coder@laptop2")).toBe(false);
+    expect(peer(laptop, "bob")).toBe(false);
+    expect(peer(desk, "bob")).toBe(true);
+    expect(peer(desk, "coder@laptop")).toBe(false);
+    expect(peer(key(3), "alice")).toBe(false);
+    // Outside the grammars: denied without a lookup.
+    expect(peer("laptop", "alice")).toBe(false);
+    expect(peer(laptop, "@board")).toBe(false);
+  });
+
+  test("no peers config allows nothing", () => {
+    expect(peerPolicy([])(laptop, "alice")).toBe(false);
+    expect(standalonePolicy({ edges: [] }, { admission: false }).peer!(laptop, "alice")).toBe(false);
+    const p = standalonePolicy({ edges: [], peers: [{ machine: laptop, agents: ["alice"] }] }, { admission: false });
+    expect(p.peer!(laptop, "alice")).toBe(true);
+  });
+
+  test("a bad row is a ConfigError naming its path", () => {
+    const bad = (peers: unknown) => () => parseConfig({ edges: [], peers });
+    expect(bad({})).toThrow("peers: must be an array");
+    expect(bad([{ machine: "laptop", agents: ["alice"] }])).toThrow("peers[0].machine: not a machine key_id");
+    // 32 bytes end in a base64url character whose low bits are zero.
+    expect(bad([{ machine: `${laptop.slice(0, -1)}B`, agents: ["alice"] }])).toThrow("peers[0].machine");
+    expect(bad([{ machine: laptop, agents: [] }])).toThrow("peers[0].agents: must name at least one agent");
+    expect(bad([{ machine: laptop, agents: ["*"] }])).toThrow('peers[0].agents[0]: not an agent_id or "*@<suffix>"');
+    expect(bad([{ machine: laptop, agents: ["*@"] }])).toThrow("peers[0].agents[0]");
+    expect(bad([{ machine: laptop, agents: ["@board"] }])).toThrow("peers[0].agents[0]");
+    expect(bad([{ machine: laptop, agents: ["alice"], extra: 1 }])).toThrow("peers[0].extra: unknown member");
+    expect(loadConfig(JSON.stringify({ edges: [], peers: [{ machine: laptop, agents: ["*@laptop"] }] })).peers).toEqual([
+      { machine: laptop, agents: ["*@laptop"] },
+    ]);
   });
 });
 
