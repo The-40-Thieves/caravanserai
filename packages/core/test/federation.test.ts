@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Policy } from "../src/bun";
 import { FEDERATION_PATH, federationHandler, federationSecret, serveFederation } from "../src/federation-endpoint";
+import { Admission, DEFAULT_LIMITS } from "../src/admission";
 import { BoardHost, type HostOptions, ulid } from "../src/host";
 
 const WASM = new URL("../../../target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm", import.meta.url);
@@ -131,6 +132,24 @@ describe.skipIf(!present)("federation at the Bun host", () => {
     } finally {
       peers.add(`${LAPTOP} alice`);
     }
+  });
+
+  test("a denied machine spends none of the agent's read budget", async () => {
+    // One read per agent, refilled only after a long wait.
+    const host = await start({
+      policy: () => {
+        const admission = new Admission({ ...DEFAULT_LIMITS, readsPerAgent: { perSecond: 0.001, burst: 1 } }, Date.now);
+        return { ...policy(), admit: (r) => admission.admit(r), admission };
+      },
+    });
+    const { board } = await host.create();
+    for (let i = 0; i < 3; i++) {
+      expect(await host.query(board, STRANGER, "bob", "inbox")).toMatchObject({ error: "unauthenticated" });
+      expect(await host.query(board, STRANGER, "bob", "ready")).toMatchObject({ error: "unauthenticated" });
+    }
+    // bob's one read is still there for the machine that runs bob.
+    expect(await host.query(board, LAPTOP, "bob", "inbox")).toHaveProperty("ok");
+    expect(await host.query(board, LAPTOP, "bob", "inbox")).toMatchObject({ error: "rate_limited" });
   });
 
   test("a host whose policy has no peer denies every federated call", async () => {

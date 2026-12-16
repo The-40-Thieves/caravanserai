@@ -190,6 +190,8 @@ interface Open {
   moved?: Gone;
   /** The policy's admission limits, for reads and wake streams (writes and cascades get them through the board). */
   admission?: HostLimits;
+  /** The policy's peer policy (section 12.5), for federated queries. */
+  peer?: Policy["peer"];
 }
 
 /** A board that has moved away: where to, and the home record it serves. */
@@ -685,7 +687,23 @@ export class BoardHost {
    * home().
    */
   query(board: string, machine: string, agent: string, tool: string, args: Json = {}): Promise<Json> {
-    return this.#with(board, (o) => (tool === "ack" ? undefined : this.#limitRead(o, agent)) ?? o.board.query(machine, agent, tool, args));
+    return this.#with(board, (o) => {
+      // Only a machine peer policy allows spends the agent's read budget, so
+      // a denied machine cannot throttle another agent's reads. The core
+      // asks peer policy again and gives the refusal (or the host error of a
+      // policy that throws).
+      const read = tool !== "ack" && this.#peerAllows(o, machine, agent);
+      return (read ? this.#limitRead(o, agent) : undefined) ?? o.board.query(machine, agent, tool, args);
+    });
+  }
+
+  /** Whether the board's peer policy allows `machine` for `agent`; a throw is no. */
+  #peerAllows(open: Open, machine: string, agent: string): boolean {
+    try {
+      return open.peer?.(machine, agent) === true;
+    } catch {
+      return false;
+    }
   }
 
   inbox(board: string, agent: string, limit?: number): Promise<Json> {
@@ -929,7 +947,7 @@ export class BoardHost {
       else if (recorded !== opened.ok.key) {
         throw new Error(`board ${board} key ${opened.ok.key} is not its recorded key ${String(recorded)}`);
       }
-      return { id: board, board: bunBoard, now: () => policy.now(), db, hub, queue: new Queue(), timer: undefined, armed: 0, key: opened.ok.key, admission: policy.admission };
+      return { id: board, board: bunBoard, now: () => policy.now(), db, hub, queue: new Queue(), timer: undefined, armed: 0, key: opened.ok.key, admission: policy.admission, peer: policy.peer };
     } catch (e) {
       db.close();
       throw e;
