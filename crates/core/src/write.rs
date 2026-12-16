@@ -260,8 +260,37 @@ impl<S: Signer> Board<S> {
     /// Run a client envelope through the write path. `agent` is the token
     /// subject (step 1 is the host's). Call inside one host transaction.
     pub fn send(&self, host: &mut dyn Host, agent: &str, envelope: &Value) -> Result<Sent> {
+        self.write_as(host, None, agent, envelope)
+    }
+
+    /// Run the envelope of a `forward` frame through the write path
+    /// (section 12.5): machine `machine` speaks for `agent`. Peer policy
+    /// takes the place of the token check and runs first, before the
+    /// duplicate check, so a machine cannot replay a stored envelope to
+    /// collect another agent's receipt. Expire first works as for
+    /// [`Board::send`]: run [`Board::expire`], then forward again.
+    pub fn forward(
+        &self,
+        host: &mut dyn Host,
+        machine: &str,
+        agent: &str,
+        envelope: &Value,
+    ) -> Result<Sent> {
+        self.write_as(host, Some(machine), agent, envelope)
+    }
+
+    fn write_as(
+        &self,
+        host: &mut dyn Host,
+        machine: Option<&str>,
+        agent: &str,
+        envelope: &Value,
+    ) -> Result<Sent> {
         enter(&self.id, || {
             self.not_moved(host)?;
+            if let Some(machine) = machine {
+                crate::federation::check_peer(host, machine, agent)?;
+            }
             if !is_agent_id(agent) {
                 return refuse("unauthenticated", "token subject is not an agent_id");
             }

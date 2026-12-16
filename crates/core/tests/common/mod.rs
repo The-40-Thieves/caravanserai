@@ -25,6 +25,10 @@ pub struct TestHost {
     pub limit_name: Option<String>,
     pub approvals: HashMap<String, Approval>,
     pub sql_calls: usize,
+    /// Peer policy: `(machine key_id, agent_id)` pairs allowed.
+    pub peers: HashSet<(String, String)>,
+    /// Every peer policy call, with the SQL call count when it was made.
+    pub peer_calls: Vec<(String, String, usize)>,
 }
 
 impl TestHost {
@@ -38,7 +42,17 @@ impl TestHost {
             limit_name: None,
             approvals: HashMap::new(),
             sql_calls: 0,
+            peers: HashSet::new(),
+            peer_calls: Vec::new(),
         }
+    }
+
+    pub fn peer_allow(&mut self, machine: &str, agent: &str) {
+        self.peers.insert((machine.into(), agent.into()));
+    }
+
+    pub fn peer_revoke(&mut self, machine: &str, agent: &str) {
+        self.peers.remove(&(machine.into(), agent.into()));
     }
 
     pub fn allow(&mut self, sender: &str, recipient: &str, action: &str) {
@@ -125,6 +139,12 @@ impl Host for TestHost {
         };
         id.and_then(|id| self.approvals.get(&id).cloned())
             .unwrap_or(Approval::Allow)
+    }
+
+    fn peer(&mut self, machine: &str, agent: &str) -> bool {
+        self.peer_calls
+            .push((machine.into(), agent.into(), self.sql_calls));
+        self.peers.contains(&(machine.into(), agent.into()))
     }
 }
 
@@ -215,9 +235,24 @@ impl Fixture {
     }
 
     pub fn send_value(&mut self, agent: &str, value: &Value) -> Outcome {
+        self.write(None, agent, value)
+    }
+
+    /// Run a `forward` frame's envelope as machine `machine` speaking for
+    /// `agent`, the way a home's shell would.
+    pub fn forward(&mut self, machine: &str, agent: &str, envelope: &str) -> Outcome {
+        let value = jcs::parse(envelope.as_bytes()).expect("test envelope parses");
+        self.write(Some(machine), agent, &value)
+    }
+
+    fn write(&mut self, machine: Option<&str>, agent: &str, value: &Value) -> Outcome {
         for _ in 0..3 {
             let board = &self.board;
-            match tx(&mut self.host, |h| board.send(h, agent, value)) {
+            let r = tx(&mut self.host, |h| match machine {
+                Some(m) => board.forward(h, m, agent, value),
+                None => board.send(h, agent, value),
+            });
+            match r {
                 Ok(Sent::Committed(c)) => {
                     let r = c.receipt.clone();
                     let cascades = c.cascades;

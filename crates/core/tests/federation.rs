@@ -1,0 +1,599 @@
+//! Federation (spec/v1.md section 12.5): frames and their receiver checks
+//! (section 16 item 18), peer policy on `forward` (item 19) and `query`
+//! frames for `inbox`, `ack` and `ready` (item 22).
+
+mod common;
+
+use caravanserai_core::federation::{
+    self, Dropped, FrameType, MAX_FRAME_BYTES, MachineKey, QueryTool, Seen, check_frame,
+    check_time, frame, ulid_ms, verify_reply,
+};
+use caravanserai_core::jcs::Value;
+use caravanserai_core::{Board, Ed25519Signer, Error, Refusal, obj};
+use common::*;
+
+const A: &str = "alice";
+const B: &str = "bob";
+
+fn machine(seed: u8) -> MachineKey {
+    MachineKey::from_seed(&[seed; 32])
+}
+
+/// A ULID whose time part is `ms`; `n` fills the random part.
+fn ulid(ms: i64, n: u64) -> String {
+    const C: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    let mut out = String::new();
+    for i in (0..10).rev() {
+        out.push(C[((ms >> (5 * i)) & 31) as usize] as char);
+    }
+    for i in (0..16).rev() {
+        out.push(C[((n >> (4 * i)) & 31) as usize] as char);
+    }
+    out
+}
+
+fn messaging() -> Fixture {
+    let mut f = Fixture::new();
+    f.host.allow(A, B, "message");
+    f.host.allow(B, A, "message");
+    f
+}
+
+fn msg(id: &str) -> String {
+    env(id, B, "message", "", r#"{"text":"hi"}"#)
+}
+
+fn refusal(e: Error) -> Refusal {
+    match e {
+        Error::Refused(r) => r,
+        Error::Host(h) => panic!("{h}"),
+    }
+}
+
+fn query(
+    f: &mut Fixture,
+    m: &str,
+    agent: &str,
+    tool: QueryTool,
+    args: &str,
+) -> Result<Value, Refusal> {
+    let args = parse(args);
+    let board = &f.board;
+    tx(&mut f.host, |h| board.query(h, m, agent, tool, &args)).map_err(refusal)
+}
+
+// ---- peer policy on forward (item 19) ----
+
+#[test]
+fn an_allowed_machine_forwards_for_its_agent() {
+    let mut f = messaging();
+    let m = machine(1);
+    f.host.peer_allow(m.key_id(), A);
+    let r = f.forward(m.key_id(), A, &msg("m1"));
+    let receipt = r.receipt().to_owned();
+    assert!(matches!(r, Outcome::Receipt(_)));
+    // The forward wrote the envelope as alice: alice's own identical send
+    // is a duplicate of it, byte for byte.
+    match f.send(A, &msg("m1")) {
+        Outcome::Duplicate(d) => assert_eq!(d, receipt),
+        other => panic!("{other:?}"),
+    }
+    let inbox = query(&mut f, m.key_id(), A, QueryTool::Inbox, "{}");
+    assert!(inbox.is_ok(), "{inbox:?}");
+}
+
+#[test]
+fn a_machine_peer_policy_does_not_allow_is_refused_before_the_duplicate_check() {
+    let mut f = messaging();
+    let m = machine(1);
+    f.host.peer_allow(m.key_id(), B);
+    // alice commits with her own token.
+    let stored = f.send(A, &msg("m1")).receipt().to_owned();
+    // m may speak for bob only. Replaying alice's envelope must not return
+    // alice's receipt.
+    let r = f.forward(m.key_id(), A, &msg("m1"));
+    assert_eq!(r.code(), "unauthenticated");
+    // A brand-new envelope is refused the same way.
+    assert_eq!(
+        f.forward(m.key_id(), A, &msg("m2")).code(),
+        "unauthenticated"
+    );
+    assert_eq!(f.receipts.len(), 1);
+    // Allowed, the replay gets the stored receipt.
+    f.host.peer_allow(m.key_id(), A);
+    match f.forward(m.key_id(), A, &msg("m1")) {
+        Outcome::Duplicate(d) => assert_eq!(d, stored),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn peer_policy_runs_before_the_board_reads_the_envelope() {
+    let mut f = messaging();
+    let m = machine(1);
+    // Not an envelope at all: still unauthenticated, not bad_envelope,
+    // since peer policy runs first.
+    let before = f.host.sql_calls;
+    let r = f.forward(m.key_id(), A, r#"{"v":1}"#);
+    assert_eq!(r.code(), "unauthenticated");
+    // The only SQL before peer policy is the moved check (one statement),
+    // and no admission request was made.
+    let (_, _, at) = f.host.peer_calls.last().cloned().unwrap();
+    assert_eq!(at - before, 1);
+    assert!(f.host.admitted.is_empty());
+    f.host.peer_allow(m.key_id(), A);
+    let r = f.forward(m.key_id(), A, r#"{"v":1}"#);
+    assert_eq!(r.code(), "bad_envelope");
+}
+
+#[test]
+fn a_malformed_machine_or_agent_is_refused_without_asking_policy() {
+    let mut f = messaging();
+    assert_eq!(
+        f.forward("ed25519:short", A, &msg("m1")).code(),
+        "unauthenticated"
+    );
+    assert_eq!(
+        f.forward(machine(1).key_id(), "@board", &msg("m1")).code(),
+        "unauthenticated"
+    );
+    assert!(f.host.peer_calls.is_empty());
+}
+
+#[test]
+fn a_policy_change_takes_effect_at_the_next_write() {
+    let mut f = messaging();
+    let m = machine(1);
+    f.host.peer_allow(m.key_id(), A);
+    f.forward(m.key_id(), A, &msg("m1")).receipt();
+    f.host.peer_revoke(m.key_id(), A);
+    assert_eq!(
+        f.forward(m.key_id(), A, &msg("m2")).code(),
+        "unauthenticated"
+    );
+    // Writes forwarded before the removal stay valid: alice's retry of m1
+    // still returns its receipt.
+    assert!(matches!(f.send(A, &msg("m1")), Outcome::Duplicate(_)));
+}
+
+#[test]
+fn a_former_home_answers_forwards_and_queries_with_moved() {
+    let mut f = messaging();
+    let m = machine(1);
+    f.host.peer_allow(m.key_id(), A);
+    let new = format!("iroh:{}", machine(9).key_id());
+    let board = &f.board;
+    tx(&mut f.host, |h| board.move_to(h, &new, None)).unwrap();
+    assert_eq!(f.forward(m.key_id(), A, &msg("m1")).code(), "moved");
+    // moved comes before peer policy: a former home tells anyone where the
+    // board went, as its home record does.
+    let other = machine(2);
+    assert_eq!(f.forward(other.key_id(), A, &msg("m1")).code(), "moved");
+    let q = query(&mut f, m.key_id(), A, QueryTool::Inbox, "{}").unwrap_err();
+    assert_eq!(q.code, "moved");
+}
+
+// ---- queries (item 22) ----
+
+#[test]
+fn inbox_ack_and_ready_cross_as_queries() {
+    let mut f = messaging();
+    let m = machine(1);
+    f.host.peer_allow(m.key_id(), B);
+    f.send(A, &msg("m1")).receipt();
+    f.send(A, &msg("m2")).receipt();
+
+    let inbox = query(&mut f, m.key_id(), B, QueryTool::Inbox, r#"{"limit":1}"#).unwrap();
+    let items = match get(&inbox, &["items"]) {
+        Value::Array(i) => i.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(items.len(), 1);
+    let epoch = text(get(&inbox, &["epoch"])).to_owned();
+    let dseq = num(get(&items[0], &["dseq"]));
+
+    let ack = query(
+        &mut f,
+        m.key_id(),
+        B,
+        QueryTool::Ack,
+        &format!(r#"{{"epoch":"{epoch}","through":{dseq}}}"#),
+    )
+    .unwrap();
+    assert_eq!(num(get(&ack, &["cursor"])), dseq);
+
+    let ready = query(&mut f, m.key_id(), B, QueryTool::Ready, "{}").unwrap();
+    assert_eq!(get(&ready, &["cards"]), &Value::Array(vec![]));
+}
+
+#[test]
+fn a_query_checks_peer_policy_and_its_arguments() {
+    let mut f = messaging();
+    let m = machine(1);
+    f.host.peer_allow(m.key_id(), B);
+    let q = query(&mut f, m.key_id(), A, QueryTool::Inbox, "{}").unwrap_err();
+    assert_eq!(q.code, "unauthenticated");
+    let q = query(&mut f, m.key_id(), B, QueryTool::Inbox, r#"{"limit":0}"#).unwrap_err();
+    assert_eq!(q.code, "bad_request");
+    let q = query(&mut f, m.key_id(), B, QueryTool::Inbox, r#"{"board":"x"}"#).unwrap_err();
+    assert_eq!(q.code, "bad_request");
+    let q = query(&mut f, m.key_id(), B, QueryTool::Ack, r#"{"epoch":"x"}"#).unwrap_err();
+    assert_eq!(q.code, "bad_request");
+    let q = query(&mut f, m.key_id(), B, QueryTool::Home, "{}").unwrap_err();
+    assert_eq!(q.code, "bad_request");
+}
+
+/// Sign an `answer` to a query for `result`, from the home to `to`.
+fn answer_frame(home: &MachineKey, to: &str, result: Value) -> String {
+    let body = federation::answer_body(&ulid(T0, 1), Ok(result));
+    home.sign(frame(
+        FrameType::Answer,
+        home.key_id(),
+        to,
+        BOARD_ID,
+        &ulid(T0, 2),
+        body,
+    ))
+}
+
+fn items(inbox: &Value) -> usize {
+    match get(inbox, &["items"]) {
+        Value::Array(i) => i.len(),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn an_inbox_answer_stays_within_the_federation_limit() {
+    let mut f = messaging();
+    let (home, asker) = (machine(1), machine(2));
+    f.host.peer_allow(asker.key_id(), B);
+    let big = "x".repeat(150_000);
+    for i in 0..5 {
+        f.send(
+            A,
+            &env(
+                &format!("m{i}"),
+                B,
+                "message",
+                "",
+                &format!(r#"{{"text":"{big}"}}"#),
+            ),
+        )
+        .receipt();
+    }
+    let inbox = query(&mut f, asker.key_id(), B, QueryTool::Inbox, "{}").unwrap();
+    let n = items(&inbox);
+    assert!((1..5).contains(&n), "{n} items");
+    let answer = answer_frame(&home, asker.key_id(), inbox);
+    assert!(answer.len() <= MAX_FRAME_BYTES, "{} bytes", answer.len());
+    check_frame(answer.as_bytes(), asker.key_id(), T0).unwrap();
+
+    // The token-side inbox is not cut to the frame limit.
+    let board = &f.board;
+    let plain = tx(&mut f.host, |h| board.inbox(h, B, None)).unwrap();
+    assert!(plain.items.len() > n);
+}
+
+#[test]
+fn one_waiting_item_is_always_returned_and_fits() {
+    let mut f = messaging();
+    let (home, asker) = (machine(1), machine(2));
+    f.host.peer_allow(asker.key_id(), B);
+    // Two stored envelopes near the 262,144-byte limit: only one fits.
+    let big = "x".repeat(261_000);
+    for id in ["m1", "m2"] {
+        f.send(
+            A,
+            &env(id, B, "message", "", &format!(r#"{{"text":"{big}"}}"#)),
+        )
+        .receipt();
+    }
+    let inbox = query(&mut f, asker.key_id(), B, QueryTool::Inbox, "{}").unwrap();
+    assert_eq!(items(&inbox), 1);
+    let answer = answer_frame(&home, asker.key_id(), inbox);
+    assert!(answer.len() <= MAX_FRAME_BYTES);
+}
+
+// ---- frames and the receiver checks (item 18) ----
+
+fn forward_frame(from: &MachineKey, to: &str, id: &str) -> String {
+    let body = federation::forward_body(A, parse(&msg("m1")));
+    from.sign(frame(
+        FrameType::Forward,
+        from.key_id(),
+        to,
+        BOARD_ID,
+        id,
+        body,
+    ))
+}
+
+#[test]
+fn every_frame_type_round_trips() {
+    let (a, b) = (machine(1), machine(2));
+    let id = ulid(T0, 7);
+    let wake = obj([
+        ("v", Some(Value::Number(1.0))),
+        ("board", Some(Value::String(BOARD_ID.into()))),
+        ("recipient", Some(Value::String(B.into()))),
+        ("epoch", Some(Value::String(ulid(T0, 3)))),
+        ("dseq", Some(Value::Number(4.0))),
+        ("seq", Some(Value::Number(9.0))),
+        ("kind", Some(Value::String("message".into()))),
+    ]);
+    let no = Refusal::new("moved", "gone");
+    let bodies = [
+        (
+            FrameType::Forward,
+            federation::forward_body(A, parse(&msg("m1"))),
+        ),
+        (FrameType::Result, federation::result_body(&id, Err(&no))),
+        (
+            FrameType::Query,
+            federation::query_body(B, QueryTool::Inbox, parse("{}")),
+        ),
+        (FrameType::Query, federation::home_query_body()),
+        (
+            FrameType::Answer,
+            federation::answer_body(&id, Ok(parse(r#"{"cards":[]}"#))),
+        ),
+        (FrameType::Answer, federation::answer_body(&id, Err(&no))),
+        (FrameType::Event, wake),
+    ];
+    for (i, (kind, body)) in bodies.into_iter().enumerate() {
+        let text = a.sign(frame(
+            kind,
+            a.key_id(),
+            b.key_id(),
+            BOARD_ID,
+            &ulid(T0, i as u64),
+            body.clone(),
+        ));
+        let got = check_frame(text.as_bytes(), b.key_id(), T0)
+            .unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        let canon = |v: &Value| caravanserai_core::jcs::canonicalize(v).unwrap();
+        assert_eq!(
+            (got.kind, got.from.as_str(), canon(&got.body)),
+            (kind, a.key_id(), canon(&body))
+        );
+    }
+}
+
+fn dropped(bytes: &str, me: &str, now: i64) -> Dropped {
+    check_frame(bytes.as_bytes(), me, now).unwrap_err()
+}
+
+fn resign(key: &MachineKey, text: &str, f: impl FnOnce(&mut Vec<(String, Value)>)) -> String {
+    let Value::Object(mut m) = parse(text) else {
+        unreachable!()
+    };
+    m.retain(|(k, _)| k != "sig");
+    f(&mut m);
+    key.sign(Value::Object(m))
+}
+
+fn set(m: &mut [(String, Value)], name: &str, v: Value) {
+    m.iter_mut().find(|(k, _)| k == name).unwrap().1 = v;
+}
+
+#[test]
+fn each_receiver_check_drops_the_frame() {
+    let (a, b, c) = (machine(1), machine(2), machine(3));
+    let good = forward_frame(&a, b.key_id(), &ulid(T0, 1));
+    check_frame(good.as_bytes(), b.key_id(), T0).unwrap();
+
+    // 1. size, plain JSON, shape.
+    assert_eq!(
+        dropped(&"x".repeat(2 * MAX_FRAME_BYTES + 1), b.key_id(), T0).check,
+        1
+    );
+    assert_eq!(dropped(r#"{"v":1,"v":1}"#, b.key_id(), T0).check, 1);
+    assert_eq!(
+        dropped(&good.replacen('{', r#"{"x":1,"#, 1), b.key_id(), T0).check,
+        1
+    );
+    let huge = a.sign(frame(
+        FrameType::Forward,
+        a.key_id(),
+        b.key_id(),
+        BOARD_ID,
+        &ulid(T0, 1),
+        federation::forward_body(
+            A,
+            parse(&format!(
+                r#"{{"board":"{BOARD_ID}","pad":"{}"}}"#,
+                "x".repeat(MAX_FRAME_BYTES)
+            )),
+        ),
+    ));
+    assert_eq!(dropped(&huge, b.key_id(), T0).check, 1);
+    for (name, v) in [
+        ("v", Value::Number(2.0)),
+        ("type", Value::String("gossip".into())),
+        ("from", Value::String("ed25519:short".into())),
+        ("id", Value::String("not-a-ulid".into())),
+        ("body", parse(r#"{"agent":"@board","envelope":{}}"#)),
+    ] {
+        let bad = resign(&a, &good, |m| set(m, name, v));
+        assert_eq!(dropped(&bad, b.key_id(), T0).check, 1, "{name}");
+    }
+
+    // 3. addressed to someone else.
+    assert_eq!(dropped(&good, c.key_id(), T0).check, 3);
+
+    // 4. sig: tampered, or signed by another key claiming `from`.
+    let tampered = good.replace("\"m1\"", "\"m9\"");
+    assert_eq!(dropped(&tampered, b.key_id(), T0).check, 4);
+    let forged = resign(&c, &good, |_| {});
+    assert_eq!(dropped(&forged, b.key_id(), T0).check, 4);
+
+    // 5. id time within 300 seconds.
+    assert_eq!(dropped(&good, b.key_id(), T0 + 300_001).check, 5);
+    assert_eq!(dropped(&good, b.key_id(), T0 - 300_001).check, 5);
+    check_frame(good.as_bytes(), b.key_id(), T0 + 300_000).unwrap();
+
+    // 7. a forward for another board than its envelope's.
+    let other = resign(&a, &good, |m| {
+        set(
+            m,
+            "board",
+            Value::String("01JF3Q2Z8X5V7W9Y0A1B2C3D4F".into()),
+        )
+    });
+    assert_eq!(dropped(&other, b.key_id(), T0).check, 7);
+
+    // 9. an event for another board than its own.
+    let wake = parse(&format!(
+        r#"{{"v":1,"board":"01JF3Q2Z8X5V7W9Y0A1B2C3D4F","recipient":"bob","epoch":"{}","dseq":1,"seq":1,"kind":"message"}}"#,
+        ulid(T0, 3)
+    ));
+    let event = a.sign(frame(
+        FrameType::Event,
+        a.key_id(),
+        b.key_id(),
+        BOARD_ID,
+        &ulid(T0, 4),
+        wake,
+    ));
+    assert_eq!(dropped(&event, b.key_id(), T0).check, 9);
+}
+
+#[test]
+fn reply_and_query_bodies_are_checked() {
+    let (a, b) = (machine(1), machine(2));
+    for (kind, body) in [
+        (FrameType::Result, r#"{"re":"x","receipt":{}}"#),
+        (
+            FrameType::Result,
+            r#"{"re":"01JF3Q2Z8X5V7W9Y0A1B2C3D4E","receipt":{},"error":{"error":"x","message":"y"}}"#,
+        ),
+        (
+            FrameType::Result,
+            r#"{"re":"01JF3Q2Z8X5V7W9Y0A1B2C3D4E","receipt":1}"#,
+        ),
+        (
+            FrameType::Answer,
+            r#"{"re":"01JF3Q2Z8X5V7W9Y0A1B2C3D4E","error":{"error":"x"}}"#,
+        ),
+        (FrameType::Query, r#"{"tool":"home","agent":"bob"}"#),
+        (
+            FrameType::Query,
+            r#"{"tool":"send","agent":"bob","args":{}}"#,
+        ),
+        (FrameType::Query, r#"{"tool":"inbox","agent":"bob"}"#),
+        (FrameType::Event, r#"{"v":1}"#),
+    ] {
+        let text = a.sign(frame(
+            kind,
+            a.key_id(),
+            b.key_id(),
+            BOARD_ID,
+            &ulid(T0, 1),
+            parse(body),
+        ));
+        assert_eq!(dropped(&text, b.key_id(), T0).check, 1, "{body}");
+    }
+}
+
+#[test]
+fn a_replay_inside_the_window_is_seen() {
+    let mut seen = Seen::new();
+    let id = ulid(T0, 1);
+    assert!(seen.insert("m", &id, T0));
+    assert!(!seen.insert("m", &id, T0 + 599_999));
+    assert!(seen.insert("other", &id, T0));
+    // After 600 seconds the pair is forgotten; check 5 refuses it by then.
+    assert!(seen.insert("m", &id, T0 + 600_000));
+    assert!(check_time(&id, T0 + 600_000).is_err());
+    assert_eq!(seen.len(), 1);
+}
+
+#[test]
+fn ulid_time_is_decoded() {
+    assert_eq!(ulid_ms(&ulid(T0, 5)), Some(T0));
+    assert_eq!(
+        ulid_ms("01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+        Some(1_469_922_850_259)
+    );
+    assert_eq!(ulid_ms("nope"), None);
+}
+
+#[test]
+fn a_result_receipt_must_verify_against_the_board_key() {
+    let mut f = messaging();
+    let (home, asker) = (machine(1), machine(2));
+    let receipt = parse(f.send(A, &msg("m1")).receipt());
+    let result = |r: Value| {
+        let text = home.sign(frame(
+            FrameType::Result,
+            home.key_id(),
+            asker.key_id(),
+            BOARD_ID,
+            &ulid(T0, 2),
+            federation::result_body(&ulid(T0, 1), Ok(r)),
+        ));
+        check_frame(text.as_bytes(), asker.key_id(), T0).unwrap()
+    };
+    let key = f.key();
+    verify_reply(&result(receipt.clone()), &key, false).unwrap();
+    let other = Board::new(BOARD_ID, Ed25519Signer::from_seed(&[8; 32])).unwrap();
+    let wrong = caravanserai_core::Signer::key_id(other.signer());
+    assert_eq!(
+        verify_reply(&result(receipt.clone()), &wrong, false)
+            .unwrap_err()
+            .check,
+        8
+    );
+    let Value::Object(mut m) = receipt else {
+        unreachable!()
+    };
+    set(&mut m, "seq", Value::Number(99.0));
+    assert_eq!(
+        verify_reply(&result(Value::Object(m)), &key, false)
+            .unwrap_err()
+            .check,
+        8
+    );
+}
+
+#[test]
+fn a_home_answer_must_carry_a_valid_record() {
+    let mut f = messaging();
+    let (home, asker) = (machine(1), machine(2));
+    let locator = format!("iroh:{}", home.key_id());
+    let board = &f.board;
+    let record = tx(&mut f.host, |h| board.home_record(h, &locator)).unwrap();
+    let answer = |r: Value| {
+        let text = home.sign(frame(
+            FrameType::Answer,
+            home.key_id(),
+            asker.key_id(),
+            BOARD_ID,
+            &ulid(T0, 2),
+            federation::answer_body(&ulid(T0, 1), Ok(r)),
+        ));
+        check_frame(text.as_bytes(), asker.key_id(), T0).unwrap()
+    };
+    let key = f.key();
+    verify_reply(&answer(parse(&record)), &key, true).unwrap();
+    let forged = record.replace("\"since\":1", "\"since\":2");
+    assert_eq!(
+        verify_reply(&answer(parse(&forged)), &key, true)
+            .unwrap_err()
+            .check,
+        8
+    );
+    // An error answer carries no signature to check.
+    let no = Refusal::new("wrong_board", "no record");
+    let text = home.sign(frame(
+        FrameType::Answer,
+        home.key_id(),
+        asker.key_id(),
+        BOARD_ID,
+        &ulid(T0, 3),
+        federation::answer_body(&ulid(T0, 1), Err(&no)),
+    ));
+    let err = check_frame(text.as_bytes(), asker.key_id(), T0).unwrap();
+    verify_reply(&err, &key, true).unwrap();
+}

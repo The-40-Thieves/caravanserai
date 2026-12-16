@@ -4,7 +4,8 @@
 //! 12.2 tickets, 12.3 home records): see [`Ticket`] and [`choose_home`].
 //!
 //! The core owns the rules; the host owns I/O. A host gives the core one
-//! [`Host`] (SQL, clock and the three in-transaction policies of section 14)
+//! [`Host`] (SQL, clock and the in-transaction policies of section 14,
+//! peer policy among them for federation: see [`federation`])
 //! and one [`Signer`] (the board key). The host also owns transactions:
 //! every call that writes runs inside one host transaction, committed when
 //! the call returns `Ok` and rolled back when it returns `Err`.
@@ -27,6 +28,7 @@
 mod card;
 mod envelope;
 mod error;
+pub mod federation;
 mod home;
 mod json;
 mod locate;
@@ -195,6 +197,14 @@ pub trait Host {
     fn sign(&mut self, message: &[u8]) -> Result<[u8; 64], HostError> {
         let _ = message;
         Err(HostError("host has no receipt signer".to_owned()))
+    }
+    /// Peer policy (section 14): may machine `machine` (a `key_id`) speak
+    /// for `agent` in a `forward` or `query` frame (section 12.5)? Runs
+    /// inside the write transaction, so it MUST NOT yield. The default
+    /// allows no machine: a host that does not federate refuses forwards.
+    fn peer(&mut self, machine: &str, agent: &str) -> bool {
+        let _ = (machine, agent);
+        false
     }
 }
 

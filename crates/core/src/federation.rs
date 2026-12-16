@@ -1,0 +1,675 @@
+//! Federation frames (spec/v1.md section 12.5): the signed envelopes that
+//! carry board traffic between machines, and the home's side of a `forward`
+//! or `query`.
+//!
+//! Nothing here does I/O. The split of section 12.5's receiver checks:
+//!
+//! * [`check_frame`] runs checks 1, 3, 4 and 5, the first half of 7
+//!   (`board` equals the forwarded envelope's board) and 9. They need only
+//!   the frame bytes, the receiver's own key and its clock.
+//! * The transport runs check 2 (`from` is the connection's endpoint ID),
+//!   check 6 with a [`Seen`] table, and check 8 with [`verify_reply`] once it
+//!   has matched `re` to a request it is waiting on.
+//! * The second half of check 7 (the receiver is or was the board's home)
+//!   is the host's: it knows which boards it holds.
+//!
+//! The home runs a `forward` with [`Board::forward`] and a `query` that
+//! names an agent with [`Board::query`]. Both ask peer policy
+//! ([`Host::peer`]) first.
+
+use std::collections::{HashSet, VecDeque};
+
+use crate::envelope::{is_agent_id, is_board_id, is_key_id};
+use crate::json::{as_int, canonical, get, get_str, obj, s};
+use crate::receipt::{RECEIPT_DOMAIN, b64url, b64url_decode};
+use crate::write::WakeEvent;
+use crate::{Board, Host, Refusal, Result, Signer, read};
+use caravanserai_jcs::{self as jcs, Value};
+use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
+
+/// Domain prefix for frame signatures (section 12.5).
+pub const FEDERATION_DOMAIN: &[u8] = b"caravanserai/1 federation\n";
+
+/// The federation limit (section 3.1): a frame's canonical bytes.
+pub const MAX_FRAME_BYTES: usize = 393_216;
+
+/// Check 5: a frame's `id` time must be within this of the receiver's clock.
+pub const FRAME_SKEW_MS: i64 = 300_000;
+
+/// Check 6: how long a receiver remembers `(from, id)`.
+pub const SEEN_MS: i64 = 600_000;
+
+/// An `inbox` answered over a `query` stops once its items' wire form passes
+/// this, which leaves room in the `answer` frame for everything around them
+/// (section 12.5). One item always fits: a stored envelope is at most
+/// 262,144 bytes and its receipt is far below the rest.
+pub const QUERY_INBOX_BYTES: usize = MAX_FRAME_BYTES - 16_384;
+
+/// The `type` of a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameType {
+    /// A write for the home.
+    Forward,
+    /// The home's receipt or error for a forward.
+    Result,
+    /// A tool call that is not an envelope: `inbox`, `ack`, `ready`, `home`.
+    Query,
+    /// The reply to a query.
+    Answer,
+    /// A wake event (section 9.3).
+    Event,
+}
+
+impl FrameType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FrameType::Forward => "forward",
+            FrameType::Result => "result",
+            FrameType::Query => "query",
+            FrameType::Answer => "answer",
+            FrameType::Event => "event",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "forward" => FrameType::Forward,
+            "result" => FrameType::Result,
+            "query" => FrameType::Query,
+            "answer" => FrameType::Answer,
+            "event" => FrameType::Event,
+            _ => return None,
+        })
+    }
+}
+
+/// A query's tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueryTool {
+    Inbox,
+    Ack,
+    Ready,
+    Home,
+}
+
+impl QueryTool {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            QueryTool::Inbox => "inbox",
+            QueryTool::Ack => "ack",
+            QueryTool::Ready => "ready",
+            QueryTool::Home => "home",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "inbox" => QueryTool::Inbox,
+            "ack" => QueryTool::Ack,
+            "ready" => QueryTool::Ready,
+            "home" => QueryTool::Home,
+            _ => return None,
+        })
+    }
+}
+
+/// A frame that passed [`check_frame`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Frame {
+    pub kind: FrameType,
+    pub from: String,
+    pub to: String,
+    pub board: String,
+    pub id: String,
+    pub body: Value,
+}
+
+impl Frame {
+    /// `body.agent`, for a `forward` or a `query` that names one.
+    pub fn agent(&self) -> Option<&str> {
+        get_str(&self.body, "agent")
+    }
+
+    /// `body.re`, for a `result` or an `answer`.
+    pub fn re(&self) -> Option<&str> {
+        get_str(&self.body, "re")
+    }
+
+    /// `body.envelope`, for a `forward`.
+    pub fn envelope(&self) -> Option<&Value> {
+        get(&self.body, "envelope")
+    }
+
+    /// `body.tool`, for a `query`.
+    pub fn tool(&self) -> Option<QueryTool> {
+        get_str(&self.body, "tool").and_then(QueryTool::parse)
+    }
+
+    /// `body.args`, for a `query` that names an agent.
+    pub fn args(&self) -> Option<&Value> {
+        get(&self.body, "args")
+    }
+
+    /// The reply: `Ok` with `receipt` (a `result`) or `result` (an
+    /// `answer`), `Err` with `error`.
+    pub fn reply(&self) -> Option<std::result::Result<&Value, &Value>> {
+        if let Some(e) = get(&self.body, "error") {
+            return Some(Err(e));
+        }
+        get(&self.body, "receipt")
+            .or_else(|| get(&self.body, "result"))
+            .map(Ok)
+    }
+}
+
+/// Why a frame is dropped: the section 12.5 check that failed, and a reason
+/// for the receiver's log. A dropped frame gets no reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dropped {
+    pub check: u8,
+    pub reason: String,
+}
+
+impl Dropped {
+    fn new(check: u8, reason: impl Into<String>) -> Self {
+        Dropped {
+            check,
+            reason: reason.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for Dropped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "check {}: {}", self.check, self.reason)
+    }
+}
+
+impl std::error::Error for Dropped {}
+
+/// A machine key (section 12.5): the daemon's own Ed25519 key, whose
+/// `key_id` is the machine's iroh endpoint ID. It MUST NOT be a board key.
+pub struct MachineKey {
+    key: SigningKey,
+    key_id: String,
+}
+
+impl MachineKey {
+    /// From a 32-byte secret seed.
+    pub fn from_seed(seed: &[u8; 32]) -> Self {
+        let key = SigningKey::from_bytes(seed);
+        let key_id = format!("ed25519:{}", b64url(&key.verifying_key().to_bytes()));
+        MachineKey { key, key_id }
+    }
+
+    pub fn key_id(&self) -> &str {
+        &self.key_id
+    }
+
+    /// Sign a frame built by [`frame`]: returns its canonical bytes with
+    /// `sig` added.
+    pub fn sign(&self, unsigned: Value) -> String {
+        let message = signed_message(&unsigned);
+        let sig = b64url(&self.key.sign(&message).to_bytes());
+        let Value::Object(mut members) = unsigned else {
+            unreachable!("frame builds an object")
+        };
+        members.push(("sig".to_owned(), Value::String(sig)));
+        canonical(&Value::Object(members))
+    }
+}
+
+impl std::fmt::Debug for MachineKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MachineKey")
+            .field("key_id", &self.key_id)
+            .finish_non_exhaustive()
+    }
+}
+
+fn signed_message(unsigned: &Value) -> Vec<u8> {
+    let mut message = FEDERATION_DOMAIN.to_vec();
+    message.extend_from_slice(canonical(unsigned).as_bytes());
+    message
+}
+
+/// An unsigned frame. Sign it with [`MachineKey::sign`]. `id` is a ULID the
+/// sender has not used before.
+pub fn frame(kind: FrameType, from: &str, to: &str, board: &str, id: &str, body: Value) -> Value {
+    obj([
+        ("v", Some(Value::Number(1.0))),
+        ("type", s(kind.as_str())),
+        ("from", s(from)),
+        ("to", s(to)),
+        ("board", s(board)),
+        ("id", s(id)),
+        ("body", Some(body)),
+    ])
+}
+
+/// A `forward` body: `agent`'s stored envelope.
+pub fn forward_body(agent: &str, envelope: Value) -> Value {
+    obj([("agent", s(agent)), ("envelope", Some(envelope))])
+}
+
+/// A `result` body: the receipt (parsed), or the refusal.
+pub fn result_body(re: &str, outcome: std::result::Result<Value, &Refusal>) -> Value {
+    reply_body(re, "receipt", outcome)
+}
+
+/// A `query` body for a tool that names an agent.
+pub fn query_body(agent: &str, tool: QueryTool, args: Value) -> Value {
+    obj([
+        ("agent", s(agent)),
+        ("tool", s(tool.as_str())),
+        ("args", Some(args)),
+    ])
+}
+
+/// A `query` body asking for the board's newest home record.
+pub fn home_query_body() -> Value {
+    obj([("tool", s(QueryTool::Home.as_str()))])
+}
+
+/// An `answer` body: what the tool returned (or a home record), or the
+/// refusal.
+pub fn answer_body(re: &str, outcome: std::result::Result<Value, &Refusal>) -> Value {
+    reply_body(re, "result", outcome)
+}
+
+fn reply_body(re: &str, ok: &str, outcome: std::result::Result<Value, &Refusal>) -> Value {
+    match outcome {
+        Ok(v) => obj([("re", s(re)), (ok, Some(v))]),
+        Err(r) => obj([("re", s(re)), ("error", Some(r.to_value()))]),
+    }
+}
+
+/// The time part of a ULID, in milliseconds since the Unix epoch. `None` if
+/// `id` is not a ULID.
+pub fn ulid_ms(id: &str) -> Option<i64> {
+    if !is_board_id(id) {
+        return None;
+    }
+    let mut ms: i64 = 0;
+    for b in id.bytes().take(10) {
+        let d = match b {
+            b'0'..=b'9' => b - b'0',
+            b'A'..=b'H' => b - b'A' + 10,
+            b'J'..=b'K' => b - b'J' + 18,
+            b'M'..=b'N' => b - b'M' + 20,
+            b'P'..=b'T' => b - b'P' + 22,
+            b'V'..=b'Z' => b - b'V' + 27,
+            _ => return None,
+        };
+        ms = ms * 32 + d as i64;
+    }
+    Some(ms)
+}
+
+const FRAME_MEMBERS: [&str; 8] = ["board", "body", "from", "id", "sig", "to", "type", "v"];
+
+fn names(v: &Value) -> Option<Vec<&str>> {
+    let Value::Object(m) = v else { return None };
+    let mut names: Vec<&str> = m.iter().map(|(k, _)| k.as_str()).collect();
+    names.sort_unstable();
+    Some(names)
+}
+
+fn shape(msg: impl Into<String>) -> Dropped {
+    Dropped::new(1, msg)
+}
+
+/// A refusal as carried in a `result` or `answer`: `error`, `message`, and
+/// an optional `details` object.
+fn is_error(v: &Value) -> bool {
+    let Some(names) = names(v) else { return false };
+    let known = names == ["error", "message"] || names == ["details", "error", "message"];
+    known
+        && get_str(v, "error").is_some()
+        && get_str(v, "message").is_some()
+        && get(v, "details").is_none_or(|d| matches!(d, Value::Object(_)))
+}
+
+fn check_body(kind: FrameType, body: &Value) -> std::result::Result<(), Dropped> {
+    let names = names(body).ok_or_else(|| shape("body is not an object"))?;
+    let reply = |ok: &str| -> std::result::Result<(), Dropped> {
+        if get_str(body, "re").is_none_or(|re| !is_board_id(re)) {
+            return Err(shape("re is not a ULID"));
+        }
+        if names == ["re", ok] {
+            return Ok(());
+        }
+        if names == ["error", "re"] && get(body, "error").is_some_and(is_error) {
+            return Ok(());
+        }
+        Err(shape(format!(
+            "a reply carries re and one of {ok} or error"
+        )))
+    };
+    match kind {
+        FrameType::Forward => {
+            if names != ["agent", "envelope"] {
+                return Err(shape("a forward body is agent and envelope"));
+            }
+            if !get_str(body, "agent").is_some_and(is_agent_id) {
+                return Err(shape("agent is not an agent_id"));
+            }
+            if !matches!(get(body, "envelope"), Some(Value::Object(_))) {
+                return Err(shape("envelope is not an object"));
+            }
+            Ok(())
+        }
+        FrameType::Result => {
+            reply("receipt")?;
+            if get(body, "receipt").is_some_and(|r| !matches!(r, Value::Object(_))) {
+                return Err(shape("receipt is not an object"));
+            }
+            Ok(())
+        }
+        FrameType::Answer => reply("result"),
+        FrameType::Query => {
+            let tool = get_str(body, "tool")
+                .and_then(QueryTool::parse)
+                .ok_or_else(|| shape("tool is not inbox, ack, ready or home"))?;
+            if tool == QueryTool::Home {
+                return if names == ["tool"] {
+                    Ok(())
+                } else {
+                    Err(shape("a home query carries only tool"))
+                };
+            }
+            if names != ["agent", "args", "tool"] {
+                return Err(shape("a query body is agent, tool and args"));
+            }
+            if !get_str(body, "agent").is_some_and(is_agent_id) {
+                return Err(shape("agent is not an agent_id"));
+            }
+            if !matches!(get(body, "args"), Some(Value::Object(_))) {
+                return Err(shape("args is not an object"));
+            }
+            Ok(())
+        }
+        FrameType::Event => WakeEvent::from_value(body)
+            .map(|_| ())
+            .ok_or_else(|| shape("body is not a wake event")),
+    }
+}
+
+/// Section 12.5 checks 1, 3, 4, 5, the board half of 7, and 9, on a frame's
+/// raw bytes. `me` is the receiver's machine `key_id`, `now` its clock.
+pub fn check_frame(bytes: &[u8], me: &str, now: i64) -> std::result::Result<Frame, Dropped> {
+    // 1. size, plain JSON, shape. The limit is on canonical bytes; raw
+    // bytes over twice the limit are refused before parsing anything.
+    if bytes.len() > 2 * MAX_FRAME_BYTES {
+        return Err(shape("larger than the federation limit"));
+    }
+    let v = jcs::parse_plain(bytes).map_err(|e| shape(format!("not plain JSON: {e}")))?;
+    if canonical(&v).len() > MAX_FRAME_BYTES {
+        return Err(shape("larger than the federation limit"));
+    }
+    if names(&v).as_deref() != Some(&FRAME_MEMBERS[..]) {
+        return Err(shape("members"));
+    }
+    if get(&v, "v").and_then(as_int) != Some(1) {
+        return Err(shape("v is not 1"));
+    }
+    let kind = get_str(&v, "type")
+        .and_then(FrameType::parse)
+        .ok_or_else(|| shape("type"))?;
+    let field = |name: &str, ok: fn(&str) -> bool| -> std::result::Result<String, Dropped> {
+        get_str(&v, name)
+            .filter(|x| ok(x))
+            .map(str::to_owned)
+            .ok_or_else(|| shape(name.to_owned()))
+    };
+    let from = field("from", is_key_id)?;
+    let to = field("to", is_key_id)?;
+    let board = field("board", is_board_id)?;
+    let id = field("id", is_board_id)?;
+    let body = get(&v, "body").cloned().unwrap_or(Value::Null);
+    check_body(kind, &body)?;
+    let sig: [u8; 64] = get_str(&v, "sig")
+        .and_then(b64url_decode)
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(|| shape("sig"))?;
+
+    // 3. addressed to me.
+    if to != me {
+        return Err(Dropped::new(3, "to is not this machine"));
+    }
+
+    // 4. signed by `from`.
+    let unsigned = match &v {
+        Value::Object(m) => Value::Object(m.iter().filter(|(k, _)| k != "sig").cloned().collect()),
+        _ => unreachable!("checked above"),
+    };
+    let vk = verifying_key(&from).ok_or_else(|| Dropped::new(4, "from is not a usable key"))?;
+    vk.verify_strict(&signed_message(&unsigned), &Signature::from_bytes(&sig))
+        .map_err(|_| Dropped::new(4, "sig does not verify against from"))?;
+
+    // 5. fresh.
+    check_time(&id, now)?;
+
+    // 7. (first half) a forward is for the board it names.
+    if kind == FrameType::Forward
+        && get(&body, "envelope").and_then(|e| get_str(e, "board")) != Some(board.as_str())
+    {
+        return Err(Dropped::new(7, "board is not the envelope's board"));
+    }
+
+    // 9. an event is for the board it names.
+    if kind == FrameType::Event && get_str(&body, "board") != Some(board.as_str()) {
+        return Err(Dropped::new(9, "board is not the event's board"));
+    }
+
+    Ok(Frame {
+        kind,
+        from,
+        to,
+        board,
+        id,
+        body,
+    })
+}
+
+/// Check 5: the ULID time of `id` is within [`FRAME_SKEW_MS`] of `now`.
+pub fn check_time(id: &str, now: i64) -> std::result::Result<(), Dropped> {
+    let at = ulid_ms(id).ok_or_else(|| Dropped::new(5, "id is not a ULID"))?;
+    if (at - now).abs() > FRAME_SKEW_MS {
+        return Err(Dropped::new(
+            5,
+            "id is not within 300 seconds of this clock",
+        ));
+    }
+    Ok(())
+}
+
+fn verifying_key(key_id: &str) -> Option<VerifyingKey> {
+    let bytes: [u8; 32] = key_id
+        .strip_prefix("ed25519:")
+        .and_then(b64url_decode)
+        .and_then(|b| b.try_into().ok())?;
+    let vk = VerifyingKey::from_bytes(&bytes).ok()?;
+    (!vk.is_weak()).then_some(vk)
+}
+
+/// Check 6: the `(from, id)` pairs a receiver has accepted in the last
+/// [`SEEN_MS`]. A frame whose id is older than that already fails check 5.
+#[derive(Debug, Default)]
+pub struct Seen {
+    set: HashSet<(String, String)>,
+    order: VecDeque<(i64, String, String)>,
+}
+
+impl Seen {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record `(from, id)` at `now`. `false` if it was already seen in the
+    /// window: drop the frame.
+    pub fn insert(&mut self, from: &str, id: &str, now: i64) -> bool {
+        while let Some((at, ..)) = self.order.front() {
+            if now - *at < SEEN_MS {
+                break;
+            }
+            if let Some((_, f, i)) = self.order.pop_front() {
+                self.set.remove(&(f, i));
+            }
+        }
+        if !self.set.insert((from.to_owned(), id.to_owned())) {
+            return false;
+        }
+        self.order.push_back((now, from.to_owned(), id.to_owned()));
+        true
+    }
+
+    pub fn len(&self) -> usize {
+        self.set.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.set.is_empty()
+    }
+}
+
+/// Check one receipt against the board key: members `v`, `board` and `key`,
+/// and a strict signature (section 8.5 checks 1, 2 and 6 for one receipt).
+pub fn verify_receipt(
+    receipt: &Value,
+    board_key: &str,
+    board: &str,
+) -> std::result::Result<(), String> {
+    if get_str(receipt, "key") != Some(board_key) {
+        return Err("key is not the board key".into());
+    }
+    if get(receipt, "v").and_then(as_int) != Some(1) {
+        return Err("v is not 1".into());
+    }
+    if get_str(receipt, "board") != Some(board) {
+        return Err("board".into());
+    }
+    let vk = verifying_key(board_key).ok_or("board key is not a usable key")?;
+    let Value::Object(m) = receipt else {
+        return Err("not an object".into());
+    };
+    let sig: [u8; 64] = get_str(receipt, "sig")
+        .and_then(b64url_decode)
+        .and_then(|b| b.try_into().ok())
+        .ok_or("sig is not canonical")?;
+    let body = Value::Object(m.iter().filter(|(k, _)| k != "sig").cloned().collect());
+    let mut message = RECEIPT_DOMAIN.to_vec();
+    message.extend_from_slice(canonical(&body).as_bytes());
+    vk.verify_strict(&message, &Signature::from_bytes(&sig))
+        .map_err(|_| "bad signature".to_owned())
+}
+
+/// The signature half of check 8, for a `result` or `answer` the transport
+/// has already matched to a request it sent to `frame.from`: a receipt
+/// must verify against the board key, and so must a home record answered
+/// to a `home` query (`home_query`). An error reply needs no signature.
+pub fn verify_reply(
+    frame: &Frame,
+    board_key: &str,
+    home_query: bool,
+) -> std::result::Result<(), Dropped> {
+    let check = |r: std::result::Result<(), String>| r.map_err(|e| Dropped::new(8, e));
+    match (frame.kind, frame.reply()) {
+        (_, Some(Err(_))) => Ok(()),
+        (FrameType::Result, Some(Ok(receipt))) => {
+            check(verify_receipt(receipt, board_key, &frame.board))
+        }
+        (FrameType::Answer, Some(Ok(record))) if home_query => check(
+            crate::verify_home_record(&canonical(record), board_key, &frame.board).map(|_| ()),
+        ),
+        (FrameType::Answer, Some(Ok(_))) => Ok(()),
+        _ => Err(Dropped::new(8, "not a reply")),
+    }
+}
+
+/// Peer policy (section 12.5): may machine `machine` speak for `agent`?
+/// `unauthenticated` when not.
+pub(crate) fn check_peer(host: &mut dyn Host, machine: &str, agent: &str) -> Result<()> {
+    if !is_key_id(machine) || !is_agent_id(agent) || !host.peer(machine, agent) {
+        return Err(Refusal::new(
+            "unauthenticated",
+            "peer policy does not let this machine speak for this agent",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn bad_request(path: &str, message: &str) -> crate::Error {
+    Refusal::new("bad_request", message)
+        .detail("path", path)
+        .into()
+}
+
+/// An optional integer argument.
+fn int_arg(args: &Value, name: &str) -> Result<Option<i64>> {
+    match get(args, name) {
+        None => Ok(None),
+        Some(v) => as_int(v)
+            .map(Some)
+            .ok_or_else(|| bad_request(name, &format!("{name} must be an integer"))),
+    }
+}
+
+fn only(args: &Value, allowed: &[&str]) -> Result<()> {
+    let Value::Object(m) = args else {
+        return Err(bad_request("args", "args must be an object"));
+    };
+    match m.iter().find(|(k, _)| !allowed.contains(&k.as_str())) {
+        Some((k, _)) => Err(bad_request(k, "unknown argument")),
+        None => Ok(()),
+    }
+}
+
+impl<S: Signer> Board<S> {
+    /// Run a `query` that names an agent (section 12.5): `inbox`, `ack` or
+    /// `ready` for `agent`, asked by machine `machine`. Peer policy runs
+    /// first. Returns what the tool returns (section 11), the `result` of
+    /// the `answer`. An `inbox` stops early so the `answer` frame stays
+    /// within the federation limit, and still returns one item when one
+    /// waits. `ack` writes, so run it inside one host transaction.
+    pub fn query(
+        &self,
+        host: &mut dyn Host,
+        machine: &str,
+        agent: &str,
+        tool: QueryTool,
+        args: &Value,
+    ) -> Result<Value> {
+        self.not_moved(host)?;
+        check_peer(host, machine, agent)?;
+        match tool {
+            QueryTool::Inbox => {
+                only(args, &["limit"])?;
+                let limit = int_arg(args, "limit")?;
+                self.inbox_within(host, agent, limit, Some(QUERY_INBOX_BYTES))?
+                    .to_value()
+            }
+            QueryTool::Ready => {
+                only(args, &["limit"])?;
+                let limit = int_arg(args, "limit")?;
+                Ok(read::ready_value(&self.ready(host, agent, limit)?))
+            }
+            QueryTool::Ack => {
+                only(args, &["epoch", "through"])?;
+                let epoch = get_str(args, "epoch")
+                    .ok_or_else(|| bad_request("epoch", "epoch must be a string"))?;
+                let through = int_arg(args, "through")?
+                    .filter(|t| *t >= 0)
+                    .ok_or_else(|| {
+                        bad_request("through", "through must be a non-negative integer")
+                    })?;
+                Ok(self.ack(host, agent, epoch, through)?.to_value())
+            }
+            QueryTool::Home => Err(bad_request(
+                "tool",
+                "a home query names no agent; the host answers it with its home record",
+            )),
+        }
+    }
+}
