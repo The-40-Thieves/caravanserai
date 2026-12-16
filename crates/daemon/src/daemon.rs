@@ -18,6 +18,11 @@
 //! * 4400, 4426: the subscription stops.
 //! * A `moved` refusal from a board call also refreshes the home.
 //! * A fork (two homes with the same `since`) stops the board.
+//!
+//! A board whose home is `iroh:<key_id>` has no wake socket. Each agent's
+//! syncer reads over iroh ([IrohBoardApi]), is woken by the `event` frames
+//! its home sends ([EventRouter]), and reads again every `poll` in case an
+//! event was lost. Without [Daemon::federation] such a board is not served.
 
 use std::pin::pin;
 use std::sync::Arc;
@@ -36,6 +41,9 @@ use tokio::task::JoinSet;
 use crate::Endpoint;
 use crate::api::{BoardApi, RmcpBoardApi};
 use crate::config::{AgentConfig, BoardConfig};
+use crate::federation::client::{EventRouter, IrohBoardApi};
+use crate::federation::iroh_home;
+use crate::federation::transport::Federation;
 use crate::home::{HomeFetcher, HttpFetcher, Refresh, current_home, refresh_home};
 use crate::store::Store;
 use crate::sync::{Dispatcher, StdoutDispatcher, SyncError, sync};
@@ -63,6 +71,15 @@ impl ApiFactory for RmcpFactory {
     }
 }
 
+/// This machine's iroh side, for boards whose home is `iroh:<key_id>`.
+#[derive(Debug, Clone)]
+pub struct Federated {
+    pub federation: Arc<Federation>,
+    pub events: Arc<EventRouter>,
+    /// How often an agent on an iroh home reads its inbox with no event.
+    pub poll: Duration,
+}
+
 /// Everything the runner uses. Clones share it.
 #[derive(Clone)]
 pub struct Daemon {
@@ -78,6 +95,8 @@ pub struct Daemon {
     /// The first wait before reading again an inbox that still holds
     /// deliveries (see `syncer`).
     pub follow_up: Duration,
+    /// Set when this machine reaches iroh homes.
+    pub federation: Option<Federated>,
 }
 
 impl Daemon {
@@ -95,6 +114,7 @@ impl Daemon {
             partyline: ClientConfig::default(),
             restart_delay: Duration::from_secs(5),
             follow_up: Duration::from_secs(30),
+            federation: None,
         })
     }
 
@@ -162,8 +182,9 @@ impl Daemon {
                     return BoardEnd::Failed(e.to_string());
                 }
             };
-            if home.starts_with("iroh:") {
-                tracing::warn!(board = %id, %home, "the board's home is an iroh home, which this daemon does not reach yet");
+            let iroh = home.starts_with("iroh:");
+            if iroh && self.federation.is_none() {
+                tracing::error!(board = %id, %home, "the board's home is an iroh home, and this daemon has no iroh endpoint");
                 return BoardEnd::Unsupported(home);
             }
             tracing::info!(board = %id, %home, agents = board.agents.len(), "serving board");
@@ -172,6 +193,17 @@ impl Daemon {
             let (signal_tx, mut signals) = mpsc::unbounded_channel();
             let mut agents = JoinSet::new();
             for agent in board.agents.iter().cloned() {
+                if iroh {
+                    agents.spawn(self.clone().run_iroh_agent(
+                        id.clone(),
+                        home.clone(),
+                        ticket.key.clone(),
+                        agent,
+                        stop_rx.clone(),
+                        signal_tx.clone(),
+                    ));
+                    continue;
+                }
                 agents.spawn(self.clone().run_agent(
                     id.clone(),
                     home.clone(),
@@ -296,6 +328,63 @@ impl Daemon {
             }
         }
 
+        let _ = done_tx.send(true);
+        if tokio::time::timeout(Duration::from_secs(30), &mut syncer)
+            .await
+            .is_err()
+        {
+            syncer.abort();
+        }
+    }
+
+    /// One agent on a board whose home is `iroh:<key_id>`: no socket, a
+    /// syncer woken by the home's `event` frames and by `poll`.
+    async fn run_iroh_agent(
+        self,
+        board: String,
+        home: String,
+        board_key: String,
+        agent: AgentConfig,
+        mut stop: watch::Receiver<bool>,
+        signals: mpsc::UnboundedSender<Signal>,
+    ) {
+        let Some(fed) = self.federation.clone() else {
+            return;
+        };
+        let Some(key) = iroh_home(&home).map(str::to_owned) else {
+            tracing::error!(%board, %home, "not an iroh home");
+            return;
+        };
+        let api: Arc<dyn BoardApi> = Arc::new(IrohBoardApi::new(
+            fed.federation.clone(),
+            &key,
+            &board,
+            &board_key,
+            &agent.id,
+        ));
+        let wake = Arc::new(Notify::new());
+        fed.events.register(&board, &agent.id, &key, wake.clone());
+        let (done_tx, done_rx) = watch::channel(false);
+        let mut syncer = tokio::spawn(self.clone().syncer(
+            board.clone(),
+            agent.id.clone(),
+            home.clone(),
+            api,
+            wake.clone(),
+            done_rx,
+            signals,
+        ));
+        tracing::info!(%board, agent = %agent.id, %home, "reading over iroh");
+        // Every read also tells the home this machine reads for the agent,
+        // so the home keeps sending its wake events here.
+        wake.notify_one();
+        loop {
+            tokio::select! {
+                () = stopped(&mut stop) => break,
+                () = tokio::time::sleep(fed.poll) => wake.notify_one(),
+            }
+        }
+        fed.events.unregister(&board, &agent.id);
         let _ = done_tx.send(true);
         if tokio::time::timeout(Duration::from_secs(30), &mut syncer)
             .await
@@ -588,7 +677,7 @@ impl Refusals {
 }
 
 /// Resolves once the flag is true, or once its sender is gone.
-async fn stopped(flag: &mut watch::Receiver<bool>) {
+pub(crate) async fn stopped(flag: &mut watch::Receiver<bool>) {
     let _ = flag.wait_for(|s| *s).await;
 }
 

@@ -1,0 +1,183 @@
+//! Federation over iroh (spec/v1.md section 12.5, THE-1929).
+//!
+//! Every machine's daemon has a machine key ([`machine_key`]): an Ed25519
+//! key generated on first run that never leaves the machine. Its `key_id`
+//! is the machine's iroh endpoint ID, and it signs every frame the daemon
+//! sends.
+//!
+//! * [`transport`]: the iroh endpoint. A request is one bidirectional QUIC
+//!   stream: the signed frame out, the signed reply back. A wake event is
+//!   one unidirectional stream with no reply. Checks 1 to 6 run on every
+//!   frame received, and check 8 on every reply.
+//! * [`home`]: the home side. A frame for a board this machine's Bun host
+//!   serves goes to the host's loopback federation endpoint, which runs
+//!   peer policy and the board half of check 7. The host's wake events go
+//!   out as `event` frames to the machines reading that agent's inbox.
+//! * [`client`]: the other side. A [`crate::api::BoardApi`] for a board
+//!   whose home is `iroh:<key_id>`: reads become `query` frames, writes
+//!   become `forward` frames.
+
+pub mod client;
+pub mod home;
+pub mod transport;
+
+use std::path::Path;
+
+use caravanserai_core::federation::MachineKey;
+use caravanserai_core::jcs;
+use caravanserai_core::{b64url, b64url_decode};
+
+/// The ALPN every caravanserai connection uses.
+pub const ALPN: &[u8] = b"caravanserai/1";
+
+/// This machine's key: the seed both the frame signer and the iroh
+/// endpoint are made from.
+pub struct Machine {
+    seed: [u8; 32],
+    key: MachineKey,
+}
+
+impl Machine {
+    pub fn from_seed(seed: [u8; 32]) -> Self {
+        Machine {
+            key: MachineKey::from_seed(&seed),
+            seed,
+        }
+    }
+
+    /// `ed25519:` + base64url of the public key: the machine's iroh
+    /// endpoint ID, as peer policy names it.
+    pub fn key_id(&self) -> &str {
+        self.key.key_id()
+    }
+
+    pub fn signer(&self) -> &MachineKey {
+        &self.key
+    }
+
+    /// The same key as an iroh secret key.
+    pub fn iroh_secret(&self) -> iroh::SecretKey {
+        iroh::SecretKey::from_bytes(&self.seed)
+    }
+}
+
+impl std::fmt::Debug for Machine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Machine")
+            .field("key_id", &self.key_id())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Read the machine key in `path`, or create it: 32 random bytes as 64 hex
+/// digits, in a file only the owner can read (on Unix; the daemon's state
+/// directory is already private). An existing key is never replaced.
+pub fn machine_key(path: &Path) -> Result<Machine, String> {
+    use std::io::Write;
+    let shown = path.display();
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.mode(0o600);
+    }
+    match open.open(path) {
+        Ok(mut file) => {
+            let mut seed = [0u8; 32];
+            getrandom::fill(&mut seed).map_err(|e| format!("machine key: no randomness: {e}"))?;
+            let text: String = seed.iter().map(|b| format!("{b:02x}")).collect();
+            file.write_all(format!("{text}\n").as_bytes())
+                .and_then(|()| file.sync_all())
+                .map_err(|e| format!("cannot write the machine key {shown}: {e}"))?;
+            Ok(Machine::from_seed(seed))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| format!("cannot read the machine key {shown}: {e}"))?;
+            let text = text.trim();
+            let bad = || format!("the machine key {shown} is not 64 hex digits");
+            if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(bad());
+            }
+            let mut seed = [0u8; 32];
+            for (i, byte) in seed.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).map_err(|_| bad())?;
+            }
+            Ok(Machine::from_seed(seed))
+        }
+        Err(e) => Err(format!("cannot create the machine key {shown}: {e}")),
+    }
+}
+
+/// The `key_id` of an iroh endpoint.
+pub fn key_id_of(id: &iroh::PublicKey) -> String {
+    format!("ed25519:{}", b64url(id.as_bytes()))
+}
+
+/// The iroh endpoint a `key_id` names, if it is one.
+pub fn endpoint_of(key_id: &str) -> Option<iroh::PublicKey> {
+    let bytes: [u8; 32] = key_id
+        .strip_prefix("ed25519:")
+        .and_then(b64url_decode)
+        .and_then(|b| b.try_into().ok())?;
+    let id = iroh::PublicKey::from_bytes(&bytes).ok()?;
+    // Only the canonical spelling names it.
+    (key_id_of(&id) == key_id).then_some(id)
+}
+
+/// The machine an `iroh:<key_id>` home locator names.
+pub fn iroh_home(locator: &str) -> Option<&str> {
+    locator
+        .strip_prefix("iroh:")
+        .filter(|k| endpoint_of(k).is_some())
+}
+
+/// A core JSON value as serde_json, through its canonical text.
+pub fn to_json(v: &jcs::Value) -> Option<serde_json::Value> {
+    serde_json::from_str(&jcs::canonicalize(v).ok()?).ok()
+}
+
+/// A serde_json value as a core JSON value. `None` for anything outside
+/// plain JSON.
+pub fn from_json(v: &serde_json::Value) -> Option<jcs::Value> {
+    jcs::parse_plain(serde_json::to_string(v).ok()?.as_bytes()).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_machine_key_is_made_once_and_kept() {
+        let dir = std::env::temp_dir().join(format!("cv-machine-{}", ulid::Ulid::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("machine.key");
+        let a = machine_key(&path).unwrap();
+        let b = machine_key(&path).unwrap();
+        assert_eq!(a.key_id(), b.key_id());
+        // The frame key and the iroh endpoint are one key.
+        assert_eq!(key_id_of(&a.iroh_secret().public()), a.key_id());
+        assert_eq!(endpoint_of(a.key_id()), Some(a.iroh_secret().public()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        std::fs::write(&path, "not a key").unwrap();
+        assert!(machine_key(&path).unwrap_err().contains("64 hex digits"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn locators_and_key_ids_round_trip() {
+        let m = Machine::from_seed([9; 32]);
+        let home = format!("iroh:{}", m.key_id());
+        assert_eq!(iroh_home(&home), Some(m.key_id()));
+        assert_eq!(iroh_home("iroh:ed25519:nope"), None);
+        assert_eq!(iroh_home("https://a.example/boards/x"), None);
+        let v = serde_json::json!({"b": [1, "x"], "a": null});
+        assert_eq!(to_json(&from_json(&v).unwrap()), Some(v));
+    }
+}

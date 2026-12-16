@@ -9,10 +9,14 @@ use std::sync::Arc;
 use caravanserai_daemon::adapter::router_for;
 
 use caravanserai_core::Ticket;
-use caravanserai_daemon::api::{ApiError, RmcpBoardApi};
+use caravanserai_daemon::api::{ApiError, BoardApi, RmcpBoardApi};
 use caravanserai_daemon::config::{Config, Loaded};
-use caravanserai_daemon::daemon::{BoardEnd, Daemon};
-use caravanserai_daemon::home::{HttpFetcher, Refresh, current_home, refresh_home};
+use caravanserai_daemon::daemon::{BoardEnd, Daemon, Federated};
+use caravanserai_daemon::federation::client::{EventRouter, FederatedFetcher, IrohBoardApi, Node};
+use caravanserai_daemon::federation::home::{HomeService, HostClient};
+use caravanserai_daemon::federation::transport::{BindOptions, Federation};
+use caravanserai_daemon::federation::{iroh_home, machine_key};
+use caravanserai_daemon::home::{HomeFetcher, HttpFetcher, Refresh, current_home, refresh_home};
 use caravanserai_daemon::install_crypto;
 use caravanserai_daemon::pickup::{self, Claim, ClaimError};
 use caravanserai_daemon::store::Store;
@@ -135,7 +139,8 @@ fn load(path: &Path) -> Result<(Config, Store), String> {
 
 async fn run(path: &Path) -> Result<(), String> {
     let (config, store) = load(path)?;
-    if config.boards.is_empty() {
+    let home_only = config.boards.is_empty() && config.federation.host.is_some();
+    if config.boards.is_empty() && !home_only {
         return Err("the config has no boards this daemon can serve".into());
     }
     let endpoint = config.endpoint();
@@ -147,7 +152,52 @@ async fn run(path: &Path) -> Result<(), String> {
         tracing::info!("shutting down");
         let _ = shutdown_tx.send(true);
     });
-    let ends = daemon.run(config.boards, shutdown_rx).await;
+
+    // The iroh endpoint, when a board here has an iroh home or this machine
+    // is a home. Its key_id is what other machines' peer policy names.
+    let mut federation = None;
+    if config.federation.needed(&config.boards) {
+        let machine = Arc::new(machine_key(&config.federation.key)?);
+        let options = BindOptions {
+            relay: config.federation.relay,
+        };
+        let fed = Federation::bind(machine, options).await?;
+        tracing::info!(key_id = %fed.key_id(), "the machine's iroh endpoint is up; peers name it by this key_id");
+        let host = match &config.federation.host {
+            Some(h) => Some(HostClient::new(&h.origin, h.secret_file.clone())?),
+            None => None,
+        };
+        let service = Arc::new(HomeService::new(host));
+        let events = Arc::new(EventRouter::new());
+        let server = fed.serve(Arc::new(Node {
+            home: service.clone(),
+            events: events.clone(),
+        }));
+        let pump = tokio::spawn(service.pump_events(fed.clone(), shutdown_rx.clone()));
+        daemon.fetcher = Arc::new(FederatedFetcher {
+            inner: daemon.fetcher.clone(),
+            federation: fed.clone(),
+        });
+        daemon.federation = Some(Federated {
+            federation: fed.clone(),
+            events,
+            poll: std::time::Duration::from_secs(120),
+        });
+        federation = Some((fed, server, pump));
+    }
+
+    let ends = if home_only {
+        let mut shutdown = shutdown_rx.clone();
+        let _ = shutdown.wait_for(|s| *s).await;
+        Vec::new()
+    } else {
+        daemon.run(config.boards, shutdown_rx).await
+    };
+    if let Some((fed, server, pump)) = federation {
+        pump.abort();
+        server.abort();
+        fed.close().await;
+    }
     // The WAL keeps every write either way; a blocked fold only leaves a
     // larger WAL file for the next start, so it is a warning, not a failure.
     if let Err(e) = store.call(|s| s.checkpoint()).await {
@@ -209,32 +259,68 @@ async fn claim(path: &Path, c: Claim) -> Result<(), String> {
         .call(move |s| current_home(s, &t))
         .await
         .map_err(|e| e.to_string())?;
+    // An iroh home is reached through this machine's own endpoint, bound for
+    // this one call.
+    let fed = if config.federation.needed(std::slice::from_ref(board)) || home.starts_with("iroh:")
+    {
+        let machine = Arc::new(machine_key(&config.federation.key)?);
+        let options = BindOptions {
+            relay: config.federation.relay,
+        };
+        Some(Federation::bind(machine, options).await?)
+    } else {
+        None
+    };
+    let http: Arc<dyn HomeFetcher> = Arc::new(HttpFetcher::new(endpoint.clone())?);
+    let fetcher: Arc<dyn HomeFetcher> = match &fed {
+        Some(f) => Arc::new(FederatedFetcher {
+            inner: http,
+            federation: f.clone(),
+        }),
+        None => http,
+    };
     // One more try after following a move.
     let mut followed = false;
-    loop {
-        let api = RmcpBoardApi::new(&endpoint, &home, &ticket.board, token.clone());
-        match pickup::claim(&store, &api, &c).await {
+    let result = loop {
+        let api: Arc<dyn BoardApi> = match (iroh_home(&home), &fed) {
+            (Some(key), Some(f)) => Arc::new(IrohBoardApi::new(
+                f.clone(),
+                key,
+                &ticket.board,
+                &ticket.key,
+                &c.agent,
+            )),
+            (Some(_), None) => break Err(format!("the board's home {home} is an iroh home")),
+            (None, _) => Arc::new(RmcpBoardApi::new(
+                &endpoint,
+                &home,
+                &ticket.board,
+                token.clone(),
+            )),
+        };
+        match pickup::claim(&store, api.as_ref(), &c).await {
             Ok((receipt, _)) => {
                 println!("{}", receipt.text);
-                return Ok(());
+                break Ok(());
             }
             Err(ClaimError::Api(e)) if e.is_moved() && !followed => {
                 followed = true;
-                let fetcher = HttpFetcher::new(endpoint.clone())?;
-                match refresh_home(&store, &fetcher, &ticket)
-                    .await
-                    .map_err(|e| e.to_string())?
-                {
-                    Refresh::Changed { to, .. } => home = to,
-                    other => return Err(format!("the board moved, but {other:?}")),
+                match refresh_home(&store, fetcher.as_ref(), &ticket).await {
+                    Ok(Refresh::Changed { to, .. }) => home = to,
+                    Ok(other) => break Err(format!("the board moved, but {other:?}")),
+                    Err(e) => break Err(e.to_string()),
                 }
             }
             Err(ClaimError::Api(ApiError::Refused(r))) => {
-                return Err(serde_json::to_string(&r).unwrap_or_else(|_| r.to_string()));
+                break Err(serde_json::to_string(&r).unwrap_or_else(|_| r.to_string()));
             }
-            Err(e) => return Err(e.to_string()),
+            Err(e) => break Err(e.to_string()),
         }
+    };
+    if let Some(f) = fed {
+        f.close().await;
     }
+    result
 }
 
 async fn pickups(

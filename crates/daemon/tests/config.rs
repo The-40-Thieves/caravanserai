@@ -134,17 +134,80 @@ fn bad_tickets_agents_and_fields_are_refused() {
     );
 }
 
-#[test]
-fn an_iroh_board_is_skipped_with_a_warning() {
+fn iroh_board(agent: &str) -> String {
     let (_, key) = board_key(7);
-    let text = format!(
-        "state = \"s\"\n[[boards]]\nticket = \"{}\"\n[[boards.agents]]\nid = \"a@b\"\ntoken_env = \"T\"\n",
+    format!(
+        "state = \"state/s.sqlite\"\n[[boards]]\nticket = \"{}\"\n[[boards.agents]]\nid = \"a@b\"\n{agent}\n",
         ticket(&format!("iroh:{key}"))
+    )
+}
+
+#[test]
+fn an_iroh_board_is_served_with_no_token() {
+    let loaded = Config::parse(&iroh_board(""), Path::new("/etc/cv")).unwrap();
+    assert!(loaded.warnings.is_empty());
+    let c = loaded.config;
+    assert_eq!(c.boards.len(), 1);
+    assert_eq!(c.boards[0].agents[0].token, TokenSource::None);
+    let err = c.boards[0].agents[0].token.read().unwrap_err();
+    assert!(err.contains("iroh home"), "{err}");
+    // The machine key defaults to a file beside the state; relays are on.
+    assert_eq!(
+        c.federation.key,
+        Path::new("/etc/cv").join("state/machine.key")
     );
-    let loaded = Config::parse(&text, Path::new(".")).unwrap();
-    assert!(loaded.config.boards.is_empty());
-    assert_eq!(loaded.warnings.len(), 1);
-    assert!(loaded.warnings[0].contains("iroh"), "{:?}", loaded.warnings);
+    assert!(c.federation.relay);
+    assert!(c.federation.host.is_none());
+    assert!(c.federation.needed(&c.boards));
+}
+
+#[test]
+fn an_iroh_board_takes_no_token_dial_or_command_wake() {
+    let token = Config::parse(&iroh_board("token_env = \"T\""), Path::new(".")).unwrap_err();
+    assert!(token.contains("takes no token"), "{token}");
+    let dial = iroh_board("").replace(
+        "[[boards.agents]]",
+        "dial = \"http://127.0.0.1:1\"\n[[boards.agents]]",
+    );
+    let err = Config::parse(&dial, Path::new(".")).unwrap_err();
+    assert!(err.contains("not dialed"), "{err}");
+    let bad_home = iroh_board("").replace("home=iroh:", "home=iroh:x");
+    assert!(Config::parse(&bad_home, Path::new(".")).is_err());
+}
+
+#[test]
+fn the_federation_section_names_the_key_host_and_relay() {
+    let text = format!(
+        "{}\n[federation]\nkey = \"keys/machine\"\nhost = \"http://127.0.0.1:7466\"\nhost_secret_file = \"secrets/federation\"\nrelay = false\n",
+        one_agent("id = \"a@b\"\ntoken_env = \"T\"")
+    );
+    let c = Config::parse(&text, Path::new("/etc/cv")).unwrap().config;
+    assert_eq!(c.federation.key, Path::new("/etc/cv").join("keys/machine"));
+    assert!(!c.federation.relay);
+    let host = c.federation.host.clone().unwrap();
+    assert_eq!(host.origin, "http://127.0.0.1:7466");
+    assert_eq!(
+        host.secret_file,
+        Path::new("/etc/cv").join("secrets/federation")
+    );
+    // A home needs its endpoint even when every board here is https.
+    assert!(c.federation.needed(&c.boards));
+
+    let lone = format!(
+        "{}\n[federation]\nhost = \"http://127.0.0.1:7466\"\n",
+        one_agent("id = \"a@b\"\ntoken_env = \"T\"")
+    );
+    assert!(
+        Config::parse(&lone, Path::new("."))
+            .unwrap_err()
+            .contains("host_secret_file")
+    );
+    let remote = text.replace("127.0.0.1", "example.com");
+    assert!(Config::parse(&remote, Path::new(".")).is_err());
+
+    let none = one_agent("id = \"a@b\"\ntoken_env = \"T\"");
+    let c = Config::parse(&none, Path::new(".")).unwrap().config;
+    assert!(!c.federation.needed(&c.boards));
 }
 
 #[test]

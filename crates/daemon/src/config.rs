@@ -33,6 +33,22 @@
 //! ticket = "caravanserai:1/...&home=https://a.example/boards/..."
 //! dial = "http://127.0.0.1:8787"
 //! ```
+//!
+//! A board whose home is another machine (`home=iroh:<key_id>`) is reached
+//! over iroh, with this machine's key. Its agents give no token: the home's
+//! peer policy names this machine instead. They are woken on stdout only,
+//! for now. The machine key is made on first run and never leaves the
+//! machine; the daemon logs its `key_id` at start, for the home's peer
+//! policy. A machine that is a home for other machines names its Bun host's
+//! loopback federation endpoint and the secret file that host keeps:
+//!
+//! ```toml
+//! [federation]
+//! key = "machine.key"                       # default: beside `state`
+//! host = "http://127.0.0.1:7466"            # this machine is a home
+//! host_secret_file = "federation.secret"
+//! relay = true                              # iroh relays; default true
+//! ```
 
 use std::path::{Path, PathBuf};
 
@@ -49,6 +65,38 @@ pub struct Config {
     /// The boards to serve. Boards the daemon cannot serve yet are left out
     /// and named in [`Loaded::warnings`].
     pub boards: Vec<BoardConfig>,
+    /// The machine key and this machine's role as a home (THE-1929).
+    pub federation: FederationConfig,
+}
+
+/// Federation over iroh (spec/v1.md section 12.5).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FederationConfig {
+    /// The machine key file: made on first run, never replaced. Default
+    /// `machine.key` next to the state file.
+    pub key: PathBuf,
+    /// This machine's Bun host, when it is a home for other machines: its
+    /// loopback federation endpoint and the secret file both read.
+    pub host: Option<HostEndpoint>,
+    /// Use iroh's public relays and address lookup. Default true.
+    pub relay: bool,
+}
+
+/// The Bun host's loopback federation endpoint.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HostEndpoint {
+    /// A loopback origin, such as `http://127.0.0.1:7466`.
+    pub origin: String,
+    /// The file `federationSecret()` keeps.
+    pub secret_file: PathBuf,
+}
+
+impl FederationConfig {
+    /// Whether the daemon needs its iroh endpoint: a board here has an iroh
+    /// home, or this machine is a home.
+    pub fn needed(&self, boards: &[BoardConfig]) -> bool {
+        self.host.is_some() || boards.iter().any(|b| b.ticket.home.starts_with("iroh:"))
+    }
 }
 
 /// One board.
@@ -172,6 +220,9 @@ pub enum TokenSource {
     File(PathBuf),
     /// An environment variable holding the token.
     Env(String),
+    /// No token: the agent's board has an iroh home, where peer policy for
+    /// this machine takes the place of a token (spec/v1.md section 12.5).
+    None,
 }
 
 /// A token. Its `Debug` output never shows the value.
@@ -199,6 +250,9 @@ impl TokenSource {
                 .map_err(|e| format!("cannot read token file {}: {e}", path.display()))?,
             TokenSource::Env(name) => std::env::var(name)
                 .map_err(|_| format!("environment variable {name} is not set or not UTF-8"))?,
+            TokenSource::None => {
+                return Err("this agent's board has an iroh home, where it has no token".into());
+            }
         };
         let token = raw.trim();
         if token.is_empty() {
@@ -215,6 +269,7 @@ impl TokenSource {
         match self {
             TokenSource::File(path) => format!("token file {}", path.display()),
             TokenSource::Env(name) => format!("environment variable {name}"),
+            TokenSource::None => "no token (an iroh home)".into(),
         }
     }
 }
@@ -233,6 +288,16 @@ struct RawConfig {
     state: String,
     #[serde(default)]
     boards: Vec<RawBoard>,
+    federation: Option<RawFederation>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawFederation {
+    key: Option<String>,
+    host: Option<String>,
+    host_secret_file: Option<String>,
+    relay: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -500,12 +565,21 @@ impl Config {
             return Err("config: state must name a file".into());
         }
         let mut boards: Vec<BoardConfig> = Vec::new();
-        let mut warnings = Vec::new();
+        let warnings = Vec::new();
         for (i, b) in raw.boards.into_iter().enumerate() {
             let at = format!("boards[{i}]");
             let ticket = Ticket::parse(b.ticket.trim()).map_err(|e| format!("{at}.ticket: {e}"))?;
             if boards.iter().any(|x| x.ticket.board == ticket.board) {
                 return Err(format!("{at}: board {} is listed twice", ticket.board));
+            }
+            // An iroh home: agents have no token there (peer policy for this
+            // machine stands in), and the board needs no dial.
+            let iroh = ticket.home.starts_with("iroh:");
+            if iroh && crate::federation::iroh_home(&ticket.home).is_none() {
+                return Err(format!(
+                    "{at}.ticket: {} is not an iroh:<key_id> home",
+                    ticket.home
+                ));
             }
             let mut agents: Vec<AgentConfig> = Vec::new();
             for (j, a) in b.agents.into_iter().enumerate() {
@@ -522,6 +596,12 @@ impl Config {
                     return Err(format!("{at}: agent {} is listed twice", a.id));
                 }
                 let token = match (a.token_file, a.token_env) {
+                    (None, None) if iroh => TokenSource::None,
+                    (Some(_), _) | (_, Some(_)) if iroh => {
+                        return Err(format!(
+                            "{at}: an iroh home takes no token; peer policy at the home names this machine"
+                        ));
+                    }
                     (Some(file), None) if !file.trim().is_empty() => {
                         TokenSource::File(resolve(base, file.trim()))
                     }
@@ -542,6 +622,13 @@ impl Config {
                     None => WakeConfig::Stdout,
                     Some(w) => parse_wake(w, base, &format!("{at}.wake"))?,
                 };
+                // The command, ACP and A2A wakes give the agent the board's MCP
+                // tools through the daemon's proxy, which reaches HTTPS homes only.
+                if iroh && wake != WakeConfig::Stdout {
+                    return Err(format!(
+                        "{at}.wake: an agent on an iroh home is woken on stdout only, for now"
+                    ));
+                }
                 agents.push(AgentConfig {
                     id: a.id,
                     token,
@@ -551,13 +638,10 @@ impl Config {
             if agents.is_empty() {
                 return Err(format!("{at}: board {} has no agents", ticket.board));
             }
-            if ticket.home.starts_with("iroh:") {
-                // Federation is THE-1929.
-                warnings.push(format!(
-                    "skipping board {}: its home {} is an iroh home, which this daemon does not reach yet",
-                    ticket.board, ticket.home
+            if iroh && b.dial.is_some() {
+                return Err(format!(
+                    "{at}.dial: an iroh home is reached over iroh, not dialed"
                 ));
-                continue;
             }
             let dial = match b.dial {
                 None => None,
@@ -581,10 +665,13 @@ impl Config {
                 dial,
             });
         }
+        let state = resolve(base, raw.state.trim());
+        let federation = parse_federation(raw.federation, base, &state)?;
         Ok(Loaded {
             config: Config {
-                state: resolve(base, raw.state.trim()),
+                state,
                 boards,
+                federation,
             },
             warnings,
         })
@@ -678,6 +765,39 @@ pub fn dial_origin(text: &str) -> Result<String, String> {
         ));
     }
     Ok(origin.to_owned())
+}
+
+fn parse_federation(
+    raw: Option<RawFederation>,
+    base: &Path,
+    state: &Path,
+) -> Result<FederationConfig, String> {
+    let raw = raw.unwrap_or(RawFederation {
+        key: None,
+        host: None,
+        host_secret_file: None,
+        relay: None,
+    });
+    let key = match raw.key {
+        Some(k) if k.trim().is_empty() => return Err("federation.key: must name a file".into()),
+        Some(k) => resolve(base, k.trim()),
+        None => state.with_file_name("machine.key"),
+    };
+    let host = match (raw.host, raw.host_secret_file) {
+        (None, None) => None,
+        (Some(h), Some(s)) if !s.trim().is_empty() => Some(HostEndpoint {
+            // Loopback only: the secret never crosses the network.
+            origin: dial_origin(&h).map_err(|e| format!("federation.host: {e}"))?,
+            secret_file: resolve(base, s.trim()),
+        }),
+        (Some(_), _) => return Err("federation.host: give host_secret_file too".into()),
+        (None, Some(_)) => return Err("federation.host_secret_file: give host too".into()),
+    };
+    Ok(FederationConfig {
+        key,
+        host,
+        relay: raw.relay.unwrap_or(true),
+    })
 }
 
 fn resolve(base: &Path, path: &str) -> PathBuf {

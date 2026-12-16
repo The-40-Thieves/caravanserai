@@ -21,6 +21,9 @@
 //! * [`pickup`]: claims and the pickup record.
 //! * [`adapter`]: how a sync's new deliveries reach each agent: the stdout
 //!   line, a command, an ACP session or an A2A message (THE-1927).
+//! * [`federation`]: the machine key and frames over iroh, for boards whose
+//!   home is `iroh:<key_id>` and for the boards this machine's host serves
+//!   (section 12.5, THE-1929).
 //! * [`daemon`]: the runner that ties them together.
 
 #![forbid(unsafe_code)]
@@ -29,6 +32,7 @@ pub mod adapter;
 pub mod api;
 pub mod config;
 pub mod daemon;
+pub mod federation;
 pub mod home;
 pub mod pickup;
 pub mod store;

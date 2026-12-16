@@ -16,9 +16,16 @@ use crate::{BoxFut, Endpoint};
 /// The largest home record the daemon reads.
 const RECORD_LIMIT: usize = 64 * 1024;
 
-/// Fetches a home's newest home record: `GET {home}/home`, no token.
+/// Fetches a home's newest home record: `GET {home}/home` with no token for
+/// an HTTPS home, a `query` for `home` for an iroh one. `board` and
+/// `board_key` come from the ticket.
 pub trait HomeFetcher: Send + Sync {
-    fn fetch_record<'a>(&'a self, home: &'a str) -> BoxFut<'a, Result<String, String>>;
+    fn fetch_record<'a>(
+        &'a self,
+        home: &'a str,
+        board: &'a str,
+        board_key: &'a str,
+    ) -> BoxFut<'a, Result<String, String>>;
 }
 
 /// [`HomeFetcher`] over HTTPS.
@@ -40,8 +47,18 @@ impl HttpFetcher {
 }
 
 impl HomeFetcher for HttpFetcher {
-    fn fetch_record<'a>(&'a self, home: &'a str) -> BoxFut<'a, Result<String, String>> {
+    fn fetch_record<'a>(
+        &'a self,
+        home: &'a str,
+        _board: &'a str,
+        _board_key: &'a str,
+    ) -> BoxFut<'a, Result<String, String>> {
         Box::pin(async move {
+            if home.starts_with("iroh:") {
+                return Err(
+                    "an iroh home is asked over iroh, and this daemon has no iroh endpoint".into(),
+                );
+            }
             let url = format!("{}/home", self.endpoint.url(home));
             let response = self
                 .client
@@ -108,13 +125,10 @@ pub async fn refresh_home(
     let current = stored
         .as_ref()
         .map_or_else(|| ticket.home.clone(), |h| h.home.clone());
-    if current.starts_with("iroh:") {
-        return Ok(Refresh::Unverified {
-            home: current,
-            reason: "an iroh home cannot be asked yet".into(),
-        });
-    }
-    let fetched = match fetcher.fetch_record(&current).await {
+    let fetched = match fetcher
+        .fetch_record(&current, &ticket.board, &ticket.key)
+        .await
+    {
         Ok(text) => text,
         Err(reason) => {
             return Ok(Refresh::Unverified {
