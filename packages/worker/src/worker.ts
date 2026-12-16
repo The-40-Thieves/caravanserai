@@ -59,7 +59,11 @@ export interface BoardWorkerOptions<Env, Props> {
   validateToken: (env: Env, request: Request) => OAuthResourceTokenValidator<Props>;
   /**
    * The agent id a validated token speaks for. Default: the token's subject
-   * (`userId`). A result outside the agent_id grammar is refused.
+   * (`userId`). A result outside the agent_id grammar is refused. It MUST
+   * come from a claim the issuer sets and the user cannot change: the agent
+   * id decides which policy edges apply, so a user-chosen claim (such as
+   * `preferred_username` or an unverified `email`) lets a user pick another
+   * agent's edges (threat model F-04).
    */
   identify?: (auth: OAuthResourceAuth, props: Props) => string | undefined;
   /**

@@ -20,6 +20,7 @@ import {
   type StandaloneConfig,
   standalonePolicy,
 } from "../src/policy";
+import { hashToken, staticTokens, type TokenCheck } from "../src/tokens";
 
 /** An admission request for a plain message, with `over` on top. */
 function request(over: Partial<AdmitRequest> = {}): AdmitRequest {
@@ -270,7 +271,8 @@ describe("standalonePolicy", () => {
   });
 
   test("wires edges, approval, admission and clock", () => {
-    const p = standalonePolicy(FULL, { now: () => 42 });
+    // FULL has a subject * row; its warning has its own test.
+    const p = standalonePolicy(FULL, { now: () => 42, warn: () => {} });
     expect(p.now()).toBe(42);
     expect(p.edge("alice", "bob", "message")).toBe(true);
     expect(p.edge("dave", "@board", "card.create")).toBe(true);
@@ -301,6 +303,41 @@ describe("standalonePolicy", () => {
     expect(p.admit(request({ kind: "card.claim", card: "T1", lease_ms: 60_001 }))).toEqual({ retry_after_ms: 60_000, limit: "lease_ms" });
     expect(p.admit(request({ kind: "card.claim", card: "T1", lease_ms: 60_000 }))).toBeUndefined();
     expect(standalonePolicy({ edges: [] }, { admission: false }).admission).toBeUndefined();
+  });
+
+  test("warns once about a subject * row unless the tokens are board-restricted (F-05)", async () => {
+    const sha256 = await hashToken("t");
+    const board = "01JABCDEFGHJKMNPQRSTVWXYZ0";
+    const wildcard = () => ({ edges: [{ subject: "alice", action: "send:message", resource: "bob" }, { subject: "*", action: "send:message", resource: "bob" }] });
+    const run = (config: StandaloneConfig, tokens?: TokenCheck) => {
+      const warnings: string[] = [];
+      standalonePolicy(config, { tokens, warn: (m) => warnings.push(m) });
+      return warnings;
+    };
+    // Board-restricted tokens: no warning.
+    expect(run(wildcard(), staticTokens([{ agent: "alice", sha256, boards: [board] }]))).toEqual([]);
+    // Tokens valid on any board, an unknown check, or no check: a warning naming the row.
+    const open = run(wildcard(), staticTokens([{ agent: "alice", sha256 }]));
+    expect(open).toHaveLength(1);
+    expect(open[0]).toContain('edges[1] has subject "*"');
+    expect(open[0]).toContain("not restricted to one board");
+    expect(run(wildcard(), async () => "alice")[0]).toContain("unknown");
+    expect(run(wildcard())[0]).toContain("pass `tokens`");
+    // No subject * row: nothing to warn about.
+    expect(run({ edges: [{ subject: "alice", action: "send:message", resource: "bob" }] })).toEqual([]);
+    // A policy built per board from one config warns each sink once.
+    const config = wildcard();
+    const first: string[] = [];
+    const sink = (m: string) => first.push(m);
+    standalonePolicy(config, { warn: sink });
+    standalonePolicy(config, { warn: sink });
+    expect(first).toHaveLength(1);
+    // A board with its own sink still hears it.
+    expect(run(config)).toHaveLength(1);
+    // So does a board whose tokens give another reason, on the same sink.
+    standalonePolicy(config, { warn: sink, tokens: staticTokens([{ agent: "alice", sha256 }]) });
+    expect(first).toHaveLength(2);
+    expect(first[1]).toContain("not restricted to one board");
   });
 
   test("refuses config limits or a clock that the given admission would ignore", () => {

@@ -73,10 +73,12 @@ const config: StandaloneConfig = {
   ],
 };
 
-export const Board = boardObject({ wasm, policy: () => standalonePolicy(config) });
-
 // Built once at module scope, so the remote key set is fetched and cached once.
-const validate = resourceValidator(jwtTokens({ issuer: ISSUER, jwks: new URL(JWKS) }));
+// The agent ID is the token's `sub`, which the issuer sets.
+const tokens = jwtTokens({ issuer: ISSUER, jwks: new URL(JWKS) });
+const validate = resourceValidator(tokens);
+
+export const Board = boardObject({ wasm, policy: () => standalonePolicy(config, { tokens, hosted: true }) });
 
 interface Env {
   BOARDS: DurableObjectNamespace<import("@caravanserai/worker").BoardRpc & Rpc.DurableObjectBranded>;
@@ -115,6 +117,10 @@ The Worker uses `OAuthResourceServer` from `@cloudflare/workers-oauth-provider`.
 
 The agent ID is the token's subject by default. Override it with `identify(auth, props)`. A result outside the `agent_id` grammar is refused. The tools call the board object over RPC with that agent ID as an argument, so identity never travels in a header a client could set.
 
+<Warning>
+The agent ID decides which policy edges apply. `identify`, like `jwtTokens`'s `agentClaim`, must return a value the issuer sets and the user cannot change. The default, the token's subject, is the safe choice. A user-controlled claim such as `preferred_username` or an unverified `email` lets a user choose an agent ID and with it another agent's edges.
+</Warning>
+
 When the token check throws (an unreachable JWKS, say), the request fails closed with 503, not 401.
 
 <Warning>
@@ -129,7 +135,7 @@ Browsers cannot set headers on a WebSocket, so the wake stream accepts the token
 | `authorizationServers` | `(env) => issuers`, published in each board's resource metadata. |
 | `validateToken` | `(env, request) => validator`. The token check. |
 | `origin` | `(env, request) => "https://{host}"`. Boards' home locators are `{origin}/boards/{board}`. Default: the request's origin. Set it under a local `wrangler dev`, because home locators must be `https`. |
-| `identify` | `(auth, props) => agent_id`. Default: the token's subject. |
+| `identify` | `(auth, props) => agent_id`. Default: the token's subject. Must return a value the user cannot choose. |
 | `allowedOriginHostnames` | Browser `Origin`s the MCP endpoint accepts. Requests without an `Origin` always pass. Default: localhost-class origins only. |
 | `requiredScopes` | Scopes published in the metadata. Not enforced. |
 | `onError` | Called for board RPC failures and an `identify` that throws. Default: `console.error`. |
@@ -138,7 +144,7 @@ Browsers cannot set headers on a WebSocket, so the wake stream accepts the token
 | Option of `boardObject` | Meaning |
 | -- | -- |
 | `wasm` | The compiled core, as a wasm import. |
-| `policy` | `(board, env) => Policy`. Standalone default: `standalonePolicy(config)`. |
+| `policy` | `(board, env) => Policy`. Standalone default: `standalonePolicy(config, { tokens, hosted: true })`. |
 | `signer` | `(board, env) => Signer`, when the deployment holds board keys itself. Boards created with it refuse to open under any other key. |
 | `onError` | Called for failures the object handles on its own. |
 

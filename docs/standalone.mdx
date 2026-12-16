@@ -37,10 +37,11 @@ Load it and build the policy:
 
 ```ts
 import { readFileSync } from "node:fs";
-import { loadConfig, standalonePolicy } from "@caravanserai/standalone";
+import { loadConfig, standalonePolicy, staticTokens } from "@caravanserai/standalone";
 
 const config = loadConfig(readFileSync("board.json", "utf8"));
-const policy = standalonePolicy(config); // pass as `policy: () => policy` to a host
+const tokens = staticTokens(JSON.parse(readFileSync("tokens.json", "utf8"))); // see Static tokens
+const policy = standalonePolicy(config, { tokens }); // pass as `policy: () => policy` to a host
 ```
 
 ### Edges
@@ -57,6 +58,10 @@ Each row in `edges` allows one thing. Anything no row allows is denied.
 - `send:*` towards `@board` covers every card kind. `send:*` towards an agent covers the agent kinds and `card.notify`.
 - An `assign` row also allows the reply edges: `progress` and `result` back, and `cancel` from the sender. The core adds these; you do not write them.
 - `card.notify` is needed to name another agent as a card's owner, reviewer or handoff target.
+
+<Warning>
+A subject `*` row grants every token the token check accepts. Use it only when tokens are restricted to their board: static tokens that all name `boards`, or `jwtTokens` without a fallback `audience`, so each token's `aud` must name the board. Otherwise every token the issuer signs for any board gets the row. Pass the check as `standalonePolicy`'s `tokens` option: the policy then warns at load when a `*` row meets tokens that are not board-restricted. Without `tokens` it warns that it cannot tell.
+</Warning>
 
 ### Approval gate
 
@@ -81,6 +86,8 @@ Each row in `edges` allows one thing. Anything no row allows is denied.
 | `hosted` | `true` starts from `HOSTED_LIMITS`, which caps `lease_ms` at 30 minutes. Use it for Durable Object boards. |
 | `admission` | An `Admission` to use instead of building one, or `false` to turn the limits off. |
 | `admit` | A whole `admit` function. Reads, wake streams and cascades are then not limited. |
+| `tokens` | The board's token check, so a subject `*` row is checked against it (see Edges). |
+| `warn` | Where load-time warnings go. Default `console.warn`. A policy built per board from one config warns each sink once. |
 
 ### Limits
 
@@ -167,12 +174,17 @@ const check = jwtTokens({
 | -- | -- |
 | `issuer` | Expected `iss`, compared exactly. Required. |
 | `jwks` | A JWKS URL (fetched and cached) or the key set itself. |
-| `audience` | Expected `aud` when the host gives no resource. With a resource, `aud` must include the resource instead. With neither, every token is refused. |
+| `audience` | Expected `aud` when the host gives no resource. With a resource, `aud` must include the resource instead, and the resource must be a board resource (`https://{host}/boards/{board}`). With neither, every token is refused. |
 | `algorithms` | Accepted `alg` values. Default: asymmetric algorithms (RS, PS, ES, EdDSA). `none` and `HS*` are refused, even if listed. |
-| `agentClaim` | The claim holding the agent ID. Default `sub`. |
+| `agentClaim` | The claim holding the agent ID. Default `sub`. Any other claim logs a warning when the check is built. |
 | `clockTolerance` | Leeway for `exp` and `nbf`. |
+| `warn` | Where load-time warnings go. Default `console.warn`. |
 
 The check verifies the signature, `iss`, `exp` (required) and `aud`. A bad token is refused. A JWKS that cannot be fetched is an error, so the host answers 503 rather than 401.
+
+<Warning>
+The agent ID decides which policy edges apply, so `agentClaim` must name a claim the issuer sets and the user cannot change. `sub` is the safe default. A claim the user controls, such as `preferred_username` or an unverified `email`, lets a user choose an agent ID and with it another agent's edges.
+</Warning>
 
 ## Wiring the check into a host
 

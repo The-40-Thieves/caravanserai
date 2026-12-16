@@ -6,7 +6,7 @@
 import { Admission, DEFAULT_LIMITS, HOSTED_LIMITS, type Limits, type Rate } from "@caravanserai/core/admission";
 import type { Policy } from "@caravanserai/core/board";
 import { parse, PlainJsonError } from "@caravanserai/jcs";
-import { isAgentId } from "./tokens";
+import { boardRestricted, isAgentId, type TokenCheck, type Warn } from "./tokens";
 
 /** Kinds an agent sends to another agent (section 5.1). */
 export const AGENT_KINDS = ["message", "assign", "progress", "result", "cancel"] as const;
@@ -313,6 +313,46 @@ export interface PolicyOptions {
   admission?: Admission | false;
   /** A hosted board (the Durable Object host): leases of at most 30 minutes by default. */
   hosted?: boolean;
+  /**
+   * The board's token check, so a subject `*` row can be checked against it
+   * (threat model F-05): such a row grants every token the check accepts,
+   * which is safe only when tokens are restricted to their board.
+   */
+  tokens?: TokenCheck;
+  /**
+   * Where load-time warnings go. Default: console.warn. Pass the same
+   * function for every board: each distinct warning reaches it once.
+   */
+  warn?: Warn;
+}
+
+/** The default warning sink: one function, so warn-once can key on it. */
+const consoleWarn: Warn = (message) => console.warn(message);
+
+/**
+ * The warnings each config has already sent to each sink, so a policy built
+ * per board sends each sink each distinct warning once: a board with its
+ * own `warn`, or whose tokens give another reason, still hears it. Sinks
+ * are told apart by identity, so pass one `warn` function for every board.
+ */
+const WARNED = new WeakMap<object, WeakMap<Warn, Set<string>>>();
+
+/** The F-05 warning for a subject `*` row, or undefined when the tokens make it safe. */
+function wildcardWarning(c: StandaloneConfig, tokens: TokenCheck | undefined): string | undefined {
+  const rows = c.edges.flatMap((e, i) => (e.subject === "*" ? [`edges[${i}]`] : []));
+  if (rows.length === 0) return undefined;
+  const restricted = tokens === undefined ? undefined : boardRestricted(tokens);
+  if (restricted === true) return undefined;
+  const why =
+    restricted === false
+      ? "the token check accepts tokens that are not restricted to one board"
+      : tokens === undefined
+        ? "no token check was given to standalonePolicy (pass `tokens`) to show its tokens are restricted to one board"
+        : "the token check was not built by staticTokens or jwtTokens, so whether its tokens are restricted to one board is unknown";
+  return (
+    `standalonePolicy: ${rows.join(", ")} has subject "*", which grants every token the check accepts, and ${why}. ` +
+    'Use "*" only with board-restricted tokens: static tokens that all name `boards`, or jwtTokens without a fallback `audience` (threat model F-05).'
+  );
 }
 
 /**
@@ -332,6 +372,18 @@ export function standalonePolicy(config: StandaloneConfig, options: PolicyOption
   }
   if (options.now !== undefined && options.admission) {
     throw new ConfigError("now", "not applied to a given `admission`, which keeps its own clock; pass the clock to its constructor instead");
+  }
+  const warning = wildcardWarning(c, options.tokens);
+  if (warning !== undefined) {
+    const sink = options.warn ?? consoleWarn;
+    let sinks = WARNED.get(config);
+    if (sinks === undefined) WARNED.set(config, (sinks = new WeakMap()));
+    let sent = sinks.get(sink);
+    if (sent === undefined) sinks.set(sink, (sent = new Set()));
+    if (!sent.has(warning)) {
+      sent.add(warning);
+      sink(warning);
+    }
   }
   const now = options.now ?? (() => Date.now());
   const admission =
