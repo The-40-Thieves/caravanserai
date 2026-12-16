@@ -206,6 +206,21 @@ function movedRefusal(board: string, home: string): Json {
   return refusal("moved", `board ${board} has moved`, 409, { home });
 }
 
+/** The board an envelope names, or the refusal for one that names none. */
+function envelopeBoard(envelope: unknown): string | Json {
+  let board: unknown;
+  if (typeof envelope === "string") {
+    try {
+      board = (JSON.parse(envelope) as Json)?.board;
+    } catch {
+      return refusal("not_plain_json", "envelope is not plain JSON", 400, { reason: "syntax" });
+    }
+  } else if (envelope !== null && typeof envelope === "object" && !Array.isArray(envelope)) {
+    board = (envelope as Json).board;
+  }
+  return typeof board === "string" ? board : refusal("bad_envelope", "envelope needs a board", 400, { path: "board" });
+}
+
 function goneRecord(board: string, gone: Gone): string {
   if (gone.record === undefined) throw new Error(`board ${board} has moved to ${gone.home} but keeps no home record`);
   return gone.record;
@@ -644,20 +659,33 @@ export class BoardHost {
    * envelope itself; the core checks it again against its own id.
    */
   async send(agent: string, envelope: unknown): Promise<Json> {
-    let board: unknown;
-    if (typeof envelope === "string") {
-      try {
-        board = (JSON.parse(envelope) as Json)?.board;
-      } catch {
-        return refusal("not_plain_json", "envelope is not plain JSON", 400, { reason: "syntax" });
-      }
-    } else if (envelope !== null && typeof envelope === "object" && !Array.isArray(envelope)) {
-      board = (envelope as Json).board;
-    }
-    if (typeof board !== "string") {
-      return refusal("bad_envelope", "envelope needs a board", 400, { path: "board" });
-    }
+    const board = envelopeBoard(envelope);
+    if (typeof board !== "string") return board;
     return this.#with(board, (o) => o.board.send(agent, envelope));
+  }
+
+  /**
+   * Serve a federated `forward` frame (spec/v1.md section 12.5) that the
+   * home machine's daemon has already checked: machine `machine` (its
+   * key_id) speaks for `agent`. The board's `Policy.peer` takes the place of
+   * the token check. A board this host never served is refused with
+   * `wrong_board` and a moved one with `moved` (check 7).
+   */
+  async forward(machine: string, agent: string, envelope: unknown): Promise<Json> {
+    const board = envelopeBoard(envelope);
+    if (typeof board !== "string") return board;
+    return this.#with(board, (o) => o.board.forward(machine, agent, envelope));
+  }
+
+  /**
+   * Serve a federated `query` frame: `inbox`, `ack` or `ready` for `agent`
+   * on `board`, asked by machine `machine`, with the tool's own arguments.
+   * Peer policy runs first; the reads count against the agent's read limit
+   * as the MCP tools do. A `home` query names no agent: answer it with
+   * home().
+   */
+  query(board: string, machine: string, agent: string, tool: string, args: Json = {}): Promise<Json> {
+    return this.#with(board, (o) => (tool === "ack" ? undefined : this.#limitRead(o, agent)) ?? o.board.query(machine, agent, tool, args));
   }
 
   inbox(board: string, agent: string, limit?: number): Promise<Json> {

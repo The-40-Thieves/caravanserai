@@ -13,6 +13,7 @@ The TypeScript side of the board core: the wasm loader, the board shell, the Bun
 | `@caravanserai/core/hub` | The partyline v1 hub, shared by the Bun and Durable Object hosts. |
 | `@caravanserai/core/metrics` | The metrics recorder and its Prometheus text exposition. Workers-safe. |
 | `@caravanserai/core/metrics-endpoint` | `serveMetrics`, the optional `/metrics` scrape endpoint for the Bun host. |
+| `@caravanserai/core/federation-endpoint` | `serveFederation`, the loopback endpoint the home machine's daemon hands federated frames to. |
 | `@caravanserai/core/telemetry` | OpenTelemetry spans around MCP tool calls and board writes. Workers-safe. |
 | `@caravanserai/core/a2a` | The outward A2A projection: cards as tasks, the Agent Card, and the Bun host's A2A handler. Shared with the Durable Object host. |
 
@@ -70,6 +71,30 @@ The wire format is the released A2A 1.0 (the protocol's latest release; there is
 - **Agent Card signing.** Optional. The board key signs receipts and home records only (spec section 8.3), so cards get a key of their own: pass `cardSigner`. The signature is a JWS (`alg` EdDSA, `typ` JOSE, your `kid`) over the RFC 8785 form of the card without `signatures` (A2A section 8.4). `verifyAgentCard` checks one.
 - **Moves and unknown boards.** A moved board answers both paths with 409 `moved` before the token check, as the MCP endpoint does. A board this host does not have gets 404 `wrong_board`.
 
+## Federation
+
+Spec section 12.5 (THE-1929). A board whose home is an iroh locator takes frames from other machines over iroh. The home machine's daemon terminates iroh and checks each frame: its signature by the sending machine, its size, its clock and replay window, its `to`, and that the board is one this home serves. It then hands the frame's work to the Bun host on a loopback endpoint:
+
+```ts
+import { federationSecret, serveFederation } from "@caravanserai/core/federation-endpoint";
+const secret = federationSecret(join(dir, "federation.secret")); // the daemon reads the same file
+serveFederation({ host, secret, port: 7466 });
+```
+
+`POST /federation` takes one JSON object:
+
+| `op` | Members | Runs |
+| --- | --- | --- |
+| `forward` | `machine`, `agent`, `envelope` (the envelope's JSON text) | `host.forward`: the write path, with peer policy in place of the token check |
+| `query` | `board`, `machine`, `agent`, `tool` (`inbox`, `ack` or `ready`), `args`? | `host.query`: peer policy first, then the tool; an `inbox` or `ready` answer stays within the frame limit |
+| `home` | `board` | `host.home`: the board's newest home record |
+
+Status 200 means the body is the board's answer (`{"ok"}`, `{"duplicate"}`, an error body or `{"host_error"}`) for the daemon's reply frame. Any other status is the endpoint's own: 401 without the secret, 403 for a foreign Host header, 400 for a malformed request, 413 past the size limit.
+
+- **Peer policy.** The board's `Policy.peer(machine, agent)` decides whether a machine may speak for an agent. No `peer` denies every federated call; a `peer` that throws fails the call as a host error, and nothing is written. `standalonePolicy` builds one from the config's `peers` rows (`@caravanserai/standalone`).
+- **Check 7.** A board this host never served is refused with `wrong_board`, a moved one with `moved`, before peer policy runs.
+- **Local only.** The endpoint binds a loopback address and refuses any other. Every request carries the secret as a bearer, compared in constant time; `federationSecret` creates it once (32 random bytes, owner-only file) and never overwrites it. The Host header must be a loopback name, against DNS rebinding.
+
 ## Store schema version
 
 The core owns the board schema, so it owns its version. Every board store records it in `meta` under `schema_version`. `init`, which both hosts run in one transaction each time they open a board, brings the store to the core's `SCHEMA_VERSION`:
@@ -89,7 +114,7 @@ The conventions follow Reliquary-TC's observability strip.
 
 | Metric | Type | Labels |
 | --- | --- | --- |
-| `caravanserai_writes_total` | counter | `op` (init, send, expire, cascade_next, ack, move, import), `outcome` (committed, duplicate, applied, refused, failed) |
+| `caravanserai_writes_total` | counter | `op` (init, send, forward, expire, cascade_next, ack, move, import), `outcome` (committed, duplicate, applied, refused, failed) |
 | `caravanserai_write_refusals_total` | counter | `op`, `code` (the section 10 codes) |
 | `caravanserai_receipts_total` | counter | none |
 | `caravanserai_lease_expiries_total` | counter | `outcome` (committed, failed) |
@@ -122,4 +147,4 @@ A failure sets the span status to ERROR with the error code as its only message:
 
 ## Tests
 
-`test/wake.test.ts` drives the wake stream on a real `Bun.serve` and needs the release wasm build. `test/a2a.test.ts` covers the projection, Agent Card signing and the JSON-RPC surface; the conformance suite (`packages/conformance/src/cases/a2a.ts`) runs the A2A endpoints against both hosts. `test/hub.test.ts` checks the hub's protocol rules on `bun:sqlite`.
+`test/wake.test.ts` drives the wake stream on a real `Bun.serve` and needs the release wasm build. `test/a2a.test.ts` covers the projection, Agent Card signing and the JSON-RPC surface; the conformance suite (`packages/conformance/src/cases/a2a.ts`) runs the A2A endpoints against both hosts. `test/hub.test.ts` checks the hub's protocol rules on `bun:sqlite`. `test/federation.test.ts` covers `forward`, `query`, peer policy (conformance 19 and 22 at the host) and the loopback endpoint.

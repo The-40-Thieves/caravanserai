@@ -108,7 +108,8 @@ impl QueryTool {
         }
     }
 
-    fn parse(s: &str) -> Option<Self> {
+    /// The tool a name stands for, if any.
+    pub fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "inbox" => QueryTool::Inbox,
             "ack" => QueryTool::Ack,

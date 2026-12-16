@@ -53,6 +53,24 @@ export interface StandaloneConfig {
    * `HOSTED_LIMITS` for a hosted board). `null` turns a limit off.
    */
   limits?: Partial<Limits>;
+  /**
+   * Peer policy (spec/v1.md section 12.5): which machines may speak for
+   * which agents in a federated `forward` or `query`. Absent or empty, no
+   * machine may.
+   */
+  peers?: PeerRule[];
+}
+
+/**
+ * One peer policy row: the machine `machine` (its key_id, `ed25519:` and
+ * the base64url of its 32-byte public key) may speak for each agent in
+ * `agents`. An entry is an exact agent_id, or `*@<suffix>`, which matches
+ * every agent_id that ends in `@<suffix>` and has at least one character
+ * before it. There is no bare `*`: name the agents a machine runs.
+ */
+export interface PeerRule {
+  machine: string;
+  agents: string[];
 }
 
 /** A config that failed validation. The message starts with the JSON path. */
@@ -110,6 +128,61 @@ function rule(value: unknown, path: string): EdgeRule {
   return { subject, action, resource };
 }
 
+/** A machine key_id: `ed25519:` and the unpadded base64url of 32 bytes. */
+const MACHINE_KEY = /^ed25519:[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
+
+/** The part of an agent_id after its `@`: what a `*@<suffix>` pattern names. */
+const AGENT_SUFFIX = /^[A-Za-z0-9._:@/+-]{1,254}$/;
+
+/** Whether `value` is a machine key_id. */
+export function isMachineKey(value: unknown): value is string {
+  return typeof value === "string" && MACHINE_KEY.test(value);
+}
+
+function peerRule(value: unknown, path: string): PeerRule {
+  const o = object(value, path, ["machine", "agents"], ["machine", "agents"]);
+  const machine = string(o.machine, `${path}.machine`);
+  if (!isMachineKey(machine)) {
+    throw new ConfigError(`${path}.machine`, `not a machine key_id ("ed25519:" and base64url of 32 bytes): ${JSON.stringify(machine)}`);
+  }
+  const agents = array(o.agents, `${path}.agents`).map((a, i) => {
+    const agent = string(a, `${path}.agents[${i}]`);
+    const ok = agent.startsWith("*@") ? AGENT_SUFFIX.test(agent.slice(2)) : isAgentId(agent);
+    if (!ok) throw new ConfigError(`${path}.agents[${i}]`, `not an agent_id or "*@<suffix>": ${JSON.stringify(agent)}`);
+    return agent;
+  });
+  // A row that grants nothing is a mistake, not a policy.
+  if (agents.length === 0) throw new ConfigError(`${path}.agents`, "must name at least one agent");
+  return { machine, agents };
+}
+
+/**
+ * Peer policy from config rows (section 12.5). Rows are compiled once into
+ * exact pairs and suffixes per machine, so a call does no I/O. Anything no
+ * row allows, and any machine or agent outside its grammar, is denied.
+ */
+export function peerPolicy(rules: PeerRule[]): NonNullable<Policy["peer"]> {
+  const exact = new Set<string>();
+  const suffixes = new Map<string, string[]>();
+  for (const r of parseConfig({ edges: [], peers: rules }).peers ?? []) {
+    for (const a of r.agents) {
+      if (a.startsWith("*@")) {
+        const list = suffixes.get(r.machine) ?? [];
+        list.push(a.slice(1));
+        suffixes.set(r.machine, list);
+      } else {
+        exact.add(`${r.machine}\u0000${a}`);
+      }
+    }
+  }
+  return (machine, agent) => {
+    if (!isMachineKey(machine) || !isAgentId(agent)) return false;
+    if (exact.has(`${machine}\u0000${agent}`)) return true;
+    // `@suffix` with at least one character before it.
+    return (suffixes.get(machine) ?? []).some((s) => agent.length > s.length && agent.endsWith(s));
+  };
+}
+
 const RATE_LIMITS = ["writesPerSender", "writesPerBoard", "cascades", "readsPerAgent"] as const;
 const COUNT_LIMITS = [
   "heartbeatDivisor",
@@ -165,7 +238,7 @@ function denyList(value: unknown, path: string): string[] {
  * so a typo never silently opens or closes an edge.
  */
 export function parseConfig(value: unknown): StandaloneConfig {
-  const o = object(value, "config", ["edges", "approval", "limits"], ["edges"]);
+  const o = object(value, "config", ["edges", "approval", "limits", "peers"], ["edges"]);
   const edges = array(o.edges, "edges").map((r, i) => rule(r, `edges[${i}]`));
   const out: StandaloneConfig = { edges };
   // An absent approval (or one left undefined in code) allows every kind.
@@ -174,6 +247,7 @@ export function parseConfig(value: unknown): StandaloneConfig {
     out.approval = "deny" in a ? { deny: denyList(a.deny, "approval.deny") } : {};
   }
   if (o.limits !== undefined) out.limits = limits(o.limits, "limits");
+  if (o.peers !== undefined) out.peers = array(o.peers, "peers").map((r, i) => peerRule(r, `peers[${i}]`));
   return out;
 }
 
@@ -395,6 +469,7 @@ export function standalonePolicy(config: StandaloneConfig, options: PolicyOption
     edge: edgePolicy(configEvaluator(c.edges)),
     admit: options.admit ?? (admission ? (request) => admission.admit(request) : admitAll),
     approve: approvalGate(c.approval),
+    peer: peerPolicy(c.peers ?? []),
     admission,
   };
 }

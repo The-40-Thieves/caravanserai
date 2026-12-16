@@ -7,6 +7,8 @@
 //   edge-kind policy  a config file of AuthZEN-shaped rows (loadConfig, configEvaluator)
 //   admission         Admission with the threat model's limits (THE-2002)
 //   approval gate     allow all, or deny listed kinds (approvalGate)
+//   peer policy       config `peers` rows: machine key_id to agent ids or
+//                     `*@<suffix>` patterns (peerPolicy); none allows nothing
 //   receipt signer    the board's own Ed25519 seed, kept by the host (no code
 //                     needed); a host-held key goes in the hosts' `signer` option
 //

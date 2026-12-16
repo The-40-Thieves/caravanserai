@@ -230,7 +230,7 @@ export class Registry {
 }
 
 /** Board calls that write, as the shell names them (`op` of the core's JSON ABI). */
-export const WRITE_OPS = ["init", "send", "expire", "cascade_next", "ack", "move", "import"] as const;
+export const WRITE_OPS = ["init", "send", "forward", "expire", "cascade_next", "ack", "move", "import"] as const;
 export type WriteOp = (typeof WRITE_OPS)[number];
 
 /**
