@@ -22,7 +22,10 @@
 //! A board whose home is `iroh:<key_id>` has no wake socket. Each agent's
 //! syncer reads over iroh ([IrohBoardApi]), is woken by the `event` frames
 //! its home sends ([EventRouter]), and reads again every `poll` in case an
-//! event was lost. Without [Daemon::federation] such a board is not served.
+//! event was lost. The iroh endpoint is brought up the first time a board's
+//! current home is an iroh home ([`FederationSlot`]), which may be only
+//! after following a move; without a way to start it such a board is not
+//! served.
 
 use std::pin::pin;
 use std::sync::Arc;
@@ -80,6 +83,67 @@ pub struct Federated {
     pub poll: Duration,
 }
 
+/// Starts this machine's iroh side.
+pub type StartFederation =
+    Arc<dyn Fn() -> crate::BoxFut<'static, Result<Federated, String>> + Send + Sync>;
+
+/// This machine's iroh side: up from the start, brought up the first time a
+/// board's home is an iroh home, or never. Clones share it.
+#[derive(Clone, Default)]
+pub struct FederationSlot {
+    cell: Arc<tokio::sync::OnceCell<Federated>>,
+    start: Option<StartFederation>,
+}
+
+impl std::fmt::Debug for FederationSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FederationSlot")
+            .field("up", &self.cell.get().is_some())
+            .field("lazy", &self.start.is_some())
+            .finish()
+    }
+}
+
+impl FederationSlot {
+    /// Already up.
+    pub fn ready(federated: Federated) -> Self {
+        FederationSlot {
+            cell: Arc::new(tokio::sync::OnceCell::new_with(Some(federated))),
+            start: None,
+        }
+    }
+
+    /// Brought up by `start` on first need. A failed start is tried again
+    /// on the next need.
+    pub fn lazy(start: StartFederation) -> Self {
+        FederationSlot {
+            cell: Arc::new(tokio::sync::OnceCell::new()),
+            start: Some(start),
+        }
+    }
+
+    /// The iroh side if it is up, without starting it.
+    pub fn current(&self) -> Option<Federated> {
+        self.cell.get().cloned()
+    }
+
+    /// The iroh side, started if this is the first need. `None` when there is
+    /// no way to start it or starting failed.
+    pub async fn get(&self) -> Option<Federated> {
+        if let Some(f) = self.cell.get() {
+            return Some(f.clone());
+        }
+        let start = self.start.as_ref()?;
+        match self.cell.get_or_try_init(|| start()).await {
+            Ok(f) => Some(f.clone()),
+            Err(e) => {
+                tracing::error!(error = %e, "cannot bring up the iroh endpoint");
+                None
+            }
+        }
+    }
+}
+
 /// Everything the runner uses. Clones share it.
 #[derive(Clone)]
 pub struct Daemon {
@@ -96,7 +160,7 @@ pub struct Daemon {
     /// deliveries (see `syncer`).
     pub follow_up: Duration,
     /// Set when this machine reaches iroh homes.
-    pub federation: Option<Federated>,
+    pub federation: FederationSlot,
 }
 
 impl Daemon {
@@ -114,7 +178,7 @@ impl Daemon {
             partyline: ClientConfig::default(),
             restart_delay: Duration::from_secs(5),
             follow_up: Duration::from_secs(30),
-            federation: None,
+            federation: FederationSlot::default(),
         })
     }
 
@@ -182,19 +246,28 @@ impl Daemon {
                     return BoardEnd::Failed(e.to_string());
                 }
             };
-            let iroh = home.starts_with("iroh:");
-            if iroh && self.federation.is_none() {
-                tracing::error!(board = %id, %home, "the board's home is an iroh home, and this daemon has no iroh endpoint");
-                return BoardEnd::Unsupported(home);
-            }
+            // The board's current home, not its ticket hint, decides: a board
+            // can have moved to an iroh home since the ticket was written.
+            let fed = if home.starts_with("iroh:") {
+                match self.federation.get().await {
+                    Some(fed) => Some(fed),
+                    None => {
+                        tracing::error!(board = %id, %home, "the board's home is an iroh home, and this daemon has no iroh endpoint");
+                        return BoardEnd::Unsupported(home);
+                    }
+                }
+            } else {
+                None
+            };
             tracing::info!(board = %id, %home, agents = board.agents.len(), "serving board");
 
             let (stop_tx, stop_rx) = watch::channel(false);
             let (signal_tx, mut signals) = mpsc::unbounded_channel();
             let mut agents = JoinSet::new();
             for agent in board.agents.iter().cloned() {
-                if iroh {
+                if let Some(fed) = &fed {
                     agents.spawn(self.clone().run_iroh_agent(
+                        fed.clone(),
                         id.clone(),
                         home.clone(),
                         ticket.key.clone(),
@@ -339,8 +412,10 @@ impl Daemon {
 
     /// One agent on a board whose home is `iroh:<key_id>`: no socket, a
     /// syncer woken by the home's `event` frames and by `poll`.
+    #[allow(clippy::too_many_arguments)] // One task's whole state, set once.
     async fn run_iroh_agent(
         self,
+        fed: Federated,
         board: String,
         home: String,
         board_key: String,
@@ -348,9 +423,6 @@ impl Daemon {
         mut stop: watch::Receiver<bool>,
         signals: mpsc::UnboundedSender<Signal>,
     ) {
-        let Some(fed) = self.federation.clone() else {
-            return;
-        };
         let Some(key) = iroh_home(&home).map(str::to_owned) else {
             tracing::error!(%board, %home, "not an iroh home");
             return;

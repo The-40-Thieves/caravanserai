@@ -76,13 +76,18 @@ impl Default for BindOptions {
     }
 }
 
+/// One peer's cached connection, locked while it is dialed.
+type PeerSlot = Arc<tokio::sync::Mutex<Option<Connection>>>;
+
 /// This machine's iroh endpoint and the state its checks keep.
 pub struct Federation {
     endpoint: Endpoint,
     machine: Arc<Machine>,
     seen: Mutex<Seen>,
-    /// Open connections by remote endpoint, reused across requests.
-    conns: tokio::sync::Mutex<HashMap<PublicKey, Connection>>,
+    /// Open connections by remote endpoint, reused across requests. The
+    /// map's lock is held only to find a peer's slot; a dial holds that
+    /// peer's slot alone, so a slow or unreachable machine delays no other.
+    conns: Mutex<HashMap<PublicKey, PeerSlot>>,
     /// Addresses learned out of band (tests, a configured dial address).
     addrs: Mutex<HashMap<PublicKey, EndpointAddr>>,
     timeout: Duration,
@@ -114,7 +119,7 @@ impl Federation {
             endpoint,
             machine,
             seen: Mutex::new(Seen::new()),
-            conns: tokio::sync::Mutex::new(HashMap::new()),
+            conns: Mutex::new(HashMap::new()),
             addrs: Mutex::new(HashMap::new()),
             timeout: REQUEST_TIMEOUT,
         }))
@@ -267,14 +272,21 @@ impl Federation {
 
     /// A connection to `to`, reused if one is open.
     async fn connection(&self, to: PublicKey, fresh: bool) -> Result<Connection, String> {
-        let mut conns = self.conns.lock().await;
+        let slot = self
+            .conns
+            .lock()
+            .expect("conns lock")
+            .entry(to)
+            .or_default()
+            .clone();
+        let mut cached = slot.lock().await;
         if fresh {
-            conns.remove(&to);
-        } else if let Some(c) = conns.get(&to) {
+            *cached = None;
+        } else if let Some(c) = cached.as_ref() {
             if c.close_reason().is_none() {
                 return Ok(c.clone());
             }
-            conns.remove(&to);
+            *cached = None;
         }
         let addr = self
             .addrs
@@ -288,7 +300,7 @@ impl Federation {
             .connect(addr, ALPN)
             .await
             .map_err(|e| format!("cannot connect: {e}"))?;
-        conns.insert(to, conn.clone());
+        *cached = Some(conn.clone());
         Ok(conn)
     }
 

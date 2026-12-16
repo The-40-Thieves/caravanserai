@@ -10,8 +10,9 @@ use caravanserai_daemon::adapter::router_for;
 
 use caravanserai_core::Ticket;
 use caravanserai_daemon::api::{ApiError, BoardApi, RmcpBoardApi};
+use caravanserai_daemon::config::FederationConfig;
 use caravanserai_daemon::config::{Config, Loaded};
-use caravanserai_daemon::daemon::{BoardEnd, Daemon, Federated};
+use caravanserai_daemon::daemon::{BoardEnd, Daemon, Federated, FederationSlot, StartFederation};
 use caravanserai_daemon::federation::client::{EventRouter, FederatedFetcher, IrohBoardApi, Node};
 use caravanserai_daemon::federation::home::{HomeService, HostClient};
 use caravanserai_daemon::federation::transport::{BindOptions, Federation};
@@ -153,38 +154,29 @@ async fn run(path: &Path) -> Result<(), String> {
         let _ = shutdown_tx.send(true);
     });
 
-    // The iroh endpoint, when a board here has an iroh home or this machine
-    // is a home. Its key_id is what other machines' peer policy names.
-    let mut federation = None;
-    if config.federation.needed(&config.boards) {
-        let machine = Arc::new(machine_key(&config.federation.key)?);
-        let options = BindOptions {
-            relay: config.federation.relay,
-        };
-        let fed = Federation::bind(machine, options).await?;
-        tracing::info!(key_id = %fed.key_id(), "the machine's iroh endpoint is up; peers name it by this key_id");
-        let host = match &config.federation.host {
-            Some(h) => Some(HostClient::new(&h.origin, h.secret_file.clone())?),
-            None => None,
-        };
-        let service = Arc::new(HomeService::new(host));
-        let events = Arc::new(EventRouter::new());
-        let server = fed.serve(Arc::new(Node {
-            home: service.clone(),
-            events: events.clone(),
-        }));
-        let pump = tokio::spawn(service.pump_events(fed.clone(), shutdown_rx.clone()));
-        daemon.fetcher = Arc::new(FederatedFetcher {
-            inner: daemon.fetcher.clone(),
-            federation: fed.clone(),
-        });
-        daemon.federation = Some(Federated {
-            federation: fed.clone(),
-            events,
-            poll: std::time::Duration::from_secs(120),
-        });
-        federation = Some((fed, server, pump));
-    }
+    // The iroh endpoint. It starts now when a board's ticket names an iroh
+    // home or this machine is a home; otherwise the first board whose
+    // current home is an iroh home (a stored home record, or a move
+    // followed while running) starts it. Its key_id is what other machines'
+    // peer policy names.
+    let start: StartFederation = {
+        let fc = config.federation.clone();
+        let shutdown = shutdown_rx.clone();
+        Arc::new(move || {
+            let (fc, shutdown) = (fc.clone(), shutdown.clone());
+            Box::pin(async move { start_federation(&fc, shutdown).await })
+        })
+    };
+    let slot = if config.federation.needed(&config.boards) {
+        FederationSlot::ready(start().await?)
+    } else {
+        FederationSlot::lazy(start)
+    };
+    daemon.fetcher = Arc::new(FederatedFetcher {
+        inner: daemon.fetcher.clone(),
+        federation: slot.clone(),
+    });
+    daemon.federation = slot.clone();
 
     let ends = if home_only {
         let mut shutdown = shutdown_rx.clone();
@@ -193,12 +185,10 @@ async fn run(path: &Path) -> Result<(), String> {
     } else {
         daemon.run(config.boards, shutdown_rx).await
     };
-    if let Some((fed, server, pump)) = federation {
-        pump.abort();
-        server.abort();
-        fed.close().await;
-    }
-    // The WAL keeps every write either way; a blocked fold only leaves a
+    // The event pump stops on shutdown; closing the endpoint ends the server.
+    if let Some(f) = slot.current() {
+        f.federation.close().await;
+    } // The WAL keeps every write either way; a blocked fold only leaves a
     // larger WAL file for the next start, so it is a warning, not a failure.
     if let Err(e) = store.call(|s| s.checkpoint()).await {
         tracing::warn!(error = %e, "could not fold the WAL back at shutdown");
@@ -215,6 +205,34 @@ async fn run(path: &Path) -> Result<(), String> {
     } else {
         Err(format!("boards stopped: {}", failed.join(", ")))
     }
+}
+
+/// Bind the machine's iroh endpoint and serve it: frames for boards this
+/// machine is home to go to the Bun host, wake events to local agents.
+async fn start_federation(
+    fc: &FederationConfig,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<Federated, String> {
+    let machine = Arc::new(machine_key(&fc.key)?);
+    let fed = Federation::bind(machine, BindOptions { relay: fc.relay }).await?;
+    tracing::info!(key_id = %fed.key_id(), "the machine's iroh endpoint is up; peers name it by this key_id");
+    let host = match &fc.host {
+        Some(h) => Some(HostClient::new(&h.origin, h.secret_file.clone())?),
+        None => None,
+    };
+    let service = Arc::new(HomeService::new(host));
+    let events = Arc::new(EventRouter::new());
+    // The server ends when the endpoint closes, the pump on shutdown.
+    let _server = fed.serve(Arc::new(Node {
+        home: service.clone(),
+        events: events.clone(),
+    }));
+    tokio::spawn(service.pump_events(fed.clone(), shutdown));
+    Ok(Federated {
+        federation: fed,
+        events,
+        poll: std::time::Duration::from_secs(120),
+    })
 }
 
 /// Wait for Ctrl-C, or on Unix also SIGTERM (what service managers send).
@@ -275,7 +293,11 @@ async fn claim(path: &Path, c: Claim) -> Result<(), String> {
     let fetcher: Arc<dyn HomeFetcher> = match &fed {
         Some(f) => Arc::new(FederatedFetcher {
             inner: http,
-            federation: f.clone(),
+            federation: FederationSlot::ready(Federated {
+                federation: f.clone(),
+                events: Arc::new(EventRouter::new()),
+                poll: std::time::Duration::from_secs(120),
+            }),
         }),
         None => http,
     };

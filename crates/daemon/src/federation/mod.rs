@@ -139,14 +139,39 @@ pub fn to_json(v: &jcs::Value) -> Option<serde_json::Value> {
 }
 
 /// A serde_json value as a core JSON value. `None` for anything outside
-/// plain JSON.
+/// plain JSON. Nesting is allowed to the frame depth, not the envelope
+/// depth: a reply body wraps a stored envelope a few levels deeper (an
+/// `inbox` answer holds envelopes at depth 32 inside `{re, result: {items:
+/// [{envelope}]}}`), and the frame check allows exactly that.
 pub fn from_json(v: &serde_json::Value) -> Option<jcs::Value> {
-    jcs::parse_plain(serde_json::to_string(v).ok()?.as_bytes()).ok()
+    jcs::parse_plain_within(
+        serde_json::to_string(v).ok()?.as_bytes(),
+        caravanserai_core::federation::FRAME_DEPTH,
+    )
+    .ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reply_keeps_a_full_depth_envelope() {
+        // An envelope at the envelope depth limit, inside an inbox answer.
+        let mut envelope = serde_json::json!(1);
+        for _ in 1..jcs::MAX_DEPTH {
+            envelope = serde_json::json!([envelope]);
+        }
+        let reply = serde_json::json!({"re": "x", "result": {"items": [{"envelope": envelope}]}});
+        let value = from_json(&reply).expect("within the frame depth");
+        assert_eq!(to_json(&value).unwrap(), reply);
+        // Past the frame depth it is still refused.
+        let mut deep = reply;
+        for _ in 0..caravanserai_core::federation::FRAME_DEPTH {
+            deep = serde_json::json!([deep]);
+        }
+        assert!(from_json(&deep).is_none());
+    }
 
     #[test]
     fn the_machine_key_is_made_once_and_kept() {

@@ -229,7 +229,8 @@ pub async fn home_record(
 /// `home`) and hands every other home to `inner`.
 pub struct FederatedFetcher {
     pub inner: Arc<dyn HomeFetcher>,
-    pub federation: Arc<Federation>,
+    /// Started on the first iroh home it is asked about.
+    pub federation: crate::daemon::FederationSlot,
 }
 
 impl HomeFetcher for FederatedFetcher {
@@ -241,7 +242,10 @@ impl HomeFetcher for FederatedFetcher {
     ) -> BoxFut<'a, Result<String, String>> {
         Box::pin(async move {
             match super::iroh_home(home) {
-                Some(key) => home_record(&self.federation, key, board, board_key).await,
+                Some(key) => match self.federation.get().await {
+                    Some(f) => home_record(&f.federation, key, board, board_key).await,
+                    None => Err("an iroh home, and this daemon has no iroh endpoint".into()),
+                },
                 None => self.inner.fetch_record(home, board, board_key).await,
             }
         })

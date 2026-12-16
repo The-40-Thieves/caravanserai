@@ -357,7 +357,7 @@ fn growing_inbox(request: &Value) -> Value {
 #[tokio::test]
 async fn the_daemon_serves_a_board_whose_home_is_an_iroh_machine() {
     use caravanserai_daemon::config::Config;
-    use caravanserai_daemon::daemon::{BoardEnd, Daemon, Federated};
+    use caravanserai_daemon::daemon::{BoardEnd, Daemon, Federated, FederationSlot};
     use caravanserai_daemon::store::Store;
 
     let (client, home) = pair().await;
@@ -388,12 +388,23 @@ async fn the_daemon_serves_a_board_whose_home_is_an_iroh_machine() {
     let mut daemon = Daemon::new(store, Default::default()).unwrap();
     daemon.dispatcher = recorder.clone();
     daemon.follow_up = Duration::from_secs(600);
-    daemon.federation = Some(Federated {
+    // Started on first need, as when no ticket names an iroh home but the
+    // board's current home is one.
+    let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let federated = Federated {
         federation: client.clone(),
         events: router.clone(),
         // Long: only the first read and the home's events wake the syncer.
         poll: Duration::from_secs(600),
-    });
+    };
+    daemon.federation = FederationSlot::lazy(Arc::new({
+        let started = started.clone();
+        move || {
+            started.fetch_add(1, Ordering::SeqCst);
+            let f = federated.clone();
+            Box::pin(async move { Ok(f) })
+        }
+    }));
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let pump = tokio::spawn(service.clone().pump_events(home.clone(), stop_rx.clone()));
     let run = tokio::spawn({
@@ -417,6 +428,7 @@ async fn the_daemon_serves_a_board_whose_home_is_an_iroh_machine() {
     // The first read, over iroh, through the home, to its host.
     wait_for(2).await;
     assert_eq!(recorder.dseqs(), [1, 2]);
+    assert_eq!(started.load(Ordering::SeqCst), 1);
     assert_eq!(service.readers(BOARD, "codex@cave"), [client.key_id()]);
 
     // A new delivery: the host's wake event reaches the home's pump, which
@@ -435,4 +447,47 @@ async fn the_daemon_serves_a_board_whose_home_is_an_iroh_machine() {
         .await
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn a_slow_peer_does_not_hold_up_requests_to_another() {
+    let off = BindOptions { relay: false };
+    let bind = |seed: u8| async move {
+        Federation::bind(Arc::new(Machine::from_seed([seed; 32])), off)
+            .await
+            .unwrap()
+    };
+    let (a, b, c) = (bind(11).await, bind(12).await, bind(13).await);
+    a.learn(b.addr());
+    a.learn(c.addr());
+    let a = a.with_timeout(Duration::from_secs(5));
+    let _serve = b.serve(Arc::new(Echo::default()));
+    // c is gone: dialing it takes until the connect gives up.
+    let gone = c.key_id().to_owned();
+    c.close().await;
+
+    let started = std::time::Instant::now();
+    let slow = tokio::spawn({
+        let a = a.clone();
+        async move {
+            let r = a
+                .request(&gone, BOARD, FrameType::Query, home_query_body(), "k")
+                .await;
+            (r.is_err(), started.elapsed())
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let reply = a
+        .request(b.key_id(), BOARD, FrameType::Query, inbox_query("bob"), "k")
+        .await
+        .unwrap();
+    let fast = started.elapsed();
+    assert_eq!(reply.from, b.key_id());
+    let (failed, slow) = slow.await.unwrap();
+    assert!(failed);
+    // Before the fix the healthy request waited out the dead dial (5 s).
+    assert!(
+        fast < Duration::from_secs(2) && fast < slow,
+        "healthy {fast:?}, gone {slow:?}"
+    );
 }

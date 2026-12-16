@@ -92,8 +92,9 @@ pub struct HostEndpoint {
 }
 
 impl FederationConfig {
-    /// Whether the daemon needs its iroh endpoint: a board here has an iroh
-    /// home, or this machine is a home.
+    /// Whether the daemon starts its iroh endpoint at once: a board's ticket
+    /// names an iroh home, or this machine is a home. A board that reaches an
+    /// iroh home only later (a stored record, a move) starts it then.
     pub fn needed(&self, boards: &[BoardConfig]) -> bool {
         self.host.is_some() || boards.iter().any(|b| b.ticket.home.starts_with("iroh:"))
     }
