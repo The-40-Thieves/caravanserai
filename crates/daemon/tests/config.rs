@@ -324,6 +324,18 @@ fn each_wake_adapter_parses_with_its_defaults() {
         (acp.connect_timeout, acp.idle_timeout),
         (Duration::from_secs(60), Duration::from_secs(600))
     );
+    assert_eq!(acp.turn_timeout, None, "no turn limit by default");
+
+    let c =
+        with_wake("adapter = \"acp\"\ncommand = \"agent\"\ncwd = \"work\"\nturn_timeout_s = 1800")
+            .unwrap()
+            .config;
+    let WakeConfig::Acp(acp) = &c.boards[0].agents[0].wake else {
+        panic!("not acp")
+    };
+    assert_eq!(acp.turn_timeout, Some(Duration::from_secs(1800)));
+    // A command or A2A wake does not take it.
+    assert!(with_wake("adapter = \"command\"\ncommand = \"x\"\nturn_timeout_s = 5").is_err());
 
     let c =
         with_wake("adapter = \"a2a\"\nurl = \"HTTP://127.0.0.1:9900/\"\ntoken_env = \"HERMES\"")

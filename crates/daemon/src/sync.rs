@@ -14,6 +14,7 @@
 
 use std::io::Write as _;
 
+use caravanserai_core::is_board_id;
 use serde::Serialize;
 
 use crate::BoxFut;
@@ -144,6 +145,9 @@ pub enum SyncError {
     Api(ApiError),
     Store(StoreError),
     Dispatch(String),
+    /// The page's delivery epoch is not a ULID (spec 9.2). Nothing on the page
+    /// is stored or dispatched, and the epoch's text is not logged.
+    BadEpoch,
 }
 
 impl std::fmt::Display for SyncError {
@@ -152,6 +156,9 @@ impl std::fmt::Display for SyncError {
             SyncError::Api(e) => write!(f, "inbox: {e}"),
             SyncError::Store(e) => e.fmt(f),
             SyncError::Dispatch(e) => write!(f, "dispatch: {e}"),
+            SyncError::BadEpoch => {
+                f.write_str("inbox: the home's delivery epoch is not a ULID; skipped the page")
+            }
         }
     }
 }
@@ -178,6 +185,12 @@ pub async fn sync(
     home: &str,
 ) -> Result<SyncReport, SyncError> {
     let page = api.inbox(Some(INBOX_LIMIT)).await.map_err(SyncError::Api)?;
+    // The epoch reaches the wake prompt, so it must be a ULID and nothing
+    // else: a home is trusted for its board, but not to put free text in
+    // front of the agent.
+    if !is_board_id(&page.epoch) {
+        return Err(SyncError::BadEpoch);
+    }
     let pending = page.items.len();
     let full = pending >= INBOX_LIMIT as usize;
     let (b, a) = (board.to_owned(), agent.to_owned());

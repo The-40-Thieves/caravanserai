@@ -731,6 +731,8 @@ struct AgentLog {
     prompts: Mutex<Vec<String>>,
     permission: Mutex<Vec<Value>>,
     mcp_headers: Mutex<Vec<String>>,
+    /// Never answer `session/prompt`: a turn that does not end.
+    hang: std::sync::atomic::AtomicBool,
 }
 
 /// A fake ACP agent on in-memory pipes. With `connect`, it connects to the
@@ -777,6 +779,9 @@ fn fake_agent(log: Arc<AgentLog>, connect: bool, http: bool) -> Spawner {
                                 .unwrap()
                                 .to_owned(),
                         );
+                        if log.hang.load(Ordering::SeqCst) {
+                            continue;
+                        }
                         // Ask for a permission before ending the turn.
                         permission_id += 1;
                         let ask = json!({ "jsonrpc": "2.0", "id": permission_id, "method": "session/request_permission", "params": {
@@ -823,6 +828,7 @@ fn acp_cfg(mcp_check: bool) -> AcpWake {
         permission: Permission::Reject,
         connect_timeout: Duration::from_secs(2),
         idle_timeout: Duration::from_secs(60),
+        turn_timeout: None,
         mcp_check,
     }
 }
@@ -1072,4 +1078,41 @@ async fn dropping_the_proxy_closes_connections_already_open() {
     }
     assert!(closed, "the connection closes");
     assert_eq!(second, "", "no answer after the drop");
+}
+
+#[tokio::test]
+async fn a_turn_past_turn_timeout_ends_the_session() {
+    let (endpoint, _board) = fake_board().await;
+    let proxy = McpProxy::start().await.unwrap();
+    let log = Arc::new(AgentLog::default());
+    log.hang.store(true, Ordering::SeqCst);
+    let (token, _token) = token_file("board-token-for-codex");
+    let cfg = AcpWake {
+        turn_timeout: Some(Duration::from_millis(200)),
+        ..acp_cfg(false)
+    };
+    let adapter = AcpAdapter::with_spawner(
+        cfg,
+        proxy,
+        endpoint,
+        token,
+        fake_agent(log.clone(), false, true),
+    );
+
+    let run = adapter.start(&wake(&[1], Some("THE-1919"))).await.unwrap();
+    assert_eq!(adapter.sessions(), 1);
+    // The run ends on its own: without the limit it would wait forever.
+    tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .expect("the turn was not ended by turn_timeout");
+    assert_eq!(adapter.sessions(), 0, "the timed-out session was ended");
+
+    // The next wake on the card starts a new session.
+    log.hang.store(false, Ordering::SeqCst);
+    adapter
+        .start(&wake(&[2], Some("THE-1919")))
+        .await
+        .unwrap()
+        .await;
+    assert_eq!(log.spawns.load(Ordering::SeqCst), 2);
 }
