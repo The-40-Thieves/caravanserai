@@ -499,16 +499,18 @@ export class BoardHost {
    * signer, which keeps no local seed.
    */
   #warnSeed(board: string, home: string): void {
-    if (this.#signer || this.#keys.load(board) === undefined) return;
+    // Nothing here may fail the caller: a move has committed, and a moved
+    // board serves its home record without its key. So a key that cannot
+    // be read, a throwing `warn` and a throwing `onError` all stop here.
+    if (this.#signer) return;
     try {
+      if (this.#keys.load(board) === undefined) return;
       this.#warn(
         `board ${board} has moved to ${home}, but this host still holds its seed. Call releaseKey("${board}") once the new home has committed its first write.`,
         { board },
       );
     } catch (e) {
-      // The move has committed: a failing warning must not make it look
-      // refused, nor stop start-up.
-      this.#onError(e, { board, during: "warn" });
+      this.#report(e, { board, during: "warn" });
     }
   }
 

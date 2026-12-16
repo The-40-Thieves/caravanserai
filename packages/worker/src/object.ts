@@ -314,8 +314,13 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
             { board },
           );
         } catch (e) {
-          // The move has committed: a failing warning must not lose the export.
-          report(e, { board, during: "warn" });
+          // The move has committed: a failing warning, or a failing report
+          // of it, must not lose the export.
+          try {
+            report(e, { board, during: "warn" });
+          } catch {
+            // Nothing left to tell.
+          }
         }
       }
       return {

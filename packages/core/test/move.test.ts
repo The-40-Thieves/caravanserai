@@ -4,7 +4,7 @@
 // release wasm build (see smoke.test.ts).
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Policy } from "../src/bun";
@@ -139,6 +139,26 @@ describe.skipIf(!present)("Bun host: moving boards", () => {
     expect(again.unavailable().size).toBe(0);
     expect(again.moved(board)).toBe(at("b")(board));
     expect(errors).toEqual(["warn", "warn"]);
+  });
+
+  test("a throwing onError or an unreadable old key does not fail a move or a restart", async () => {
+    const dir = tempDir();
+    const boom = () => {
+      throw new Error("sink down");
+    };
+    const a = await start(dir, { locator: at("a"), warn: boom, onError: boom });
+    const { board } = await a.create();
+    expect((await a.move(board, at("b")(board))).seed).toMatch(/^[0-9a-f]{64}$/);
+    await stop(a);
+
+    // The old copy of the seed is damaged: the moved board still serves.
+    writeFileSync(join(dir, `${board}.key`), "not hex\n");
+    const errors: string[] = [];
+    const again = await start(dir, { locator: at("a"), onError: (_e, c) => errors.push(c.during) });
+    expect(again.unavailable().size).toBe(0);
+    expect(again.moved(board)).toBe(at("b")(board));
+    expect(record(await again.home(board))).toMatchObject({ home: at("b")(board) });
+    expect(errors).toEqual(["warn"]);
   });
 
   test("releaseKey refuses a board that has not moved", async () => {
