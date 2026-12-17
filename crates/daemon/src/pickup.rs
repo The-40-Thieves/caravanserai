@@ -9,8 +9,18 @@
 //! [`lost`] reads the holder's own deliveries for proof that a pickup's
 //! lease is gone, so the daemon can release the pickup and stop the run
 //! working on the card (threat model F-09).
+//!
+//! A session the daemon spawns can claim a card itself, with the board's
+//! `claim` tool. Its calls pass through the daemon's MCP proxy, which reads
+//! each one with [`claim_calls`] and the board's answer with [`claimed`],
+//! and records the same pickup a [`claim`] would.
+
+use caravanserai_core::federation::verify_receipt;
+use caravanserai_core::{hash, jcs};
+use serde_json::{Value, json};
 
 use crate::api::{ApiError, BoardApi, InboxItem, Receipt};
+use crate::federation::from_json;
 use crate::store::{Pickup, Store, StoreError};
 
 /// A claim to make.
@@ -153,4 +163,127 @@ pub fn lost(item: &InboxItem, pickup: &Pickup) -> Option<String> {
         "card.link" => Some("the card was linked, which it can be only with no holder".into()),
         _ => None,
     }
+}
+
+/// A call of the board's `claim` tool seen in a session's MCP traffic.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClaimCall {
+    /// The JSON-RPC request id, which the answer carries.
+    pub id: Value,
+    pub board: String,
+    pub message_id: String,
+    pub card: String,
+    /// `generation` and `lease_ms` as the session sent them, so the
+    /// envelope rebuilt from them is the one the board built.
+    pub generation: Value,
+    pub lease_ms: Option<Value>,
+}
+
+impl ClaimCall {
+    /// The envelope the `claim` tool builds from this call (spec section
+    /// 11), with `sender` filled in as the board does (section 4).
+    pub fn envelope(&self, sender: &str) -> Value {
+        let payload = match &self.lease_ms {
+            Some(l) => json!({ "lease_ms": l }),
+            None => json!({}),
+        };
+        json!({
+            "v": 1, "board": self.board, "message_id": self.message_id,
+            "sender": sender, "recipient": "@board", "kind": "card.claim",
+            "card": { "id": self.card, "generation": self.generation },
+            "payload": payload
+        })
+    }
+}
+
+/// The `claim` tool calls in a JSON-RPC value: one message or a batch. A
+/// call without an id, or whose arguments are not the tool's, is left out:
+/// the board refuses it, or nobody hears the answer.
+pub fn claim_calls(v: &Value) -> Vec<ClaimCall> {
+    let one = |m: &Value| {
+        if m.get("method").and_then(Value::as_str) != Some("tools/call") {
+            return None;
+        }
+        let params = m.get("params")?;
+        if params.get("name").and_then(Value::as_str) != Some("claim") {
+            return None;
+        }
+        let id = m.get("id").filter(|i| !i.is_null())?.clone();
+        let args = params.get("arguments")?;
+        let text = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_owned);
+        Some(ClaimCall {
+            id,
+            board: text("board")?,
+            message_id: text("message_id")?,
+            card: text("card_id")?,
+            generation: args.get("generation").filter(|g| g.is_i64())?.clone(),
+            lease_ms: args.get("lease_ms").filter(|l| !l.is_null()).cloned(),
+        })
+    };
+    match v {
+        Value::Array(batch) => batch.iter().filter_map(one).collect(),
+        m => one(m).into_iter().collect(),
+    }
+}
+
+/// Read the board's answer `m` (one JSON-RPC message) to `call`, made by
+/// `agent` on `board` in `session`.
+///
+/// `Ok(Some(pickup))` when the board committed the claim: the answer is a
+/// tool result carrying a receipt signed by `board_key` for this board
+/// (spec 8.3), for exactly the envelope the call built, naming the card.
+/// `Ok(None)` when the board refused or the answer is not a tool result.
+/// `Err` when it claims success with a receipt that does not check out.
+pub fn claimed(
+    m: &Value,
+    call: &ClaimCall,
+    agent: &str,
+    board: &str,
+    board_key: &str,
+    session: &str,
+) -> Result<Option<Pickup>, String> {
+    if call.board != board {
+        return Ok(None);
+    }
+    let Some(result) = m.get("result").filter(|r| !r.is_null()) else {
+        return Ok(None);
+    };
+    let Ok(result) = serde_json::from_value::<rmcp::model::CallToolResult>(result.clone()) else {
+        return Ok(None);
+    };
+    let body = match crate::api::interpret(result) {
+        Ok(body) => body,
+        Err(ApiError::Refused(_)) => return Ok(None),
+        Err(e) => return Err(format!("the claim answer: {e}")),
+    };
+    let receipt = Receipt::from_value(&body).map_err(|e| format!("the claim answer: {e}"))?;
+    let value = jcs::parse_plain(receipt.text.as_bytes())
+        .map_err(|e| format!("the claim receipt is not plain JSON: {e:?}"))?;
+    verify_receipt(&value, board_key, board)
+        .map_err(|e| format!("the claim receipt does not verify: {e}"))?;
+    let envelope =
+        from_json(&call.envelope(agent)).ok_or("the claim envelope is not plain JSON")?;
+    if body.get("envelope").and_then(Value::as_str) != Some(hash(&envelope).as_str()) {
+        return Err("the claim receipt is not for the claim the session sent".into());
+    }
+    if body.get("sender").and_then(Value::as_str) != Some(agent)
+        || body.get("message_id").and_then(Value::as_str) != Some(call.message_id.as_str())
+    {
+        return Err("the claim receipt names another sender or message".into());
+    }
+    let card = receipt
+        .card
+        .as_ref()
+        .filter(|c| c.id == call.card)
+        .ok_or_else(|| format!("the claim receipt does not name card {}", call.card))?;
+    Ok(Some(Pickup {
+        board: board.to_owned(),
+        card: call.card.clone(),
+        agent: agent.to_owned(),
+        session: session.to_owned(),
+        lease_epoch: card.lease_epoch,
+        seq: receipt.seq,
+        claimed_at: receipt.committed_at,
+        released_at: None,
+    }))
 }

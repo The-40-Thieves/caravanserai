@@ -139,7 +139,8 @@ Apparitor's warning: when policy is keyed on one identifier and the attacker can
 - The pre-push guard (THE-1928) is the fence for git. It must check `lease_epoch` at the home immediately before pushing, and refuse when it cannot reach the home (fail closed, as design 0001 D5 already says).
   - *Built (THE-1928):* `caravanserai-daemon pre-push` sends a `card.heartbeat` at the pickup's `lease_epoch` and passes only on a receipt the board key signed for that exact heartbeat. It waits out `rate_limited` up to a cap, never counting it as a pass, and refuses on anything else (`docs/daemon.mdx`, pre-push).
 - The daemon stops (SIGTERM, then the process-group kill it already has) a run whose card it sees go to another holder or out of `working` on its next inbox read (F-09).
-  - *Built (THE-2016):* for a card the daemon claimed (an open pickup), a delivery committed after the claim that shows the lease is gone releases the pickup and stops the agent's run on the card before the delivery is handed on. Such a delivery is a `card.expire`, a `card.cascade`, another agent's `card.transition` out of `working`/`input-required`, a `card.link`, or a receipt with a newer `lease_epoch`. A lease claimed in an ACP session with the board's own `claim` tool has no pickup and is not covered yet.
+  - *Built (THE-2016):* for a card the daemon claimed (an open pickup), a delivery committed after the claim that shows the lease is gone releases the pickup and stops the agent's run on the card before the delivery is handed on. Such a delivery is a `card.expire`, a `card.cascade`, another agent's `card.transition` out of `working`/`input-required`, a `card.link`, or a receipt with a newer `lease_epoch`.
+  - *Built (THE-2017):* a claim an ACP session makes with the board's `claim` tool, through the daemon's MCP proxy, records a pickup too, once its receipt verifies against the ticket's board key for exactly that claim. Such a run is stopped when the session was woken for that card; a session woken for something else keeps running, but its pickup is released and the pre-push guard refuses. A lease claimed outside the daemon (an agent calling the board with its own token) has no pickup and is not covered.
 - Agents SHOULD use leases of 5 minutes (the default) and heartbeat at a third of that (spec 11). Hosts may cap `lease_ms` lower through admission policy.
 
 ### T4. A compromised or removed machine
@@ -342,7 +343,7 @@ As of 2026-12-17. Every High finding except the audit is fixed.
 | F-06 | Open | THE-1929 |
 | F-07, F-13, F-14, F-16 | Fixed | THE-2004 |
 | F-08 | Fixed (docs) | THE-2005 |
-| F-09 | Fixed for leases claimed through the daemon; claims made in an ACP session open | THE-2016 |
+| F-09 | Fixed for leases claimed through the daemon, by `claim` or in an ACP session through its proxy | THE-2016; THE-2017 |
 | F-10 | Daemon's receipt checks fixed; co-signing open | THE-2006; THE-1925 |
 | F-11 | Warning fixed; encrypted seed transfer open | THE-2005; THE-1929 |
 | F-12, F-15 | Fixed (docs) | THE-2001 |

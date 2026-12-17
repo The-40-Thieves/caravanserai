@@ -45,7 +45,7 @@ use tokio::process::Command;
 use tokio::sync::{oneshot, watch};
 
 use super::group::ProcessGroup;
-use super::proxy::{McpProxy, Registration};
+use super::proxy::{ClaimLog, McpProxy, Registration};
 use super::{Adapter, MCP_SERVER_NAME, Run, Wake, log_lines};
 use crate::config::{AcpWake, Permission, TokenSource};
 use crate::daemon::FederationSlot;
@@ -552,6 +552,14 @@ pub struct AcpAdapter {
     spawner: Spawner,
     sessions: Sessions,
     iroh: Option<IrohSide>,
+    claims: Option<Claims>,
+}
+
+/// Where the claims sessions make are recorded.
+struct Claims {
+    store: crate::store::Store,
+    /// The board key from the ticket.
+    board_key: String,
 }
 
 /// What a session needs to reach a board whose home is reached over iroh.
@@ -590,7 +598,18 @@ impl AcpAdapter {
             spawner,
             sessions: Arc::default(),
             iroh: None,
+            claims: None,
         }
+    }
+
+    /// Record a pickup in `store` when a session claims a card with the
+    /// board's `claim` tool and the board commits it, with a receipt that
+    /// `board_key` (the ticket's) signed. The pre-push guard and stopping a
+    /// run whose lease moved on then cover the claim, as they cover
+    /// `caravanserai-daemon claim`.
+    pub fn record_claims(mut self, store: crate::store::Store, board_key: String) -> Self {
+        self.claims = Some(Claims { store, board_key });
+        self
     }
 
     /// Let sessions reach the board when its home is an iroh home, over
@@ -653,6 +672,12 @@ impl AcpAdapter {
                     .into(),
             );
         }
+        let claims = self.claims.as_ref().map(|c| ClaimLog {
+            store: c.store.clone(),
+            board: wake.board.clone(),
+            agent: wake.agent.clone(),
+            board_key: c.board_key.clone(),
+        });
         let mut registration = match crate::federation::iroh_home(&wake.home) {
             Some(key) => {
                 let side = self.iroh.as_ref().ok_or(
@@ -669,11 +694,12 @@ impl AcpAdapter {
                     &side.board_key,
                     &wake.agent,
                 );
-                self.proxy.register_local(Arc::new(IrohMcp::new(api)))?
+                self.proxy
+                    .register_local(Arc::new(IrohMcp::new(api)), claims)?
             }
             None => {
                 let upstream = format!("{}/mcp", self.endpoint.url(&wake.home));
-                self.proxy.register(upstream, self.token.clone())?
+                self.proxy.register(upstream, self.token.clone(), claims)?
             }
         };
         let new = conn
@@ -697,6 +723,7 @@ impl AcpAdapter {
             .filter(|s| !s.is_empty())
             .ok_or("session/new: the answer has no sessionId")?
             .to_owned();
+        registration.set_session(&id);
         if cfg.mcp_check {
             let mut refused = conn.refused.clone();
             let connected = tokio::select! {

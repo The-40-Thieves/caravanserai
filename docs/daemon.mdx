@@ -239,7 +239,7 @@ chmod +x .git/hooks/pre-push
 
 For each pushed branch tied to a card, the guard:
 
-1. Finds this daemon's newest pickup of the card (`claim` records it). No pickup, or a released one, refuses the push. So claim through `caravanserai-daemon claim`.
+1. Finds this daemon's newest pickup of the card. No pickup, or a released one, refuses the push. `caravanserai-daemon claim` records one, and so does a `claim` an ACP session makes through the daemon's proxy. So claim one of those two ways.
 2. Sends a `heartbeat` at the pickup's lease epoch, as the agent that claimed it. The home commits it only if that agent still holds the lease at that epoch, checking expiry first on the board's clock. The heartbeat also renews the lease, to `--lease-ms` if given, else the board's default. Pass the lease the agent claimed with, so the check does not shorten it.
 3. Checks the receipt: signed by the ticket's board key, for exactly the heartbeat it sent, naming the card at that epoch.
 
@@ -315,7 +315,10 @@ When the daemon claimed a card for an agent (`caravanserai-daemon claim`), it wa
 
 The daemon then releases the pickup and stops the agent's run if it is working on that card, before it hands on the delivery. For `command`, stopping ends the program's process group: SIGTERM, then a kill. For `acp`, it ends the card's session. The delivery then wakes the agent as usual, so the agent learns why. A run for another card is left alone. A released pickup also makes the [pre-push guard](#pre-push) refuse pushes for that card.
 
-A lease the agent claimed itself, for example with the `claim` tool inside an ACP session, has no pickup, so the daemon cannot tell its run is stale and does not stop it.
+A card an ACP session claims itself, with the board's `claim` tool, has a pickup too: the daemon's proxy records it (see [acp](#acp)). Its run is stopped the same way when the session is the one woken for that card. A session woken for something else (a plain `message`, another card) that claims a card is not stopped, though its pickup is still released and the pre-push guard still refuses.
+
+A card claimed some other way, for example by a `command` agent calling the board with its own token, has no pickup, so the daemon cannot tell its run is stale and does not stop it.
+
 ### command
 
 ```toml
@@ -379,6 +382,8 @@ For the first wake on a card, the daemon:
 Later wakes on the card go to the same session as new prompts. A session idle for `idle_timeout_s`, or whose agent exited, is ended. Ending a session ends the agent and the processes it started: its process group on Unix, its process tree on Windows, the same as for `command`. After the board moves to a new home, the next wake on the card ends the old session and starts one at the new home.
 
 **The daemon never hands the agent a board token.** It serves the board's MCP server to the session through a proxy on a loopback port, with a random secret for that session. The proxy swaps the secret for the agent's board token on each request. Ending the session revokes the secret. This is also how the daemon sees the session connect. On a board whose home is an iroh home there is no token at all: the daemon answers the session's MCP requests itself and carries each tool call to the home over iroh (see [Federation](#federation)).
+
+**The daemon records the cards a session claims.** When a session calls the board's `claim` tool, the proxy reads the board's answer. If it is a receipt signed by the ticket's board key, for exactly the claim the session sent, naming the card, the daemon records a pickup with the receipt's lease epoch and the ACP session's id, as `caravanserai-daemon claim` does. It records it before the answer reaches the session. So the [pre-push guard](#pre-push) and [stopping a run whose lease moved on](#a-lost-lease-stops-the-run) cover these claims. A refusal, or an answer that does not check out, records nothing, and the session sees the board's answer unchanged either way.
 
 The daemon also leaves every variable named by a `token_env` in the config (agent tokens and A2A tokens) out of the environment of each process it starts, for `command` as well as `acp`. A token file is different: a process running as the same operating-system user can still read it. See [One OS user per agent](#one-os-user-per-agent).
 

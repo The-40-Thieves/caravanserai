@@ -1015,7 +1015,7 @@ async fn the_proxy_refuses_unknown_secrets_and_revoked_sessions() {
     let proxy = McpProxy::start().await.unwrap();
     let (token, _token) = token_file("t");
     let registration = proxy
-        .register(format!("{}/mcp", endpoint.url(HOME)), token)
+        .register(format!("{}/mcp", endpoint.url(HOME)), token, None)
         .unwrap();
     let url = registration.url.clone();
     let auth = registration.authorization();
@@ -1058,7 +1058,7 @@ async fn dropping_the_proxy_closes_connections_already_open() {
     let proxy = McpProxy::start().await.unwrap();
     let (token, _token) = token_file("t");
     let registration = proxy
-        .register(format!("{}/mcp", endpoint.url(HOME)), token)
+        .register(format!("{}/mcp", endpoint.url(HOME)), token, None)
         .unwrap();
     let addr = proxy.addr();
     let request = format!(

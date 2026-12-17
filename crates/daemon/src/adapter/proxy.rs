@@ -14,8 +14,19 @@
 //!   success. This is how the ACP adapter confirms the session reached the
 //!   board, whatever the agent reports.
 //!
+//! * The daemon sees the session claim cards. A registration made with a
+//!   [`ClaimLog`] reads each call of the board's `claim` tool and the
+//!   board's answer to it. When the answer carries a receipt that the
+//!   ticket's board key signed for exactly that claim, the proxy records a
+//!   pickup, as `caravanserai-daemon claim` does, before the answer reaches
+//!   the session. So the pre-push guard (THE-1928) and stopping a run whose
+//!   lease moved on (F-09) cover claims a session makes itself. A refusal,
+//!   or an answer that cannot be read or checked, records nothing.
+//!
 //! Requests and responses pass through unchanged otherwise, response bodies
-//! streamed, so Streamable HTTP's SSE answers work.
+//! streamed, so Streamable HTTP's SSE answers work. The proxy reads an
+//! answer only while a request in it waits for one (`initialize`, `claim`),
+//! one SSE event or JSON body at a time, and never changes it.
 //!
 //! A board with an iroh home has no HTTP server to forward to. Its sessions
 //! get a local route instead ([`McpProxy::register_local`]): the proxy
@@ -27,7 +38,7 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -43,6 +54,8 @@ use tokio::sync::watch;
 
 use crate::config::TokenSource;
 use crate::federation::mcp::LocalMcp;
+use crate::pickup::{ClaimCall, claim_calls, claimed};
+use crate::store::{Pickup, Store};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 type Body = BoxBody<Bytes, BoxError>;
@@ -61,9 +74,43 @@ enum Target {
     Local(Arc<dyn LocalMcp>),
 }
 
+/// Where a route records the claims its session makes.
+#[derive(Clone)]
+pub struct ClaimLog {
+    pub store: Store,
+    /// The board and agent the route is for: a claim counts only on this
+    /// board, as this agent.
+    pub board: String,
+    pub agent: String,
+    /// The ticket's board key, which a claim's receipt must verify against.
+    pub board_key: String,
+}
+
+impl std::fmt::Debug for ClaimLog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClaimLog")
+            .field("board", &self.board)
+            .field("agent", &self.agent)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The session a pickup names when a claim comes before the session's id
+/// is known.
+const UNKNOWN_SESSION: &str = "acp-session-unknown";
+
 struct Route {
     target: Target,
     connected: watch::Sender<bool>,
+    claims: Option<ClaimLog>,
+    /// The ACP session the route serves, once known.
+    session: OnceLock<String>,
+}
+
+impl Route {
+    fn session(&self) -> &str {
+        self.session.get().map_or(UNKNOWN_SESSION, String::as_str)
+    }
 }
 
 type Routes = Arc<Mutex<HashMap<String, Arc<Route>>>>;
@@ -98,9 +145,16 @@ pub struct Registration {
     /// Turns true once the board accepted this session's `initialize`.
     pub connected: watch::Receiver<bool>,
     routes: Routes,
+    route: Arc<Route>,
 }
 
 impl Registration {
+    /// Name the session this way in is for: the pickups of the claims it
+    /// makes name it. Only the first call counts.
+    pub fn set_session(&self, session: &str) {
+        let _ = self.route.session.set(session.to_owned());
+    }
+
     /// The `Authorization` header value for the agent.
     pub fn authorization(&self) -> String {
         format!("Bearer {}", self.secret)
@@ -189,30 +243,48 @@ impl McpProxy {
     }
 
     /// A new way in that forwards to `upstream` (a board's `/mcp` URL) with
-    /// the token from `token`.
-    pub fn register(&self, upstream: String, token: TokenSource) -> Result<Registration, String> {
-        self.add(Target::Http { upstream, token })
+    /// the token from `token`. With `claims`, the claims the session makes
+    /// are recorded as pickups.
+    pub fn register(
+        &self,
+        upstream: String,
+        token: TokenSource,
+        claims: Option<ClaimLog>,
+    ) -> Result<Registration, String> {
+        self.add(Target::Http { upstream, token }, claims)
     }
 
-    /// A new way in that `handler` answers in this process.
-    pub fn register_local(&self, handler: Arc<dyn LocalMcp>) -> Result<Registration, String> {
-        self.add(Target::Local(handler))
+    /// A new way in that `handler` answers in this process. With `claims`,
+    /// the claims the session makes are recorded as pickups.
+    pub fn register_local(
+        &self,
+        handler: Arc<dyn LocalMcp>,
+        claims: Option<ClaimLog>,
+    ) -> Result<Registration, String> {
+        self.add(Target::Local(handler), claims)
     }
 
-    fn add(&self, target: Target) -> Result<Registration, String> {
+    fn add(&self, target: Target, claims: Option<ClaimLog>) -> Result<Registration, String> {
         let mut raw = [0u8; 32];
         getrandom::fill(&mut raw).map_err(|e| format!("mcp proxy: no randomness: {e}"))?;
         let secret: String = raw.iter().map(|b| format!("{b:02x}")).collect();
         let (connected, rx) = watch::channel(false);
+        let route = Arc::new(Route {
+            target,
+            connected,
+            claims,
+            session: OnceLock::new(),
+        });
         self.routes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(secret.clone(), Arc::new(Route { target, connected }));
+            .insert(secret.clone(), route.clone());
         Ok(Registration {
             url: format!("http://{}/mcp", self.addr),
             secret,
             connected: rx,
             routes: self.routes.clone(),
+            route,
         })
     }
 }
@@ -258,23 +330,24 @@ fn plain(status: StatusCode, text: &'static str) -> Response<Body> {
     r
 }
 
-/// The id of the `initialize` request in a JSON-RPC body (one message or a
-/// batch), if it holds one.
-fn initialize_id(body: &[u8]) -> Option<serde_json::Value> {
-    let v = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+/// The id of the `initialize` request in a JSON-RPC value (one message or
+/// a batch), if it holds one.
+fn initialize_id(v: &serde_json::Value) -> Option<serde_json::Value> {
     let init = |m: &serde_json::Value| {
         (m.get("method").and_then(|x| x.as_str()) == Some("initialize"))
             .then(|| m.get("id").cloned())
             .flatten()
     };
-    match &v {
+    match v {
         serde_json::Value::Array(batch) => batch.iter().find_map(init),
         m => init(m),
     }
 }
 
-/// How much of an `initialize` answer is read looking for its outcome.
-const INIT_SCAN_LIMIT: usize = 256 * 1024;
+/// The most of an answer held at once while reading it: a JSON body, or
+/// one SSE event. Past it the proxy stops reading (and the answer still
+/// passes through whole).
+const SCAN_LIMIT: usize = 256 * 1024;
 
 /// The outcome of the answer to the request with `id` in a JSON-RPC value
 /// (one message or a batch): `Some(true)` for a result, `Some(false)` for
@@ -294,23 +367,26 @@ fn init_outcome(v: &serde_json::Value, id: &serde_json::Value) -> Option<bool> {
     }
 }
 
-/// Reads an `initialize` answer as it streams through the proxy, looking at
-/// each byte once. An SSE stream is read line by line (CR, LF or CRLF), its
-/// `data:` lines joined into one payload per event; a JSON body is tracked
-/// by nesting until its top-level value closes, then parsed once. Without
-/// an SSE content type, the first byte that is not white space decides:
-/// `{` or `[` starts JSON, anything else an SSE stream.
+/// A UTF-8 byte order mark.
 const BOM: &[u8] = b"\xef\xbb\xbf";
 
-struct InitScan {
-    id: serde_json::Value,
+/// Reads an answer as it streams through the proxy, looking at each byte
+/// once, and hands out each JSON-RPC value in it. An SSE stream is read
+/// line by line (CR, LF or CRLF), its `data:` lines joined into one payload
+/// per event, and what is read is dropped as it goes; a JSON body is
+/// tracked by nesting until its top-level value closes, then parsed once.
+/// Without an SSE content type, the first byte that is not white space
+/// decides: `{` or `[` starts JSON, anything else an SSE stream.
+struct Scan {
     /// `Some(true)` for SSE, `Some(false)` for JSON, `None` until known.
     sse: Option<bool>,
     buf: Vec<u8>,
     /// Bytes of `buf` already looked at.
     pos: usize,
-    /// Start of the SSE line in progress.
+    /// Start of the SSE line in progress, or of the JSON body.
     line: usize,
+    /// No SSE line has ended yet.
+    first_line: bool,
     /// The last line ended with CR, so an LF right after belongs to it.
     after_cr: bool,
     /// The data of the SSE event in progress.
@@ -318,27 +394,39 @@ struct InitScan {
     depth: usize,
     in_string: bool,
     escaped: bool,
+    /// A JSON body was read to its end: nothing more is coming.
+    done: bool,
 }
 
-impl InitScan {
-    fn new(id: serde_json::Value, sse: bool) -> InitScan {
-        InitScan {
-            id,
+impl Scan {
+    fn new(sse: bool) -> Scan {
+        Scan {
             sse: sse.then_some(true),
             buf: Vec::new(),
             pos: 0,
             line: 0,
+            first_line: true,
             after_cr: false,
             data: None,
             depth: 0,
             in_string: false,
             escaped: false,
+            done: false,
         }
     }
 
-    /// Add a chunk. `Some(outcome)` once the answer to `initialize` is
-    /// read; `None` while it is still to come.
-    fn feed(&mut self, chunk: &[u8]) -> Option<bool> {
+    /// How much is held: the JSON body so far, or the SSE event in
+    /// progress.
+    fn held(&self) -> usize {
+        self.buf.len() + self.data.as_ref().map_or(0, Vec::len)
+    }
+
+    /// Add a chunk; each JSON-RPC value it completes goes to `out`. A value
+    /// that does not parse is skipped.
+    fn feed(&mut self, chunk: &[u8], out: &mut Vec<serde_json::Value>) {
+        if self.done {
+            return;
+        }
         self.buf.extend_from_slice(chunk);
         while self.pos < self.buf.len() {
             let (i, b) = (self.pos, self.buf[self.pos]);
@@ -352,7 +440,7 @@ impl InitScan {
                     let rest = &self.buf[i..];
                     if rest.len() < BOM.len() && BOM.starts_with(rest) {
                         self.pos = i; // wait for the rest of it
-                        return None;
+                        return;
                     }
                     if rest.starts_with(BOM) {
                         self.pos = i + BOM.len();
@@ -369,8 +457,8 @@ impl InitScan {
                 }
             };
             if sse {
-                if let Some(o) = self.sse_byte(i, b) {
-                    return Some(o);
+                if let Some(v) = self.sse_byte(i, b) {
+                    out.push(v);
                 }
                 continue;
             }
@@ -389,23 +477,31 @@ impl InitScan {
                 b'}' | b']' => {
                     self.depth = self.depth.saturating_sub(1);
                     if self.depth == 0 {
-                        // The whole answer is here: no result for initialize
-                        // in it (or not JSON) is not a connection.
-                        // From the first byte that is not white space or a
-                        // BOM, where the scan decided on JSON.
-                        let v = serde_json::from_slice(&self.buf[self.line..=i]).ok();
-                        return Some(v.and_then(|v| init_outcome(&v, &self.id)).unwrap_or(false));
+                        // The whole answer is here. From the first byte
+                        // that is not white space or a BOM, where the scan
+                        // decided on JSON.
+                        if let Ok(v) = serde_json::from_slice(&self.buf[self.line..=i]) {
+                            out.push(v);
+                        }
+                        self.done = true;
+                        self.buf = Vec::new();
+                        return;
                     }
                 }
                 _ => {}
             }
         }
-        None
+        if self.sse == Some(true) && self.line > 0 {
+            // Lines already read are not needed again.
+            self.buf.drain(..self.line);
+            self.pos -= self.line;
+            self.line = 0;
+        }
     }
 
     /// One byte of an SSE stream at `i`: ends a line at CR, LF or CRLF, and
-    /// an event at a blank line, when its joined data is checked.
-    fn sse_byte(&mut self, i: usize, b: u8) -> Option<bool> {
+    /// an event at a blank line, whose joined data is then parsed.
+    fn sse_byte(&mut self, i: usize, b: u8) -> Option<serde_json::Value> {
         if b != b'\r' && b != b'\n' {
             self.after_cr = false;
             return None;
@@ -417,7 +513,7 @@ impl InitScan {
         }
         self.after_cr = b == b'\r';
         let mut line = &self.buf[self.line..i];
-        if self.line == 0 {
+        if std::mem::take(&mut self.first_line) {
             // A stream may open with one UTF-8 BOM, which is not part of
             // the first field.
             line = line.strip_prefix(BOM).unwrap_or(line);
@@ -426,8 +522,7 @@ impl InitScan {
         if line.is_empty() {
             let mut data = self.data.take()?;
             data.pop(); // the LF after the last data line
-            let v = serde_json::from_slice::<serde_json::Value>(&data).ok()?;
-            return init_outcome(&v, &self.id);
+            return serde_json::from_slice(&data).ok();
         }
         let (field, value) = match line.iter().position(|&c| c == b':') {
             Some(0) => return None, // a comment
@@ -441,6 +536,105 @@ impl InitScan {
             data.push(b'\n');
         }
         None
+    }
+}
+
+/// The requests in a body that wait for an answer the proxy reads: the
+/// `initialize`, and the `claim` calls when the route records them.
+struct Pending {
+    init: Option<serde_json::Value>,
+    claims: Vec<ClaimCall>,
+}
+
+impl Pending {
+    /// What `body` waits for on `route`, or `None` when nothing.
+    fn of(body: &[u8], route: &Route) -> Option<Pending> {
+        let v = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+        let claims = if route.claims.is_some() {
+            claim_calls(&v)
+        } else {
+            Vec::new()
+        };
+        let p = Pending {
+            init: initialize_id(&v),
+            claims,
+        };
+        (!p.is_empty()).then_some(p)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.init.is_none() && self.claims.is_empty()
+    }
+
+    /// Look at a JSON-RPC value from the answer (one message or a batch).
+    /// Marks the route connected on a result for `initialize`, and returns
+    /// the pickups of the claims the board committed.
+    fn see(&mut self, v: &serde_json::Value, route: &Route) -> Vec<Pickup> {
+        if let Some(id) = &self.init
+            && let Some(ok) = init_outcome(v, id)
+        {
+            if ok {
+                route.connected.send_replace(true);
+            }
+            self.init = None;
+        }
+        let mut found = Vec::new();
+        let Some(log) = &route.claims else {
+            return found;
+        };
+        let messages = match v {
+            serde_json::Value::Array(batch) => batch.as_slice(),
+            m => std::slice::from_ref(m),
+        };
+        for m in messages {
+            let Some(at) = self.claims.iter().position(|c| m.get("id") == Some(&c.id)) else {
+                continue;
+            };
+            let call = self.claims.swap_remove(at);
+            match claimed(
+                m,
+                &call,
+                &log.agent,
+                &log.board,
+                &log.board_key,
+                route.session(),
+            ) {
+                Ok(Some(p)) => found.push(p),
+                Ok(None) => {}
+                Err(e) => tracing::warn!(
+                    board = %log.board,
+                    agent = %log.agent,
+                    card = %call.card,
+                    error = %e,
+                    "mcp proxy: a claim's answer did not check out; no pickup recorded"
+                ),
+            }
+        }
+        found
+    }
+}
+
+/// Record the pickups of claims a session made.
+async fn record(log: &ClaimLog, pickups: Vec<Pickup>) {
+    for p in pickups {
+        let (card, epoch, session) = (p.card.clone(), p.lease_epoch, p.session.clone());
+        match log.store.call(move |s| s.record_pickup(&p)).await {
+            Ok(_) => tracing::info!(
+                board = %log.board,
+                agent = %log.agent,
+                %card,
+                lease_epoch = epoch,
+                %session,
+                "mcp proxy: the session claimed a card; recorded the pickup"
+            ),
+            Err(e) => tracing::warn!(
+                board = %log.board,
+                agent = %log.agent,
+                %card,
+                error = %e,
+                "mcp proxy: cannot record the pickup of a claim the session made"
+            ),
+        }
     }
 }
 
@@ -475,13 +669,11 @@ async fn handle(
     let (upstream_url, token) = match &route.target {
         Target::Http { upstream, token } => (upstream, token),
         Target::Local(handler) => {
-            return Ok(
-                answer_locally(handler.as_ref(), &route.connected, &parts.method, &body).await,
-            );
+            return Ok(answer_locally(handler.as_ref(), &route, &parts.method, &body).await);
         }
     };
-    let init_id = (parts.method == hyper::Method::POST)
-        .then(|| initialize_id(&body))
+    let pending = (parts.method == hyper::Method::POST)
+        .then(|| Pending::of(&body, &route))
         .flatten();
     let token = match token.read() {
         Ok(t) => t,
@@ -496,7 +688,7 @@ async fn handle(
     let mut headers = HeaderMap::new();
     copy_headers(&parts.headers, &mut headers);
     // Answers must come back readable: the proxy reads the `initialize`
-    // answer as it passes, and does not decompress.
+    // and `claim` answers as they pass, and does not decompress.
     headers.remove(header::ACCEPT_ENCODING);
     let upstream = client
         .request(parts.method, upstream_url.as_str())
@@ -519,7 +711,8 @@ async fn handle(
     }
     // The session counts as connected once the board answers `initialize`
     // with a result, not on the HTTP status alone: a JSON-RPC error comes
-    // with 200 too. The answer (JSON or an SSE stream) is read as it passes.
+    // with 200 too. A claim counts once the board answers it with a receipt.
+    // The answer (JSON or an SSE stream) is read as it passes.
     let sse = upstream
         .headers()
         .get(header::CONTENT_TYPE)
@@ -529,28 +722,40 @@ async fn handle(
                 .get(..17)
                 .is_some_and(|t| t.eq_ignore_ascii_case("text/event-stream"))
         });
-    let mut scan = init_id
-        .filter(|_| status.is_success())
-        .map(|id| InitScan::new(id, sse));
-    let connected = route.connected.clone();
+    let scan = Arc::new(Mutex::new(
+        pending
+            .filter(|_| status.is_success())
+            .map(|p| (Scan::new(sse), p)),
+    ));
     let stream = upstream
         .bytes_stream()
-        .map_ok(move |chunk| {
-            if let Some(s) = scan.as_mut() {
-                match s.feed(&chunk) {
-                    Some(ok) => {
-                        if ok {
-                            connected.send_replace(true);
-                        }
-                        scan = None;
+        .map_err(|e| Box::new(e) as BoxError)
+        .and_then(move |chunk| {
+            let found = {
+                let mut slot = scan.lock().unwrap_or_else(|e| e.into_inner());
+                let mut found = Vec::new();
+                if let Some((s, pending)) = slot.as_mut() {
+                    let mut values = Vec::new();
+                    s.feed(&chunk, &mut values);
+                    for v in &values {
+                        found.extend(pending.see(v, &route));
                     }
-                    None if s.buf.len() > INIT_SCAN_LIMIT => scan = None,
-                    None => {}
+                    if pending.is_empty() || s.done || s.held() > SCAN_LIMIT {
+                        *slot = None;
+                    }
                 }
+                found
+            };
+            let route = route.clone();
+            // The pickup is recorded before the chunk that carries the
+            // receipt reaches the session.
+            async move {
+                if let Some(log) = route.claims.as_ref().filter(|_| !found.is_empty()) {
+                    record(log, found).await;
+                }
+                Ok(Frame::data(chunk))
             }
-            Frame::data(chunk)
-        })
-        .map_err(|e| Box::new(e) as BoxError);
+        });
     let body = BodyExt::boxed(StreamBody::new(stream));
     Ok(response
         .body(body)
@@ -573,10 +778,10 @@ fn json_response(status: StatusCode, v: &serde_json::Value) -> Response<Body> {
 
 /// Answer a request on a local route: one JSON-RPC message or a batch,
 /// answered in order. Marks the route connected when an `initialize` gets
-/// a result.
+/// a result, and records the claims the board committed.
 async fn answer_locally(
     handler: &dyn LocalMcp,
-    connected: &watch::Sender<bool>,
+    route: &Route,
     method: &hyper::Method,
     body: &[u8],
 ) -> Response<Body> {
@@ -595,7 +800,7 @@ async fn answer_locally(
         });
         return json_response(StatusCode::BAD_REQUEST, &error);
     };
-    let init_id = initialize_id(body);
+    let pending = Pending::of(body, route);
     let (messages, batch) = match parsed {
         serde_json::Value::Array(batch) if !batch.is_empty() => (batch, true),
         serde_json::Value::Array(_) => {
@@ -614,10 +819,10 @@ async fn answer_locally(
             answers.push(a);
         }
     }
-    if let Some(id) = &init_id {
-        let all = serde_json::Value::Array(answers.clone());
-        if init_outcome(&all, id) == Some(true) {
-            connected.send_replace(true);
+    if let Some(mut pending) = pending {
+        let found: Vec<Pickup> = answers.iter().flat_map(|a| pending.see(a, route)).collect();
+        if let Some(log) = route.claims.as_ref().filter(|_| !found.is_empty()) {
+            record(log, found).await;
         }
     }
     match (answers.len(), batch) {
@@ -639,24 +844,55 @@ async fn answer_locally(
 mod tests {
     use super::*;
 
+    fn init_id(body: &[u8]) -> Option<serde_json::Value> {
+        initialize_id(&serde_json::from_slice(body).ok()?)
+    }
+
     #[test]
     fn initialize_is_found_alone_or_in_a_batch() {
         assert_eq!(
-            initialize_id(br#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#),
+            init_id(br#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#),
             Some(serde_json::json!(1))
         );
         assert_eq!(
-            initialize_id(br#"[{"id":"p","method":"ping"},{"id":"i","method":"initialize"}]"#),
+            init_id(br#"[{"id":"p","method":"ping"},{"id":"i","method":"initialize"}]"#),
             Some(serde_json::json!("i"))
         );
-        assert_eq!(initialize_id(br#"{"id":1,"method":"tools/list"}"#), None);
-        assert_eq!(initialize_id(b"not json"), None);
+        assert_eq!(init_id(br#"{"id":1,"method":"tools/list"}"#), None);
+        assert_eq!(init_id(b"not json"), None);
     }
 
-    /// Feed `answer` to a scan a few bytes at a time.
+    /// Feed `answer` to a scan `size` bytes at a time: the outcome of the
+    /// request with `id`, `Some(false)` when a JSON body ended without it.
+    fn scan_by(size: usize, id: serde_json::Value, sse: bool, answer: &[u8]) -> Option<bool> {
+        let mut s = Scan::new(sse);
+        for c in answer.chunks(size) {
+            let mut out = Vec::new();
+            s.feed(c, &mut out);
+            if let Some(o) = out.iter().find_map(|v| init_outcome(v, &id)) {
+                return Some(o);
+            }
+            if s.done {
+                return Some(false);
+            }
+        }
+        None
+    }
+
     fn scan(id: serde_json::Value, sse: bool, answer: &[u8]) -> Option<bool> {
-        let mut s = InitScan::new(id, sse);
-        answer.chunks(3).find_map(|c| s.feed(c))
+        scan_by(3, id, sse, answer)
+    }
+
+    #[test]
+    fn an_sse_scan_holds_only_the_event_in_progress() {
+        let mut s = Scan::new(true);
+        let mut out = Vec::new();
+        let event = b"event: message\ndata: {\"id\":7,\"result\":{}}\n\n";
+        for _ in 0..1000 {
+            s.feed(event, &mut out);
+        }
+        assert_eq!(out.len(), 1000);
+        assert!(s.held() < event.len(), "held {}", s.held());
     }
 
     #[test]
@@ -702,8 +938,7 @@ mod tests {
         // A BOM before a JSON body is skipped, even when split across chunks.
         let json_bom = b"\xef\xbb\xbf{\"id\":1,\"result\":{}}";
         assert_eq!(scan(one.clone(), false, json_bom), Some(true));
-        let mut s = InitScan::new(one.clone(), false);
-        assert_eq!(json_bom.chunks(1).find_map(|c| s.feed(c)), Some(true));
+        assert_eq!(scan_by(1, one.clone(), false, json_bom), Some(true));
         let late = b"\r\n\ndata: {\"id\":1,\"result\":{}}\n\n";
         assert_eq!(scan(one, false, late), Some(true));
     }
