@@ -9,7 +9,9 @@
     "typecheck": "tsc --noEmit && tsc --noEmit -p packages/worker",
     "test": "bun test",
     "vectors": "bun spec/vectors/generate.ts",
-    "vectors:check": "bun spec/vectors/generate.ts --check"
+    "vectors:check": "bun spec/vectors/generate.ts --check",
+    "pack": "bun scripts/pack.ts",
+    "pack:check": "bun scripts/pack-check.ts"
   },
   "devDependencies": {
     "@types/bun": "1.4.5",

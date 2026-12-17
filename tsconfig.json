@@ -18,6 +18,7 @@
     "packages/*/src",
     "packages/*/test",
     "spec/vectors/*.ts",
+    "scripts/*.ts",
     "crates/daemon/tests/fixture/*.ts"
   ],
   "exclude": [

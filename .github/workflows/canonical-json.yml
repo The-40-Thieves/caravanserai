@@ -47,3 +47,5 @@ jobs:
         env:
           CARAVANSERAI_IROH_E2E: "1"
       - run: bun run vectors:check
+      # The npm packages as a consumer installs them (THE-2023).
+      - run: bun run pack:check
