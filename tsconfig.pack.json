@@ -1,0 +1,16 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "declaration": true,
+    "rootDir": "packages",
+    "outDir": "dist/tsc"
+  },
+  "include": [
+    "packages/jcs/src",
+    "packages/core/src",
+    "packages/standalone/src",
+    "packages/conformance/src"
+  ],
+  "exclude": []
+}
