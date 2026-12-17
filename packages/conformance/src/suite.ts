@@ -18,14 +18,15 @@
 //         iroh, through the daemon's home service to a real Bun host:
 //         crates/daemon/tests/iroh_conformance.rs (THE-2020). A Durable Object
 //         home is an https home and takes no federated frames.
-//   20-21 cases/homes.ts          moving a board, home records (between two homes
-//         of one host kind; a move across host kinds is a todo below)
+//   20-21 cases/homes.ts          moving a board, home records: between two homes
+//         of one host kind in each host's driver, and across host kinds (Bun
+//         to Durable Object and back) in packages/worker/test/cross-host.test.ts
 //   22    query frames: the same two files, and end to end over iroh in
 //         crates/daemon/tests/iroh_conformance.rs
 //
 // Beyond section 16: cases/a2a.ts, the outward A2A projection (section 13).
 
-import { describe, test } from "bun:test";
+import { describe } from "bun:test";
 import a2a from "./cases/a2a";
 import cards from "./cases/cards";
 import homes from "./cases/homes";
@@ -45,5 +46,4 @@ export const CASES: Record<string, Case> = { identity, idempotency, replies, car
 
 export function runConformance(driver: () => HostDriver): void {
   for (const [name, register] of Object.entries(CASES)) describe(name, () => register(driver));
-  test.todo("20: a board moved from a Bun home to a Durable Object home (and back) verifies across the move and answers old retries (THE-1997 follow-up: needs both runtimes in one test)");
 }
