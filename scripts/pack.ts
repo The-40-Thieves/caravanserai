@@ -27,7 +27,7 @@ export function publishedName(pkg: string): string {
 }
 
 const WORKSPACE = new RegExp(`(["'])@caravanserai/(${PACKAGES.join("|")})(/[^"']*)?\\1`, "g");
-const RELATIVE = /((?:from|import)\s*\(?\s*)(["'])(\.\.?\/[^"']+?)\2/g;
+const RELATIVE = /((?:from|import)\s*(?:\(\s*)?)(["'])(\.\.?\/[^"']+)\2/g;
 
 /**
  * Rewrite the module specifiers in emitted JavaScript or declarations: a
