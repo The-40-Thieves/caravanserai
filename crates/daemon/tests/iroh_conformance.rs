@@ -78,12 +78,12 @@ struct BunHost {
     secret: PathBuf,
     board: String,
     key: String,
-    dir: PathBuf,
 }
 
 impl Drop for BunHost {
     fn drop(&mut self) {
-        // Closing stdin ends it cleanly; kill in case it does not.
+        // Closing stdin ends it cleanly (it removes its own directory);
+        // kill in case it does not.
         drop(self.child.stdin.take());
         for _ in 0..50 {
             if matches!(self.child.try_wait(), Ok(Some(_))) {
@@ -93,16 +93,11 @@ impl Drop for BunHost {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
 fn bun_host(home: &str, peers: &[(&str, &str)]) -> BunHost {
-    let dir = std::env::temp_dir().join(format!("cv-iroh-e2e-{}", ulid::Ulid::new()));
-    std::fs::create_dir_all(&dir).unwrap();
     let args = json!({
-        "dir": dir,
-        "wasm": wasm(),
         "home": format!("iroh:{home}"),
         "peers": peers.iter().map(|(m, a)| json!([m, a])).collect::<Vec<_>>(),
     });
@@ -128,7 +123,6 @@ fn bun_host(home: &str, peers: &[(&str, &str)]) -> BunHost {
         board: s("board"),
         key: s("key"),
         child,
-        dir,
     }
 }
 

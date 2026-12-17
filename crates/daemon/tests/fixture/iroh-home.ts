@@ -4,29 +4,33 @@
 //
 //   bun crates/daemon/tests/fixture/iroh-home.ts '<json>'
 //
-// where <json> is { "dir", "wasm", "home", "peers": [[machine, agent], ...] }.
-// It starts a BoardHost whose boards live at `home` (an `iroh:` locator),
-// creates one board, seeds it, serves the loopback federation endpoint, and
-// prints one JSON line: { "url", "secret", "board", "key" }. It runs until
-// its stdin closes.
+// where <json> is { "home", "peers": [[machine, agent], ...] }. No path comes
+// from the command line: the host's directory is a new one under the system
+// temp directory, removed on exit, and the wasm module is the release build
+// in this repository's target directory. It starts a BoardHost whose boards
+// live at `home` (an `iroh:` locator), creates one board, seeds it, serves
+// the loopback federation endpoint, and prints one JSON line:
+// { "url", "secret", "board", "key" }. It runs until its stdin closes.
 //
 // Seeded on the board, all sent by alice:
 // - three messages to bob of about 200,000 bytes each, more than one
 //   `answer` frame can carry (spec/v1.md section 12.5);
 // - the card T1, owned by bob, ready to claim (bob is notified of it).
 
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Policy } from "../../../../packages/core/src/bun";
 import { federationSecret, serveFederation } from "../../../../packages/core/src/federation-endpoint";
 import { BoardHost } from "../../../../packages/core/src/host";
 
 interface Args {
-  dir: string;
-  wasm: string;
   home: string;
   peers: [string, string][];
 }
+
+const WASM = new URL("../../../../target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm", import.meta.url);
+const dir = mkdtempSync(join(tmpdir(), "cv-iroh-e2e-"));
 
 const args = JSON.parse(process.argv[2] ?? "") as Args;
 const peers = new Set(args.peers.map(([machine, agent]) => `${machine} ${agent}`));
@@ -42,8 +46,8 @@ const policy = (): Policy => ({
 });
 
 const host = await BoardHost.start({
-  dir: args.dir,
-  wasm: readFileSync(args.wasm),
+  dir,
+  wasm: readFileSync(WASM),
   policy,
   locator: () => args.home,
   warn: () => {},
@@ -70,7 +74,7 @@ sent(
   "card T1",
 );
 
-const secretFile = join(args.dir, "federation.secret");
+const secretFile = join(dir, "federation.secret");
 const server = serveFederation({ host, secret: federationSecret(secretFile) });
 process.stdout.write(`${JSON.stringify({ url: `http://127.0.0.1:${server.port}`, secret: secretFile, board, key })}\n`);
 
@@ -80,4 +84,5 @@ for await (const _ of process.stdin) {
 }
 await server.stop(true);
 await host.close();
+rmSync(dir, { recursive: true, force: true });
 process.exit(0);
