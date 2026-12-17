@@ -5,8 +5,12 @@
 //! [`Store::release`], [`Store::pickups_for_card`] and
 //! [`Store::pickups_for_session`] read and end pickups. This table is the
 //! join key agent-graph reads (THE-1936).
+//!
+//! [`lost`] reads the holder's own deliveries for proof that a pickup's
+//! lease is gone, so the daemon can release the pickup and stop the run
+//! working on the card (threat model F-09).
 
-use crate::api::{ApiError, BoardApi, Receipt};
+use crate::api::{ApiError, BoardApi, InboxItem, Receipt};
 use crate::store::{Pickup, Store, StoreError};
 
 /// A claim to make.
@@ -92,4 +96,61 @@ pub async fn heartbeat(
 ) -> Result<Receipt, ApiError> {
     api.heartbeat(&message_id(), card, lease_epoch, lease_ms)
         .await
+}
+
+/// Why `item`, delivered to the pickup's agent, proves the pickup's lease
+/// is gone, or `None` when it does not.
+///
+/// The board delivers a card change to the holder before the change (spec
+/// 9.1), so the holder hears of every write that takes the card from it.
+/// Only a write committed after the claim counts (its receipt's `seq` is
+/// above the pickup's), so an old delivery still unacked from before the
+/// claim never does. The holder is never sent its own writes (9.1 excludes
+/// the sender), so every write below is someone else's:
+///
+/// * a receipt naming a newer `lease_epoch`: the card was claimed again;
+/// * `card.expire` at the pickup's epoch or later: the lease passed;
+/// * `card.cascade`: a prerequisite failed and the card was canceled;
+/// * `card.transition` to a state but `working` or `input-required`: only
+///   the owner (cancel) or the reviewer (after the holder left for review)
+///   sends these, and they leave the card with no holder;
+/// * `card.link`: allowed only on a card with no holder.
+pub fn lost(item: &InboxItem, pickup: &Pickup) -> Option<String> {
+    if item.card() != Some(pickup.card.as_str()) {
+        return None;
+    }
+    let seq = item
+        .receipt
+        .get("seq")
+        .and_then(serde_json::Value::as_i64)?;
+    if seq <= pickup.seq {
+        return None;
+    }
+    let epoch = item
+        .receipt
+        .get("card")
+        .and_then(|c| c.get("lease_epoch"))
+        .and_then(serde_json::Value::as_i64);
+    if let Some(e) = epoch.filter(|e| *e > pickup.lease_epoch) {
+        return Some(format!("the card was claimed again at lease epoch {e}"));
+    }
+    let payload = item.envelope.get("payload");
+    match item.kind()? {
+        "card.expire" => {
+            let expired = payload
+                .and_then(|p| p.get("lease_epoch"))
+                .and_then(serde_json::Value::as_i64)?;
+            (expired >= pickup.lease_epoch).then(|| format!("the lease at epoch {expired} expired"))
+        }
+        "card.cascade" => Some("a prerequisite failed and the card was canceled".into()),
+        "card.transition" => {
+            let to = payload
+                .and_then(|p| p.get("to"))
+                .and_then(serde_json::Value::as_str)?;
+            (!matches!(to, "working" | "input-required"))
+                .then(|| format!("another agent moved the card to {to}"))
+        }
+        "card.link" => Some("the card was linked, which it can be only with no holder".into()),
+        _ => None,
+    }
 }

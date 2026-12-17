@@ -173,6 +173,50 @@ pub trait Adapter: Send + Sync + 'static {
 type LaneKey = (String, String);
 type Lanes = Arc<Mutex<HashMap<LaneKey, VecDeque<Wake>>>>;
 
+/// The run an agent has going: its card, and the signal that stops it.
+struct Current {
+    card: Option<String>,
+    stop: Arc<tokio::sync::Notify>,
+}
+
+type Running = Arc<Mutex<HashMap<LaneKey, Current>>>;
+
+fn lock_running(running: &Running) -> std::sync::MutexGuard<'_, HashMap<LaneKey, Current>> {
+    running.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Record `card`'s run as the agent's current one; returns its stop signal.
+fn mark_running(
+    running: &Running,
+    key: &LaneKey,
+    card: Option<String>,
+) -> Arc<tokio::sync::Notify> {
+    let stop = Arc::new(tokio::sync::Notify::new());
+    lock_running(running).insert(
+        key.clone(),
+        Current {
+            card,
+            stop: stop.clone(),
+        },
+    );
+    stop
+}
+
+/// Wait for `run`, or drop it when `stop` is signalled. Dropping a run ends
+/// what it started: a command's process group (SIGTERM, then a kill), or
+/// the ACP session of the card.
+async fn run_until_stopped(run: Run, stop: Option<Arc<tokio::sync::Notify>>) {
+    match stop {
+        Some(stop) => {
+            tokio::select! {
+                () = run => {}
+                () = stop.notified() => {}
+            }
+        }
+        None => run.await,
+    }
+}
+
 fn lock_lanes(lanes: &Lanes) -> std::sync::MutexGuard<'_, HashMap<LaneKey, VecDeque<Wake>>> {
     lanes.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -195,6 +239,7 @@ fn lock_lanes(lanes: &Lanes) -> std::sync::MutexGuard<'_, HashMap<LaneKey, VecDe
 pub struct Slots {
     adapter: Arc<dyn Adapter>,
     lanes: Lanes,
+    running: Running,
     backoff: (Duration, Duration),
 }
 
@@ -211,7 +256,22 @@ impl Slots {
         Slots {
             adapter,
             lanes: Arc::default(),
+            running: Arc::default(),
             backoff: (first, max.max(first)),
+        }
+    }
+
+    /// Stop `agent`'s run on `board` if it is working on `card`. Returns
+    /// whether one was stopped. Waiting wakes are left as they are: the next
+    /// one starts as when a run ends, so the agent hears why.
+    pub fn stop(&self, board: &str, agent: &str, card: &str) -> bool {
+        let key = (board.to_owned(), agent.to_owned());
+        match lock_running(&self.running).get(&key) {
+            Some(c) if c.card.as_deref() == Some(card) => {
+                c.stop.notify_one();
+                true
+            }
+            _ => false,
         }
     }
 
@@ -235,7 +295,10 @@ impl Slots {
             lanes.insert(key.clone(), VecDeque::new());
         }
         let (run, result) = match self.adapter.start(&wake).await {
-            Ok(run) => (run, Ok(())),
+            Ok(run) => {
+                mark_running(&self.running, &key, wake.card.clone());
+                (run, Ok(()))
+            }
             Err(e) => {
                 let mut lanes = lock_lanes(&self.lanes);
                 let Some(waiting) = lanes.get_mut(&key).filter(|w| !w.is_empty()) else {
@@ -261,6 +324,7 @@ impl Slots {
         tokio::spawn(drain(
             self.adapter.clone(),
             self.lanes.clone(),
+            self.running.clone(),
             key,
             run,
             self.backoff,
@@ -274,12 +338,15 @@ impl Slots {
 async fn drain(
     adapter: Arc<dyn Adapter>,
     lanes: Lanes,
+    running: Running,
     key: LaneKey,
     mut run: Run,
     (first, max): (Duration, Duration),
 ) {
     loop {
-        run.await;
+        let stop = lock_running(&running).get(&key).map(|c| c.stop.clone());
+        run_until_stopped(run, stop).await;
+        lock_running(&running).remove(&key);
         let mut next = {
             let mut map = lock_lanes(&lanes);
             match map.get_mut(&key).and_then(VecDeque::pop_front) {
@@ -293,7 +360,10 @@ async fn drain(
         let mut delay = first;
         run = loop {
             let e = match adapter.start(&next).await {
-                Ok(r) => break r,
+                Ok(r) => {
+                    mark_running(&running, &key, next.card.clone());
+                    break r;
+                }
                 Err(e) => e,
             };
             tracing::error!(
@@ -424,6 +494,12 @@ pub async fn router_for(
 }
 
 impl Dispatcher for Router {
+    fn stop(&self, to: Recipient<'_>, card: &str) -> bool {
+        self.routes
+            .get(&(to.board.to_owned(), to.agent.to_owned()))
+            .is_some_and(|slots| slots.stop(to.board, to.agent, card))
+    }
+
     fn deliver<'a>(
         &'a self,
         to: Recipient<'a>,
