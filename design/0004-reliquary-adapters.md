@@ -2,7 +2,7 @@
 
 Status: **proposed** 2026-12-17 (THE-1925). Written against caravanserai `main` at 85338ec and reliquary-tc `main` at b05427661.
 
-The spec is `spec/v1.md`. The four host interfaces are the ones THE-1924 put in place: the token check (`TokenCheck` in `@caravanserai/standalone/tokens`), the edge policy, the approval gate and the receipt signer (`Policy` and `Signer` in `@caravanserai/core`). This document says how Reliquary-TC supplies each one, and what each side has to build.
+The spec is `spec/v1.md`. The four host interfaces are the ones THE-1924 put in place: the token check (`TokenCheck` in `@caravanserai/standalone/tokens`), the edge policy, the approval gate and the receipt signing key (`Policy`, and `KeyStore` or `Signer`, in `@caravanserai/core`). This document says how Reliquary-TC supplies each one, and what each side has to build.
 
 ## 1. Direction of the dependency
 
@@ -77,18 +77,17 @@ A persona can narrow this with `board.to: [agent ids]`, the only agents it may m
 
 The rules are deliberately coarse. A finer mapping (say, an ACL rule per card label) can replace `configEvaluator` later behind the same `AccessEvaluator` seam.
 
-## 5. Receipt signer: a per-board key
+## 5. Receipt signing: a per-board key
 
-The core's `Signer` is synchronous and must return **the same key for a board every time**: a board whose key no longer matches its receipts refuses to open. Reliquary's provenance signer uses the active `mint` key, which can be rotated, so it cannot sign receipts.
+A board's key must stay **the same for the life of the board**: a board whose key no longer matches its receipts refuses to open. Reliquary's provenance signer uses the active `mint` key, which can be rotated, so it cannot sign receipts.
 
-Decided (2026-12-17): **a per-board registry key.** Reliquary's key registry gains a purpose `board`:
+Decided (2026-12-17): **a per-board key kept by Reliquary**, beside the registry's keys but not one of them:
 
-- One EdDSA key per board, created when the board is created (or imported on a move in), named by the board ID.
-- Stored like the registry's other keys: metadata in `auth.db`, the private key in a 0600 file under `auth-keys/`.
-- Never rotated, never listed in `/.well-known/jwks.json`, never usable for `as` or `mint` signing, and refused by the token verifier.
+- One Ed25519 seed per board, created when the board is created (or imported on a move in), in `auth-keys/board-<board>.key`. It is written and read with the registry's key-file trust: owner-only file in a 0700 directory, no symlinks followed, checked on every read.
+- Not a registry key purpose, and no row in `auth.db`. So it is never rotated, never listed in `/.well-known/jwks.json`, never usable for `as` or `mint` signing, and the token verifier cannot resolve it. A board key file alone does not mark the auth registry as initialised.
 - Moving a board out hands its seed to the new home through the sealed-seed path (THE-2019), then deletes the local key file.
 
-The adapter is `signer: (board) => ({ keyId, sign })` on `HostOptions`, reading the key once when the board opens.
+Revised (2026-12-17, while building THE-2025): the adapter is a **key store**, `keys: boardKeyStore(authKeysDir)` on `HostOptions`, not `signer`. The store has the core's `KeyStore` shape (`create`, `load`, `remove` of a 32-byte seed), and the host signs receipts itself. A host given `signer` instead never sees the seed, so `move()` returns no sealed seed and `import` refuses one: a board signed that way could not move between homes. `boardKeyId(seed)` gives the board's `ed25519:` key id for display and for signing ledger lines (section 7).
 
 ## 6. Approval gate: a human decides
 
@@ -116,11 +115,11 @@ Reliquary has no git ledger: provenance seq ranges can go into commit trailers, 
 | -- | -- | -- |
 | THE-2023 | caravanserai | Build and publish the three packages (section 1). Everything else waits on it. |
 | THE-2024 | reliquary-tc | Mount the board host, the boards resource, the token check and the edge policy (sections 2 to 4). Runs the conformance suite against the Reliquary host. |
-| THE-2025 | reliquary-tc | The `board` key purpose and the receipt signer (section 5). |
+| THE-2025 | reliquary-tc | The board key store (section 5). |
 | THE-2026 | reliquary-tc | Holds, decisions, the CLI and review pages (section 6). |
 | THE-2027 | reliquary-tc | The vault ledger and anchoring (section 7). Also waits on THE-2025. |
 
-THE-2024 to THE-2026 each depend only on THE-2023. THE-2025 lands before THE-2024 ships to users, so no hosted board ever signs with a local seed it would have to migrate.
+THE-2024 to THE-2026 each depend only on THE-2023. THE-2025 lands before THE-2024 ships to users, so THE-2024 mounts the host with the board key store from the start and no hosted board ever keeps its seed in the host's default `<board>.key` file, which would have to be migrated.
 
 ## 9. Open questions
 
