@@ -1,6 +1,7 @@
-//! `caravanserai-daemon`: run the machine daemon, claim a card, or list
-//! pickups. Logs go to stderr (`RUST_LOG` sets the filter); stdout carries
-//! only results: dispatched deliveries, a receipt, or pickups.
+//! `caravanserai-daemon`: run the machine daemon, claim a card, list
+//! pickups, or guard a git push. Logs go to stderr (`RUST_LOG` sets the
+//! filter); stdout carries only results: dispatched deliveries, a receipt,
+//! or pickups.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -17,6 +18,7 @@ use caravanserai_daemon::federation::client::{EventRouter, FederatedFetcher, Iro
 use caravanserai_daemon::federation::home::{HomeService, HostClient};
 use caravanserai_daemon::federation::transport::{BindOptions, Federation};
 use caravanserai_daemon::federation::{iroh_home, machine_key};
+use caravanserai_daemon::guard;
 use caravanserai_daemon::home::{HttpFetcher, Refresh, current_home, refresh_home};
 use caravanserai_daemon::install_crypto;
 use caravanserai_daemon::pickup::{self, Claim, ClaimError};
@@ -58,6 +60,28 @@ enum Command {
         session: String,
         #[arg(long)]
         lease_ms: Option<u64>,
+    },
+    /// The git pre-push hook: refuse the push unless each card a pushed
+    /// branch is tied to (`branch.<name>.caravanserai-card`) is still held at
+    /// the lease epoch this daemon claimed it at. Reads git's ref lines on
+    /// stdin; git's remote name and URL arguments are accepted and ignored.
+    PrePush {
+        #[arg(long)]
+        config: PathBuf,
+        /// Refuse pushing a branch that is not tied to a card.
+        #[arg(long)]
+        require_card: bool,
+        /// The lease the check's heartbeat renews to. Defaults to the
+        /// board's default, 5 minutes.
+        #[arg(long)]
+        lease_ms: Option<u64>,
+        /// How long to wait in all when the home rate-limits the check's
+        /// heartbeat (a push soon after a claim or heartbeat).
+        #[arg(long, default_value_t = 60_000)]
+        max_wait_ms: u64,
+        /// git's remote name and URL.
+        #[arg(hide = true, num_args = 0..=2)]
+        remote: Vec<String>,
     },
     /// List pickups of a card, or of a session, one JSON line each.
     Pickups {
@@ -109,6 +133,16 @@ fn main() -> ExitCode {
                     lease_ms,
                 };
                 claim(&config, c).await
+            }
+            Command::PrePush {
+                config,
+                require_card,
+                lease_ms,
+                max_wait_ms,
+                remote: _,
+            } => {
+                let wait = std::time::Duration::from_millis(max_wait_ms);
+                pre_push(&config, require_card, lease_ms, wait).await
             }
             Command::Pickups {
                 config,
@@ -263,12 +297,41 @@ async fn stop_signal() {
 
 async fn claim(path: &Path, c: Claim) -> Result<(), String> {
     let (config, store) = load(path)?;
-    let (board, agent) = config.agent(&c.board, &c.agent).ok_or_else(|| {
-        format!(
-            "agent {} on board {} is not in the config",
-            c.agent, c.board
-        )
+    let slot = one_shot_endpoint(&config);
+    let outcome = at_home(&config, &store, &slot, &c.board, &c.agent, |api| {
+        let (store, c) = (store.clone(), c.clone());
+        async move { pickup::claim(&store, api.as_ref(), &c).await }
+    })
+    .await;
+    close_endpoint(&slot).await;
+    let receipt = outcome?.map_err(|e| match e {
+        ClaimError::Api(ApiError::Refused(r)) => {
+            serde_json::to_string(&r).unwrap_or_else(|_| r.to_string())
+        }
+        e => e.to_string(),
     })?;
+    println!("{}", receipt.0.text);
+    Ok(())
+}
+
+/// Run `op` against the board's current home as `agent`, following one
+/// move. An iroh home is reached through `slot`, which the caller closes. The outer error is a failure to reach the home at all; the inner
+/// result is `op`'s.
+async fn at_home<T, F, Fut>(
+    config: &Config,
+    store: &Store,
+    slot: &FederationSlot,
+    board_id: &str,
+    agent_id: &str,
+    mut op: F,
+) -> Result<Result<T, ClaimError>, String>
+where
+    F: FnMut(Arc<dyn BoardApi>) -> Fut,
+    Fut: std::future::Future<Output = Result<T, ClaimError>>,
+{
+    let (board, agent) = config
+        .agent(board_id, agent_id)
+        .ok_or_else(|| format!("agent {agent_id} on board {board_id} is not in the config"))?;
     let ticket: Ticket = board.ticket.clone();
     let token = agent.token.clone();
     let endpoint = config.endpoint();
@@ -277,30 +340,12 @@ async fn claim(path: &Path, c: Claim) -> Result<(), String> {
         .call(move |s| current_home(s, &t))
         .await
         .map_err(|e| e.to_string())?;
-    // An iroh home is reached through this machine's own endpoint, bound for
-    // this one call the first time the home is an iroh home: at the start, or
-    // after following a move to one.
-    let slot = {
-        let fc = config.federation.clone();
-        FederationSlot::lazy(Arc::new(move || {
-            let fc = fc.clone();
-            Box::pin(async move {
-                let machine = Arc::new(machine_key(&fc.key)?);
-                let fed = Federation::bind(machine, BindOptions { relay: fc.relay }).await?;
-                Ok(Federated {
-                    federation: fed,
-                    events: Arc::new(EventRouter::new()),
-                    poll: std::time::Duration::from_secs(120),
-                })
-            })
-        }))
-    };
     let fetcher = FederatedFetcher {
         inner: Arc::new(HttpFetcher::new(endpoint.clone())?),
         federation: slot.clone(),
     }; // One more try after following a move.
     let mut followed = false;
-    let result = loop {
+    loop {
         let api: Arc<dyn BoardApi> = match iroh_home(&home) {
             Some(key) => match slot.get().await {
                 Some(f) => Arc::new(IrohBoardApi::new(
@@ -308,7 +353,7 @@ async fn claim(path: &Path, c: Claim) -> Result<(), String> {
                     key,
                     &ticket.board,
                     &ticket.key,
-                    &c.agent,
+                    agent_id,
                 )),
                 None => break Err(format!("cannot reach the iroh home {home}")),
             },
@@ -319,31 +364,128 @@ async fn claim(path: &Path, c: Claim) -> Result<(), String> {
                 token.clone(),
             )),
         };
-        match pickup::claim(&store, api.as_ref(), &c).await {
-            Ok((receipt, _)) => {
-                println!("{}", receipt.text);
-                break Ok(());
-            }
+        match op(api).await {
             Err(ClaimError::Api(e)) if e.is_moved() && !followed => {
                 followed = true;
-                match refresh_home(&store, &fetcher, &ticket).await {
+                match refresh_home(store, &fetcher, &ticket).await {
                     Ok(Refresh::Changed { to, .. }) => home = to,
                     Ok(other) => break Err(format!("the board moved, but {other:?}")),
                     Err(e) => break Err(e.to_string()),
                 }
             }
-            Err(ClaimError::Api(ApiError::Refused(r))) => {
-                break Err(serde_json::to_string(&r).unwrap_or_else(|_| r.to_string()));
-            }
-            Err(e) => break Err(e.to_string()),
+            other => break Ok(other),
         }
-    };
+    }
+}
+
+/// This machine's iroh endpoint for one-shot commands. An iroh home is
+/// reached through it, bound the first time a call needs one (at the start,
+/// or after following a move to one) and shared by every later call until
+/// [`close_endpoint`].
+fn one_shot_endpoint(config: &Config) -> FederationSlot {
+    let fc = config.federation.clone();
+    FederationSlot::lazy(Arc::new(move || {
+        let fc = fc.clone();
+        Box::pin(async move {
+            let machine = Arc::new(machine_key(&fc.key)?);
+            let fed = Federation::bind(machine, BindOptions { relay: fc.relay }).await?;
+            Ok(Federated {
+                federation: fed,
+                events: Arc::new(EventRouter::new()),
+                poll: std::time::Duration::from_secs(120),
+            })
+        })
+    }))
+}
+
+/// Close the endpoint, if a call bound it.
+async fn close_endpoint(slot: &FederationSlot) {
     if let Some(f) = slot.current() {
         f.federation.close().await;
     }
-    result
 }
 
+/// The pre-push guard: refuse the push unless every card a pushed branch is
+/// tied to is still held at the lease epoch this daemon claimed it at.
+async fn pre_push(
+    path: &Path,
+    require_card: bool,
+    lease_ms: Option<u64>,
+    max_wait: std::time::Duration,
+) -> Result<(), String> {
+    let mut stdin = String::new();
+    std::io::Read::read_to_string(&mut std::io::stdin(), &mut stdin)
+        .map_err(|e| format!("cannot read the refs to push: {e}"))?;
+    let updates = guard::parse_updates(&stdin)?;
+    let cards = guard::plan(&updates, &guard::GitBindings, require_card)?;
+    if cards.is_empty() {
+        return Ok(());
+    }
+    let (config, store) = load(path)?;
+    let mut refused = Vec::new();
+    let mut confirmed = Vec::new();
+    // One iroh endpoint for every card in the push, bound only if one of
+    // them has an iroh home.
+    let slot = one_shot_endpoint(&config);
+    for b in &cards {
+        let pickup = match guard::held_pickup(&store, b) {
+            Ok(p) => p,
+            Err(e) => {
+                refused.push(e);
+                continue;
+            }
+        };
+        let Some((board, _)) = config.agent(&b.board, &pickup.agent) else {
+            refused.push(format!(
+                "agent {} on board {} is not in the config",
+                pickup.agent, b.board
+            ));
+            continue;
+        };
+        let key = board.ticket.key.clone();
+        // Taken before the heartbeat leaves, so the lease it renews is held
+        // at least until `held_until` of this instant.
+        let sent = std::time::Instant::now();
+        let outcome = at_home(&config, &store, &slot, &b.board, &pickup.agent, |api| {
+            let (key, pickup) = (key.clone(), pickup.clone());
+            async move {
+                guard::confirm(api.as_ref(), &key, &pickup, lease_ms, max_wait)
+                    .await
+                    .map_err(ClaimError::Api)
+            }
+        })
+        .await;
+        match outcome {
+            Ok(Ok(_)) => {
+                eprintln!(
+                    "caravanserai-daemon: card {} on board {} is held at lease epoch {}",
+                    b.card, b.board, pickup.lease_epoch
+                );
+                confirmed.push((b.clone(), guard::held_until(sent, lease_ms)));
+            }
+            Ok(Err(ClaimError::Api(e))) => refused.push(guard::refusal(b, &e)),
+            Ok(Err(e)) => refused.push(e.to_string()),
+            Err(e) => refused.push(format!(
+                "cannot reach the home of board {} to check card {}, so the push is refused ({e})",
+                b.board, b.card
+            )),
+        }
+    }
+    close_endpoint(&slot).await;
+    // Checking later cards can take longer than an earlier card's lease
+    // (a rate-limit wait), so each must still be held now.
+    for b in guard::lapsed(&confirmed, std::time::Instant::now()) {
+        refused.push(format!(
+            "the lease on card {} on board {} may have passed while later cards were checked; push again",
+            b.card, b.board
+        ));
+    }
+    if refused.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("push refused: {}", refused.join("; ")))
+    }
+}
 async fn pickups(
     path: &Path,
     card: Option<(String, String)>,

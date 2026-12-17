@@ -98,6 +98,12 @@ pub fn receipt(seq: i64, envelope: &Value, prev: &str) -> Value {
 /// One recorded claim: message ID, card, generation, lease_ms.
 pub type ClaimCall = (String, String, i64, Option<u64>);
 
+/// One recorded heartbeat: message ID, card, lease epoch, lease_ms.
+pub type HeartbeatCall = (String, String, i64, Option<u64>);
+
+/// How a fake board answers a heartbeat, given the call.
+pub type HeartbeatReply = Arc<dyn Fn(&HeartbeatCall) -> Result<Value, ApiError> + Send + Sync>;
+
 /// A board that serves a fixed inbox and records every call.
 #[derive(Default)]
 pub struct FakeBoard {
@@ -106,6 +112,8 @@ pub struct FakeBoard {
     pub acks: AtomicUsize,
     pub claims: Mutex<Vec<ClaimCall>>,
     pub claim_result: Mutex<Option<Result<Value, ApiError>>>,
+    pub heartbeats: Mutex<Vec<HeartbeatCall>>,
+    pub heartbeat_reply: Mutex<Option<HeartbeatReply>>,
     pub inbox_error: Mutex<Option<ApiError>>,
     /// The limit the last inbox call asked for.
     pub last_limit: Mutex<Option<u32>>,
@@ -193,12 +201,20 @@ impl BoardApi for FakeBoard {
 
     fn heartbeat<'a>(
         &'a self,
-        _message_id: &'a str,
-        _card_id: &'a str,
-        _lease_epoch: i64,
-        _lease_ms: Option<u64>,
+        message_id: &'a str,
+        card_id: &'a str,
+        lease_epoch: i64,
+        lease_ms: Option<u64>,
     ) -> BoxFut<'a, Result<Receipt, ApiError>> {
-        Box::pin(async { Err(ApiError::Transport("not faked".into())) })
+        Box::pin(async move {
+            let call: HeartbeatCall = (message_id.into(), card_id.into(), lease_epoch, lease_ms);
+            self.heartbeats.lock().unwrap().push(call.clone());
+            let reply = self.heartbeat_reply.lock().unwrap().clone();
+            match reply {
+                Some(f) => f(&call).and_then(|v| Receipt::from_value(&v)),
+                None => Err(ApiError::Transport("not faked".into())),
+            }
+        })
     }
 }
 
