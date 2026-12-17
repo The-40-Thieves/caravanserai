@@ -272,6 +272,8 @@ describe.skipIf(!present)("Bun host: moving boards", () => {
     await expect(a.move(board, at("b")(board), "ed25519:not-a-seal-key")).rejects.toThrow(/prepareImport/);
     // Well formed, but the zero point: sealing fails, and fails before the move commits.
     await expect(a.move(board, at("b")(board), `x25519:${"A".repeat(43)}`)).rejects.toThrow(SealError);
+    // Shaped right, but not canonical base64url: also refused before the move commits.
+    await expect(a.move(board, at("b")(board), `x25519:${"A".repeat(42)}B`)).rejects.toThrow(SealError);
     // Nothing moved: the board still takes writes, and its record still names this home.
     expect(await a.send("alice", message(board, "m1"))).toHaveProperty("ok");
     expect(a.moved(board)).toBeUndefined();
