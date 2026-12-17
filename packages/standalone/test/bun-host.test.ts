@@ -87,3 +87,37 @@ describe.skipIf(!present)("Bun host on the standalone defaults", () => {
     await expect(as("secret-mallory")).rejects.toMatchObject({ code: 401 });
   });
 });
+
+// Peer policy from the same config file, through the federation write path:
+// a `*@<suffix>` row speaks only for agent_ids with exactly one `@` (F-06).
+describe.skipIf(!present)("peer policy suffix patterns on the standalone defaults", () => {
+  const LAPTOP = `ed25519:${Buffer.alloc(32, 1).toString("base64url")}`;
+  let dir: string;
+  let host: BoardHost;
+
+  afterAll(async () => {
+    await host?.close();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("conformance F-06: *@laptop does not speak for x@cave@laptop", async () => {
+    dir = mkdtempSync(join(tmpdir(), "caravanserai-standalone-peers-"));
+    const config = loadConfig(
+      JSON.stringify({
+        edges: [
+          { subject: "coder@laptop", action: "send:message", resource: "bob" },
+          // An edge row for the two-@ agent, so only peer policy can refuse it.
+          { subject: "x@cave@laptop", action: "send:message", resource: "bob" },
+        ],
+        peers: [{ machine: LAPTOP, agents: ["*@laptop"] }],
+      }),
+    );
+    host = await BoardHost.start({ dir, wasm: readFileSync(WASM), policy: () => standalonePolicy(config), warn: () => {} });
+    const { board } = await host.create();
+    const env = (sender: string, id: string) =>
+      JSON.stringify({ v: 1, board, message_id: id, sender, kind: "message", recipient: "bob", payload: {} });
+    expect(await host.forward(LAPTOP, "coder@laptop", env("coder@laptop", "m1"))).toHaveProperty("ok.seq", 1);
+    expect(await host.forward(LAPTOP, "x@cave@laptop", env("x@cave@laptop", "m2"))).toMatchObject({ error: "unauthenticated" });
+    expect(await host.inbox(board, "bob")).toHaveProperty("ok.items.length", 1);
+  });
+});

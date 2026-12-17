@@ -65,8 +65,11 @@ export interface StandaloneConfig {
  * One peer policy row: the machine `machine` (its key_id, `ed25519:` and
  * the base64url of its 32-byte public key) may speak for each agent in
  * `agents`. An entry is an exact agent_id, or `*@<suffix>`, which matches
- * every agent_id that ends in `@<suffix>` and has at least one character
- * before it. There is no bare `*`: name the agents a machine runs.
+ * every agent_id `<name>@<suffix>` with exactly one `@`: `<name>` is not
+ * empty and has no `@`, and `<suffix>` has none either. So `*@laptop`
+ * matches `coder@laptop` but not `x@cave@laptop`, which reads as a `cave`
+ * agent (threat model F-06). There is no bare `*`: name the agents a
+ * machine runs.
  */
 export interface PeerRule {
   machine: string;
@@ -131,8 +134,12 @@ function rule(value: unknown, path: string): EdgeRule {
 /** A machine key_id: `ed25519:` and the unpadded base64url of 32 bytes. */
 const MACHINE_KEY = /^ed25519:[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
 
-/** The part of an agent_id after its `@`: what a `*@<suffix>` pattern names. */
-const AGENT_SUFFIX = /^[A-Za-z0-9._:@/+-]{1,254}$/;
+/**
+ * The part of an agent_id after its only `@`: what a `*@<suffix>` pattern
+ * names. It has no `@` of its own, since a suffix pattern matches only
+ * agent_ids with exactly one (F-06).
+ */
+const AGENT_SUFFIX = /^[A-Za-z0-9._:/+-]{1,254}$/;
 
 /** Whether `value` is a machine key_id. */
 export function isMachineKey(value: unknown): value is string {
@@ -148,7 +155,12 @@ function peerRule(value: unknown, path: string): PeerRule {
   const agents = array(o.agents, `${path}.agents`).map((a, i) => {
     const agent = string(a, `${path}.agents[${i}]`);
     const ok = agent.startsWith("*@") ? AGENT_SUFFIX.test(agent.slice(2)) : isAgentId(agent);
-    if (!ok) throw new ConfigError(`${path}.agents[${i}]`, `not an agent_id or "*@<suffix>": ${JSON.stringify(agent)}`);
+    if (!ok) {
+      throw new ConfigError(
+        `${path}.agents[${i}]`,
+        `not an agent_id or "*@<suffix>" (a suffix has no "@"): ${JSON.stringify(agent)}`,
+      );
+    }
     return agent;
   });
   // A row that grants nothing is a mistake, not a policy.
@@ -178,8 +190,12 @@ export function peerPolicy(rules: PeerRule[]): NonNullable<Policy["peer"]> {
   return (machine, agent) => {
     if (!isMachineKey(machine) || !isAgentId(agent)) return false;
     if (exact.has(`${machine}\u0000${agent}`)) return true;
-    // `@suffix` with at least one character before it.
-    return (suffixes.get(machine) ?? []).some((s) => agent.length > s.length && agent.endsWith(s));
+    // `<name>@suffix` with exactly one `@`: the suffix has none, so the
+    // agent's only `@` must be the one the suffix starts with (F-06).
+    const at = agent.indexOf("@");
+    if (at < 1 || agent.indexOf("@", at + 1) !== -1) return false;
+    const suffix = agent.slice(at);
+    return (suffixes.get(machine) ?? []).includes(suffix);
   };
 }
 

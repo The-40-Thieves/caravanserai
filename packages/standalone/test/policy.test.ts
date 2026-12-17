@@ -245,7 +245,9 @@ describe("peer policy", () => {
     ]);
     expect(peer(laptop, "alice")).toBe(true);
     expect(peer(laptop, "coder@laptop")).toBe(true);
-    expect(peer(laptop, "a@b@laptop")).toBe(true);
+    // Exactly one `@` (F-06): `x@cave@laptop` reads as a `cave` agent.
+    expect(peer(laptop, "x@cave@laptop")).toBe(false);
+    expect(peer(laptop, "coder@laptop@laptop")).toBe(false);
     expect(peer(laptop, "@laptop")).toBe(false);
     expect(peer(laptop, "coder@laptop2")).toBe(false);
     expect(peer(laptop, "bob")).toBe(false);
@@ -273,6 +275,8 @@ describe("peer policy", () => {
     expect(bad([{ machine: laptop, agents: [] }])).toThrow("peers[0].agents: must name at least one agent");
     expect(bad([{ machine: laptop, agents: ["*"] }])).toThrow('peers[0].agents[0]: not an agent_id or "*@<suffix>"');
     expect(bad([{ machine: laptop, agents: ["*@"] }])).toThrow("peers[0].agents[0]");
+    // A suffix with an `@` could only match agent_ids with two (F-06).
+    expect(bad([{ machine: laptop, agents: ["*@cave@laptop"] }])).toThrow('peers[0].agents[0]: not an agent_id or "*@<suffix>" (a suffix has no "@")');
     expect(bad([{ machine: laptop, agents: ["@board"] }])).toThrow("peers[0].agents[0]");
     expect(bad([{ machine: laptop, agents: ["alice"], extra: 1 }])).toThrow("peers[0].extra: unknown member");
     expect(loadConfig(JSON.stringify({ edges: [], peers: [{ machine: laptop, agents: ["*@laptop"] }] })).peers).toEqual([
