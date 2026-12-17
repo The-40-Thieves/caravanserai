@@ -301,6 +301,21 @@ The daemon counts a waiting wake as handed on, so one that cannot start (the age
 
 A wake that cannot start (the program is missing, the A2A endpoint refuses, the ACP agent never reaches the board) fails the sync. The daemon keeps the wakes that started before it, and retries the rest with backoff.
 
+### A lost lease stops the run
+
+When the daemon claimed a card for an agent (`caravanserai-daemon claim`), it watches the agent's own deliveries for that card. The board sends the holder every change to its card, so the holder's inbox shows when the lease has moved on. A delivery committed after the claim proves it when it is:
+
+| Delivery | Why the lease is gone |
+| -- | -- |
+| `card.expire` at the claimed epoch or later | The lease passed. |
+| `card.cascade` | A prerequisite failed and the card was canceled. |
+| `card.transition` to anything but `working` or `input-required` | Another agent (the owner, or the reviewer) moved the card, and the move cleared the holder. |
+| `card.link` | A card can be linked only while it has no holder. |
+| Any card write whose receipt names a newer `lease_epoch` | Someone claimed the card again. |
+
+The daemon then releases the pickup and stops the agent's run if it is working on that card, before it hands on the delivery. For `command`, stopping ends the program's process group: SIGTERM, then a kill. For `acp`, it ends the card's session. The delivery then wakes the agent as usual, so the agent learns why. A run for another card is left alone. A released pickup also makes the [pre-push guard](#pre-push) refuse pushes for that card.
+
+A lease the agent claimed itself, for example with the `claim` tool inside an ACP session, has no pickup, so the daemon cannot tell its run is stale and does not stop it.
 ### command
 
 ```toml

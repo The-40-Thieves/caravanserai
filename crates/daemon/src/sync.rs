@@ -65,6 +65,14 @@ pub trait Dispatcher: Send + Sync {
         to: Recipient<'a>,
         items: &'a [InboxItem],
     ) -> BoxFut<'a, Result<(), DispatchError>>;
+
+    /// Stop the agent's run on `card`, if one is going, because its lease
+    /// moved on (F-09). Returns whether a run was stopped. Dispatchers that
+    /// start no runs stop nothing.
+    fn stop(&self, to: Recipient<'_>, card: &str) -> bool {
+        let _ = (to, card);
+        false
+    }
 }
 
 /// The default dispatcher: one JSON line per delivery on stdout, and
@@ -246,15 +254,21 @@ pub async fn sync(
             "the inbox page is full of unacked deliveries; newer ones reach the dispatcher only after the agent acks"
         );
     }
+    let to = Recipient {
+        board,
+        agent,
+        epoch: &page.epoch,
+        home,
+    };
+    // Before the new deliveries go on: stop the run on any card they show
+    // this agent has lost, so the stale run ends before the agent is woken
+    // with the news (F-09). A store error here ends the sync before the
+    // cursor moves: going on would hand on the delivery that proves the
+    // lease is gone, and no later sync would see it again to stop the run.
+    stop_lost_runs(store, dispatcher, to, &fresh).await?;
     let base = highest;
     let mut failed = None;
     if let Some(last) = fresh.last() {
-        let to = Recipient {
-            board,
-            agent,
-            epoch: &page.epoch,
-            home,
-        };
         match dispatcher.deliver(to, &fresh).await {
             Ok(()) => highest = last.dseq,
             Err(e) => {
@@ -294,4 +308,55 @@ pub async fn sync(
         pending,
         full,
     })
+}
+
+/// For each card among `items` this daemon claimed for the agent (an open
+/// pickup), check whether the deliveries show the lease is gone
+/// ([`crate::pickup::lost`]). If so, release the pickup, at the proving
+/// write's board time, and stop the agent's run on the card.
+async fn stop_lost_runs(
+    store: &Store,
+    dispatcher: &dyn Dispatcher,
+    to: Recipient<'_>,
+    items: &[InboxItem],
+) -> Result<(), SyncError> {
+    let mut cards: Vec<&str> = items.iter().filter_map(InboxItem::card).collect();
+    cards.sort_unstable();
+    cards.dedup();
+    for card in cards {
+        let (b, c, a) = (to.board.to_owned(), card.to_owned(), to.agent.to_owned());
+        let open = store
+            .call(move |s| s.pickups_for_card(&b, &c))
+            .await?
+            .into_iter()
+            .filter(|p| p.agent == a && p.released_at.is_none())
+            .max_by_key(|p| p.seq);
+        let Some(pickup) = open else { continue };
+        let Some((item, why)) = items
+            .iter()
+            .find_map(|i| crate::pickup::lost(i, &pickup).map(|why| (i, why)))
+        else {
+            continue;
+        };
+        let at = item
+            .receipt
+            .get("committed_at")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or_else(crate::now_ms);
+        let (b, c, e) = (to.board.to_owned(), card.to_owned(), pickup.lease_epoch);
+        store.call(move |s| s.release(&b, &c, e, at)).await?;
+        let stopped = dispatcher.stop(to, card);
+        tracing::warn!(
+            board = to.board,
+            agent = to.agent,
+            card,
+            lease_epoch = pickup.lease_epoch,
+            dseq = item.dseq,
+            reason = %why,
+            stopped,
+            "the agent's lease on the card moved on; released the pickup{}",
+            if stopped { " and stopped its run" } else { "" }
+        );
+    }
+    Ok(())
 }
