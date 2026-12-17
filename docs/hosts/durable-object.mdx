@@ -167,11 +167,12 @@ Lease expiry runs on the agents SDK's Lifecycle job queue. One job, `lease-expir
 
 Moves are RPC calls on the board object, never MCP tools:
 
-1. Old home: `move(locator, from)`, where `from` is the old home's own locator. It drains cascades, commits `board.move`, cancels the expiry job, closes the wake sockets, and returns `{ export, record, seed? }`.
-2. New home: `import(board, export, locator, seed?)` on the new home's object. A refused import leaves nothing behind.
-3. Old home: `releaseKey()` deletes the seed. It refuses a board that has not moved. Until then two homes can sign for the board, and the object warns about it at each move.
+1. New home: `prepareImport()` on the new home's object for the board. It makes a one-off X25519 key, keeps the private half in the object, and returns the public half, `x25519:...`. Repeating it returns the same key.
+2. Old home: `move(locator, from, to)`, where `from` is the old home's own locator and `to` is the key from step 1. It drains cascades, commits `board.move`, cancels the expiry job, closes the wake sockets, and returns `{ export, record, sealedSeed? }`. A board with a seed refuses to move without `to`, before anything commits.
+3. New home: `import(board, export, locator, sealedSeed?)`. It opens the seal, verifies the chain, and deletes its import key once the board is in. A refused import leaves nothing behind but the import key, so it can be repeated.
+4. Old home: `releaseKey()` deletes the seed. It refuses a board that has not moved. Until then two homes can sign for the board, and the object warns about it at each move.
 
-RPC errors carry only a message. `parseRefusal(error)` reads a refusal back out of it. Seeds travel as 64 lowercase hex digits; treat them as private keys.
+RPC errors carry only a message. `parseRefusal(error)` reads a refusal back out of it. The seed never leaves an object in plaintext: `sealedSeed` opens only with the new home's import key, for that board and `locator`. The Bun host uses the same format.
 
 ## Local development
 

@@ -10,6 +10,7 @@ import { Board, checkKey, type Committed, movedTo, type Policy, type Store, stor
 import { Core, type Signer, type SqlValue } from "@caravanserai/core";
 import { type HostLimits, rateLimited } from "@caravanserai/core/admission";
 import { ULID } from "@caravanserai/core/ulid";
+import { createSealKey, isSealKey, openSeed, SealError, sealKeyOf, sealSeed } from "@caravanserai/core/seal";
 import { Lifecycle, type LifecycleJobContext, type LifecycleJobOutcome } from "agents/lifecycle";
 import { DurableObject } from "cloudflare:workers";
 import { CLOSE, Hub, parseCursor } from "@caravanserai/core/hub";
@@ -100,6 +101,13 @@ class ImportRefused extends Error {
 function hex(bytes: Uint8Array): string {
   let out = "";
   for (const b of bytes) out += b.toString(16).padStart(2, "0");
+  return out;
+}
+
+/** 64 lowercase hex digits (a stored seed) back to bytes. */
+function unhex(text: string): Uint8Array {
+  const out = new Uint8Array(text.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = Number.parseInt(text.slice(i * 2, i * 2 + 2), 16);
   return out;
 }
 
@@ -244,23 +252,57 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
     }
 
     /**
+     * Make the key a board moving here is sealed to (section 12.4 step 3,
+     * F-11) and return its public half, `x25519:<base64url>`, for the old
+     * home's move(). The private half stays in this object until import()
+     * succeeds. Repeating it returns the same key. Refused for a board this
+     * object already holds.
+     */
+    async prepareImport(): Promise<string> {
+      await this.#lifecycle.start();
+      const board = this.#name();
+      if (this.#identity() !== undefined || movedTo(this.#store) !== undefined) {
+        throw refused("prepare import", { error: "exists", message: `board ${board} already exists` });
+      }
+      const existing = this.#importSecret();
+      if (existing !== undefined) return sealKeyOf(existing);
+      const { publicKey, secret } = await createSealKey();
+      this.#store.transaction(() => this.#store.sql("INSERT INTO _cv_host (name, value) VALUES ('import_key', ?)", [secret]));
+      return publicKey;
+    }
+
+    /** The secret prepareImport() made, if any. */
+    #importSecret(): string | undefined {
+      const row = this.#store.sql("SELECT value FROM _cv_host WHERE name = 'import_key'", [])[0];
+      return row === undefined ? undefined : String(row[0]);
+    }
+
+    /**
      * Move the board to `locator` (section 12.4): drain the cascade queue,
      * commit `board.move` as this home's last write, then export the board
      * for the new home. `from` is this home's own locator: a move to it is
      * refused. From here on this object refuses every call with `moved`,
-     * keeps no lease timer and closes its wake sockets. `seed` is the
-     * board's signing seed, for the operator to carry to the new home;
-     * absent when a host signer holds the key. Call `releaseKey` once the
-     * new home has imported the board.
+     * keeps no lease timer and closes its wake sockets. `to` is the new
+     * home's key from its prepareImport(): the board's seed is returned as
+     * `sealedSeed`, sealed to it, never in plaintext (F-11). A board that
+     * keeps a seed refuses to move without `to`, before anything commits;
+     * with a host signer it is not needed. Call `releaseKey` once the new
+     * home has imported the board.
      *
      * Repeated for the locator the board already moved to, while its key
      * is still here, it commits nothing and exports the board again, so an
      * operator whose export failed can retry. Any other locator is refused
      * with `moved`; after `releaseKey` the export is gone for good.
      */
-    async move(locator: string, from?: string): Promise<{ export: string; record: string; seed?: string }> {
+    async move(locator: string, from?: string, to?: string): Promise<{ export: string; record: string; sealedSeed?: string }> {
       await this.#lifecycle.start();
       const board = this.#name();
+      if (this.#identity()?.name === "seed" && !isSealKey(to)) {
+        throw refused("move", {
+          error: "bad_request",
+          message: `moving board ${board} needs the new home's key from its prepareImport(), to seal the board's seed to`,
+        });
+      }
       const already = movedTo(this.#store);
       if (already !== undefined) {
         if (already !== locator) throw refused("move", movedRefusal(board, already));
@@ -280,7 +322,7 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
         } finally {
           this.#open = undefined;
         }
-        return this.#export(open, record, identity);
+        return this.#export(open, record, identity, locator, to);
       }
       const opened = this.#opened();
       if (!opened.open) throw refused("move", opened.refused);
@@ -298,10 +340,16 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
           // Already closed.
         }
       }
-      return this.#export(opened.open, record, identity);
+      return this.#export(opened.open, record, identity, locator, to);
     }
 
-    #export(open: Open, record: string, identity: Identity | undefined): { export: string; record: string; seed?: string } {
+    async #export(
+      open: Open,
+      record: string,
+      identity: Identity | undefined,
+      locator: string,
+      to: string | undefined,
+    ): Promise<{ export: string; record: string; sealedSeed?: string }> {
       const exported = open.board.exportBoard();
       if (!("ok" in exported)) throw refused("export", exported);
       if (identity?.name === "seed") {
@@ -327,18 +375,20 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
       return {
         export: JSON.stringify(exported.ok),
         record,
-        ...(identity?.name === "seed" && { seed: identity.value }),
+        ...(identity?.name === "seed" && { sealedSeed: await sealSeed(unhex(identity.value), to!, this.#name(), locator) }),
       };
     }
 
     /**
      * Take in a board moved here from another home: create it with its
      * seed (or, with none, this deployment's signer key), then verify and
-     * load `exportText` as its home at `locator`. Refused, it leaves
-     * nothing behind: the key row, the store and the import roll back
-     * together.
+     * load `exportText` as its home at `locator`. `sealedSeed` is the seed
+     * as the old home's move() sealed it to this object's prepareImport()
+     * key; it opens only for this board and `locator`. Refused, it leaves
+     * nothing behind but the import key: the key row, the store and the
+     * import roll back together. On success the import key is deleted.
      */
-    async import(board: string, exportText: string, locator: string, seed?: string): Promise<{ board: string; key: string; record: string }> {
+    async import(board: string, exportText: string, locator: string, sealedSeed?: string): Promise<{ board: string; key: string; record: string }> {
       await this.#lifecycle.start();
       if (board !== this.#name()) {
         throw refused("import", { error: "wrong_board", message: `board object ${this.#name()} cannot import board ${board}` });
@@ -347,14 +397,22 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
         throw refused("import", { error: "exists", message: `board ${board} already exists` });
       }
       let identity: Identity;
-      if (seed !== undefined) {
-        if (!/^[0-9a-f]{64}$/.test(seed)) {
-          throw refused("import", { error: "bad_request", message: "seed is not 64 lowercase hex digits" });
+      if (sealedSeed !== undefined) {
+        const secret = this.#importSecret();
+        if (secret === undefined) {
+          throw refused("import", { error: "no_key", message: `board ${board} has no import key here: call prepareImport before the old home's move` });
         }
-        identity = { name: "seed", value: seed };
+        let seed: Uint8Array;
+        try {
+          seed = await openSeed(sealedSeed, secret, board, locator);
+        } catch (e) {
+          if (e instanceof SealError) throw refused("import", { error: "bad_request", message: e.message });
+          throw e;
+        }
+        identity = { name: "seed", value: hex(seed) };
       }
       else if (options.signer) identity = { name: "key", value: options.signer(board, this.env).keyId };
-      else throw refused("import", { error: "no_key", message: `importing board ${board} needs its seed` });
+      else throw refused("import", { error: "no_key", message: `importing board ${board} needs its sealed seed` });
       let loaded: Open & { key: string; record: string };
       try {
         loaded = this.#store.transaction(() => {
@@ -363,6 +421,8 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
           const imported = open.board.importBoard(exportText, locator);
           const record = (imported.ok as { record?: unknown } | undefined)?.record;
           if (typeof record !== "string") throw new ImportRefused(imported);
+          // The board has its key: the key it was sealed to is spent.
+          this.#store.sql("DELETE FROM _cv_host WHERE name = 'import_key'", []);
           return { ...open, record };
         });
       } catch (e) {

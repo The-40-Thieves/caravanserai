@@ -4,6 +4,7 @@
 // smoke.test.ts).
 
 import { afterEach, describe, expect, test } from "bun:test";
+import { createSealKey } from "../src/seal";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -112,7 +113,7 @@ describe.skipIf(!present)("federation at the Bun host", () => {
 
     const { board } = await host.create();
     await host.home(board);
-    await host.move(board, at("next")(board));
+    await host.move(board, at("next")(board), (await createSealKey()).publicKey);
     calls.length = 0;
     const moved = { error: "moved", details: { home: at("next")(board) } };
     expect(await host.forward(STRANGER, "alice", env(board, "m1"))).toMatchObject(moved);

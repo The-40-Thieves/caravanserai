@@ -90,7 +90,7 @@ The move is itself a committed write, so the chain shows exactly where the old h
 
 1. The operator asks the old home to move (host admin, not an MCP tool). The old home commits a board-generated envelope `board.move` with `payload: { "home": <new locator> }` as its last write. Before it, the old home finishes every queued cascade. Its `message_id` is `board.move.<seq>` (the `seq` it commits at), so a board can move back to a home it left without the two moves colliding. An operator who repeats the move after a crash either commits it, if the first attempt never committed, or is told the board has already moved. It also stops the old home's lease timers.
 2. From then on the old home refuses every write with a new error `moved` (`details.home`), and serves a home record (D3) naming the new home with `since` = move `seq` + 1.
-3. The old home exports the store and hands the board key to the new home (seed copy, or the host signer re-pointed).
+3. The old home exports the store and hands the board key to the new home (the seed, sealed to a key the new home made for the move, or the host signer re-pointed). A seed never crosses in plaintext (threat model F-11, THE-2019).
 4. The new home imports, verifies the whole chain (8.5), checks that the last receipt is a `board.move` naming it, and starts committing at `seq` + 1 with `prev` = that receipt's hash.
 5. The old home deletes its copy of the key.
 

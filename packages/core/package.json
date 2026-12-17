@@ -19,6 +19,7 @@
     "./mcp": "./src/mcp.ts",
     "./metrics": "./src/metrics.ts",
     "./metrics-endpoint": "./src/metrics-endpoint.ts",
+    "./seal": "./src/seal.ts",
     "./telemetry": "./src/telemetry.ts",
     "./ulid": "./src/ulid.ts",
     "./wake": "./src/wake.ts"

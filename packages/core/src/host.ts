@@ -6,6 +6,8 @@
 //   <board>.sqlite   the board's store (WAL)
 //   <board>.key      the board's Ed25519 seed, 64 hex digits, mode 0600
 //                    (absent when a `signer` holds the board key instead)
+//   <board>.import   the X25519 key a board moving here is sealed to, mode
+//                    0600, from prepareImport() until its import() succeeds
 //   host.lock        held under an exclusive SQLite lock by the owning host
 //
 // Transports sit on top of this: the MCP tool surface (mcp.ts, THE-1923)
@@ -17,8 +19,9 @@
 // them to the recipient's open sockets once that write has committed.
 //
 // Moving a board (spec section 12.4) is an operator call, never a tool:
-// move() on the old home, import() on the new one, then releaseKey() on the
-// old home. A moved board keeps its store here, serves its home record and
+// prepareImport() on the new home, move() on the old home with the key it
+// returned, import() on the new one, then releaseKey() on the old home. The
+// seed crosses sealed to the new home's key, never in plaintext (F-11). A moved board keeps its store here, serves its home record and
 // refuses every call with `moved`, across restarts and without its key.
 
 import { Database } from "bun:sqlite";
@@ -32,6 +35,7 @@ import { BunBoard, type Committed, type Policy } from "./bun";
 import { CLOSE, type Cursor, Hub, type HubSocket } from "./hub";
 import { Core, type Signer } from "./index";
 import { Metrics } from "./metrics";
+import { createSealKey, isSealKey, openSeed, sealKeyOf, sealSeed } from "./seal";
 import type { Telemetry } from "./telemetry";
 import { ULID, ulid } from "./ulid";
 
@@ -119,11 +123,12 @@ export interface Moved {
   /** The home record naming the new home, canonical JSON. */
   record: string;
   /**
-   * The board's 32-byte signing seed as 64 lowercase hex digits (the same
-   * encoding the Durable Object host uses), when this host keeps one; absent
-   * with a host signer.
+   * The board's signing seed sealed to the new home's key (a
+   * `sealed-seed.v1.` string, see `@caravanserai/core/seal`), for its
+   * import(), when this host keeps a seed; absent with a host signer. The
+   * Durable Object host uses the same format.
    */
-  seed?: string;
+  sealedSeed?: string;
 }
 
 /** Thrown by home() for a board this host does not have. */
@@ -461,15 +466,26 @@ export class BoardHost {
    * new home has accepted the board (step 5). A refusal throws BoardRefused
    * and leaves the board where it was.
    *
+   * `to` is the new home's key from its prepareImport(): the board's seed
+   * is sealed to it (F-11). A host that keeps seeds refuses to move without
+   * one, before anything is committed. With a host signer it is not needed.
+   *
    * Repeating the move to the same locator (after an export that failed, or
    * a crash) commits nothing: the board has already moved, and while its key
    * is still here the export is made again from the store. A move to another
    * locator is refused with `moved`; after releaseKey() there is no key to
    * reopen the store with, so a repeat throws.
    */
-  async move(board: string, locator: string): Promise<Moved> {
+  async move(board: string, locator: string, to?: string): Promise<Moved> {
     try {
-      return await this.#move(board, locator);
+      if (!this.#signer && !isSealKey(to)) {
+        throw new Error(`moving board ${board} needs the new home's key from its prepareImport(), to seal the board's seed to`);
+      }
+      const moved = await this.#move(board, locator);
+      if (this.#signer) return moved;
+      const seed = this.#keys.load(board);
+      if (!seed) throw new Error(`board ${board} has moved but its seed is gone; it cannot be sealed`);
+      return { ...moved, sealedSeed: await sealSeed(seed, to!, board, locator) };
     } finally {
       // Once the board has moved here, warn whether the export succeeded,
       // failed or was made again by a repeat: the seed is still here.
@@ -561,27 +577,74 @@ export class BoardHost {
   }
 
   /**
+   * Make the key a board moving here is sealed to (section 12.4 step 3,
+   * F-11), and return its public half, `x25519:<base64url>`, for the old
+   * home's move(). The private half stays in `<board>.import` (mode 0600)
+   * until import() succeeds. Repeating it returns the same key. Refused for
+   * a board this host already has, and with a host signer, which takes no
+   * seed.
+   */
+  prepareImport(board: string): Promise<string> {
+    return this.#registry.run(async () => {
+      this.#live();
+      if (!ULID.test(board)) throw new Error(`board id ${JSON.stringify(board)} is not a ULID`);
+      if (this.#signer) throw new Error("this host signs with its own signer; it takes no board seed, so it needs no import key");
+      this.#fresh(board);
+      const existing = this.#importSecret(board);
+      if (existing !== undefined) return sealKeyOf(existing);
+      const { publicKey, secret } = await createSealKey();
+      const fd = openSync(this.#importPath(board), "wx", 0o600);
+      try {
+        writeFileSync(fd, `${secret}\n`);
+        fsyncSync(fd);
+      } catch (e) {
+        closeSync(fd);
+        rmSync(this.#importPath(board), { force: true });
+        throw e;
+      }
+      closeSync(fd);
+      return publicKey;
+    });
+  }
+
+  #importPath(board: string): string {
+    return join(this.#dir, `${board}.import`);
+  }
+
+  /** The secret prepareImport() made for `board`, if any. */
+  #importSecret(board: string): string | undefined {
+    const path = this.#importPath(board);
+    if (!existsSync(path)) return undefined;
+    const secret = readFileSync(path, "utf8").trim();
+    sealKeyOf(secret); // throws on a malformed file
+    return secret;
+  }
+
+  /**
    * Take in a board moved here (section 12.4 step 4): create its store and
    * key as create() does, then load `exportText` (from the old home's
    * move()) after the core verifies the whole chain and that its last write
-   * is a `board.move` naming `locator`. `seed` is the board's seed from
-   * the old home, 64 lowercase hex digits as move() returns it; with a host signer it is not given (the signer must hold
-   * the same board key). A refused import throws BoardRefused and leaves
-   * nothing behind. After it, the board serves as any other: retried
-   * envelopes get their original receipts and new writes continue the chain.
+   * is a `board.move` naming `locator`. `sealedSeed` is the board's seed as
+   * the old home's move() sealed it to this host's prepareImport() key; it
+   * opens only for this board and `locator`. With a host signer it is not
+   * given (the signer must hold the same board key). A refused import
+   * throws and leaves nothing behind but the import key, so it can be
+   * repeated. After it the import key is deleted, and the board serves as
+   * any other: retried envelopes get their original receipts and new writes
+   * continue the chain.
    */
-  import(board: string, exportText: string, locator: string, seed?: string): Promise<{ board: string; key: string; record: string }> {
+  import(board: string, exportText: string, locator: string, sealedSeed?: string): Promise<{ board: string; key: string; record: string }> {
     return this.#registry.run(async () => {
       this.#live();
       if (!ULID.test(board)) throw new Error(`board id ${JSON.stringify(board)} is not a ULID`);
       this.#fresh(board);
       if (this.#signer) {
-        if (seed) throw new Error("this host signs with its own signer; it does not take a board seed");
+        if (sealedSeed) throw new Error("this host signs with its own signer; it does not take a board seed");
       } else {
-        if (seed === undefined || !/^[0-9a-f]{64}$/.test(seed)) {
-          throw new Error(`board ${board} needs its seed, 64 lowercase hex digits, to be imported here`);
-        }
-        this.#keys.create(board, Buffer.from(seed, "hex"));
+        if (sealedSeed === undefined) throw new Error(`board ${board} needs its sealed seed, from the old home's move(), to be imported here`);
+        const secret = this.#importSecret(board);
+        if (secret === undefined) throw new Error(`board ${board} has no import key here: call prepareImport("${board}") before the old home's move()`);
+        this.#keys.create(board, await openSeed(sealedSeed, secret, board, locator));
       }
       let open: (Open & { key: string }) | undefined;
       try {
@@ -594,6 +657,8 @@ export class BoardHost {
         checkKey(board, open.key, open.board.lastReceipt());
         this.#boards.set(board, Promise.resolve(open));
         this.#rearm(open);
+        // The board has its key now: the key it was sealed to is spent.
+        rmSync(this.#importPath(board), { force: true });
         return { board, key: open.key, record };
       } catch (e) {
         open?.db.close();
@@ -798,14 +863,12 @@ export class BoardHost {
     }
   }
 
-  /** The operator's answer for a committed move: the export, the record and the seed. */
+  /** The operator's answer for a committed move: the export and the record. */
   #exported(board: string, exported: Json, gone: Gone): Moved {
     if (!("ok" in exported)) throw new BoardRefused(`board ${board} moved but did not export; repeat the move to export again`, exported);
     if (gone.record === undefined) throw new Error(`board ${board} has moved but keeps no home record`);
-    const out: Moved = { export: JSON.stringify(exported.ok), record: gone.record };
-    const seed = this.#signer ? undefined : this.#keys.load(board);
-    if (seed) out.seed = hex(seed);
-    return out;
+    // The seed is added by move(), sealed to the new home's key.
+    return { export: JSON.stringify(exported.ok), record: gone.record };
   }
 
   /**

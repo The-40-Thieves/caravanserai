@@ -1,16 +1,17 @@
 // Moving a board between two Bun hosts (spec section 12.4) and the home
 // records they serve (12.3): the operator calls move(), import() and
-// releaseKey(), and a moved board's refusals across a restart. Needs the
+// releaseKey(), with the seed sealed to the new home's prepareImport() key (F-11), and a moved board's refusals across a restart. Needs the
 // release wasm build (see smoke.test.ts).
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Policy } from "../src/bun";
 import { homeHandler } from "../src/home";
 import { BoardHost, BoardRefused, type HostOptions } from "../src/host";
 import { mcpHandler } from "../src/mcp";
+import { createSealKey, SealError } from "../src/seal";
 
 const WASM = new URL("../../../target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm", import.meta.url);
 const present = existsSync(WASM);
@@ -60,15 +61,20 @@ const message = (board: string, id: string) => ({
 
 const record = (text: string) => JSON.parse(text) as { home: string; since: number; key: string };
 
+// A new home's key for moves whose seed nobody opens.
+const SINK = (await createSealKey()).publicKey;
+
 describe.skipIf(!present)("Bun host: moving boards", () => {
   test("a moved board refuses send, inbox, ack and ready with moved, also after a restart without its key", async () => {
     const dir = tempDir();
     const a = await start(dir, { locator: at("a") });
     const { board } = await a.create();
     expect(await a.send("alice", message(board, "m1"))).toHaveProperty("ok");
-    const moved = await a.move(board, at("b")(board));
-    expect(moved.seed).toMatch(/^[0-9a-f]{64}$/);
-    expect(`${moved.seed}\n`).toBe(readFileSync(join(dir, `${board}.key`), "utf8"));
+    const seed = readFileSync(join(dir, `${board}.key`), "utf8").trim();
+    const moved = await a.move(board, at("b")(board), SINK);
+    // The seed leaves sealed to the new home's key, never in plaintext (F-11).
+    expect(moved.sealedSeed).toMatch(/^sealed-seed\.v1\./);
+    expect(JSON.stringify(moved)).not.toContain(seed);
     await a.releaseKey(board);
     expect(existsSync(join(dir, `${board}.key`))).toBe(false);
 
@@ -80,8 +86,8 @@ describe.skipIf(!present)("Bun host: moving boards", () => {
       expect(await host.ready(board, "bob")).toMatchObject(refusal);
       expect(await host.sweep(board)).toMatchObject(refusal);
       // Elsewhere is refused; the same locator cannot export once the key is released.
-      await expect(host.move(board, at("c")(board))).rejects.toBeInstanceOf(BoardRefused);
-      await expect(host.move(board, at("b")(board))).rejects.toThrow(/key was released/);
+      await expect(host.move(board, at("c")(board), SINK)).rejects.toBeInstanceOf(BoardRefused);
+      await expect(host.move(board, at("b")(board), SINK)).rejects.toThrow(/key was released/);
     };
     await check(a);
 
@@ -99,18 +105,18 @@ describe.skipIf(!present)("Bun host: moving boards", () => {
     const warn = (m: string, c: { board: string }) => warnings.push([c.board, m]);
     const a = await start(dir, { locator: at("a"), warn });
     const { board } = await a.create();
-    const moved = await a.move(board, at("b")(board));
+    const moved = await a.move(board, at("b")(board), SINK);
     expect(warnings).toHaveLength(1);
     expect(warnings[0]![0]).toBe(board);
     expect(warnings[0]![1]).toContain("releaseKey");
     expect(warnings[0]![1]).toContain(at("b")(board));
-    expect(warnings[0]![1]).not.toContain(moved.seed!);
+    expect(warnings[0]![1]).not.toContain(moved.sealedSeed!);
 
     // A repeat (as after an export that failed) warns again; a refused move
     // elsewhere does not.
-    await a.move(board, at("b")(board));
+    await a.move(board, at("b")(board), SINK);
     expect(warnings).toHaveLength(2);
-    await expect(a.move(board, at("c")(board))).rejects.toThrow();
+    await expect(a.move(board, at("c")(board), SINK)).rejects.toThrow();
     expect(warnings).toHaveLength(2);
 
     // A restart with the seed still here warns again.
@@ -138,8 +144,8 @@ describe.skipIf(!present)("Bun host: moving boards", () => {
     };
     const a = await start(dir, more);
     const { board } = await a.create();
-    const moved = await a.move(board, at("b")(board));
-    expect(moved.seed).toMatch(/^[0-9a-f]{64}$/);
+    const moved = await a.move(board, at("b")(board), SINK);
+    expect(moved.sealedSeed).toMatch(/^sealed-seed\.v1\./);
     expect(errors).toEqual(["warn"]);
     await stop(a);
     const again = await start(dir, more);
@@ -155,7 +161,7 @@ describe.skipIf(!present)("Bun host: moving boards", () => {
     };
     const a = await start(dir, { locator: at("a"), warn: boom, onError: boom });
     const { board } = await a.create();
-    expect((await a.move(board, at("b")(board))).seed).toMatch(/^[0-9a-f]{64}$/);
+    expect((await a.move(board, at("b")(board), SINK)).sealedSeed).toMatch(/^sealed-seed\.v1\./);
     await stop(a);
 
     // The old copy of the seed is damaged: the moved board still serves.
@@ -182,15 +188,18 @@ describe.skipIf(!present)("Bun host: moving boards", () => {
     const b = await start(bDir, { locator: at("b") });
     const { board, key } = await a.create();
     const first = (await a.send("alice", message(board, "m1"))) as { ok: { receipt: string } };
-    const moved = await a.move(board, at("b")(board));
+    const moved = await a.move(board, at("b")(board), await b.prepareImport(board));
 
+    // The seal is bound to the locator it was made for: another one does not open it.
     const wrong = `https://elsewhere.test/boards/${board}`;
-    await expect(b.import(board, moved.export, wrong, moved.seed)).rejects.toBeInstanceOf(BoardRefused);
+    await expect(b.import(board, moved.export, wrong, moved.sealedSeed)).rejects.toBeInstanceOf(SealError);
     expect(b.boards()).not.toContain(board);
-    expect(readdirSync(bDir).filter((f) => f.startsWith(board))).toEqual([]);
+    // Only the import key is left, so the import can be repeated.
+    expect(readdirSync(bDir).filter((f) => f.startsWith(board))).toEqual([`${board}.import`]);
 
-    // Nothing is left over, so the same id imports cleanly at the right locator.
-    expect(await b.import(board, moved.export, at("b")(board), moved.seed)).toMatchObject({ board, key });
+    // The same id imports cleanly at the right locator, and the import key is spent.
+    expect(await b.import(board, moved.export, at("b")(board), moved.sealedSeed)).toMatchObject({ board, key });
+    expect(existsSync(join(bDir, `${board}.import`))).toBe(false);
     // A retry at the new home gets the original receipt, as a duplicate.
     expect(await b.send("alice", message(board, "m1"))).toEqual({ duplicate: first.ok.receipt });
     const next = (await b.send("alice", message(board, "m2"))) as { ok: { seq: number } };
@@ -208,12 +217,12 @@ describe.skipIf(!present)("Bun host: moving boards", () => {
     expect(await a.home(board)).toBe(before);
 
     await a.send("alice", message(board, "m1"));
-    const moved = await a.move(board, at("b")(board));
+    const moved = await a.move(board, at("b")(board), await b.prepareImport(board));
     const fromOld = await a.home(board);
     expect(fromOld).toBe(moved.record);
     expect(record(fromOld)).toMatchObject({ home: at("b")(board), since: 3, key });
 
-    await b.import(board, moved.export, at("b")(board), moved.seed);
+    await b.import(board, moved.export, at("b")(board), moved.sealedSeed);
     await a.releaseKey(board);
     expect(record(await b.home(board))).toMatchObject({ home: at("b")(board), since: 3, key });
     // The old home still serves its record without its key.
@@ -231,42 +240,73 @@ describe.skipIf(!present)("Bun host: moving boards", () => {
     const a = await start(dir, { locator: at("a") });
     const { board } = await a.create();
     await a.send("alice", message(board, "m1"));
-    const first = await a.move(board, at("b")(board));
-    const again = await a.move(board, at("b")(board));
-    expect(again).toEqual(first);
-    await expect(a.move(board, at("c")(board))).rejects.toBeInstanceOf(BoardRefused);
+    const b = await start(tempDir(), { locator: at("b") });
+    const to = await b.prepareImport(board);
+    // Each seal is fresh; the export and record are the same.
+    const same = ({ export: e, record: r }: { export: string; record: string }) => ({ e, r });
+    const first = await a.move(board, at("b")(board), to);
+    const again = await a.move(board, at("b")(board), to);
+    expect(same(again)).toEqual(same(first));
+    await expect(a.move(board, at("c")(board), to)).rejects.toBeInstanceOf(BoardRefused);
 
     // Across a restart too, while the key is still here.
     await stop(a);
     const restarted = await start(dir, { locator: at("a") });
-    expect(await restarted.move(board, at("b")(board))).toEqual(first);
-    // The export still imports: nothing was written by the repeats.
-    const b = await start(tempDir(), { locator: at("b") });
-    await b.import(board, first.export, at("b")(board), first.seed);
+    const third = await restarted.move(board, at("b")(board), to);
+    expect(same(third)).toEqual(same(first));
+    // The export still imports, with the latest seal: nothing was written by the repeats.
+    await b.import(board, first.export, at("b")(board), third.sealedSeed);
   });
 
   test("a move to the board's own locator is refused before any home record", async () => {
     const a = await start(tempDir(), { locator: at("a") });
     const { board } = await a.create();
-    await expect(a.move(board, at("a")(board))).rejects.toBeInstanceOf(BoardRefused);
+    await expect(a.move(board, at("a")(board), SINK)).rejects.toBeInstanceOf(BoardRefused);
     expect(await a.send("alice", message(board, "m1"))).toHaveProperty("ok");
   });
 
-  test("import refuses a seed that is not 64 lowercase hex digits", async () => {
+  test("a move without the new home's key is refused before board.move commits", async () => {
+    const a = await start(tempDir(), { locator: at("a") });
+    const { board } = await a.create();
+    await expect(a.move(board, at("b")(board))).rejects.toThrow(/prepareImport/);
+    await expect(a.move(board, at("b")(board), "ed25519:not-a-seal-key")).rejects.toThrow(/prepareImport/);
+    // Nothing moved: the board still takes writes, and its record still names this home.
+    expect(await a.send("alice", message(board, "m1"))).toHaveProperty("ok");
+    expect(a.moved(board)).toBeUndefined();
+    expect(record(await a.home(board))).toMatchObject({ home: at("a")(board) });
+  });
+
+  test("prepareImport keeps one key per board until import, refuses a board it has, and import needs it", async () => {
     const a = await start(tempDir(), { locator: at("a") });
     const bDir = tempDir();
     const b = await start(bDir, { locator: at("b") });
     const { board } = await a.create();
-    const moved = await a.move(board, at("b")(board));
-    await expect(b.import(board, moved.export, at("b")(board), moved.seed?.toUpperCase())).rejects.toThrow(/hex/);
-    expect(readdirSync(bDir).filter((f) => f.startsWith(board))).toEqual([]);
+    const to = await b.prepareImport(board);
+    expect(to).toMatch(/^x25519:[A-Za-z0-9_-]{43}$/);
+    expect(await b.prepareImport(board)).toBe(to);
+    // The secret stays in a mode 0600 file (not checked on Windows).
+    if (process.platform !== "win32") expect(statSync(join(bDir, `${board}.import`)).mode & 0o777).toBe(0o600);
+    await expect(a.prepareImport(board)).rejects.toThrow(/already exists/);
+
+    // A seal made for another home's key does not open here.
+    const moved = await a.move(board, at("b")(board), SINK);
+    await expect(b.import(board, moved.export, at("b")(board), moved.sealedSeed)).rejects.toBeInstanceOf(SealError);
+    await expect(b.import(board, moved.export, at("b")(board))).rejects.toThrow(/sealed seed/);
+    // A host with no import key for the board says so.
+    const c = await start(tempDir(), { locator: at("b") });
+    await expect(c.import(board, moved.export, at("b")(board), moved.sealedSeed)).rejects.toThrow(/prepareImport/);
+    // The right seal opens.
+    const resealed = await a.move(board, at("b")(board), to);
+    expect(await b.import(board, resealed.export, at("b")(board), resealed.sealedSeed)).toHaveProperty("board", board);
+    expect(existsSync(join(bDir, `${board}.import`))).toBe(false);
+    expect(existsSync(join(bDir, `${board}.key`))).toBe(true);
   });
 
   test("the MCP endpoint answers a call to a moved board with 409 moved before the token check", async () => {
     const a = await start(tempDir(), { locator: at("a") });
     const { board } = await a.create();
     const live = (await a.create()).board;
-    await a.move(board, at("b")(board));
+    await a.move(board, at("b")(board), SINK);
     const handler = mcpHandler({ host: a, authenticate: (t) => (t === "good" ? "alice" : undefined) });
     const post = (body: unknown, token?: string) =>
       handler(
@@ -318,7 +358,7 @@ describe.skipIf(!present)("Bun host: moving boards", () => {
     expect(await get("/mcp")).toBeUndefined();
 
     // A moved board's record names its new home.
-    await a.move(board, at("b")(board));
+    await a.move(board, at("b")(board), SINK);
     const moved = (await get(`/boards/${board}/home`))!;
     expect(JSON.parse(await moved.text())).toMatchObject({ home: at("b")(board) });
   });

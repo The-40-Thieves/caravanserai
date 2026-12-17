@@ -3,7 +3,7 @@
 // each host's own subscription, and the board's SQLite file read back for the
 // chain checks. Two hosts run side by side, A and B, so a board created on A
 // can move to B the way an operator would (section 12.4): A's move(), B's
-// import() with the board's seed, then A's releaseKey(). Needs the release
+// import() with the board's seed sealed to B's prepareImport() key, then A's releaseKey(). Needs the release
 // wasm build.
 
 import { runConformance } from "@caravanserai/conformance";
@@ -111,8 +111,8 @@ describe.skipIf(!present)("conformance: bun host", () => {
       async move() {
         if (at !== a) throw new Error("this driver moves boards from host A to host B only");
         const to = b.locator(board);
-        const moved = await a.host.move(board, to);
-        await b.host.import(board, moved.export, to, moved.seed);
+        const moved = await a.host.move(board, to, await b.host.prepareImport(board));
+        await b.host.import(board, moved.export, to, moved.sealedSeed);
         await a.host.releaseKey(board);
         return handle(b, board, key);
       },

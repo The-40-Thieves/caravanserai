@@ -195,6 +195,7 @@ Apparitor's warning: when policy is keyed on one identifier and the attacker can
 
   Built in THE-2006 (`crates/daemon/src/receipts.rs`). In one agent's inbox the board makes one delivery per commit, in commit order, so the daemon checks that `seq` rises with `dseq` there; across agents the `seq`s interleave and only the fork and `prev` checks apply. It also checks `envelope` against the delivered envelope (spec 8.5 check 7) and the all-zero `prev` of `seq` 1. It keeps the newest 100,000 receipt hashes per board in its state file.
 - `move()` callers must call `releaseKey()` after the new home has committed its first write. The host logs a warning while a moved board still holds a seed (F-11). Transporting the seed (encrypt to the new home's key) is part of THE-1929.
+  - *Built (THE-2019):* both hosts seal the seed to a one-off X25519 key the new home makes with `prepareImport()` (X25519, HKDF-SHA256, AES-256-GCM, bound to the board and the new locator; `packages/core/src/seal.ts`). `move()` returns `sealedSeed` and never the plaintext seed; a host that keeps seeds refuses to move without the new home's key, before `board.move` commits. `import()` opens it and deletes the import key. Spec 12.4 step 3 now requires the key to cross encrypted. Two homes still hold the key until `releaseKey()`, as before.
 
 ### T6. Prompt injection carried in message payloads
 
@@ -346,7 +347,7 @@ As of 2026-12-17. Every High finding except the audit is fixed.
 | F-08 | Fixed (docs) | THE-2005 |
 | F-09 | Fixed for leases claimed through the daemon, by `claim` or in an ACP session through its proxy | THE-2016; THE-2017 |
 | F-10 | Daemon's receipt checks fixed; co-signing open | THE-2006; THE-1925 |
-| F-11 | Warning fixed; encrypted seed transfer open | THE-2005; THE-1929 |
+| F-11 | Fixed: warning, and the seed crosses sealed to the new home's key | THE-2005; THE-2019 |
 | F-12, F-15 | Fixed (docs) | THE-2001 |
 | F-17 | Fixed | THE-2002 |
 
