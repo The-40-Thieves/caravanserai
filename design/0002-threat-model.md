@@ -137,6 +137,7 @@ Apparitor's warning: when policy is keyed on one identifier and the attacker can
 **Decision.**
 
 - The pre-push guard (THE-1928) is the fence for git. It must check `lease_epoch` at the home immediately before pushing, and refuse when it cannot reach the home (fail closed, as design 0001 D5 already says).
+  - *Built (THE-1928):* `caravanserai-daemon pre-push` sends a `card.heartbeat` at the pickup's `lease_epoch` and passes only on a receipt the board key signed for that exact heartbeat. It waits out `rate_limited` up to a cap, never counting it as a pass, and refuses on anything else (`docs/daemon.mdx`, pre-push).
 - The daemon stops (SIGTERM, then the process-group kill it already has) a run whose card it sees go to another holder or out of `working` on its next inbox read (F-09).
 - Agents SHOULD use leases of 5 minutes (the default) and heartbeat at a third of that (spec 11). Hosts may cap `lease_ms` lower through admission policy.
 

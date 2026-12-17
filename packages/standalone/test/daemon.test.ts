@@ -10,7 +10,7 @@
 
 import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { homeHandler } from "@caravanserai/core/home";
@@ -37,6 +37,8 @@ const POLICY = JSON.stringify({
     { subject: "alice", action: "send:message", resource: "bob" },
     { subject: "alice", action: "send:card.create", resource: "@board" },
     { subject: "bob", action: "send:card.claim", resource: "@board" },
+    { subject: "bob", action: "send:card.heartbeat", resource: "@board" },
+    { subject: "bob", action: "send:card.transition", resource: "@board" },
   ],
 });
 
@@ -83,9 +85,10 @@ describe.skipIf(!wasmPresent || !binaryPresent)("the daemon against a Bun host",
   let configPath: string;
   const running: Proc[] = [];
 
-  function spawn(args: string[]): Proc {
+  function spawn(args: string[], opts: { cwd?: string; stdin?: string } = {}): Proc {
     const proc = Bun.spawn([BINARY.pathname.replace(/^\/([A-Za-z]:)/, "$1"), ...args], {
-      cwd: dir,
+      cwd: opts.cwd ?? dir,
+      stdin: opts.stdin === undefined ? "ignore" : new Blob([opts.stdin]),
       stdout: "pipe",
       stderr: "pipe",
       env: { ...process.env, RUST_LOG: "caravanserai_daemon=debug", NO_COLOR: "1" },
@@ -204,7 +207,9 @@ describe.skipIf(!wasmPresent || !binaryPresent)("the daemon against a Bun host",
     // (d) claim a ready card through the CLI, then list the pickup.
     const created = await host.send("alice", { v: 1, board, message_id: "c1", recipient: "@board", kind: "card.create", card: { id: "THE-1" }, payload: { title: "build" } });
     expect(created).toMatchObject({ ok: expect.anything() });
-    const receipt = await cli(["claim", "--board", board, "--agent", "bob", "--card", "THE-1", "--generation", "1", "--session", "sess-1"]);
+    // A 20 s lease, so the pre-push check below waits at most 2 s for the
+    // heartbeat rate limit (a tenth of the lease).
+    const receipt = await cli(["claim", "--board", board, "--agent", "bob", "--card", "THE-1", "--generation", "1", "--session", "sess-1", "--lease-ms", "20000"]);
     expect(receipt).toHaveLength(1);
     const r = JSON.parse(receipt[0]!) as { board: string; card: { id: string; lease_epoch: number }; seq: number };
     expect(r).toMatchObject({ board, card: { id: "THE-1", lease_epoch: 1 } });
@@ -213,6 +218,41 @@ describe.skipIf(!wasmPresent || !binaryPresent)("the daemon against a Bun host",
       { board, card: "THE-1", agent: "bob", session: "sess-1", lease_epoch: 1, seq: r.seq, claimed_at: expect.any(Number), released_at: null },
     ]);
     expect((await cli(["pickups", "--board", board, "--card", "THE-1"])).length).toBe(1);
+
+    // (d2) the pre-push guard: a repo whose branch is tied to THE-1 may push
+    // while bob holds the lease, and not once bob has released it.
+    const repo = join(dir, "repo");
+    const git = (...args: string[]) => {
+      const r = Bun.spawnSync(["git", ...args], { cwd: repo, stdout: "pipe", stderr: "pipe" });
+      if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr.toString()}`);
+    };
+    mkdirSync(repo);
+    git("init", "-q");
+    git("config", "branch.feat.caravanserai-card", "THE-1");
+    git("config", "caravanserai.board", board);
+    const sha = "1".repeat(40);
+    const pushing = `refs/heads/feat ${sha} refs/heads/feat ${"0".repeat(40)}\n`;
+    const prePush = (stdin: string, extra: string[] = []) =>
+      spawn(["pre-push", "--config", configPath, ...extra, "origin", "https://git.example/repo"], { cwd: repo, stdin });
+    const held = prePush(pushing);
+    expect(await held.exited, held.err.join("\n")).toBe(0);
+    expect(held.err.join("\n")).toContain("is held at lease epoch 1");
+    // A branch with no card passes, unless every branch must have one.
+    const other = `refs/heads/other ${sha} refs/heads/other ${"0".repeat(40)}\n`;
+    expect(await prePush(other).exited).toBe(0);
+    const strict = prePush(other, ["--require-card"]);
+    expect(await strict.exited).not.toBe(0);
+    expect(strict.err.join("\n")).toContain("branch other is not tied to a card");
+
+    // bob releases the card, so its lease is no longer held.
+    const released = await host.send("bob", {
+      v: 1, board, message_id: "rel-1", recipient: "@board", kind: "card.transition",
+      card: { id: "THE-1", generation: 2, lease_epoch: 1 }, payload: { to: "submitted" },
+    });
+    expect(released).toMatchObject({ ok: expect.anything() });
+    const lost = prePush(pushing);
+    expect(await lost.exited).not.toBe(0);
+    expect(lost.err.join("\n")).toContain("is no longer held");
 
     // (e) the board moves away: the old home closes the wake socket with
     // 4403 and serves a record naming the new home. The daemon learns it

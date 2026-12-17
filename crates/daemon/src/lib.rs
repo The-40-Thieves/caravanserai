@@ -19,6 +19,7 @@
 //! * [`wake`]: the partyline channel and a transport that sends a bearer token.
 //! * [`sync`]: reading the inbox and dispatching new deliveries.
 //! * [`pickup`]: claims and the pickup record.
+//! * [`guard`]: the git pre-push fencing guard (THE-1928).
 //! * [`adapter`]: how a sync's new deliveries reach each agent: the stdout
 //!   line, a command, an ACP session or an A2A message (THE-1927).
 //! * [`federation`]: the machine key and frames over iroh, for boards whose
@@ -33,6 +34,7 @@ pub mod api;
 pub mod config;
 pub mod daemon;
 pub mod federation;
+pub mod guard;
 pub mod home;
 pub mod pickup;
 pub mod receipts;

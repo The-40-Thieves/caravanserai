@@ -220,6 +220,36 @@ Lists pickups of a card or of a session, one JSON line each:
 {"board":"01JF3Q2Z8X5V7W9Y0A1B2C3D4E","card":"THE-1919","agent":"codex@cave","session":"my-session-id","lease_epoch":4,"seq":1042,"claimed_at":1797035468174,"released_at":null}
 ```
 
+### pre-push
+
+A git pre-push hook that refuses a push when the lease it depends on is gone. The board fences its own writes with `lease_epoch`, but a push never reaches the board, so without this a holder whose lease passed or was reclaimed could still push.
+
+Tie a branch to a card with git config, then install the hook:
+
+```bash
+git config branch.feat-1919.caravanserai-card THE-1919
+git config caravanserai.board 01JF3Q2Z8X5V7W9Y0A1B2C3D4E   # or branch.feat-1919.caravanserai-board
+
+cat > .git/hooks/pre-push <<'EOF'
+#!/bin/sh
+exec caravanserai-daemon pre-push --config /path/to/daemon.toml "$@"
+EOF
+chmod +x .git/hooks/pre-push
+```
+
+For each pushed branch tied to a card, the guard:
+
+1. Finds this daemon's newest pickup of the card (`claim` records it). No pickup, or a released one, refuses the push. So claim through `caravanserai-daemon claim`.
+2. Sends a `heartbeat` at the pickup's lease epoch, as the agent that claimed it. The home commits it only if that agent still holds the lease at that epoch, checking expiry first on the board's clock. The heartbeat also renews the lease, to `--lease-ms` if given, else the board's default. Pass the lease the agent claimed with, so the check does not shorten it.
+3. Checks the receipt: signed by the ticket's board key, for exactly the heartbeat it sent, naming the card at that epoch.
+
+Anything else refuses the push: a `stale_lease` or `not_holder` refusal, any other refusal, a home it cannot reach, or a receipt that fails a check. The guard fails closed. It follows a moved board once, as `claim` does.
+
+The board rate-limits heartbeats sent too soon after the last renewal: within a tenth of the lease, which is 30 seconds at the default. A push right after a claim or heartbeat therefore waits the `retry_after_ms` the home gives, then asks again, up to `--max-wait-ms` in all (default 60,000). Past that, the push is refused. `rate_limited` never counts as a pass.
+
+Branches with no card pass, unless `--require-card` is given. Tags and other refs that are not branches always pass. Deleting a remote branch is checked against the deleted branch's binding. The agent needs a `card.heartbeat` edge, which a holder needs anyway.
+
+The check runs once, just before the push. A lease that passes while the push is in flight is not caught. Warning about pushes that touch files another claimed card covers needs agent-graph metadata (THE-1936) and is not built yet.
 ## Waking agents
 
 Give an agent a `[boards.agents.wake]` table to have the daemon reach it directly. The `adapter` key picks how:
