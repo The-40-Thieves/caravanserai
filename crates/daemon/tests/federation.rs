@@ -709,6 +709,45 @@ async fn an_acp_session_reaches_an_iroh_home_through_the_proxy() {
         assert_eq!(envelope["card"], json!({"id": "T1", "generation": 1}));
     }
 
+    // Envelope text with a repeated member name is refused, not normalised
+    // and forwarded.
+    let calls = host.calls.lock().unwrap().len();
+    let twice = format!(
+        r#"{{"v":1,"board":"{BOARD}","message_id":"m2","recipient":"carol","kind":"message","payload":{{}},"kind":"x"}}"#
+    );
+    let (_, dup) = rpc(&url, &auth, call(9, "send", json!({"envelope": twice}))).await;
+    let result = &dup.unwrap()["result"];
+    assert_eq!(result["isError"], true);
+    assert_eq!(result["structuredContent"]["error"], "not_plain_json");
+    assert_eq!(
+        result["structuredContent"]["details"]["reason"],
+        "duplicate_name"
+    );
+    let (_, junk) = rpc(&url, &auth, call(10, "send", json!({"envelope": "{oops"}))).await;
+    assert_eq!(
+        junk.unwrap()["result"]["structuredContent"]["details"]["reason"],
+        "syntax"
+    );
+    assert_eq!(
+        host.calls.lock().unwrap().len(),
+        calls,
+        "nothing was forwarded"
+    );
+
+    // A method that is not a string is an invalid request, not silence.
+    let (status, bad) = rpc(
+        &url,
+        &auth,
+        json!({"jsonrpc": "2.0", "id": 11, "method": 3}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let bad = bad.unwrap();
+    assert_eq!(
+        (bad["id"].clone(), bad["error"]["code"].clone()),
+        (json!(11), json!(-32600))
+    );
+
     // A batch is answered in order; GET has nothing to open.
     let (_, batch) = rpc(
         &url,

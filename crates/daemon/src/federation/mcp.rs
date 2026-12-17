@@ -295,6 +295,19 @@ impl IrohMcp {
         }
     }
 
+    /// The refusal for envelope text that is not plain JSON, with the
+    /// parser's reason, as the home gives it.
+    fn not_plain(&self, text: &str) -> Outcome {
+        let reason = caravanserai_core::jcs::parse_plain(text.as_bytes())
+            .err()
+            .map_or("syntax", |r| r.as_str());
+        refusal(
+            "not_plain_json",
+            "envelope is not plain JSON",
+            Some(json!({"reason": reason})),
+        )
+    }
+
     async fn forward(&self, envelope: Value) -> Outcome {
         let Some(envelope) = from_json(&envelope) else {
             return refusal(
@@ -375,11 +388,15 @@ impl IrohMcp {
         match name {
             "send" => {
                 let mut envelope = args["envelope"].clone();
-                // Envelope JSON text is taken too, as the home's MCP does.
-                if let Value::String(text) = &envelope
-                    && let Ok(parsed) = serde_json::from_str::<Value>(text)
-                {
-                    envelope = parsed;
+                // Envelope JSON text is taken too, as the home's MCP does. It
+                // is read with the plain-JSON parser, which refuses what a
+                // lenient parse would hide, such as a repeated member name.
+                if let Value::String(text) = &envelope {
+                    let parsed = caravanserai_core::jcs::parse_plain(text.as_bytes());
+                    match parsed.ok().as_ref().map(super::to_json) {
+                        Some(Some(v)) => envelope = v,
+                        _ => return self.not_plain(text),
+                    }
                 }
                 match envelope.get("board").and_then(Value::as_str) {
                     Some(b) if b == self.api.board() => self.forward(envelope).await,
@@ -482,7 +499,14 @@ impl LocalMcp for IrohMcp {
             };
             // A response from the client, to a request this server never
             // makes: nothing to answer.
-            let method = obj.get("method").and_then(Value::as_str)?;
+            let method = obj.get("method")?;
+            let Some(method) = method.as_str() else {
+                let id = obj.get("id").cloned().unwrap_or(Value::Null);
+                return Some(json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "error": {"code": -32600, "message": "method must be a string"},
+                }));
+            };
             let outcome = self.answer(method, obj.get("params")).await;
             // A notification (no id) gets no answer.
             let id = obj.get("id")?.clone();

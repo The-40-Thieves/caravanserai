@@ -38,9 +38,9 @@
 //! over iroh, with this machine's key. Its agents give no token: the home's
 //! peer policy names this machine instead. They are woken on stdout or over
 //! ACP, whose sessions the daemon serves the board's MCP tools itself; a
-//! command or A2A wake needs an HTTPS home, for now. The machine key is made on first run and never leaves the
-//! machine; the daemon logs its `key_id` at start, for the home's peer
-//! policy. A machine that is a home for other machines names its Bun host's
+//! command or A2A wake needs an HTTPS home, for now. The machine key is
+//! made on first run and never leaves the machine; the daemon logs its
+//! `key_id` at start, for the home's peer policy. A machine that is a home for other machines names its Bun host's
 //! loopback federation endpoint and the secret file that host keeps:
 //!
 //! ```toml
