@@ -1116,3 +1116,66 @@ async fn a_turn_past_turn_timeout_ends_the_session() {
         .await;
     assert_eq!(log.spawns.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+async fn an_acp_session_on_an_iroh_home_is_served_by_the_daemon() {
+    use caravanserai_daemon::daemon::{Federated, FederationSlot};
+    use caravanserai_daemon::federation::Machine;
+    use caravanserai_daemon::federation::client::EventRouter;
+    use caravanserai_daemon::federation::transport::{BindOptions, Federation};
+
+    let off = BindOptions { relay: false };
+    let here = Federation::bind(Arc::new(Machine::from_seed([1; 32])), off)
+        .await
+        .unwrap();
+    let home = Federation::bind(Arc::new(Machine::from_seed([2; 32])), off)
+        .await
+        .unwrap();
+    let locator = format!("iroh:{}", home.key_id());
+    let to = Recipient {
+        board: BOARD,
+        agent: AGENT,
+        epoch: EPOCH,
+        home: &locator,
+    };
+    let items = vec![item(1, "assign", Some("C"))];
+    let w = wakes(to, &items).remove(0);
+    let (endpoint, board) = fake_board().await;
+    let proxy = McpProxy::start().await.unwrap();
+    let log = Arc::new(AgentLog::default());
+
+    // Not set up for iroh: the wake fails before a session starts.
+    let plain = AcpAdapter::with_spawner(
+        acp_cfg(true),
+        proxy.clone(),
+        endpoint.clone(),
+        TokenSource::None,
+        fake_agent(log.clone(), true, true),
+    );
+    let err = plain.start(&w).await.err().unwrap();
+    assert!(err.contains("reached over iroh"), "{err}");
+
+    // Set up for it: the daemon answers the session's MCP `initialize`
+    // itself, so the session connects with no token and no HTTPS home.
+    let slot = FederationSlot::ready(Federated {
+        federation: here,
+        events: Arc::new(EventRouter::new()),
+        poll: Duration::from_secs(60),
+    });
+    let adapter = AcpAdapter::with_spawner(
+        acp_cfg(true),
+        proxy,
+        endpoint,
+        TokenSource::None,
+        fake_agent(log.clone(), true, true),
+    )
+    .over_iroh(slot, "ed25519:unused".into());
+    adapter.start(&w).await.unwrap().await;
+    assert_eq!(adapter.sessions(), 1);
+    assert_eq!(log.prompts.lock().unwrap().len(), 1);
+    assert!(
+        board.requests.lock().unwrap().is_empty(),
+        "nothing went over HTTPS"
+    );
+    home.close().await;
+}

@@ -4,6 +4,7 @@
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { canonicalize, type Value } from "@caravanserai/jcs";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -283,5 +284,14 @@ describe("tool layer", () => {
 
   test("tool definitions match the spec's tool list", () => {
     expect(TOOL_DEFINITIONS.map((t) => t.name)).toEqual(["send", "inbox", "ack", "ready", "claim", "heartbeat", "transition", "link"]);
+  });
+
+  // The daemon serves the same definitions from its own copy
+  // (crates/daemon/src/federation/mcp.rs). Both sides check this digest of the
+  // canonical form, so neither can change without the other.
+  test("tool definitions match the committed digest", () => {
+    const digest = new Bun.CryptoHasher("sha256").update(canonicalize(TOOL_DEFINITIONS as unknown as Value)).digest("hex");
+    const committed = readFileSync(new URL("./tool-definitions.sha256", import.meta.url), "utf8").trim();
+    expect(digest).toBe(committed);
   });
 });

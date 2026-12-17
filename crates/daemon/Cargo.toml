@@ -42,6 +42,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["e
 ulid = "1"
 
 [dev-dependencies]
+sha2 = "0.10"
 ed25519-dalek = { version = "3", default-features = false, features = ["fast"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }
 

@@ -375,10 +375,13 @@ pub fn secret_env(boards: &[crate::config::BoardConfig]) -> Vec<String> {
 }
 
 /// The router for a config: one [`Slots`] per agent whose `wake` is not the
-/// stdout line. The MCP proxy starts only when an agent uses ACP.
+/// stdout line. The MCP proxy starts only when an agent uses ACP. ACP
+/// sessions on a board whose home is an iroh home reach it over
+/// `federation`.
 pub async fn router_for(
     boards: &[crate::config::BoardConfig],
     endpoint: &crate::Endpoint,
+    federation: &crate::daemon::FederationSlot,
 ) -> Result<Router, String> {
     use crate::config::WakeConfig;
     let mut router = Router::new();
@@ -402,13 +405,16 @@ pub async fn router_for(
                             p
                         }
                     };
-                    Arc::new(acp::AcpAdapter::new(
-                        c.clone(),
-                        p,
-                        endpoint.clone(),
-                        agent.token.clone(),
-                        scrub.clone(),
-                    ))
+                    Arc::new(
+                        acp::AcpAdapter::new(
+                            c.clone(),
+                            p,
+                            endpoint.clone(),
+                            agent.token.clone(),
+                            scrub.clone(),
+                        )
+                        .over_iroh(federation.clone(), board.ticket.key.clone()),
+                    )
                 }
             };
             router.route(board.board(), &agent.id, Arc::new(Slots::new(adapter)));

@@ -87,7 +87,25 @@ impl IrohBoardApi {
         }
     }
 
-    async fn query(&self, tool: QueryTool, args: Map<String, Value>) -> Result<Value, ApiError> {
+    /// The board this API reaches.
+    pub fn board(&self) -> &str {
+        &self.board
+    }
+
+    /// Forward `envelope` (plain JSON) for this agent: the home's receipt as
+    /// JSON, or its refusal.
+    pub(crate) async fn forward(&self, envelope: jcs::Value) -> Result<Value, ApiError> {
+        self.send(FrameType::Forward, forward_body(&self.agent, envelope))
+            .await
+    }
+
+    /// Run `tool` at the home for this agent: its output as JSON, or its
+    /// refusal.
+    pub(crate) async fn query(
+        &self,
+        tool: QueryTool,
+        args: Map<String, Value>,
+    ) -> Result<Value, ApiError> {
         let args = from_json(&Value::Object(args))
             .ok_or_else(|| ApiError::Protocol("arguments are not plain JSON".into()))?;
         self.send(FrameType::Query, query_body(&self.agent, tool, args))
@@ -117,9 +135,7 @@ impl IrohBoardApi {
         });
         let envelope = from_json(&envelope)
             .ok_or_else(|| ApiError::Protocol("envelope is not plain JSON".into()))?;
-        let receipt = self
-            .send(FrameType::Forward, forward_body(&self.agent, envelope))
-            .await?;
+        let receipt = self.forward(envelope).await?;
         Receipt::from_value(&receipt)
     }
 }

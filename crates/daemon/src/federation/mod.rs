@@ -19,6 +19,7 @@
 
 pub mod client;
 pub mod home;
+pub mod mcp;
 pub mod transport;
 
 use std::path::Path;
