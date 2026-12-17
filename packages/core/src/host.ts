@@ -478,14 +478,20 @@ export class BoardHost {
    */
   async move(board: string, locator: string, to?: string): Promise<Moved> {
     try {
-      if (!this.#signer && !isSealKey(to)) {
-        throw new Error(`moving board ${board} needs the new home's key from its prepareImport(), to seal the board's seed to`);
+      let sealedSeed: string | undefined;
+      if (!this.#signer) {
+        if (!isSealKey(to)) {
+          throw new Error(`moving board ${board} needs the new home's key from its prepareImport(), to seal the board's seed to`);
+        }
+        // Sealed before board.move commits: a key that is well formed but
+        // cannot be sealed to (the zero point, say) leaves the board here.
+        const seed = this.#keys.load(board);
+        if (seed) sealedSeed = await sealSeed(seed, to, board, locator);
       }
       const moved = await this.#move(board, locator);
       if (this.#signer) return moved;
-      const seed = this.#keys.load(board);
-      if (!seed) throw new Error(`board ${board} has moved but its seed is gone; it cannot be sealed`);
-      return { ...moved, sealedSeed: await sealSeed(seed, to!, board, locator) };
+      if (sealedSeed === undefined) throw new Error(`board ${board} has moved but its seed is gone; it cannot be sealed`);
+      return { ...moved, sealedSeed };
     } finally {
       // Once the board has moved here, warn whether the export succeeded,
       // failed or was made again by a repeat: the seed is still here.

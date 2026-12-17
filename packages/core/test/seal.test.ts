@@ -50,6 +50,6 @@ describe("sealed seeds", () => {
     await expect(sealSeed(seed(), "ed25519:abc", BOARD, AT)).rejects.toBeInstanceOf(SealError);
     expect(isSealKey("x25519:short")).toBe(false);
     // A low-order point (all zeros) gives a zero shared secret: refused.
-    await expect(sealSeed(seed(), `x25519:${"A".repeat(43)}`, BOARD, AT)).rejects.toThrow();
+    await expect(sealSeed(seed(), `x25519:${"A".repeat(43)}`, BOARD, AT)).rejects.toThrow(SealError);
   });
 });

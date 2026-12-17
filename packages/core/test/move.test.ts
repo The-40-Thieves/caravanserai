@@ -270,6 +270,8 @@ describe.skipIf(!present)("Bun host: moving boards", () => {
     const { board } = await a.create();
     await expect(a.move(board, at("b")(board))).rejects.toThrow(/prepareImport/);
     await expect(a.move(board, at("b")(board), "ed25519:not-a-seal-key")).rejects.toThrow(/prepareImport/);
+    // Well formed, but the zero point: sealing fails, and fails before the move commits.
+    await expect(a.move(board, at("b")(board), `x25519:${"A".repeat(43)}`)).rejects.toThrow(SealError);
     // Nothing moved: the board still takes writes, and its record still names this home.
     expect(await a.send("alice", message(board, "m1"))).toHaveProperty("ok");
     expect(a.moved(board)).toBeUndefined();

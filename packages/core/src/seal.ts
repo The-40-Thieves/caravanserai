@@ -81,10 +81,15 @@ async function aesKey(shared: Bytes, epk: Bytes, rpk: Bytes, info: Bytes): Promi
 }
 
 async function agree(privateKey: CryptoKey, publicRaw: Bytes): Promise<Bytes> {
-  const pub = await crypto.subtle.importKey("raw", publicRaw, X25519, false, []);
-  // Typed loosely: the Workers types spell the standard `public` member `$public`.
-  const params = { name: "X25519", public: pub } as unknown as Parameters<typeof crypto.subtle.deriveBits>[0];
-  return new Uint8Array(await crypto.subtle.deriveBits(params, privateKey, 256));
+  try {
+    const pub = await crypto.subtle.importKey("raw", publicRaw, X25519, false, []);
+    // Typed loosely: the Workers types spell the standard `public` member `$public`.
+    const params = { name: "X25519", public: pub } as unknown as Parameters<typeof crypto.subtle.deriveBits>[0];
+    return new Uint8Array(await crypto.subtle.deriveBits(params, privateKey, 256));
+  } catch {
+    // Some runtimes refuse a low-order point here rather than return zeros.
+    throw new SealError("the key agreement failed: the public key is not usable");
+  }
 }
 
 /** Whether `value` is an `x25519:` public key in this module's format. */

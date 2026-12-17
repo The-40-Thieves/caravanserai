@@ -9,7 +9,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { verifyChain } from "@caravanserai/conformance/verify";
-import { sealSeed } from "@caravanserai/core/seal";
+import { createSealKey, openSeed, sealSeed } from "@caravanserai/core/seal";
 import { ulid } from "@caravanserai/core/ulid";
 import { verifyAgentCard } from "@caravanserai/core/a2a";
 import { freePort, partyline, startWrangler, WASM } from "./wrangler";
@@ -293,8 +293,12 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
     // A move to this home's own locator is refused, and nothing moves.
     const to = await prepare(b);
     expect(to).toMatch(/^x25519:[A-Za-z0-9_-]{43}$/);
-    // Repeated, the same key.
+    // Repeated, the same key; asked twice at once, still one key.
     expect(await prepare(b)).toBe(to);
+    const other = ulid();
+    const [c1, c2] = await Promise.all([prepare(other), prepare(other)]);
+    expect(c1).toMatch(/^x25519:/);
+    expect(c2).toBe(c1);
     const self = await hook(b, "move", { locator: `https://a.home.test/boards/${b}`, to });
     expect(self.status).toBe(409);
     expect(await fetch(new URL(`/boards/${b}/home`, base)).then((r) => r.json())).toMatchObject({ home: `https://a.home.test/boards/${b}` });
@@ -302,6 +306,11 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
     const bare = await hook(b, "move", { locator: homeB(b) });
     expect(bare.status).toBe(409);
     expect(await bare.json()).toMatchObject({ during: "move", refused: { error: "bad_request", message: expect.stringContaining("prepareImport") } });
+    expect(await fetch(new URL(`/boards/${b}/home`, base)).then((r) => r.json())).toMatchObject({ home: `https://a.home.test/boards/${b}` });
+    // Well formed, but the zero point: the seal fails before the move commits.
+    const zero = await hook(b, "move", { locator: homeB(b), to: `x25519:${"A".repeat(43)}` });
+    expect(zero.status).toBe(409);
+    expect(await zero.json()).toMatchObject({ during: "move", refused: { error: "bad_request" } });
     expect(await fetch(new URL(`/boards/${b}/home`, base)).then((r) => r.json())).toMatchObject({ home: `https://a.home.test/boards/${b}` });
     const moved = await hook(b, "move", { locator: homeB(b), to });
     expect(moved.status).toBe(200);
@@ -319,15 +328,30 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
     expect(warned).not.toContain(sealedSeed!);
     // An operator whose export went missing moves again to the same home:
     // nothing new commits, and the same export comes back.
-    const again = await hook(b, "move", { locator: homeB(b), to });
+    // Sealed this time to a key the test holds, so the seed can be opened
+    // here and looked for in the log.
+    const own = await createSealKey();
+    const again = await hook(b, "move", { locator: homeB(b), to: own.publicKey });
     expect(again.status).toBe(200);
+    const second = (await again.json()) as { export: string; record: string; sealedSeed: string };
     // The same export and record; the seal is made fresh each time.
-    expect(await again.json()).toMatchObject({ export: first.export, record: first.record, sealedSeed: expect.stringMatching(/^sealed-seed\.v1\./) });
-    // Another home is refused with moved.
-    const elsewhere = await hook(b, "move", { locator: `https://c.home.test/boards/${b}`, to });
-    expect(elsewhere.status).toBe(409);
-    expect(await elsewhere.json()).toMatchObject({ during: "move", refused: { error: "moved", details: { home: homeB(b) } } });
-    expect((await hook(b, "import", { export: exported, locator: homeB(b), sealedSeed }, "/b")).status).toBe(200);
+    expect(second.export).toBe(first.export);
+    expect(second.record).toBe(first.record);
+    const seed = await openSeed(second.sealedSeed, own.secret, b, homeB(b));
+    const log = wrangler.log();
+    expect(log).not.toContain(Buffer.from(seed).toString("hex"));
+    expect(log).not.toContain(Buffer.from(seed).toString("base64url"));
+    // Another home is refused with moved, with or without a key to seal to.
+    for (const body of [{ locator: `https://c.home.test/boards/${b}`, to }, { locator: `https://c.home.test/boards/${b}` }]) {
+      const elsewhere = await hook(b, "move", body);
+      expect(elsewhere.status).toBe(409);
+      expect(await elsewhere.json()).toMatchObject({ during: "move", refused: { error: "moved", details: { home: homeB(b) } } });
+    }
+    // Two imports at once: one takes the board, the other is refused with exists.
+    const imports = await Promise.all([1, 2].map(() => hook(b, "import", { export: exported, locator: homeB(b), sealedSeed }, "/b")));
+    const statuses = imports.map((r) => r.status).sort();
+    expect(statuses).toEqual([200, 409]);
+    expect(await imports.find((r) => r.status === 409)!.json()).toMatchObject({ refused: { error: "exists" } });
     expect((await hook(b, "release")).status).toBe(204);
 
     const post = (headers: Record<string, string>) =>

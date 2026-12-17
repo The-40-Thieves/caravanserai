@@ -266,9 +266,11 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
       }
       const existing = this.#importSecret();
       if (existing !== undefined) return sealKeyOf(existing);
-      const { publicKey, secret } = await createSealKey();
-      this.#store.transaction(() => this.#store.sql("INSERT INTO _cv_host (name, value) VALUES ('import_key', ?)", [secret]));
-      return publicKey;
+      const { secret } = await createSealKey();
+      // Another call may have stored a key while this one made its own:
+      // the first stored wins, and every call returns that one.
+      this.#store.transaction(() => this.#store.sql("INSERT OR IGNORE INTO _cv_host (name, value) VALUES ('import_key', ?)", [secret]));
+      return sealKeyOf(this.#importSecret()!);
     }
 
     /** The secret prepareImport() made, if any. */
@@ -297,11 +299,25 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
     async move(locator: string, from?: string, to?: string): Promise<{ export: string; record: string; sealedSeed?: string }> {
       await this.#lifecycle.start();
       const board = this.#name();
-      if (this.#identity()?.name === "seed" && !isSealKey(to)) {
-        throw refused("move", {
-          error: "bad_request",
-          message: `moving board ${board} needs the new home's key from its prepareImport(), to seal the board's seed to`,
-        });
+      const moving = movedTo(this.#store);
+      if (moving !== undefined && moving !== locator) throw refused("move", movedRefusal(board, moving));
+      const seed = this.#identity();
+      let sealedSeed: string | undefined;
+      if (seed?.name === "seed") {
+        if (!isSealKey(to)) {
+          throw refused("move", {
+            error: "bad_request",
+            message: `moving board ${board} needs the new home's key from its prepareImport(), to seal the board's seed to`,
+          });
+        }
+        // Sealed before board.move commits: a key that is well formed but
+        // cannot be sealed to (the zero point, say) leaves the board here.
+        try {
+          sealedSeed = await sealSeed(unhex(seed.value), to, board, locator);
+        } catch (e) {
+          if (e instanceof SealError) throw refused("move", { error: "bad_request", message: e.message });
+          throw e;
+        }
       }
       const already = movedTo(this.#store);
       if (already !== undefined) {
@@ -322,7 +338,7 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
         } finally {
           this.#open = undefined;
         }
-        return this.#export(open, record, identity, locator, to);
+        return this.#export(open, record, identity, sealedSeed);
       }
       const opened = this.#opened();
       if (!opened.open) throw refused("move", opened.refused);
@@ -340,15 +356,14 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
           // Already closed.
         }
       }
-      return this.#export(opened.open, record, identity, locator, to);
+      return this.#export(opened.open, record, identity, sealedSeed);
     }
 
     async #export(
       open: Open,
       record: string,
       identity: Identity | undefined,
-      locator: string,
-      to: string | undefined,
+      sealedSeed: string | undefined,
     ): Promise<{ export: string; record: string; sealedSeed?: string }> {
       const exported = open.board.exportBoard();
       if (!("ok" in exported)) throw refused("export", exported);
@@ -375,7 +390,7 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
       return {
         export: JSON.stringify(exported.ok),
         record,
-        ...(identity?.name === "seed" && { sealedSeed: await sealSeed(unhex(identity.value), to!, this.#name(), locator) }),
+        ...(sealedSeed !== undefined && { sealedSeed }),
       };
     }
 
@@ -416,6 +431,10 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
       let loaded: Open & { key: string; record: string };
       try {
         loaded = this.#store.transaction(() => {
+          // Another import may have finished while this one opened the seal.
+          if (this.#identity() !== undefined || movedTo(this.#store) !== undefined) {
+            throw new ImportRefused({ error: "exists", message: `board ${board} already exists` });
+          }
           this.#store.sql("INSERT INTO _cv_host (name, value) VALUES (?, ?)", [identity.name, identity.value]);
           const open = this.#load(identity);
           const imported = open.board.importBoard(exportText, locator);
