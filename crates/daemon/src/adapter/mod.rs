@@ -9,6 +9,7 @@
 //! * [`acp::AcpAdapter`] spawns an ACP agent with the board's MCP server and
 //!   keeps one session per card.
 //! * [`a2a::A2aAdapter`] sends the prompt as an A2A `SendMessage`.
+//! * [`webhook::WebhookAdapter`] posts the prompt to a URL as JSON.
 //!
 //! The deliveries are cut into runs of consecutive items for the same card,
 //! and each run becomes one [`Wake`]. Every wake carries its card ID twice,
@@ -24,6 +25,7 @@ pub mod acp;
 pub mod command;
 pub mod group;
 pub mod proxy;
+pub mod webhook;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -64,6 +66,22 @@ impl Wake {
     /// The highest `dseq` in this wake.
     pub fn highest(&self) -> i64 {
         self.items.last().map_or(0, |p| p.dseq)
+    }
+
+    /// An ID for this wake, derived from the deliveries it names:
+    /// `caravanserai:{board}:{agent}:{epoch}:{first}-{highest}`. A retry of
+    /// the same wake (say, after its answer was lost) carries the same ID,
+    /// so the receiver can recognise the duplicate.
+    pub fn id(&self) -> String {
+        let first = self.items.first().map_or(0, |p| p.dseq);
+        format!(
+            "caravanserai:{}:{}:{}:{}-{}",
+            self.board,
+            self.agent,
+            self.epoch,
+            first,
+            self.highest()
+        )
     }
 
     /// The environment variables a started process gets.
@@ -479,8 +497,60 @@ impl Router {
     }
 }
 
+/// The HTTP client for an adapter that posts wakes: `timeout` for the whole
+/// request, ten seconds to connect, and no redirects, so a bearer token is
+/// never carried to another URL.
+pub(crate) fn http_client(timeout: Duration) -> Result<reqwest::Client, String> {
+    crate::install_crypto();
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| format!("http client: {e}"))
+}
+
+/// Send a wake's `POST`, with a bearer token from `token` when there is one
+/// (read again on every call, so a rotated token takes effect without a
+/// restart). A status other than 2xx is an error. Errors name `origin`,
+/// never the URL, which may carry a secret.
+pub(crate) async fn post(
+    mut req: reqwest::RequestBuilder,
+    token: Option<&crate::config::TokenSource>,
+    origin: &str,
+) -> Result<reqwest::Response, String> {
+    if let Some(source) = token {
+        let token = source.read()?;
+        req = req.bearer_auth(token.secret());
+    }
+    let response = req
+        .send()
+        .await
+        .map_err(|e| format!("POST {origin}: {}", e.without_url()))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("POST {origin}: HTTP {status}"));
+    }
+    Ok(response)
+}
+
+/// `scheme://host[:port]` of `url`, for logs and errors. Anything that does
+/// not parse shows as `fallback`, so a malformed URL is never echoed.
+pub fn origin_or(url: &str, fallback: &str) -> String {
+    match reqwest::Url::parse(url) {
+        Ok(u) if u.host_str().is_some() => {
+            let host = u.host_str().unwrap_or_default();
+            match u.port() {
+                Some(port) => format!("{}://{host}:{port}", u.scheme()),
+                None => format!("{}://{host}", u.scheme()),
+            }
+        }
+        _ => fallback.to_owned(),
+    }
+}
+
 /// The environment variables that hold tokens in a config: every agent's
-/// `token_env` and every A2A wake's `token_env`. A process the daemon starts
+/// `token_env` and every A2A or webhook wake's `token_env`. A process the daemon starts
 /// does not inherit them, so no agent gets another's token (or its own)
 /// from the daemon's environment.
 pub fn secret_env(boards: &[crate::config::BoardConfig]) -> Vec<String> {
@@ -489,6 +559,7 @@ pub fn secret_env(boards: &[crate::config::BoardConfig]) -> Vec<String> {
     for agent in boards.iter().flat_map(|b| &b.agents) {
         let wake_token = match &agent.wake {
             WakeConfig::A2a(a) => a.token.as_ref(),
+            WakeConfig::Webhook(w) => w.token.as_ref(),
             _ => None,
         };
         for source in std::iter::once(&agent.token).chain(wake_token) {
@@ -525,6 +596,7 @@ pub async fn router_for(
                     Arc::new(command::CommandAdapter::new(c.clone()).scrub(scrub.clone()))
                 }
                 WakeConfig::A2a(c) => Arc::new(a2a::A2aAdapter::new(c.clone())?),
+                WakeConfig::Webhook(c) => Arc::new(webhook::WebhookAdapter::new(c.clone())?),
                 WakeConfig::Acp(c) => {
                     let p = match &proxy {
                         Some(p) => p.clone(),

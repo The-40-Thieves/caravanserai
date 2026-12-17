@@ -8,8 +8,6 @@
 //!
 //! Hermes Agent's A2A gateway platform takes this message.
 
-use std::time::Duration;
-
 use serde_json::{Value, json};
 
 use super::{Adapter, Run, Wake};
@@ -31,13 +29,7 @@ pub struct A2aAdapter {
 
 impl A2aAdapter {
     pub fn new(cfg: A2aWake) -> Result<Self, String> {
-        crate::install_crypto();
-        let client = reqwest::Client::builder()
-            .timeout(cfg.timeout)
-            .connect_timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| format!("http client: {e}"))?;
+        let client = super::http_client(cfg.timeout)?;
         let origin = redacted_origin(&cfg.url);
         Ok(A2aAdapter {
             cfg,
@@ -46,19 +38,10 @@ impl A2aAdapter {
         })
     }
 
-    /// The message ID for a wake. It is derived from the deliveries the wake
-    /// names, so a retry of the same wake (say, after its answer was lost)
+    /// The message ID for a wake: [`Wake::id`], so a retry of the same wake
     /// carries the same ID and the agent can recognise the duplicate.
     pub fn message_id(wake: &Wake) -> String {
-        let first = wake.items.first().map_or(0, |p| p.dseq);
-        format!(
-            "caravanserai:{}:{}:{}:{}-{}",
-            wake.board,
-            wake.agent,
-            wake.epoch,
-            first,
-            wake.highest()
-        )
+        wake.id()
     }
 
     /// The JSON-RPC request for a wake.
@@ -96,28 +79,17 @@ impl Adapter for A2aAdapter {
             let request = A2aAdapter::request(wake);
             let id = request["id"].clone();
             let body = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
-            let mut req = self
+            let req = self
                 .client
                 .post(url)
                 .header("content-type", "application/json")
                 .header("accept", "application/json")
                 .header("a2a-version", "1.0")
                 .body(body);
-            if let Some(source) = &self.cfg.token {
-                let token = source.read()?;
-                req = req.bearer_auth(token.secret());
-            }
-            let response = req
-                .send()
-                .await
-                .map_err(|e| format!("POST {origin}: {}", e.without_url()))?;
+            let mut response = super::post(req, self.cfg.token.as_ref(), origin).await?;
             let status = response.status();
-            if !status.is_success() {
-                return Err(format!("POST {origin}: HTTP {status}"));
-            }
             // Read in chunks and stop past the limit, so a large (or
             // endless chunked) answer is never buffered whole.
-            let mut response = response;
             let mut bytes = Vec::new();
             while let Some(chunk) = response
                 .chunk()
@@ -216,16 +188,7 @@ impl Adapter for A2aAdapter {
 /// `scheme://host[:port]` of `url`, for logs and errors. Anything that does
 /// not parse shows as `the A2A endpoint`, so a malformed URL is never echoed.
 pub fn redacted_origin(url: &str) -> String {
-    match reqwest::Url::parse(url) {
-        Ok(u) if u.host_str().is_some() => {
-            let host = u.host_str().unwrap_or_default();
-            match u.port() {
-                Some(port) => format!("{}://{host}:{port}", u.scheme()),
-                None => format!("{}://{host}", u.scheme()),
-            }
-        }
-        _ => "the A2A endpoint".to_owned(),
-    }
+    super::origin_or(url, "the A2A endpoint")
 }
 
 #[derive(Debug, PartialEq, Eq)]
