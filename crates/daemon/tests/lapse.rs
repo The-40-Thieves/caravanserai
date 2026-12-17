@@ -271,8 +271,8 @@ async fn another_agents_pickup_of_the_card_is_not_touched() {
     );
 }
 
-/// An adapter whose runs last until dropped or released, and that records
-/// which were dropped before finishing.
+/// An adapter whose runs never finish on their own, and that counts how
+/// many were dropped: here every drop is a run being stopped.
 #[derive(Default)]
 struct Held {
     started: Mutex<Vec<Option<String>>>,
@@ -293,7 +293,9 @@ impl Adapter for Held {
     fn start<'a>(&'a self, wake: &'a Wake) -> BoxFut<'a, Result<Run, String>> {
         Box::pin(async move {
             self.started.lock().unwrap().push(wake.card.clone());
-            let guard = OnDrop(self.dropped.clone(), Arc::new(AtomicBool::new(false)));
+            // The run never finishes, so its "finished" flag stays unset and
+            // the drop is always counted.
+            let guard = OnDrop(self.dropped.clone(), Arc::default());
             Ok(Box::pin(async move {
                 let _guard = guard;
                 std::future::pending::<()>().await;
@@ -345,4 +347,50 @@ async fn stopping_drops_the_cards_run_and_starts_the_next_wake() {
     settle().await;
     assert_eq!(held.dropped.load(Ordering::SeqCst), 2);
     assert_eq!(slots.busy(), 0);
+}
+
+/// An adapter whose first start waits until released, recording whether a
+/// start was cut short; later starts are immediate and run until dropped.
+#[derive(Default)]
+struct SlowStart {
+    attempts: AtomicUsize,
+    cut_short: Arc<AtomicUsize>,
+    started: Mutex<Vec<Option<String>>>,
+    gate: tokio::sync::Notify,
+}
+
+impl Adapter for SlowStart {
+    fn start<'a>(&'a self, wake: &'a Wake) -> BoxFut<'a, Result<Run, String>> {
+        Box::pin(async move {
+            if self.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                // Counts the start as cut short unless it gets past the gate.
+                let done = Arc::new(AtomicBool::new(false));
+                let _guard = OnDrop(self.cut_short.clone(), done.clone());
+                self.gate.notified().await;
+                done.store(true, Ordering::SeqCst);
+            }
+            self.started.lock().unwrap().push(wake.card.clone());
+            Ok(Box::pin(std::future::pending::<()>()) as Run)
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_stop_while_the_wake_is_starting_cuts_the_start_short() {
+    let slow = Arc::new(SlowStart::default());
+    let slots = Arc::new(Slots::new(slow.clone()));
+    let s = slots.clone();
+    // The wake's start hangs at the gate (an ACP handshake, say).
+    let waking = tokio::spawn(async move { s.wake(wake_on(1, "THE-1")).await });
+    settle().await;
+    assert!(slow.started.lock().unwrap().is_empty());
+    // The lease moves on meanwhile: the stop is not lost.
+    assert!(slots.stop(B, AGENT, "THE-1"));
+    waking.await.unwrap().unwrap();
+    settle().await;
+    assert_eq!(slow.cut_short.load(Ordering::SeqCst), 1);
+    // The wake was kept and started again, so the agent still hears of it.
+    assert_eq!(slow.attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(*slow.started.lock().unwrap(), [Some("THE-1".to_owned())]);
+    assert_eq!(slots.busy(), 1);
 }

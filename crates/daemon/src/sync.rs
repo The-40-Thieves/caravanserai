@@ -262,7 +262,9 @@ pub async fn sync(
     };
     // Before the new deliveries go on: stop the run on any card they show
     // this agent has lost, so the stale run ends before the agent is woken
-    // with the news (F-09).
+    // with the news (F-09). A store error here ends the sync before the
+    // cursor moves: going on would hand on the delivery that proves the
+    // lease is gone, and no later sync would see it again to stop the run.
     stop_lost_runs(store, dispatcher, to, &fresh).await?;
     let base = highest;
     let mut failed = None;

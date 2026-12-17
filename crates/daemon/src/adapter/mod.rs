@@ -217,6 +217,59 @@ async fn run_until_stopped(run: Run, stop: Option<Arc<tokio::sync::Notify>>) {
     }
 }
 
+/// How a start attempt ended.
+enum Started {
+    Run(Run),
+    Failed(String),
+    /// The card's lease moved on while the wake was starting: the start was
+    /// cut short.
+    Stopped,
+}
+
+/// Start `wake` as the agent's current run. The card is registered before
+/// the start begins, and the start races the stop signal, so a lease that
+/// moves on while a wake is still starting (an ACP session's handshake, say)
+/// stops it too. On success the registration stays for the run.
+async fn start_or_stop(
+    adapter: &dyn Adapter,
+    wake: &Wake,
+    running: &Running,
+    key: &LaneKey,
+) -> Started {
+    let stop = mark_running(running, key, wake.card.clone());
+    let started = tokio::select! {
+        r = adapter.start(wake) => Some(r),
+        () = stop.notified() => None,
+    };
+    match started {
+        Some(Ok(run)) => Started::Run(run),
+        Some(Err(e)) => {
+            lock_running(running).remove(key);
+            Started::Failed(e)
+        }
+        None => {
+            lock_running(running).remove(key);
+            Started::Stopped
+        }
+    }
+}
+
+/// Put a wake whose start was stopped back at the front of its lane. It
+/// starts again next, so the agent still hears of its deliveries, the news
+/// of the lost lease included; the inbox is the source of truth either way.
+fn requeue(lanes: &Lanes, key: &LaneKey, wake: Wake) {
+    tracing::warn!(
+        board = %wake.board,
+        agent = %wake.agent,
+        card = wake.card.as_deref().unwrap_or("none"),
+        through = wake.highest(),
+        "the card's lease moved on while its wake was starting; cut the start short"
+    );
+    if let Some(waiting) = lock_lanes(lanes).get_mut(key) {
+        waiting.push_front(wake);
+    }
+}
+
 fn lock_lanes(lanes: &Lanes) -> std::sync::MutexGuard<'_, HashMap<LaneKey, VecDeque<Wake>>> {
     lanes.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -262,8 +315,10 @@ impl Slots {
     }
 
     /// Stop `agent`'s run on `board` if it is working on `card`. Returns
-    /// whether one was stopped. Waiting wakes are left as they are: the next
-    /// one starts as when a run ends, so the agent hears why.
+    /// whether a run on the card was signalled; one that was just ending
+    /// counts, and the signal then has no effect (each run has its own). The
+    /// result is only reported in the log. Waiting wakes are left as they
+    /// are: the next one starts as when a run ends, so the agent hears why.
     pub fn stop(&self, board: &str, agent: &str, card: &str) -> bool {
         let key = (board.to_owned(), agent.to_owned());
         match lock_running(&self.running).get(&key) {
@@ -294,12 +349,14 @@ impl Slots {
             }
             lanes.insert(key.clone(), VecDeque::new());
         }
-        let (run, result) = match self.adapter.start(&wake).await {
-            Ok(run) => {
-                mark_running(&self.running, &key, wake.card.clone());
-                (run, Ok(()))
+        let started = start_or_stop(self.adapter.as_ref(), &wake, &self.running, &key).await;
+        let (run, result) = match started {
+            Started::Run(run) => (run, Ok(())),
+            Started::Stopped => {
+                requeue(&self.lanes, &key, wake);
+                (Box::pin(async {}) as Run, Ok(()))
             }
-            Err(e) => {
+            Started::Failed(e) => {
                 let mut lanes = lock_lanes(&self.lanes);
                 let Some(waiting) = lanes.get_mut(&key).filter(|w| !w.is_empty()) else {
                     lanes.remove(&key);
@@ -359,12 +416,13 @@ async fn drain(
         };
         let mut delay = first;
         run = loop {
-            let e = match adapter.start(&next).await {
-                Ok(r) => {
-                    mark_running(&running, &key, next.card.clone());
-                    break r;
+            let e = match start_or_stop(adapter.as_ref(), &next, &running, &key).await {
+                Started::Run(r) => break r,
+                Started::Stopped => {
+                    requeue(&lanes, &key, next);
+                    break Box::pin(async {});
                 }
-                Err(e) => e,
+                Started::Failed(e) => e,
             };
             tracing::error!(
                 board = %next.board,
