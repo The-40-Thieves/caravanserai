@@ -35,7 +35,8 @@ export class SealError extends Error {
 function b64url(bytes: Uint8Array): string {
   let s = "";
   for (const b of bytes) s += String.fromCharCode(b);
-  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  // "=" appears only as trailing padding, so dropping every one is exact.
+  return btoa(s).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
 }
 
 function unb64url(text: string): Bytes {
