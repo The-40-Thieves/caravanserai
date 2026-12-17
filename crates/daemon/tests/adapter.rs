@@ -15,8 +15,11 @@ use caravanserai_daemon::adapter::a2a::A2aAdapter;
 use caravanserai_daemon::adapter::acp::{AcpAdapter, Spawned, Spawner};
 use caravanserai_daemon::adapter::command::CommandAdapter;
 use caravanserai_daemon::adapter::proxy::McpProxy;
+use caravanserai_daemon::adapter::webhook::WebhookAdapter;
 use caravanserai_daemon::adapter::{Adapter, Router, Run, Slots, Wake, wakes};
-use caravanserai_daemon::config::{A2aWake, AcpWake, CommandWake, Permission, TokenSource};
+use caravanserai_daemon::config::{
+    A2aWake, AcpWake, CommandWake, Permission, TokenSource, WebhookWake,
+};
 use caravanserai_daemon::sync::{Dispatcher, Recipient};
 use caravanserai_daemon::{BoxFut, Endpoint};
 use common::item;
@@ -729,6 +732,157 @@ fn the_redacted_origin_keeps_scheme_host_and_port_only() {
     );
     assert_eq!(redacted_origin("http://[::1]:9/p"), "http://[::1]:9");
     assert_eq!(redacted_origin("not a url secret"), "the A2A endpoint");
+}
+
+fn webhook(url: String, token: Option<TokenSource>, timeout: Duration) -> WebhookAdapter {
+    WebhookAdapter::new(WebhookWake {
+        url,
+        token,
+        timeout,
+    })
+    .unwrap()
+}
+
+#[tokio::test]
+async fn the_webhook_adapter_posts_one_json_body_per_wake() {
+    let (url, seen) = serve(Arc::new(|_: &Value| (204, Value::Null))).await;
+    let (token, guard) = token_file("grok-secret");
+    let adapter = webhook(format!("{url}/hook"), Some(token), Duration::from_secs(5));
+    let w = wake(&[3, 4], Some("THE-7"));
+    adapter.start(&w).await.unwrap().await;
+    let requests = seen.requests.lock().unwrap().clone();
+    let (headers, body) = &requests[0];
+    assert_eq!(headers["authorization"], "Bearer grok-secret");
+    assert_eq!(headers["content-type"], "application/json");
+    assert_eq!(headers["idempotency-key"], w.id());
+    assert_eq!(body["id"], w.id());
+    assert!(
+        body["prompt"]
+            .as_str()
+            .unwrap()
+            .starts_with("caravanserai-card: THE-7\n")
+    );
+    assert_eq!(
+        body["caravanserai"],
+        json!({
+            "board": w.board,
+            "agent": w.agent,
+            "card": "THE-7",
+            "epoch": w.epoch,
+            "dseq": 4,
+        })
+    );
+
+    // The token is read again on every wake.
+    std::fs::write(&guard.0, "rotated").unwrap();
+    adapter.start(&wake(&[5], None)).await.unwrap().await;
+    let requests = seen.requests.lock().unwrap().clone();
+    assert_eq!(requests[1].0["authorization"], "Bearer rotated");
+    assert_eq!(requests[1].1["caravanserai"]["card"], Value::Null);
+
+    // Any 2xx answer reached the receiver, whatever its body.
+    let (url, _seen) = serve(Arc::new(|_: &Value| (200, json!({ "anything": 1 })))).await;
+    let ok = webhook(url, None, Duration::from_secs(5));
+    assert!(ok.start(&wake(&[6], None)).await.is_ok());
+}
+
+#[tokio::test]
+async fn a_failed_webhook_wake_is_retried_with_the_same_id() {
+    // The receiver is down for the first try, then takes the wake.
+    let tries = Arc::new(AtomicUsize::new(0));
+    let t = tries.clone();
+    let (url, seen) = serve(Arc::new(move |_: &Value| {
+        if t.fetch_add(1, Ordering::SeqCst) == 0 {
+            (503, json!({}))
+        } else {
+            (202, Value::Null)
+        }
+    }))
+    .await;
+    let adapter = webhook(url, None, Duration::from_secs(5));
+    let w = wake(&[8], Some("THE-9"));
+    let err = adapter.start(&w).await.err().unwrap();
+    assert!(err.ends_with("HTTP 503 Service Unavailable"), "{err}");
+    assert!(adapter.start(&w).await.is_ok());
+    let requests = seen.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[0].0["idempotency-key"],
+        requests[1].0["idempotency-key"]
+    );
+    // Another wake carries another ID.
+    assert_ne!(w.id(), wake(&[8, 9], Some("THE-9")).id());
+
+    // A redirect is not followed: the token would go to another URL.
+    let (url, seen) = serve(Arc::new(|_: &Value| (307, Value::Null))).await;
+    let err = webhook(url, None, Duration::from_secs(5))
+        .start(&wake(&[8], None))
+        .await
+        .err()
+        .unwrap();
+    assert!(err.contains("HTTP 307"), "{err}");
+    assert_eq!(seen.requests.lock().unwrap().len(), 1);
+
+    // A receiver that never answers fails the wake at the timeout.
+    let silent = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = silent.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = silent.accept().await {
+            held.push(stream);
+        }
+    });
+    let err = webhook(format!("http://{addr}/"), None, Duration::from_secs(1))
+        .start(&wake(&[8], None))
+        .await
+        .err()
+        .unwrap();
+    assert!(err.starts_with(&format!("POST http://{addr}: ")), "{err}");
+}
+
+#[tokio::test]
+async fn webhook_errors_and_debug_output_show_only_the_origin() {
+    let secret = "s3cr3t-path-part";
+    let query = "k3y-in-query";
+    let (url, _seen) = serve(Arc::new(|_: &Value| (500, json!({})))).await;
+    let full = format!("{url}/hook/{secret}?key={query}");
+    let adapter = webhook(full.clone(), None, Duration::from_secs(5));
+    let err = adapter.start(&wake(&[3], None)).await.err().unwrap();
+    assert!(err.starts_with(&format!("POST {url}: HTTP 500")), "{err}");
+    assert!(!err.contains(secret) && !err.contains(query), "{err}");
+
+    // A connection that fails.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let err = webhook(
+        format!("http://127.0.0.1:{port}/hook/{secret}?key={query}"),
+        None,
+        Duration::from_secs(5),
+    )
+    .start(&wake(&[3], None))
+    .await
+    .err()
+    .unwrap();
+    assert!(
+        err.starts_with(&format!("POST http://127.0.0.1:{port}: ")),
+        "{err}"
+    );
+    assert!(!err.contains(secret) && !err.contains(query), "{err}");
+
+    let cfg = WebhookWake {
+        url: full,
+        token: None,
+        timeout: Duration::from_secs(5),
+    };
+    for shown in [format!("{cfg:?}"), format!("{adapter:?}")] {
+        assert!(shown.contains(&url), "{shown}");
+        assert!(!shown.contains(secret) && !shown.contains(query), "{shown}");
+    }
+    assert_eq!(
+        caravanserai_daemon::adapter::webhook::redacted_origin("not a url secret"),
+        "the webhook URL"
+    );
 }
 
 /// What the fake ACP agent did.

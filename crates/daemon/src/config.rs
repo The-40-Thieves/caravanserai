@@ -137,6 +137,8 @@ pub enum WakeConfig {
     Acp(AcpWake),
     /// Send the wake prompt as an A2A `SendMessage`.
     A2a(A2aWake),
+    /// Post the wake prompt to a URL as JSON.
+    Webhook(WebhookWake),
 }
 
 /// `adapter = "command"`.
@@ -198,6 +200,27 @@ impl std::fmt::Debug for A2aWake {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("A2aWake")
             .field("url", &crate::adapter::a2a::redacted_origin(&self.url))
+            .field("token", &self.token)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
+}
+
+/// `adapter = "webhook"`. Its `Debug` output shows only the URL's origin,
+/// because the URL's path or query may carry a secret.
+#[derive(Clone, PartialEq)]
+pub struct WebhookWake {
+    /// The URL each wake is posted to.
+    pub url: String,
+    /// A bearer token for the URL.
+    pub token: Option<TokenSource>,
+    pub timeout: std::time::Duration,
+}
+
+impl std::fmt::Debug for WebhookWake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebhookWake")
+            .field("url", &crate::adapter::webhook::redacted_origin(&self.url))
             .field("token", &self.token)
             .field("timeout", &self.timeout)
             .finish()
@@ -388,10 +411,10 @@ fn parse_wake(raw: RawWake, base: &Path, at: &str) -> Result<WakeConfig, String>
             "turn_timeout_s",
             "mcp_check",
         ],
-        "a2a" => &["url", "token_file", "token_env", "timeout_s"],
+        "a2a" | "webhook" => &["url", "token_file", "token_env", "timeout_s"],
         other => {
             return Err(format!(
-                "{at}.adapter: {other:?} is not an adapter (stdout, command, acp or a2a)"
+                "{at}.adapter: {other:?} is not an adapter (stdout, command, acp, a2a or webhook)"
             ));
         }
     };
@@ -495,10 +518,18 @@ fn parse_wake(raw: RawWake, base: &Path, at: &str) -> Result<WakeConfig, String>
                 _ => return Err(format!("{at}: token_file or token_env is empty")),
             };
             a2a_url(&url).map_err(|e| format!("{at}.url: {e}"))?;
+            let timeout = seconds(raw.timeout_s, "timeout_s", 30)?;
+            if raw.adapter == "webhook" {
+                return Ok(WakeConfig::Webhook(WebhookWake {
+                    url,
+                    token,
+                    timeout,
+                }));
+            }
             Ok(WakeConfig::A2a(A2aWake {
                 url,
                 token,
-                timeout: seconds(raw.timeout_s, "timeout_s", 30)?,
+                timeout,
             }))
         }
     }
@@ -522,8 +553,8 @@ fn token_env_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Check an A2A endpoint: `https` anywhere, or `http` on a loopback host
-/// only, so a token never crosses the network in plain text.
+/// Check an A2A endpoint or a webhook URL: `https` anywhere, or `http` on a
+/// loopback host only, so a token never crosses the network in plain text.
 pub fn a2a_url(url: &str) -> Result<(), String> {
     // No message here repeats the URL: it may carry a secret, and these
     // errors reach logs and terminals.
@@ -625,9 +656,15 @@ impl Config {
                     Some(w) => parse_wake(w, base, &format!("{at}.wake"))?,
                 };
                 // An ACP session reaches an iroh home through the daemon, which
-                // answers its MCP requests itself. A command or A2A agent would
-                // need a board token and an HTTPS home to reach the board.
-                if iroh && matches!(wake, WakeConfig::Command(_) | WakeConfig::A2a(_)) {
+                // answers its MCP requests itself. A command, A2A or webhook
+                // agent would need a board token and an HTTPS home to reach
+                // the board.
+                if iroh
+                    && matches!(
+                        wake,
+                        WakeConfig::Command(_) | WakeConfig::A2a(_) | WakeConfig::Webhook(_)
+                    )
+                {
                     return Err(format!(
                         "{at}.wake: an agent on an iroh home is woken on stdout or over acp, for now"
                     ));

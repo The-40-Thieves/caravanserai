@@ -170,6 +170,7 @@ fn an_iroh_board_takes_no_token_dial_or_command_wake() {
     for wake in [
         "adapter = \"command\"\ncommand = \"x\"",
         "adapter = \"a2a\"\nurl = \"https://agent.example/\"",
+        "adapter = \"webhook\"\nurl = \"https://hooks.example/\"",
     ] {
         let text = iroh_board(&format!("[boards.agents.wake]\n{wake}"));
         let err = Config::parse(&text, Path::new(".")).unwrap_err();
@@ -427,6 +428,68 @@ fn each_wake_adapter_parses_with_its_defaults() {
     };
     assert_eq!(a2a.token, Some(TokenSource::Env("HERMES".into())));
     assert_eq!(a2a.timeout, Duration::from_secs(30));
+}
+
+#[test]
+fn a_webhook_wake_parses_like_an_a2a_wake() {
+    let c = with_wake(
+        "adapter = \"webhook\"\nurl = \"https://hooks.example/run/abc\"\ntoken_file = \"grok.token\"\ntimeout_s = 10",
+    )
+    .unwrap()
+    .config;
+    let WakeConfig::Webhook(hook) = &c.boards[0].agents[0].wake else {
+        panic!("not a webhook")
+    };
+    assert_eq!(hook.url, "https://hooks.example/run/abc");
+    assert!(matches!(&hook.token, Some(TokenSource::File(p)) if p.ends_with("grok.token")));
+    assert_eq!(hook.timeout, Duration::from_secs(10));
+
+    let c = with_wake("adapter = \"webhook\"\nurl = \"http://localhost:8787/\"")
+        .unwrap()
+        .config;
+    let WakeConfig::Webhook(hook) = &c.boards[0].agents[0].wake else {
+        panic!("not a webhook")
+    };
+    assert_eq!(hook.token, None);
+    assert_eq!(hook.timeout, Duration::from_secs(30));
+
+    // The same rules as A2A: no token in the file, no plain http off
+    // loopback, no credentials in the URL, and only its own keys.
+    for (wake, want) in [
+        (
+            "adapter = \"webhook\"\nurl = \"http://hooks.example/\"",
+            "loopback host",
+        ),
+        (
+            "adapter = \"webhook\"\nurl = \"https://h\"\ntoken = \"s\"",
+            "never written in the config",
+        ),
+        (
+            "adapter = \"webhook\"\nurl = \"https://u:p@h/\"",
+            "must not carry credentials",
+        ),
+        (
+            "adapter = \"webhook\"\nurl = \"https://h\"\ncommand = \"x\"",
+            "the webhook adapter does not take command",
+        ),
+        (
+            "adapter = \"webhook\"\nurl = \"https://h\"\ntimeout_s = 0",
+            "must be at least 1",
+        ),
+        ("adapter = \"webhook\"", "not a URL"),
+    ] {
+        let err = with_wake(wake).err().unwrap_or_default();
+        assert!(err.contains(want), "{wake:?}: {err}");
+    }
+}
+
+#[test]
+fn a_webhook_token_env_is_kept_from_started_processes() {
+    let c = with_wake("adapter = \"webhook\"\nurl = \"https://h/\"\ntoken_env = \"GROK_HOOK\"")
+        .unwrap()
+        .config;
+    let names = caravanserai_daemon::adapter::secret_env(&c.boards);
+    assert!(names.contains(&"GROK_HOOK".to_owned()), "{names:?}");
 }
 
 #[test]
