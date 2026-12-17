@@ -6,6 +6,7 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { afterEach, describe, expect, test } from "bun:test";
+import { createSealKey } from "../src/seal";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -256,7 +257,7 @@ describe.skipIf(!present)("Bun host: partyline wake stream", () => {
     expect((await get(board, { Authorization: "Bearer nope" })).status).toBe(401);
     expect((await get(board, { Authorization: "Bearer tok-bob" })).status).toBe(426);
     expect((await fetch(`http://${base}/boards/${board}/home`)).status).toBe(200);
-    await host.move(board, `https://b.test/boards/${board}`);
+    await host.move(board, `https://b.test/boards/${board}`, (await createSealKey()).publicKey);
     const moved = await get(board);
     expect(moved.status).toBe(409);
     expect(await moved.json()).toEqual({ error: "moved", message: `board ${board} has moved`, details: { home: `https://b.test/boards/${board}` } });
@@ -273,7 +274,7 @@ describe.skipIf(!present)("Bun host: partyline wake stream", () => {
     await alice.until(() => alice.frames.length >= 1, "hello");
     await elsewhere.until(() => elsewhere.frames.length >= 1, "hello");
 
-    await host.move(board, `https://b.test/boards/${board}`);
+    await host.move(board, `https://b.test/boards/${board}`, (await createSealKey()).publicKey);
     expect(await bob.closedWith()).toMatchObject({ code: 4403 });
     expect(await alice.closedWith()).toMatchObject({ code: 4403 });
     expect(await partyline(wakeUrl(board, "bob", "v=1&token=tok-bob")).closedWith()).toMatchObject({ code: 4403 });

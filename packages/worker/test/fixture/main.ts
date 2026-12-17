@@ -15,9 +15,10 @@
 //   POST /test/boards/{id}/limits     turn on admission limits: a partial Limits in
 //                                     (every limit not named is off)
 //   GET  /test/boards/{id}/dump       its receipts and envelopes (404: no store)
-//   POST /test/boards/{id}/move       move it: { locator } in, the move out
+//   POST /test/boards/{id}/prepare    the key to seal its seed to: { key } out
+//   POST /test/boards/{id}/move       move it: { locator, to? } in, the move out
 //                                     (repeated for the same locator: the export again)
-//   POST /test/boards/{id}/import     { export, locator, seed? } in
+//   POST /test/boards/{id}/import     { export, locator, sealedSeed? } in
 //   POST /test/boards/{id}/release    delete a moved board's seed
 //   GET  /test/boards/{id}/schema     its stored schema version (THE-1935)
 //   POST /test/boards/{id}/newer      create it on a store a newer build stamped:
@@ -267,7 +268,7 @@ export default {
       const created = await createBoard(boards);
       return Response.json({ ...created, locator: locator(created.board) });
     }
-    const hook = /^\/test\/boards\/([^/]+)\/(knobs|limits|dump|move|import|release|schema|newer)$/.exec(url.pathname);
+    const hook = /^\/test\/boards\/([^/]+)\/(knobs|limits|dump|prepare|move|import|release|schema|newer)$/.exec(url.pathname);
     if (hook) {
       const [, board, what] = hook as unknown as [string, string, string];
       const stub = boards.getByName(board) as unknown as TestBoard;
@@ -285,12 +286,15 @@ export default {
           return dump === null ? Response.json({ error: "no store" }, { status: 404 }) : Response.json(dump);
         }
         if (what === "move" && request.method === "POST") {
-          const { locator: to } = (await request.json()) as { locator: string };
-          return Response.json(await stub.move(to, locator(board)));
+          const { locator: dest, to } = (await request.json()) as { locator: string; to?: string };
+          return Response.json(await stub.move(dest, locator(board), to));
+        }
+        if (what === "prepare" && request.method === "POST") {
+          return Response.json({ key: await stub.prepareImport() });
         }
         if (what === "import" && request.method === "POST") {
-          const body = (await request.json()) as { export: string; locator?: string; seed?: string };
-          return Response.json(await stub.import(board, body.export, body.locator ?? locator(board), body.seed));
+          const body = (await request.json()) as { export: string; locator?: string; sealedSeed?: string };
+          return Response.json(await stub.import(board, body.export, body.locator ?? locator(board), body.sealedSeed));
         }
         if (what === "schema" && request.method === "GET") {
           return Response.json({ version: await stub.schemaVersion() });

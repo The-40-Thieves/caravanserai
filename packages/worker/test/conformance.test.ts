@@ -65,8 +65,10 @@ describe.skipIf(!present)("conformance: durable object host", () => {
         async move() {
           if (prefix !== "") throw new Error("the fixture moves boards from home A to home B only");
           const to = { board, key, locator: `${HOME_B}/boards/${board}` };
-          const moved = await json<{ export: string; seed?: string }>(
-            await fetch(hook("move"), { method: "POST", body: JSON.stringify({ locator: to.locator }) }),
+          // The new home makes the key the seed is sealed to (F-11).
+          const { key: sealTo } = await json<{ key: string }>(await fetch(at("/b", `/test/boards/${board}/prepare`), { method: "POST" }), "prepare");
+          const moved = await json<{ export: string; sealedSeed?: string }>(
+            await fetch(hook("move"), { method: "POST", body: JSON.stringify({ locator: to.locator, to: sealTo }) }),
             "move",
           );
           const next = handle("/b", to);
@@ -75,7 +77,7 @@ describe.skipIf(!present)("conformance: durable object host", () => {
           await json(
             await fetch(at("/b", `/test/boards/${board}/import`), {
               method: "POST",
-              body: JSON.stringify({ export: moved.export, locator: to.locator, seed: moved.seed }),
+              body: JSON.stringify({ export: moved.export, locator: to.locator, sealedSeed: moved.sealedSeed }),
             }),
             "import",
           );

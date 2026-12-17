@@ -10,6 +10,7 @@
 
 import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { createSealKey } from "@caravanserai/core/seal";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -259,7 +260,7 @@ describe.skipIf(!wasmPresent || !binaryPresent)("the daemon against a Bun host",
     // 4403 and serves a record naming the new home. The daemon learns it
     // and follows; the new home (an unresolvable name) cannot be reached,
     // so the daemon keeps retrying without crashing.
-    await host.move(board, `https://b.invalid/boards/${board}`);
+    await host.move(board, `https://b.invalid/boards/${board}`, (await createSealKey()).publicKey);
     await until(() => second.err.some((l) => l.includes("the board moved; following it")), "the daemon to follow the move", second);
     expect(second.err.some((l) => l.includes("b.invalid"))).toBe(true);
     await Bun.sleep(300);
