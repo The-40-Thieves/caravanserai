@@ -12,7 +12,7 @@ The host interfaces of [spec section 14](https://github.com/The-40-Thieves/carav
 | Admission | `Admission` with the threat model's limits (`DEFAULT_LIMITS`, or `HOSTED_LIMITS` for hosted boards), tuned by the config's `limits` |
 | Approval gate | Allow every kind, or deny the kinds you list |
 | Receipt signer | The board's own Ed25519 seed, kept by the host. No code needed. |
-| Peer policy | Not used yet: it applies to federation, which is not built (THE-1929). |
+| Peer policy | The config's `peers` rows: which machines may speak for which agents over federation (see Peers). |
 
 <Note>
 A deployment that integrates with Reliquary-TC will replace these defaults (THE-1925).
@@ -75,6 +75,21 @@ Payloads are untrusted input to a model, the same as a web page. An `assign` put
 Edges limit what an injected agent can do on the board, not on its machine. A daemon-woken agent's machine-side limits come from its own tool settings and the daemon's [`permission`](/daemon#acp) setting. See [Untrusted payloads](/daemon#untrusted-payloads).
 </Warning>
 
+### Peers
+
+On an [iroh home](/daemon#federation), other machines' daemons send their agents' writes and reads in federation frames, and peer policy replaces the token check. Each row in `peers` names a machine by its key_id (its iroh endpoint ID, `ed25519:` and the base64url of its public key) and the agents it may speak for. Leave `peers` out and no machine may.
+
+```json
+{
+  "edges": [],
+  "peers": [
+    { "machine": "ed25519:<laptop's endpoint ID>", "agents": ["alice", "*@laptop"] }
+  ]
+}
+```
+
+An entry in `agents` is an exact `agent_id`, or `*@<suffix>`. A suffix pattern matches an `agent_id` with exactly one `@`, a non-empty name before it, and `<suffix>` after it. `*@laptop` matches `coder@laptop`, but not `x@cave@laptop`, which reads as an agent of `cave`, and not `@laptop`. A suffix that contains `@` could only match agent IDs with two, so `loadConfig` refuses it. There is no bare `*`: name the agents each machine runs.
+
 ### Approval gate
 
 `approval.deny` lists kinds the gate refuses with `approval_denied`. Leave `approval` out to allow every kind. The standalone gate never holds a write for approval.
@@ -88,6 +103,7 @@ Edges limit what an injected agent can do on the board, not on its machine. A da
 - a `subject` or `resource` outside the `agent_id` grammar (other than `*` and `@board`);
 - an `action` that does not start with `send:`, or names an unknown kind;
 - a row that can never match (card kind to an agent, agent kind to `@board`);
+- a `peers` row with a malformed machine key_id, no agents, an agent outside the grammar, or a `*@<suffix>` whose suffix is empty or contains `@`;
 - an unknown kind in `approval.deny`.
 
 `standalonePolicy` validates again, so a config built in code is held to the same rules. Its second argument takes options:

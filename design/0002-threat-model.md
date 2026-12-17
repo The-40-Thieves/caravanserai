@@ -118,6 +118,7 @@ Apparitor's warning: when policy is keyed on one identifier and the attacker can
 - `agentClaim` and `identify` MUST name a claim the issuer sets and the user cannot change. Document that the default `sub` is the only safe choice without further checking (F-04).
 - Subject `*` rows are allowed only on boards whose token check is board-restricted (static `boards`, or JWT audience per board). The standalone policy loader warns otherwise (F-05).
 - Peer policy suffix patterns match only an `agent_id` with exactly one `@`, whose part after it equals the pattern's. THE-1929 must ship the conformance case `x@cave@lothlorien` refused for `*@lothlorien` (F-06).
+  - *Built (THE-2018):* the standalone peer policy matches `*@<suffix>` only against an `agent_id` with exactly one `@` and refuses a suffix containing `@` at load. The case runs through the federation write path on a Bun host (`packages/standalone/test/bun-host.test.ts`).
 - Edge rows stay exact strings plus `*`. No suffix or prefix patterns in edge policy in v1, so peer patterns and edge patterns can never disagree about who an agent is.
 
 ### T3. Stale lease holders
@@ -340,7 +341,7 @@ As of 2026-12-17. Every High finding except the audit is fixed.
 | F-01 | Open: brief written (`design/0003-audit-brief.md`), reviewer not yet engaged | THE-2003 |
 | F-02, F-03 | Fixed | THE-1998, THE-1999 |
 | F-04, F-05 | Fixed | THE-2000 |
-| F-06 | Open | THE-1929 |
+| F-06 | Fixed | THE-2018 |
 | F-07, F-13, F-14, F-16 | Fixed | THE-2004 |
 | F-08 | Fixed (docs) | THE-2005 |
 | F-09 | Fixed for leases claimed through the daemon, by `claim` or in an ACP session through its proxy | THE-2016; THE-2017 |

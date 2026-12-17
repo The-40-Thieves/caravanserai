@@ -68,7 +68,7 @@ An additional host interface beside the five already in section 14:
 | -- | -- | -- |
 | Peer policy | `(machine key_id, agent_id)` | allow or deny |
 
-The home calls it on every `forward`, in place of the token check, as the first step inside the write transaction (before the duplicate check). Running it inside the transaction is what gives revocation a single point in board order (D7). Standalone default: a config section listing each machine key and the agent IDs it may speak for (exact IDs, or a suffix pattern such as `*@lothlorien`). Reliquary-TC derives it from its machine registry and personas (THE-1925).
+The home calls it on every `forward`, in place of the token check, as the first step inside the write transaction (before the duplicate check). Running it inside the transaction is what gives revocation a single point in board order (D7). Standalone default: a config section listing each machine key and the agent IDs it may speak for (exact IDs, or a suffix pattern such as `*@lothlorien`, which matches only an agent ID with exactly one `@`, so not `x@cave@lothlorien`; threat model F-06). Reliquary-TC derives it from its machine registry and personas (THE-1925).
 
 The forwarding machine authenticates its local agents with its own token check before it forwards. The home trusts that check only as far as peer policy allows.
 
