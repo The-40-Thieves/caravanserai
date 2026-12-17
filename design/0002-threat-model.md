@@ -157,7 +157,7 @@ Apparitor's warning: when policy is keyed on one identifier and the attacker can
 1. A compromised machine has every token its daemon reads (`config.rs:181-196`). Every agent on that machine is compromised, on every board those tokens reach. With federation it also has the machine key, so it can speak for every agent its peer policy lists.
 2. The daemon sets no permissions on its state directory or database (`store.rs:135-147`). Today that leaks only metadata. THE-1929 will put the machine key there.
 3. A removed machine keeps its state and token files. Nothing tells the daemon it was removed: on a refused token (4401) it retries forever with backoff (`daemon.rs:498-503`). That is noise, not a hole, since the home refuses each try.
-4. Peer policy is not implemented. The conformance cases are `test.todo` (`packages/conformance/src/suite.ts:16, 44`).
+4. Peer policy is not implemented. The conformance cases are `test.todo` (`packages/conformance/src/suite.ts:16, 44`). *Since closed:* peer policy shipped with THE-1929, and conformance 18, 19 and 22 run end to end over iroh against a real Bun host (`crates/daemon/tests/iroh_conformance.rs`, THE-2020).
 
 **Decision.**
 

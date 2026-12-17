@@ -17,7 +17,8 @@
   "include": [
     "packages/*/src",
     "packages/*/test",
-    "spec/vectors/*.ts"
+    "spec/vectors/*.ts",
+    "crates/daemon/tests/fixture/*.ts"
   ],
   "exclude": [
     "packages/worker/src",

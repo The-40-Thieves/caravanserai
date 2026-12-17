@@ -14,12 +14,14 @@
 //   14-16 cases/receipts.ts       chain verification, approval, heartbeats and wake
 //   17    shared vectors: packages/jcs/test/vectors.test.ts, crates/jcs/tests/vectors.rs
 //   18-19 frame checks and peer policy: crates/core/tests/federation.rs, and at
-//         the Bun host packages/core/test/federation.test.ts. Over iroh end to
-//         end they wait for the daemon (THE-1929 part C): todo below. A Durable
-//         Object home is an https home and takes no federated frames.
+//         the Bun host packages/core/test/federation.test.ts. End to end over
+//         iroh, through the daemon's home service to a real Bun host:
+//         crates/daemon/tests/iroh_conformance.rs (THE-2020). A Durable Object
+//         home is an https home and takes no federated frames.
 //   20-21 cases/homes.ts          moving a board, home records (between two homes
 //         of one host kind; a move across host kinds is a todo below)
-//   22    query frames: the same two files; end to end over iroh, todo below
+//   22    query frames: the same two files, and end to end over iroh in
+//         crates/daemon/tests/iroh_conformance.rs
 //
 // Beyond section 16: cases/a2a.ts, the outward A2A projection (section 13).
 
@@ -43,8 +45,5 @@ export const CASES: Record<string, Case> = { identity, idempotency, replies, car
 
 export function runConformance(driver: () => HostDriver): void {
   for (const [name, register] of Object.entries(CASES)) describe(name, () => register(driver));
-  test.todo("18: federation frames failing any check of section 12.5 are dropped, end to end over iroh (THE-1929 part C)");
-  test.todo("19: a forward from a machine that peer policy does not allow for the named agent is refused (unauthenticated), before the duplicate check, end to end over iroh (THE-1929 part C)");
   test.todo("20: a board moved from a Bun home to a Durable Object home (and back) verifies across the move and answers old retries (THE-1997 follow-up: needs both runtimes in one test)");
-  test.todo("22: inbox, ack and ready work through query frames, and an inbox answer stays within the federation limit, end to end over iroh (THE-1929 part C)");
 }

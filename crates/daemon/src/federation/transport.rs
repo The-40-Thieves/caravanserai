@@ -379,6 +379,32 @@ impl Federation {
         Err(RequestError::Unreachable(last))
     }
 
+    /// Send `text` as it is on one request stream to machine `to`, and
+    /// return the reply's bytes unchecked: empty when the receiver dropped
+    /// the frame. For tests of the receiver's checks, which need frames
+    /// [`Federation::request`] never builds.
+    #[doc(hidden)]
+    pub async fn exchange_raw(&self, to: &str, text: &[u8]) -> Result<Vec<u8>, String> {
+        let peer = endpoint_of(to).ok_or_else(|| format!("{to} is not a machine key_id"))?;
+        let exchange = async {
+            let conn = self.connection(peer, false).await?;
+            let (mut send, mut recv) = conn
+                .open_bi()
+                .await
+                .map_err(|e| format!("cannot open a stream: {e}"))?;
+            send.write_all(text)
+                .await
+                .map_err(|e| format!("cannot send: {e}"))?;
+            send.finish().map_err(|e| format!("cannot send: {e}"))?;
+            recv.read_to_end(READ_LIMIT)
+                .await
+                .map_err(|e| format!("no reply: {e}"))
+        };
+        tokio::time::timeout(self.timeout, exchange)
+            .await
+            .map_err(|_| "no reply in time".to_owned())?
+    }
+
     /// Send an `event` frame to machine `to`. No reply comes.
     pub async fn event(&self, to: &str, board: &str, body: jcs::Value) -> Result<(), String> {
         let peer = endpoint_of(to).ok_or_else(|| format!("{to} is not a machine key_id"))?;
