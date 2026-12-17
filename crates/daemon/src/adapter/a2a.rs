@@ -79,28 +79,17 @@ impl Adapter for A2aAdapter {
             let request = A2aAdapter::request(wake);
             let id = request["id"].clone();
             let body = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
-            let mut req = self
+            let req = self
                 .client
                 .post(url)
                 .header("content-type", "application/json")
                 .header("accept", "application/json")
                 .header("a2a-version", "1.0")
                 .body(body);
-            if let Some(source) = &self.cfg.token {
-                let token = source.read()?;
-                req = req.bearer_auth(token.secret());
-            }
-            let response = req
-                .send()
-                .await
-                .map_err(|e| format!("POST {origin}: {}", e.without_url()))?;
+            let mut response = super::post(req, self.cfg.token.as_ref(), origin).await?;
             let status = response.status();
-            if !status.is_success() {
-                return Err(format!("POST {origin}: HTTP {status}"));
-            }
             // Read in chunks and stop past the limit, so a large (or
             // endless chunked) answer is never buffered whole.
-            let mut response = response;
             let mut bytes = Vec::new();
             while let Some(chunk) = response
                 .chunk()

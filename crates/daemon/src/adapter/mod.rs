@@ -510,6 +510,30 @@ pub(crate) fn http_client(timeout: Duration) -> Result<reqwest::Client, String> 
         .map_err(|e| format!("http client: {e}"))
 }
 
+/// Send a wake's `POST`, with a bearer token from `token` when there is one
+/// (read again on every call, so a rotated token takes effect without a
+/// restart). A status other than 2xx is an error. Errors name `origin`,
+/// never the URL, which may carry a secret.
+pub(crate) async fn post(
+    mut req: reqwest::RequestBuilder,
+    token: Option<&crate::config::TokenSource>,
+    origin: &str,
+) -> Result<reqwest::Response, String> {
+    if let Some(source) = token {
+        let token = source.read()?;
+        req = req.bearer_auth(token.secret());
+    }
+    let response = req
+        .send()
+        .await
+        .map_err(|e| format!("POST {origin}: {}", e.without_url()))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("POST {origin}: HTTP {status}"));
+    }
+    Ok(response)
+}
+
 /// `scheme://host[:port]` of `url`, for logs and errors. Anything that does
 /// not parse shows as `fallback`, so a malformed URL is never echoed.
 pub fn origin_or(url: &str, fallback: &str) -> String {

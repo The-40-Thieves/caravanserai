@@ -69,26 +69,15 @@ impl Adapter for WebhookAdapter {
             let origin = &self.origin;
             let body =
                 serde_json::to_vec(&WebhookAdapter::body(wake)).map_err(|e| e.to_string())?;
-            let mut req = self
+            let req = self
                 .client
                 .post(&self.cfg.url)
                 .header("content-type", "application/json")
                 .header("idempotency-key", wake.id())
                 .body(body);
-            // Read on every wake, so a rotated token takes effect without a
-            // restart.
-            if let Some(source) = &self.cfg.token {
-                let token = source.read()?;
-                req = req.bearer_auth(token.secret());
-            }
-            let response = req
-                .send()
-                .await
-                .map_err(|e| format!("POST {origin}: {}", e.without_url()))?;
-            let status = response.status();
-            if !status.is_success() {
-                return Err(format!("POST {origin}: HTTP {status}"));
-            }
+            let status = super::post(req, self.cfg.token.as_ref(), origin)
+                .await?
+                .status();
             tracing::info!(
                 agent = %wake.agent,
                 card = wake.card.as_deref().unwrap_or("none"),
