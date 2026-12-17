@@ -596,7 +596,9 @@ async fn an_acp_session_reaches_an_iroh_home_through_the_proxy() {
         "ed25519:unused",
         "bob",
     );
-    let mut reg = proxy.register_local(Arc::new(IrohMcp::new(api))).unwrap();
+    let mut reg = proxy
+        .register_local(Arc::new(IrohMcp::new(api)), None)
+        .unwrap();
     let (url, auth) = (reg.url.clone(), reg.authorization());
 
     // A wrong secret is refused before anything is answered.

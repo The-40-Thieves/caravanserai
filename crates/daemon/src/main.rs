@@ -210,7 +210,7 @@ async fn run(path: &Path) -> Result<(), String> {
         federation: slot.clone(),
     });
     daemon.federation = slot.clone();
-    daemon.dispatcher = Arc::new(router_for(&config.boards, &endpoint, &slot).await?);
+    daemon.dispatcher = Arc::new(router_for(&config.boards, &endpoint, &slot, &store).await?);
 
     let ends = if home_only {
         let mut shutdown = shutdown_rx.clone();
