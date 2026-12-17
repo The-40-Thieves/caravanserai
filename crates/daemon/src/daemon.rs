@@ -335,6 +335,26 @@ impl Daemon {
 
             let _ = stop_tx.send(true);
             while agents.join_next().await.is_some() {}
+            // A failed receipt check queued behind the signal that ended the
+            // loop (a move, say) still stops the board: following the board
+            // elsewhere must not forget it.
+            let next = match next {
+                Next::Restart | Next::Idle => {
+                    let mut next = next;
+                    while let Ok(signal) = signals.try_recv() {
+                        if let Signal::BadReceipt { agent, why } = signal {
+                            tracing::error!(
+                                board = %id, %agent, error = %why,
+                                "a receipt from the board failed a check; stopping the board"
+                            );
+                            next = Next::BadReceipt(why);
+                            break;
+                        }
+                    }
+                    next
+                }
+                other => other,
+            };
             match next {
                 Next::Restart => continue,
                 Next::Shutdown => return BoardEnd::Shutdown,

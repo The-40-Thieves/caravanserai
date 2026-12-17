@@ -167,6 +167,21 @@ async fn a_broken_prev_is_refused_when_the_receipt_before_is_known() {
 }
 
 #[tokio::test]
+async fn a_broken_prev_is_refused_when_the_receipt_before_arrives_later() {
+    let store = Store::open_in_memory().unwrap();
+    let rec = Recorder::default();
+    // seq 6 comes first, through one agent, with a prev nobody can check yet.
+    read(&store, &rec, AGENT, vec![at(1, 6, &other_prev())])
+        .await
+        .unwrap();
+    // Then another agent brings seq 5: seq 6 does not follow it.
+    assert_eq!(
+        failed(read(&store, &rec, OTHER, vec![at(1, 5, &other_prev())]).await),
+        Check::Prev
+    );
+}
+
+#[tokio::test]
 async fn a_fork_is_refused() {
     let store = Store::open_in_memory().unwrap();
     let rec = Recorder::default();

@@ -139,6 +139,7 @@ CREATE TABLE receipts_seen (
     board TEXT NOT NULL,
     seq INTEGER NOT NULL,
     hash TEXT NOT NULL,
+    prev TEXT NOT NULL,
     PRIMARY KEY (board, seq)
 );
 CREATE TABLE receipt_order (
@@ -432,7 +433,19 @@ impl Store {
                 );
             }
         }
-        // prev, where the receipt before is known.
+        // prev, where the receipt before is known: seen earlier or on this
+        // page. And the other way round: a receipt seen earlier whose
+        // predecessor only arrives now, perhaps through another agent, is
+        // checked now, so the outcome does not depend on reading order.
+        let stored_prev = |seq: i64| -> Result<Option<String>> {
+            Ok(tx
+                .query_row(
+                    "SELECT prev FROM receipts_seen WHERE board = ?1 AND seq = ?2",
+                    params![board, seq],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        };
         for s in page {
             let before = match hashes.get(&(s.seq - 1)) {
                 Some(h) => Some((*h).to_owned()),
@@ -445,6 +458,16 @@ impl Store {
                     Check::Prev,
                     s.dseq,
                     format!("prev is not the hash of receipt {}", s.seq - 1),
+                );
+            }
+            if !hashes.contains_key(&(s.seq + 1))
+                && let Some(p) = stored_prev(s.seq + 1)?
+                && p != s.hash
+            {
+                return bad(
+                    Check::Prev,
+                    s.dseq,
+                    format!("receipt {} seen before does not follow this one", s.seq + 1),
                 );
             }
         }
@@ -479,9 +502,9 @@ impl Store {
 
         for s in page {
             tx.execute(
-                "INSERT INTO receipts_seen (board, seq, hash) VALUES (?1, ?2, ?3)
+                "INSERT INTO receipts_seen (board, seq, hash, prev) VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT (board, seq) DO NOTHING",
-                params![board, s.seq, s.hash],
+                params![board, s.seq, s.hash, s.prev],
             )?;
         }
         if let Some((dseq, seq)) = last {
@@ -491,10 +514,13 @@ impl Store {
                 params![board, agent, epoch, dseq, seq],
             )?;
         }
-        if let Some(top) = page.iter().map(|s| s.seq).max() {
+        // Keep the newest KEPT seqs of the board, whichever agent saw them:
+        // an agent reading older deliveries must not widen the window.
+        if !page.is_empty() {
             tx.execute(
-                "DELETE FROM receipts_seen WHERE board = ?1 AND seq <= ?2",
-                params![board, top - KEPT],
+                "DELETE FROM receipts_seen WHERE board = ?1
+                 AND seq <= (SELECT MAX(seq) FROM receipts_seen WHERE board = ?1) - ?2",
+                params![board, KEPT],
             )?;
         }
         tx.commit()?;

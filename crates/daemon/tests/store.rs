@@ -1,6 +1,7 @@
 mod common;
 
 use caravanserai_core::verify_home_record;
+use caravanserai_daemon::receipts::{Check, KEPT, Seen};
 use caravanserai_daemon::store::{Dispatched, Pickup, SCHEMA_VERSION, Store};
 use common::{B, board_key, home_record};
 use partyline_client::Cursor;
@@ -70,10 +71,53 @@ fn a_version_1_store_gains_the_receipt_tables() {
     let s = Store::open(&path).unwrap();
     assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION);
     assert_eq!(s.dispatched(B, "codex@cave").unwrap().unwrap().dseq, 3);
+    // Both new tables are used: seq 2 is remembered, and a different seq 2
+    // is then a fork.
+    let seen = |hash: &str| Seen {
+        dseq: 1,
+        seq: 2,
+        hash: hash.into(),
+        prev: "p".into(),
+    };
     assert_eq!(
-        s.check_receipts(B, "codex@cave", "E1", &[]).unwrap(),
+        s.check_receipts(B, "codex@cave", "E1", &[seen("a")])
+            .unwrap(),
         Ok(())
     );
+    let fork = s
+        .check_receipts(B, "claude@cave", "E1", &[seen("b")])
+        .unwrap();
+    assert_eq!(fork.unwrap_err().check, Check::Fork);
+}
+
+#[test]
+fn receipt_hashes_are_kept_for_the_boards_newest_seqs() {
+    let dir = common::temp_dir("store-kept");
+    let path = dir.join("daemon.sqlite");
+    let s = Store::open(&path).unwrap();
+    let seen = |seq: i64| Seen {
+        dseq: 1,
+        seq,
+        hash: format!("h{seq}"),
+        prev: "p".into(),
+    };
+    s.check_receipts(B, "codex@cave", "E1", &[seen(KEPT + 50)])
+        .unwrap()
+        .unwrap();
+    // Another agent reads an old delivery: it is checked, but not kept
+    // past the board's window.
+    s.check_receipts(B, "claude@cave", "E1", &[seen(10)])
+        .unwrap()
+        .unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let seqs: Vec<i64> = conn
+        .prepare("SELECT seq FROM receipts_seen ORDER BY seq")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(seqs, [KEPT + 50]);
 }
 
 #[test]
