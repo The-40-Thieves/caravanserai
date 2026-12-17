@@ -1,7 +1,7 @@
 // Board handles on the fixture Worker's homes under `wrangler dev`, for the
 // conformance drivers: the Durable Object driver (conformance.test.ts) and
 // the driver that moves boards between a Bun home and a Durable Object home
-// (cross-host.test.ts). Home A is the fixture's root, home B its second home
+// (cross-host.test.ts); the Bun side of that one is packages/core/test/bun-driver.ts. Home A is the fixture's root, home B its second home
 // under /b (test/fixture/main.ts).
 
 import { type BoardHandle, mcpAgent, type Wake, type WakeEvent } from "@caravanserai/conformance/driver";
@@ -120,16 +120,19 @@ export class FixtureHomes {
         const events: WakeEvent[] = [];
         // Copy events out as they arrive; frames is appended in place.
         let seen = 0;
-        const pump = setInterval(() => {
+        const copy = () => {
           for (; seen < socket.frames.length; seen++) {
             const f = socket.frames[seen]!;
             if (f.t === "event") events.push(f.event as WakeEvent);
           }
-        }, 10);
+        };
+        const pump = setInterval(copy, 10);
         return {
           events,
           close() {
             clearInterval(pump);
+            // Frames that arrived since the last tick are events too.
+            copy();
             socket.close();
           },
         };
