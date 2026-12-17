@@ -217,9 +217,16 @@ async fn a_sync_keeps_the_items_handed_on_before_a_failure() {
         upto: 1,
         handed: Mutex::default(),
     };
-    let r =
-        caravanserai_daemon::sync::sync(&store, board.as_ref(), &dispatcher, BOARD, AGENT, HOME)
-            .await;
+    let r = caravanserai_daemon::sync::sync(
+        &store,
+        board.as_ref(),
+        &dispatcher,
+        BOARD,
+        &common::test_key(),
+        AGENT,
+        HOME,
+    )
+    .await;
     assert!(r.is_err());
     let d = store.dispatched(BOARD, AGENT).unwrap().unwrap();
     assert_eq!((d.epoch.as_str(), d.dseq), (EPOCH, 1));

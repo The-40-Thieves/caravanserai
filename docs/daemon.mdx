@@ -176,6 +176,19 @@ The line is a pointer, not the delivery. The session reads the full envelope and
 
 The daemon remembers the highest `dseq` it printed per agent, so a restart prints nothing already printed. When the delivery epoch changes, it treats local state as stale and prints again from the inbox. An inbox page whose epoch is not a ULID is skipped with an error, since the epoch is quoted in wake prompts.
 
+**Receipt checks.** Before it hands anything on, the daemon checks the receipt on every delivery it reads, against the ticket's board key. A page with a receipt that fails is not handed on, and the board stops with an error naming the check:
+
+| Check | Fails when |
+| -- | -- |
+| `signature` | The receipt's `key` is not the ticket's board key, `v` is not 1, `board` is another board, or `sig` does not verify. |
+| `envelope` | The receipt's `envelope` is not the hash of the delivered envelope. |
+| `first` | A receipt with `seq` 1 does not have the all-zero `prev`. |
+| `seq` | In one agent's inbox, a later delivery does not carry a later `seq`: a receipt was reused or replayed. |
+| `prev` | `prev` is not the hash of the receipt at `seq - 1`, when one of this daemon's agents has seen that receipt. Across a gap it is not checked. |
+| `fork` | Two receipts with the same `seq` differ: the board key signed two histories. |
+
+The daemon sees only its own agents' deliveries, so it checks a sparse view of the chain. It keeps the hash of each receipt it has seen (the newest 100,000 `seq`s per board) in the state file, across restarts. The checks catch forged, replayed and forked receipts. They cannot catch a home that leaves out its newest receipts; co-signing (THE-1925) will bound that.
+
 It follows moves: a wake socket closed with 4403, or a call refused with `moved`, makes it fetch the newest home record, check it against the ticket's board key, and reconnect to the new home. Two valid home records with the same `since` (a fork) stop the board.
 
 A wake socket refused with 4401 reads the token again before the next try, so a rotated token file is picked up. After 10 refusals in a row the daemon logs one error naming the agent and board: the token is probably revoked or expired. It keeps retrying, at most 30 seconds apart, so a fixed token needs no restart.
