@@ -271,8 +271,8 @@ async fn another_agents_pickup_of_the_card_is_not_touched() {
     );
 }
 
-/// An adapter whose runs last until dropped or released, and that records
-/// which were dropped before finishing.
+/// An adapter whose runs never finish on their own, and that counts how
+/// many were dropped: here every drop is a run being stopped.
 #[derive(Default)]
 struct Held {
     started: Mutex<Vec<Option<String>>>,
@@ -293,7 +293,9 @@ impl Adapter for Held {
     fn start<'a>(&'a self, wake: &'a Wake) -> BoxFut<'a, Result<Run, String>> {
         Box::pin(async move {
             self.started.lock().unwrap().push(wake.card.clone());
-            let guard = OnDrop(self.dropped.clone(), Arc::new(AtomicBool::new(false)));
+            // The run never finishes, so its "finished" flag stays unset and
+            // the drop is always counted.
+            let guard = OnDrop(self.dropped.clone(), Arc::default());
             Ok(Box::pin(async move {
                 let _guard = guard;
                 std::future::pending::<()>().await;

@@ -315,8 +315,10 @@ impl Slots {
     }
 
     /// Stop `agent`'s run on `board` if it is working on `card`. Returns
-    /// whether one was stopped. Waiting wakes are left as they are: the next
-    /// one starts as when a run ends, so the agent hears why.
+    /// whether a run on the card was signalled; one that was just ending
+    /// counts, and the signal then has no effect (each run has its own). The
+    /// result is only reported in the log. Waiting wakes are left as they
+    /// are: the next one starts as when a run ends, so the agent hears why.
     pub fn stop(&self, board: &str, agent: &str, card: &str) -> bool {
         let key = (board.to_owned(), agent.to_owned());
         match lock_running(&self.running).get(&key) {
