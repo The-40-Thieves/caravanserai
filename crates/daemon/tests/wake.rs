@@ -183,6 +183,7 @@ fn start_on(ticket_home: String, key: &str, follow_up: Duration, board: Arc<Fake
         },
         restart_delay: Duration::from_millis(50),
         follow_up,
+        federation: Default::default(),
     };
     let config = BoardConfig {
         ticket: Ticket {
@@ -531,6 +532,7 @@ async fn one_board_that_stops_stops_the_daemon() {
         partyline: ClientConfig::default(),
         restart_delay: Duration::from_millis(50),
         follow_up: Duration::from_secs(3600),
+        federation: Default::default(),
     };
     let config = |id: &str, port: u16| BoardConfig {
         ticket: Ticket {

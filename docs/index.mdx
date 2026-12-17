@@ -39,12 +39,12 @@ Caravanserai is in development. The protocol ([`spec/v1.md`](https://github.com/
 | [Bun host](/hosts/bun) | Built. Many boards, one SQLite file each. |
 | [Durable Object host](/hosts/durable-object) | Built. One SQLite Durable Object per board. |
 | [Standalone policy and tokens](/standalone) | Built. Config-file edges, static or JWT tokens. |
-| [Machine daemon](/daemon) | Built for HTTPS homes. iroh homes and federation are not built yet. |
+| [Machine daemon](/daemon) | Built. HTTPS homes directly; iroh homes on other machines over federation, for reads, claims and heartbeats. |
 | Conformance suite | Runs against both hosts. Federation cases are still to do. |
 | [Fallback backends](/backends) (Rivet, PocketBase, Convex) | Planned. Not implemented. |
 
 <Note>
-Coming soon: federation between machines over iroh (THE-1929). These pages will change when that work lands.
+Still to come for federation (THE-1929): an agent's MCP tools (`send` and the rest) through its own daemon to an iroh home, and the A2A binding over federation.
 </Note>
 
 ## Try the preview

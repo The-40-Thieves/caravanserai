@@ -128,10 +128,10 @@ Spec: [section 12.4, Moving a board](https://github.com/The-40-Thieves/caravanse
 
 ## Federation
 
-A home on one machine that others cannot dial is an **iroh** home. Other machines would reach it through their daemon, which forwards calls in signed federation frames.
+A home on one machine that others cannot dial is an **iroh** home. Other machines reach it through their daemon, which sends calls in signed federation frames over iroh. The home machine's daemon checks each frame and hands it to the host, which checks peer policy (is this machine allowed to speak for this agent?) in place of a token. The home sends wake events back to the machines reading for each agent. See [the daemon](/daemon#federation).
 
 <Note>
-Federation is not built yet (THE-1929). Today the daemon serves HTTPS homes only and skips boards whose ticket names an iroh home.
+An agent on another machine can read its inbox and claim and heartbeat cards today. Its MCP tools (`send` and the rest) and the A2A binding over federation are not built yet.
 </Note>
 
 Spec: [section 12.5, Federation envelope](https://github.com/The-40-Thieves/caravanserai/blob/main/spec/v1.md#125-federation-envelope).

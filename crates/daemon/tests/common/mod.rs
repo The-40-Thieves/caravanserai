@@ -236,7 +236,12 @@ impl FakeFetcher {
 }
 
 impl HomeFetcher for FakeFetcher {
-    fn fetch_record<'a>(&'a self, home: &'a str) -> BoxFut<'a, Result<String, String>> {
+    fn fetch_record<'a>(
+        &'a self,
+        home: &'a str,
+        _board: &'a str,
+        _key: &'a str,
+    ) -> BoxFut<'a, Result<String, String>> {
         Box::pin(async move {
             self.fetched.lock().unwrap().push(home.to_owned());
             self.records

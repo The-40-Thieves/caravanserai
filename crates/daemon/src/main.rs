@@ -9,9 +9,14 @@ use std::sync::Arc;
 use caravanserai_daemon::adapter::router_for;
 
 use caravanserai_core::Ticket;
-use caravanserai_daemon::api::{ApiError, RmcpBoardApi};
+use caravanserai_daemon::api::{ApiError, BoardApi, RmcpBoardApi};
+use caravanserai_daemon::config::FederationConfig;
 use caravanserai_daemon::config::{Config, Loaded};
-use caravanserai_daemon::daemon::{BoardEnd, Daemon};
+use caravanserai_daemon::daemon::{BoardEnd, Daemon, Federated, FederationSlot, StartFederation};
+use caravanserai_daemon::federation::client::{EventRouter, FederatedFetcher, IrohBoardApi, Node};
+use caravanserai_daemon::federation::home::{HomeService, HostClient};
+use caravanserai_daemon::federation::transport::{BindOptions, Federation};
+use caravanserai_daemon::federation::{iroh_home, machine_key};
 use caravanserai_daemon::home::{HttpFetcher, Refresh, current_home, refresh_home};
 use caravanserai_daemon::install_crypto;
 use caravanserai_daemon::pickup::{self, Claim, ClaimError};
@@ -135,7 +140,8 @@ fn load(path: &Path) -> Result<(Config, Store), String> {
 
 async fn run(path: &Path) -> Result<(), String> {
     let (config, store) = load(path)?;
-    if config.boards.is_empty() {
+    let home_only = config.boards.is_empty() && config.federation.host.is_some();
+    if config.boards.is_empty() && !home_only {
         return Err("the config has no boards this daemon can serve".into());
     }
     let endpoint = config.endpoint();
@@ -147,8 +153,42 @@ async fn run(path: &Path) -> Result<(), String> {
         tracing::info!("shutting down");
         let _ = shutdown_tx.send(true);
     });
-    let ends = daemon.run(config.boards, shutdown_rx).await;
-    // The WAL keeps every write either way; a blocked fold only leaves a
+
+    // The iroh endpoint. It starts now when a board's ticket names an iroh
+    // home or this machine is a home; otherwise the first board whose
+    // current home is an iroh home (a stored home record, or a move
+    // followed while running) starts it. Its key_id is what other machines'
+    // peer policy names.
+    let start: StartFederation = {
+        let fc = config.federation.clone();
+        let shutdown = shutdown_rx.clone();
+        Arc::new(move || {
+            let (fc, shutdown) = (fc.clone(), shutdown.clone());
+            Box::pin(async move { start_federation(&fc, shutdown).await })
+        })
+    };
+    let slot = if config.federation.needed(&config.boards) {
+        FederationSlot::ready(start().await?)
+    } else {
+        FederationSlot::lazy(start)
+    };
+    daemon.fetcher = Arc::new(FederatedFetcher {
+        inner: daemon.fetcher.clone(),
+        federation: slot.clone(),
+    });
+    daemon.federation = slot.clone();
+
+    let ends = if home_only {
+        let mut shutdown = shutdown_rx.clone();
+        let _ = shutdown.wait_for(|s| *s).await;
+        Vec::new()
+    } else {
+        daemon.run(config.boards, shutdown_rx).await
+    };
+    // The event pump stops on shutdown; closing the endpoint ends the server.
+    if let Some(f) = slot.current() {
+        f.federation.close().await;
+    } // The WAL keeps every write either way; a blocked fold only leaves a
     // larger WAL file for the next start, so it is a warning, not a failure.
     if let Err(e) = store.call(|s| s.checkpoint()).await {
         tracing::warn!(error = %e, "could not fold the WAL back at shutdown");
@@ -165,6 +205,34 @@ async fn run(path: &Path) -> Result<(), String> {
     } else {
         Err(format!("boards stopped: {}", failed.join(", ")))
     }
+}
+
+/// Bind the machine's iroh endpoint and serve it: frames for boards this
+/// machine is home to go to the Bun host, wake events to local agents.
+async fn start_federation(
+    fc: &FederationConfig,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<Federated, String> {
+    let machine = Arc::new(machine_key(&fc.key)?);
+    let fed = Federation::bind(machine, BindOptions { relay: fc.relay }).await?;
+    tracing::info!(key_id = %fed.key_id(), "the machine's iroh endpoint is up; peers name it by this key_id");
+    let host = match &fc.host {
+        Some(h) => Some(HostClient::new(&h.origin, h.secret_file.clone())?),
+        None => None,
+    };
+    let service = Arc::new(HomeService::new(host));
+    let events = Arc::new(EventRouter::new());
+    // The server ends when the endpoint closes, the pump on shutdown.
+    let _server = fed.serve(Arc::new(Node {
+        home: service.clone(),
+        events: events.clone(),
+    }));
+    tokio::spawn(service.pump_events(fed.clone(), shutdown));
+    Ok(Federated {
+        federation: fed,
+        events,
+        poll: std::time::Duration::from_secs(120),
+    })
 }
 
 /// Wait for Ctrl-C, or on Unix also SIGTERM (what service managers send).
@@ -209,32 +277,71 @@ async fn claim(path: &Path, c: Claim) -> Result<(), String> {
         .call(move |s| current_home(s, &t))
         .await
         .map_err(|e| e.to_string())?;
-    // One more try after following a move.
+    // An iroh home is reached through this machine's own endpoint, bound for
+    // this one call the first time the home is an iroh home: at the start, or
+    // after following a move to one.
+    let slot = {
+        let fc = config.federation.clone();
+        FederationSlot::lazy(Arc::new(move || {
+            let fc = fc.clone();
+            Box::pin(async move {
+                let machine = Arc::new(machine_key(&fc.key)?);
+                let fed = Federation::bind(machine, BindOptions { relay: fc.relay }).await?;
+                Ok(Federated {
+                    federation: fed,
+                    events: Arc::new(EventRouter::new()),
+                    poll: std::time::Duration::from_secs(120),
+                })
+            })
+        }))
+    };
+    let fetcher = FederatedFetcher {
+        inner: Arc::new(HttpFetcher::new(endpoint.clone())?),
+        federation: slot.clone(),
+    }; // One more try after following a move.
     let mut followed = false;
-    loop {
-        let api = RmcpBoardApi::new(&endpoint, &home, &ticket.board, token.clone());
-        match pickup::claim(&store, &api, &c).await {
+    let result = loop {
+        let api: Arc<dyn BoardApi> = match iroh_home(&home) {
+            Some(key) => match slot.get().await {
+                Some(f) => Arc::new(IrohBoardApi::new(
+                    f.federation,
+                    key,
+                    &ticket.board,
+                    &ticket.key,
+                    &c.agent,
+                )),
+                None => break Err(format!("cannot reach the iroh home {home}")),
+            },
+            None => Arc::new(RmcpBoardApi::new(
+                &endpoint,
+                &home,
+                &ticket.board,
+                token.clone(),
+            )),
+        };
+        match pickup::claim(&store, api.as_ref(), &c).await {
             Ok((receipt, _)) => {
                 println!("{}", receipt.text);
-                return Ok(());
+                break Ok(());
             }
             Err(ClaimError::Api(e)) if e.is_moved() && !followed => {
                 followed = true;
-                let fetcher = HttpFetcher::new(endpoint.clone())?;
-                match refresh_home(&store, &fetcher, &ticket)
-                    .await
-                    .map_err(|e| e.to_string())?
-                {
-                    Refresh::Changed { to, .. } => home = to,
-                    other => return Err(format!("the board moved, but {other:?}")),
+                match refresh_home(&store, &fetcher, &ticket).await {
+                    Ok(Refresh::Changed { to, .. }) => home = to,
+                    Ok(other) => break Err(format!("the board moved, but {other:?}")),
+                    Err(e) => break Err(e.to_string()),
                 }
             }
             Err(ClaimError::Api(ApiError::Refused(r))) => {
-                return Err(serde_json::to_string(&r).unwrap_or_else(|_| r.to_string()));
+                break Err(serde_json::to_string(&r).unwrap_or_else(|_| r.to_string()));
             }
-            Err(e) => return Err(e.to_string()),
+            Err(e) => break Err(e.to_string()),
         }
+    };
+    if let Some(f) = slot.current() {
+        f.federation.close().await;
     }
+    result
 }
 
 async fn pickups(

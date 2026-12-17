@@ -8,7 +8,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Policy } from "../src/bun";
-import { FEDERATION_PATH, federationHandler, federationSecret, serveFederation } from "../src/federation-endpoint";
+import { EVENTS_PATH, FEDERATION_PATH, federationHandler, federationSecret, serveFederation } from "../src/federation-endpoint";
 import { Admission, DEFAULT_LIMITS } from "../src/admission";
 import { BoardHost, type HostOptions, ulid } from "../src/host";
 
@@ -248,6 +248,28 @@ describe.skipIf(!present)("federation endpoint", () => {
     } finally {
       server.stop(true);
     }
+  });
+
+  test("streams the host's wake events as JSON lines, behind the secret", async () => {
+    const host = await start();
+    const { board } = await host.create();
+    const handle = federationHandler({ host, secret: SECRET });
+    const get = (headers: Record<string, string> = {}) =>
+      handle(new Request(`http://127.0.0.1${EVENTS_PATH}`, { headers: { authorization: `Bearer ${SECRET}`, ...headers } }));
+    expect((await get({ authorization: "Bearer wrong" })).status).toBe(401);
+    expect((await handle(new Request(`http://127.0.0.1${EVENTS_PATH}`, { method: "POST" }))).status).toBe(405);
+
+    const res = await get();
+    expect(res.status).toBe(200);
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+    let text = decoder.decode((await reader.read()).value);
+    expect(text).toBe("\n");
+    await host.forward(LAPTOP, "alice", env(board, "m1"));
+    while (!text.includes("}")) text += decoder.decode((await reader.read()).value);
+    const line = text.split("\n").find((l) => l.length > 0)!;
+    expect(JSON.parse(line)).toMatchObject({ v: 1, board, recipient: "bob", dseq: 1, seq: 1, kind: "message" });
+    await reader.cancel();
   });
 
   test("federationSecret creates 32 random bytes once, owner-only, and reads them after", () => {

@@ -7,6 +7,8 @@
 //   in place of the token check.
 // - `query`: `inbox`, `ack` or `ready` for an agent, peer policy first.
 // - `home`: the board's newest home record, for a `query` with tool `home`.
+// - `GET /federation/events`: every wake event the host emits, one JSON line
+//   each, for the daemon to push to the machines that read that agent's inbox.
 //
 // The host does the rest of check 7: a board it never served is refused
 // with `wrong_board`, a moved one with `moved`.
@@ -35,7 +37,7 @@ type Json = Record<string, unknown>;
 
 export interface FederationEndpointOptions {
   /** The board host that serves the frames. */
-  host: Pick<BoardHost, "forward" | "query" | "home">;
+  host: Pick<BoardHost, "forward" | "query" | "home" | "subscribe">;
   /**
    * The bearer secret the daemon presents. At least 32 characters, no
    * whitespace. Keep it apart from every agent token: it lets the caller
@@ -50,6 +52,15 @@ export interface FederationEndpointOptions {
 
 /** The path the daemon posts to. */
 export const FEDERATION_PATH = "/federation";
+
+/** The path the daemon reads wake events from. */
+export const EVENTS_PATH = "/federation/events";
+
+/** Wake events a slow reader may fall behind by before newer ones are dropped. */
+export const EVENT_BUFFER = 1_000;
+
+/** How often an idle event stream sends an empty line, so the reader sees it alive. */
+export const EVENT_KEEPALIVE_MS = 15_000;
 
 /**
  * The largest request body accepted. A frame is at most 393,216 bytes
@@ -166,8 +177,10 @@ export function federationHandler(options: FederationEndpointOptions): (req: Req
   const allowed = hostName(options.bind ?? "127.0.0.1");
   return async (req) => {
     const url = new URL(req.url);
-    if (url.pathname !== FEDERATION_PATH) return new Response("not found", { status: 404 });
-    if (req.method !== "POST") return new Response("method not allowed", { status: 405, headers: { allow: "POST" } });
+    const events = url.pathname === EVENTS_PATH;
+    if (url.pathname !== FEDERATION_PATH && !events) return new Response("not found", { status: 404 });
+    const method = events ? "GET" : "POST";
+    if (req.method !== method) return new Response("method not allowed", { status: 405, headers: { allow: method } });
     const host = hostName(req.headers.get("host") ?? url.host);
     if (!isLoopback(host) && host !== allowed) return new Response("forbidden: host not allowed", { status: 403 });
     const m = /^Bearer[ \t]+(\S+)[ \t]*$/i.exec(req.headers.get("authorization") ?? "");
@@ -176,10 +189,45 @@ export function federationHandler(options: FederationEndpointOptions): (req: Req
     if (!m || !timingSafeEqual(digest(m[1]!), expected)) {
       return new Response("unauthorized", { status: 401, headers: { "www-authenticate": 'Bearer realm="federation"' } });
     }
+    if (events) return eventStream(options.host);
     const r = await body(req);
     if (r instanceof Response) return r;
     return serve(options.host, r);
   };
+}
+
+/**
+ * Every wake event the host emits from now on, one JSON line each. An
+ * empty line every EVENT_KEEPALIVE_MS keeps an idle stream visibly alive.
+ * Events are hints (an agent's inbox is the record), so a reader that
+ * falls EVENT_BUFFER events behind loses the newest ones rather than
+ * holding the host's memory.
+ */
+function eventStream(host: FederationEndpointOptions["host"]): Response {
+  const encoder = new TextEncoder();
+  let stop = () => {};
+  const stream = new ReadableStream<Uint8Array>(
+    {
+      start(controller) {
+        const push = (line: string) => {
+          if ((controller.desiredSize ?? 0) > 0) controller.enqueue(encoder.encode(`${line}\n`));
+        };
+        const unsubscribe = host.subscribe((event) => push(JSON.stringify(event)));
+        const keepalive = setInterval(() => push(""), EVENT_KEEPALIVE_MS);
+        stop = () => {
+          clearInterval(keepalive);
+          unsubscribe();
+        };
+        // The first byte tells the reader the stream is live.
+        push("");
+      },
+      cancel() {
+        stop();
+      },
+    },
+    { highWaterMark: EVENT_BUFFER },
+  );
+  return new Response(stream, { status: 200, headers: { "content-type": "application/x-ndjson", "cache-control": "no-store" } });
 }
 
 /**
@@ -189,7 +237,8 @@ export function federationHandler(options: FederationEndpointOptions): (req: Req
  */
 export function serveFederation(options: FederationEndpointOptions): ReturnType<typeof Bun.serve> {
   const fetch = federationHandler(options);
-  return Bun.serve({ hostname: options.bind ?? "127.0.0.1", port: options.port ?? 0, fetch, maxRequestBodySize: MAX_REQUEST_BYTES });
+  // No idle timeout: the event stream stays open while the daemon reads it.
+  return Bun.serve({ hostname: options.bind ?? "127.0.0.1", port: options.port ?? 0, fetch, maxRequestBodySize: MAX_REQUEST_BYTES, idleTimeout: 0 });
 }
 
 /**

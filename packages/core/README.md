@@ -91,6 +91,8 @@ serveFederation({ host, secret, port: 7466 });
 
 Status 200 means the body is the board's answer (`{"ok"}`, `{"duplicate"}`, an error body or `{"host_error"}`) for the daemon's reply frame. Any other status is the endpoint's own: 401 without the secret, 403 for a foreign Host header, 400 for a malformed request, 413 past the size limit.
 
+`GET /federation/events` streams the host's wake events (`host.subscribe`) as JSON lines, behind the same secret. The stream opens with an empty line and sends one about every 15 seconds while idle, so the daemon sees the connection is alive. A reader too slow to keep 1000 events buffered loses events, not the stream: events are hints, and the daemon sends each to the machines reading for its agent (spec section 12.5, "Wake events").
+
 - **Peer policy.** The board's `Policy.peer(machine, agent)` decides whether a machine may speak for an agent. No `peer` denies every federated call; a `peer` that throws fails the call as a host error, and nothing is written. `standalonePolicy` builds one from the config's `peers` rows (`@caravanserai/standalone`).
 - **Check 7.** A board this host never served is refused with `wrong_board`, a moved one with `moved`, before peer policy runs.
 - **Local only.** The endpoint binds a loopback address and refuses any other. Every request carries the secret as a bearer, compared in constant time; `federationSecret` creates it once (32 random bytes, owner-only file) and never overwrites it. The Host header must be a loopback name, against DNS rebinding.

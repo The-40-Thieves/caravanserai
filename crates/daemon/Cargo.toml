@@ -22,6 +22,7 @@ getrandom = "0.3"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+iroh = "1.7"
 partyline-client = { version = "0.5", features = ["tracing"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"] }
 rmcp = { version = "3.14", default-features = false, features = [
