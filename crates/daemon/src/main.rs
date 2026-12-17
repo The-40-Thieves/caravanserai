@@ -415,6 +415,7 @@ async fn pre_push(
     }
     let (config, store) = load(path)?;
     let mut refused = Vec::new();
+    let mut confirmed = Vec::new();
     for b in &cards {
         let pickup = match guard::held_pickup(&store, b) {
             Ok(p) => p,
@@ -431,6 +432,9 @@ async fn pre_push(
             continue;
         };
         let key = board.ticket.key.clone();
+        // Taken before the heartbeat leaves, so the lease it renews is held
+        // at least until `held_until` of this instant.
+        let sent = std::time::Instant::now();
         let outcome = at_home(&config, &store, &b.board, &pickup.agent, |api| {
             let (key, pickup) = (key.clone(), pickup.clone());
             async move {
@@ -441,10 +445,13 @@ async fn pre_push(
         })
         .await;
         match outcome {
-            Ok(Ok(_)) => eprintln!(
-                "caravanserai-daemon: card {} on board {} is held at lease epoch {}",
-                b.card, b.board, pickup.lease_epoch
-            ),
+            Ok(Ok(_)) => {
+                eprintln!(
+                    "caravanserai-daemon: card {} on board {} is held at lease epoch {}",
+                    b.card, b.board, pickup.lease_epoch
+                );
+                confirmed.push((b.clone(), guard::held_until(sent, lease_ms)));
+            }
             Ok(Err(ClaimError::Api(e))) => refused.push(guard::refusal(b, &e)),
             Ok(Err(e)) => refused.push(e.to_string()),
             Err(e) => refused.push(format!(
@@ -452,6 +459,14 @@ async fn pre_push(
                 b.board, b.card
             )),
         }
+    }
+    // Checking later cards can take longer than an earlier card's lease
+    // (a rate-limit wait), so each must still be held now.
+    for b in guard::lapsed(&confirmed, std::time::Instant::now()) {
+        refused.push(format!(
+            "the lease on card {} on board {} may have passed while later cards were checked; push again",
+            b.card, b.board
+        ));
     }
     if refused.is_empty() {
         Ok(())

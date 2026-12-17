@@ -247,7 +247,9 @@ Anything else refuses the push: a `stale_lease` or `not_holder` refusal, any oth
 
 The board rate-limits heartbeats sent too soon after the last renewal: within a tenth of the lease, which is 30 seconds at the default. A push right after a claim or heartbeat therefore waits the `retry_after_ms` the home gives, then asks again, up to `--max-wait-ms` in all (default 60,000). Past that, the push is refused. `rate_limited` never counts as a pass.
 
-Branches with no card pass, unless `--require-card` is given. Tags and other refs that are not branches always pass. Deleting a remote branch is checked against the deleted branch's binding. The agent needs a `card.heartbeat` edge, which a holder needs anyway.
+Each update is checked against the remote branch it writes or deletes, whatever the source (`git push origin HEAD:feat`, a tag, a revision), and also against the local branch pushed when that branch is tied to a card. An update whose branches have no card passes, unless `--require-card` is given and the remote ref is a branch. Tags and other refs pushed from no bound branch always pass. The agent needs a `card.heartbeat` edge, which a holder needs anyway.
+
+With several cards, they are checked in turn. A later card's rate-limit wait can outlast an earlier card's lease, so after the last check the guard refuses the push if any earlier lease may have passed since its heartbeat. It counts each lease from just before that heartbeat was sent, using `--lease-ms` or the 5-minute default. A home that answers `rate_limited` with no wait still costs at least 100 ms per try against `--max-wait-ms`.
 
 The check runs once, just before the push. A lease that passes while the push is in flight is not caught. Warning about pushes that touch files another claimed card covers needs agent-graph metadata (THE-1936) and is not built yet.
 ## Waking agents

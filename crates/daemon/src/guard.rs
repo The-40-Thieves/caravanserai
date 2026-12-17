@@ -24,13 +24,15 @@
 //!
 //! Any refusal, and any failure to reach the home or read its answer,
 //! refuses the push: the guard fails closed (design 0001 D5). Branches with
-//! no card pass unless the hook asks for every branch to have one. Tags and
-//! other refs are not branches and always pass.
+//! no card pass unless the hook asks for every branch to have one. An
+//! update is checked against the remote branch it writes (whatever the
+//! source, `HEAD` or a tag included) and against the local branch pushed.
+//! Updates of tags and other refs from no bound branch pass.
 //!
 //! The guard checks the lease once, just before the push. A lease that
 //! passes during the push itself is not caught; git has no later hook.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use caravanserai_core::federation::verify_receipt;
 use caravanserai_core::{hash, jcs};
@@ -39,6 +41,31 @@ use serde_json::{Value, json};
 use crate::api::{ApiError, BoardApi, Receipt};
 use crate::federation::from_json;
 use crate::store::{Pickup, Store};
+
+/// The shortest wait between two tries of a rate-limited check.
+pub const MIN_RETRY: Duration = Duration::from_millis(100);
+
+/// The lease a heartbeat with no `lease_ms` renews to (spec 6.4).
+pub const DEFAULT_LEASE_MS: u64 = 300_000;
+
+/// How long a lease confirmed by a heartbeat sent at `sent` stays held, at
+/// the least: the home set its expiry to its own now + `lease_ms`, and its
+/// now was no earlier than `sent`.
+pub fn held_until(sent: Instant, lease_ms: Option<u64>) -> Instant {
+    sent + Duration::from_millis(lease_ms.unwrap_or(DEFAULT_LEASE_MS))
+}
+
+/// The confirmed cards whose leases may have passed by `now`. A push that
+/// checks several cards in turn can wait on a later one's rate limit for
+/// longer than an earlier one's lease, so every confirmation must still
+/// hold when the last one is done.
+pub fn lapsed(confirmed: &[(Binding, Instant)], now: Instant) -> Vec<&Binding> {
+    confirmed
+        .iter()
+        .filter(|(_, until)| now >= *until)
+        .map(|(b, _)| b)
+        .collect()
+}
 
 /// One line of the pre-push hook's standard input.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,19 +82,31 @@ impl Update {
         !self.local_sha.is_empty() && self.local_sha.bytes().all(|b| b == b'0')
     }
 
-    /// The branch whose binding applies: the local branch pushed, or for a
-    /// delete the remote branch deleted. `None` for anything not under
-    /// `refs/heads/` (tags, notes).
-    pub fn branch(&self) -> Option<&str> {
-        let r = if self.is_delete() {
-            &self.remote_ref
-        } else {
-            &self.local_ref
-        };
-        r.strip_prefix("refs/heads/").filter(|b| !b.is_empty())
+    /// The remote branch the update writes or deletes. `None` when the
+    /// remote ref is not under `refs/heads/` (tags, notes).
+    pub fn target(&self) -> Option<&str> {
+        branch_name(&self.remote_ref)
+    }
+
+    /// The branches whose bindings apply: the remote branch updated, and the
+    /// local branch pushed when the source is one. git gives the source as
+    /// it was written (`HEAD`, a tag, a revision), so the target is what
+    /// decides; a bound local branch pushed elsewhere is checked as well.
+    pub fn branches(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self.target().into_iter().collect();
+        if !self.is_delete()
+            && let Some(local) = branch_name(&self.local_ref)
+            && !names.contains(&local)
+        {
+            names.push(local);
+        }
+        names
     }
 }
 
+fn branch_name(r: &str) -> Option<&str> {
+    r.strip_prefix("refs/heads/").filter(|b| !b.is_empty())
+}
 /// Read the hook's standard input: one `<local ref> <local sha> <remote
 /// ref> <remote sha>` line per ref to update.
 pub fn parse_updates(stdin: &str) -> Result<Vec<Update>, String> {
@@ -103,8 +142,9 @@ pub trait Bindings {
     fn binding(&self, branch: &str) -> Result<Option<Binding>, String>;
 }
 
-/// The cards to check for a push, each once, in order. With `require`, a
-/// pushed branch that has no card refuses the push.
+/// The cards to check for a push, each once, in order. With `require`, an
+/// update of a remote branch where neither it nor the local branch pushed
+/// has a card refuses the push.
 pub fn plan(
     updates: &[Update],
     bindings: &dyn Bindings,
@@ -112,19 +152,22 @@ pub fn plan(
 ) -> Result<Vec<Binding>, String> {
     let mut cards: Vec<Binding> = Vec::new();
     for u in updates {
-        let Some(branch) = u.branch() else { continue };
-        match bindings.binding(branch)? {
-            Some(b) => {
+        let mut bound = false;
+        for branch in u.branches() {
+            if let Some(b) = bindings.binding(branch)? {
+                bound = true;
                 if !cards.contains(&b) {
                     cards.push(b);
                 }
             }
-            None if require => {
-                return Err(format!(
-                    "branch {branch} is not tied to a card; set branch.{branch}.caravanserai-card"
-                ));
-            }
-            None => {}
+        }
+        if require
+            && !bound
+            && let Some(target) = u.target()
+        {
+            return Err(format!(
+                "branch {target} is not tied to a card; set branch.{target}.caravanserai-card"
+            ));
         }
     }
     cards.sort();
@@ -189,7 +232,9 @@ pub async fn confirm(
                     .as_ref()
                     .and_then(|d| d.get("retry_after_ms"))
                     .and_then(serde_json::Value::as_u64)
-                    .map(Duration::from_millis);
+                    // Never retry sooner than MIN_RETRY, so a home that
+                    // keeps saying 0 ms still uses up the wait budget.
+                    .map(|ms| Duration::from_millis(ms).max(MIN_RETRY));
                 match after {
                     Some(after) if waited + after <= max_wait => {
                         tokio::time::sleep(after).await;

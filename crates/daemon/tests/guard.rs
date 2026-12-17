@@ -5,12 +5,12 @@ mod common;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use caravanserai_daemon::api::{ApiError, Refusal};
 use caravanserai_daemon::guard::{
-    Binding, Bindings, Update, confirm, heartbeat_envelope, held_pickup, parse_updates, plan,
-    refusal,
+    Binding, Bindings, MIN_RETRY, Update, confirm, heartbeat_envelope, held_pickup, held_until,
+    lapsed, parse_updates, plan, refusal,
 };
 use caravanserai_daemon::store::{Pickup, Store};
 use common::{B, FakeBoard, HeartbeatCall, board_key, h, other_prev, sign_receipt, test_key};
@@ -98,10 +98,11 @@ fn hook_lines_are_read_and_branches_found() {
     );
     let updates = parse_updates(&stdin).unwrap();
     assert_eq!(updates.len(), 3);
-    assert_eq!(updates[0].branch(), Some("feat"));
+    assert_eq!(updates[0].branches(), ["feat"]);
     assert!(updates[1].is_delete());
-    assert_eq!(updates[1].branch(), Some("old"));
-    assert_eq!(updates[2].branch(), None);
+    assert_eq!(updates[1].branches(), ["old"]);
+    assert_eq!(updates[2].target(), None);
+    assert!(updates[2].branches().is_empty());
     assert!(parse_updates("refs/heads/feat only-two").is_err());
     assert_eq!(parse_updates("").unwrap(), vec![]);
 }
@@ -321,4 +322,65 @@ async fn a_rate_limit_longer_than_the_wait_refuses_the_push() {
         card: "THE-1".into(),
     };
     assert!(refusal(&b, &e).contains("push again shortly"));
+}
+
+#[test]
+fn a_push_is_checked_against_the_branch_it_writes_whatever_the_source() {
+    let bindings = Fixed(HashMap::from([("feat".to_owned(), bound("THE-1"))]));
+    // `git push origin HEAD:feat`, a tag pushed into a branch, and an
+    // unbound local branch pushed into a bound one.
+    for source in ["HEAD", "refs/tags/v1", "refs/heads/scratch", "main~2"] {
+        let updates = [update(source, SHA, "refs/heads/feat")];
+        let cards = plan(&updates, &bindings, false).unwrap();
+        assert_eq!(cards.len(), 1, "{source}");
+        assert_eq!(cards[0].card, "THE-1");
+    }
+}
+
+#[test]
+fn a_bound_local_branch_pushed_elsewhere_is_checked_too() {
+    let bindings = Fixed(HashMap::from([("scratch".to_owned(), bound("THE-1"))]));
+    let updates = [update("refs/heads/scratch", SHA, "refs/heads/feature-x")];
+    assert_eq!(plan(&updates, &bindings, true).unwrap().len(), 1);
+}
+
+#[test]
+fn required_cards_apply_to_symbolic_sources() {
+    let bindings = Fixed(HashMap::new());
+    let updates = [update("HEAD", SHA, "refs/heads/feat")];
+    let e = plan(&updates, &bindings, true).unwrap_err();
+    assert!(e.contains("branch feat is not tied to a card"), "{e}");
+}
+
+#[tokio::test]
+async fn a_zero_retry_after_still_uses_up_the_wait() {
+    let p = pickup("THE-1", 3, 10);
+    let board = board_replying(|_| Err(rate_limited(0)));
+    let e = confirm(board.as_ref(), &test_key(), &p, None, WAIT)
+        .await
+        .unwrap_err();
+    assert!(matches!(&e, ApiError::Refused(r) if r.code == "rate_limited"));
+    // One try, then one more per MIN_RETRY that fits in WAIT.
+    let most = 1 + (WAIT.as_millis() / MIN_RETRY.as_millis()) as usize;
+    assert_eq!(board.heartbeats.lock().unwrap().len(), most);
+}
+
+#[test]
+fn a_lease_confirmed_earlier_lapses_after_its_length() {
+    let start = Instant::now();
+    let b = |card: &str| Binding {
+        board: B.into(),
+        card: card.into(),
+    };
+    let confirmed = [
+        (b("THE-1"), held_until(start, Some(20_000))),
+        (b("THE-2"), held_until(start, None)),
+    ];
+    assert!(lapsed(&confirmed, start + Duration::from_secs(19)).is_empty());
+    let gone = lapsed(&confirmed, start + Duration::from_secs(31));
+    assert_eq!(gone, [&confirmed[0].0]);
+    assert_eq!(
+        lapsed(&confirmed, start + Duration::from_secs(300)).len(),
+        2
+    );
 }
