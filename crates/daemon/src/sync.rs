@@ -11,6 +11,10 @@
 //! rest reach the dispatcher once the agent acks. A sync that hits that
 //! limit logs a warning, so it is never silent, and [`SyncReport::pending`]
 //! tells the caller to read again later, as an ack emits no wake event.
+//!
+//! Every receipt on the page is checked first ([`crate::receipts`]). A page
+//! with a receipt that fails a check is not dispatched, and the sync fails
+//! with [`SyncError::Receipt`], which stops the board.
 
 use std::io::Write as _;
 
@@ -19,6 +23,7 @@ use serde::Serialize;
 
 use crate::BoxFut;
 use crate::api::{ApiError, BoardApi, InboxItem};
+use crate::receipts::Bad;
 use crate::store::{Store, StoreError};
 
 /// Whose deliveries a dispatch carries.
@@ -148,6 +153,9 @@ pub enum SyncError {
     /// The page's delivery epoch is not a ULID (spec 9.2). Nothing on the page
     /// is stored or dispatched, and the epoch's text is not logged.
     BadEpoch,
+    /// A receipt on the page failed a check. Nothing on the page is
+    /// dispatched; the board cannot be trusted any more.
+    Receipt(Bad),
 }
 
 impl std::fmt::Display for SyncError {
@@ -159,6 +167,7 @@ impl std::fmt::Display for SyncError {
             SyncError::BadEpoch => {
                 f.write_str("inbox: the home's delivery epoch is not a ULID; skipped the page")
             }
+            SyncError::Receipt(bad) => bad.fmt(f),
         }
     }
 }
@@ -174,13 +183,15 @@ impl From<StoreError> for SyncError {
 /// The most deliveries one `inbox` call returns: the schema's maximum.
 pub const INBOX_LIMIT: u32 = 200;
 
-/// Read `agent`'s inbox on `board`, through the board's home `home`, and
-/// dispatch what is new.
+/// Read `agent`'s inbox on `board`, through the board's home `home`, check
+/// its receipts against `board_key` (the ticket's), and dispatch what is
+/// new.
 pub async fn sync(
     store: &Store,
     api: &dyn BoardApi,
     dispatcher: &dyn Dispatcher,
     board: &str,
+    board_key: &str,
     agent: &str,
     home: &str,
 ) -> Result<SyncReport, SyncError> {
@@ -191,6 +202,16 @@ pub async fn sync(
     if !is_board_id(&page.epoch) {
         return Err(SyncError::BadEpoch);
     }
+    let mut seen = Vec::with_capacity(page.items.len());
+    for item in &page.items {
+        seen.push(crate::receipts::read(item, board, board_key).map_err(SyncError::Receipt)?);
+    }
+    seen.sort_by_key(|s| s.dseq);
+    let (b, a, e) = (board.to_owned(), agent.to_owned(), page.epoch.clone());
+    store
+        .call(move |s| s.check_receipts(&b, &a, &e, &seen))
+        .await?
+        .map_err(SyncError::Receipt)?;
     let pending = page.items.len();
     let full = pending >= INBOX_LIMIT as usize;
     let (b, a) = (board.to_owned(), agent.to_owned());

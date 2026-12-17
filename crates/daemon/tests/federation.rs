@@ -344,8 +344,8 @@ fn growing_inbox(request: &Value) -> Value {
         (Some("query"), Some("inbox")) => {
             let items: Vec<Value> = (1..=top)
                 .map(|d| {
-                    json!({"dseq": d, "envelope": common::envelope("message", None, &format!("m-{d}")),
-                           "receipt": {"seq": d + 100}})
+                    let it = common::item(d, "message", None);
+                    json!({"dseq": d, "envelope": it.envelope, "receipt": it.receipt})
                 })
                 .collect();
             json!({"ok": {"epoch": common::EPOCH, "cursor": 0, "items": items}})
@@ -496,7 +496,8 @@ fn one_delivery(request: &Value) -> Value {
     match (request["op"].as_str(), request["tool"].as_str()) {
         (Some("query"), Some("inbox")) => {
             json!({"ok": {"epoch": common::EPOCH, "cursor": 0, "items": [
-                {"dseq": 1, "envelope": common::envelope("message", None, "m-1"), "receipt": {"seq": 101}}
+                {"dseq": 1, "envelope": common::item(1, "message", None).envelope,
+                 "receipt": common::item(1, "message", None).receipt}
             ]}})
         }
         _ => Value::String("\n".into()),

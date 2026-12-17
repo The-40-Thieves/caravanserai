@@ -399,6 +399,30 @@ async fn the_inbox_is_read_again_once_the_stream_opens() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forged_receipt_stops_the_board() {
+    let (_, key) = board_key(7);
+    let (port, mut conns) = server().await;
+    let mut forged = item(1, "assign", Some("THE-1"));
+    forged.receipt = common::sign_receipt(
+        &board_key(8).0,
+        &common::receipt_body(102, &forged.envelope, &common::other_prev()),
+    );
+    let board = FakeBoard::with_page(EPOCH, vec![forged]);
+    let rig = start_on(home(port), &key, Duration::from_millis(100), board);
+    let _conn = next(&mut conns).await;
+    // No shutdown: the board stops by itself, naming the check.
+    let end = tokio::time::timeout(Duration::from_secs(10), rig.run)
+        .await
+        .expect("the board did not stop")
+        .unwrap();
+    match end {
+        BoardEnd::BadReceipt(why) => assert!(why.contains("signature"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(rig.recorder.dseqs().is_empty(), "nothing was dispatched");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_inbox_that_holds_deliveries_is_read_again_without_a_wake() {
     let (_, key) = board_key(7);
     let (port, mut conns) = server().await;

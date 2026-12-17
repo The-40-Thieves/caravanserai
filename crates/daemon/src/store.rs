@@ -10,6 +10,9 @@
 //!   agent, with the delivery epoch it belongs to (section 9.2).
 //! * `pickups`: which session claimed which card, under which lease epoch and
 //!   claim receipt. This is the join key agent-graph reads (THE-1936).
+//! * `receipts_seen` and `receipt_order`: the hash of each receipt seen per
+//!   board and `seq`, and the last receipt checked per agent, for the
+//!   receipt checks ([`crate::receipts`]).
 //!
 //! The methods are blocking. Async code runs them through [`Store::call`],
 //! which moves the work to tokio's blocking pool.
@@ -23,7 +26,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
 /// The schema version this build writes.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// A store failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,6 +133,24 @@ CREATE INDEX pickups_by_card ON pickups (board, card);
 CREATE INDEX pickups_by_session ON pickups (session);
 ";
 
+/// Version 2: the receipt checks.
+const RECEIPTS: &str = "
+CREATE TABLE receipts_seen (
+    board TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    hash TEXT NOT NULL,
+    PRIMARY KEY (board, seq)
+);
+CREATE TABLE receipt_order (
+    board TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    epoch TEXT NOT NULL,
+    dseq INTEGER NOT NULL,
+    seq INTEGER NOT NULL,
+    PRIMARY KEY (board, agent)
+);
+";
+
 /// Create `dir` private to this user, or check that an existing one is.
 /// Missing parents are created with the default mode; only `dir` itself is
 /// made private.
@@ -214,10 +235,15 @@ impl Store {
         match version {
             None => {
                 tx.execute_batch(SCHEMA)?;
+                tx.execute_batch(RECEIPTS)?;
                 tx.execute(
                     "INSERT INTO schema_version (version) VALUES (?1)",
                     [SCHEMA_VERSION],
                 )?;
+            }
+            Some(1) => {
+                tx.execute_batch(RECEIPTS)?;
+                tx.execute("UPDATE schema_version SET version = ?1", [SCHEMA_VERSION])?;
             }
             Some(SCHEMA_VERSION) => {}
             Some(v) => {
@@ -344,6 +370,135 @@ impl Store {
             params![board, agent, epoch, dseq],
         )?;
         Ok(())
+    }
+
+    /// Run the receipt checks that compare `page` (one inbox page of
+    /// `agent`, in `dseq` order, each receipt already through
+    /// [`crate::receipts::read`]) with the receipts seen before, and with
+    /// each other. When every check passes, remember the page's receipts;
+    /// when one fails, change nothing. One transaction, so two agents' pages
+    /// are checked one after the other.
+    pub fn check_receipts(
+        &self,
+        board: &str,
+        agent: &str,
+        epoch: &str,
+        page: &[crate::receipts::Seen],
+    ) -> Result<Result<(), crate::receipts::Bad>> {
+        use std::collections::HashMap;
+
+        use crate::receipts::{Bad, Check, KEPT};
+
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let stored_hash = |seq: i64| -> Result<Option<String>> {
+            Ok(tx
+                .query_row(
+                    "SELECT hash FROM receipts_seen WHERE board = ?1 AND seq = ?2",
+                    params![board, seq],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        };
+        let bad = |check, dseq, reason: String| {
+            Ok(Err(Bad {
+                check,
+                dseq,
+                reason,
+            }))
+        };
+
+        // Forks: within the page, then against what was seen before.
+        let mut hashes: HashMap<i64, &str> = HashMap::new();
+        for s in page {
+            if let Some(h) = hashes.insert(s.seq, &s.hash)
+                && h != s.hash
+            {
+                return bad(
+                    Check::Fork,
+                    s.dseq,
+                    format!("two receipts with seq {} differ", s.seq),
+                );
+            }
+        }
+        for s in page {
+            if let Some(h) = stored_hash(s.seq)?
+                && h != s.hash
+            {
+                return bad(
+                    Check::Fork,
+                    s.dseq,
+                    format!("seq {} differs from the receipt seen before", s.seq),
+                );
+            }
+        }
+        // prev, where the receipt before is known.
+        for s in page {
+            let before = match hashes.get(&(s.seq - 1)) {
+                Some(h) => Some((*h).to_owned()),
+                None => stored_hash(s.seq - 1)?,
+            };
+            if let Some(h) = before
+                && h != s.prev
+            {
+                return bad(
+                    Check::Prev,
+                    s.dseq,
+                    format!("prev is not the hash of receipt {}", s.seq - 1),
+                );
+            }
+        }
+        // seq rises with dseq in one agent's inbox, across pages of one epoch.
+        let mut last: Option<(i64, i64)> = tx
+            .query_row(
+                "SELECT epoch, dseq, seq FROM receipt_order WHERE board = ?1 AND agent = ?2",
+                [board, agent],
+                |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .filter(|(e, _, _)| e == epoch)
+            .map(|(_, d, s)| (d, s));
+        for s in page {
+            if let Some((dseq, seq)) = last {
+                if s.dseq.cmp(&dseq) != s.seq.cmp(&seq) {
+                    return bad(
+                        Check::Seq,
+                        s.dseq,
+                        format!(
+                            "seq {} at dseq {} does not follow seq {seq} at dseq {dseq}",
+                            s.seq, s.dseq
+                        ),
+                    );
+                }
+                if s.dseq <= dseq {
+                    continue;
+                }
+            }
+            last = Some((s.dseq, s.seq));
+        }
+
+        for s in page {
+            tx.execute(
+                "INSERT INTO receipts_seen (board, seq, hash) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (board, seq) DO NOTHING",
+                params![board, s.seq, s.hash],
+            )?;
+        }
+        if let Some((dseq, seq)) = last {
+            tx.execute(
+                "INSERT INTO receipt_order (board, agent, epoch, dseq, seq) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (board, agent) DO UPDATE SET epoch = ?3, dseq = ?4, seq = ?5",
+                params![board, agent, epoch, dseq, seq],
+            )?;
+        }
+        if let Some(top) = page.iter().map(|s| s.seq).max() {
+            tx.execute(
+                "DELETE FROM receipts_seen WHERE board = ?1 AND seq <= ?2",
+                params![board, top - KEPT],
+            )?;
+        }
+        tx.commit()?;
+        Ok(Ok(()))
     }
 
     /// Record a pickup. Returns false when this claim receipt is already

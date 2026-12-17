@@ -188,6 +188,8 @@ Apparitor's warning: when policy is keyed on one identifier and the attacker can
   - Two receipts with the same `board` and `seq` and different bodies are a fork (spec 12.4). The daemon keeps the hash of each receipt it has seen for long enough to notice one.
 
   This makes every daemon a partial verifier at the cost of one signature check per receipt. It catches forged and forked receipts, not dropped ones; full chain checks need either a tool that reads receipts by `seq` (a later version) or co-signing.
+
+  Built in THE-2006 (`crates/daemon/src/receipts.rs`). In one agent's inbox the board makes one delivery per commit, in commit order, so the daemon checks that `seq` rises with `dseq` there; across agents the `seq`s interleave and only the fork and `prev` checks apply. It also checks `envelope` against the delivered envelope (spec 8.5 check 7) and the all-zero `prev` of `seq` 1. It keeps the newest 100,000 receipt hashes per board in its state file.
 - `move()` callers must call `releaseKey()` after the new home has committed its first write. The host logs a warning while a moved board still holds a seed (F-11). Transporting the seed (encrypt to the new home's key) is part of THE-1929.
 
 ### T6. Prompt injection carried in message payloads
@@ -328,7 +330,7 @@ Five findings are High. Two are code changes in the daemon (F-02, F-03). F-17 is
 
 ### 7.1 Where the findings stand
 
-As of 2026-12-16. Every High finding except the audit is fixed.
+As of 2026-12-17. Every High finding except the audit is fixed.
 
 | Finding | State | Ticket |
 | -- | -- | -- |
@@ -339,7 +341,7 @@ As of 2026-12-16. Every High finding except the audit is fixed.
 | F-07, F-13, F-14, F-16 | Fixed | THE-2004 |
 | F-08 | Fixed (docs) | THE-2005 |
 | F-09 | Open | THE-1928 |
-| F-10 | Open: the daemon's receipt checks, and co-signing | THE-2006; THE-1925 |
+| F-10 | Daemon's receipt checks fixed; co-signing open | THE-2006; THE-1925 |
 | F-11 | Warning fixed; encrypted seed transfer open | THE-2005; THE-1929 |
 | F-12, F-15 | Fixed (docs) | THE-2001 |
 | F-17 | Fixed | THE-2002 |

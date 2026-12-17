@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use caravanserai_core::{HOME_DOMAIN, b64url, jcs};
+use caravanserai_core::{HOME_DOMAIN, RECEIPT_DOMAIN, b64url, hash, jcs};
 use caravanserai_daemon::BoxFut;
 use caravanserai_daemon::api::{
     AckOutput, ApiError, BoardApi, InboxItem, InboxPage, ReadyCard, Receipt,
@@ -48,12 +48,51 @@ pub fn envelope(kind: &str, card: Option<&str>, message_id: &str) -> Value {
     e
 }
 
+/// An inbox item with a receipt signed by the test board key. Its `seq` is
+/// `2 * dseq + 100`: rising with `dseq`, and never next to another item's,
+/// so the `prev` check never applies to these.
 pub fn item(dseq: i64, kind: &str, card: Option<&str>) -> InboxItem {
+    let envelope = envelope(kind, card, &format!("m-{dseq}"));
+    let receipt = receipt(2 * dseq + 100, &envelope, &other_prev());
     InboxItem {
         dseq,
-        envelope: envelope(kind, card, &format!("m-{dseq}")),
-        receipt: json!({ "seq": dseq + 100 }),
+        envelope,
+        receipt,
     }
+}
+
+/// H of a JSON value, as the core computes it.
+pub fn h(v: &Value) -> String {
+    hash(&jcs::parse_plain(v.to_string().as_bytes()).unwrap())
+}
+
+/// A `prev` that is no receipt's hash.
+pub fn other_prev() -> String {
+    format!("sha256:{}", "1".repeat(64))
+}
+
+/// The body of a receipt for `envelope` at `seq` (spec section 8.1).
+pub fn receipt_body(seq: i64, envelope: &Value, prev: &str) -> Value {
+    let (_, key) = board_key(7);
+    json!({
+        "v": 1, "board": B, "seq": seq, "sender": envelope["sender"],
+        "message_id": envelope["message_id"], "envelope": h(envelope), "prev": prev,
+        "committed_at": 1_797_035_468_174_i64, "key": key
+    })
+}
+
+/// `body` signed with `k` (section 8.3).
+pub fn sign_receipt(k: &SigningKey, body: &Value) -> Value {
+    let mut msg = RECEIPT_DOMAIN.to_vec();
+    msg.extend_from_slice(canonical(&body.to_string()).as_bytes());
+    let mut signed = body.clone();
+    signed["sig"] = json!(b64url(&k.sign(&msg).to_bytes()));
+    signed
+}
+
+/// A receipt for `envelope` at `seq`, signed by the test board key.
+pub fn receipt(seq: i64, envelope: &Value, prev: &str) -> Value {
+    sign_receipt(&board_key(7).0, &receipt_body(seq, envelope, prev))
 }
 
 /// One recorded claim: message ID, card, generation, lease_ms.
@@ -252,6 +291,11 @@ impl HomeFetcher for FakeFetcher {
                 .unwrap_or_else(|| Err(format!("no record at {home}")))
         })
     }
+}
+
+/// The key_id of the test board key, `board_key(7)`.
+pub fn test_key() -> String {
+    board_key(7).1
 }
 
 /// A board key: the signing key and its key_id.

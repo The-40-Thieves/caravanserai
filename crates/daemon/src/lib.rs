@@ -35,6 +35,7 @@ pub mod daemon;
 pub mod federation;
 pub mod home;
 pub mod pickup;
+pub mod receipts;
 pub mod store;
 pub mod sync;
 pub mod wake;

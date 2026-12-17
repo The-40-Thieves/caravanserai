@@ -280,6 +280,7 @@ impl Daemon {
                 agents.spawn(self.clone().run_agent(
                     id.clone(),
                     home.clone(),
+                    ticket.key.clone(),
                     agent,
                     stop_rx.clone(),
                     signal_tx.clone(),
@@ -291,8 +292,16 @@ impl Daemon {
                 tokio::select! {
                     () = stopped(&mut shutdown) => break Next::Shutdown,
                     signal = signals.recv() => {
-                        let Some(Signal::CheckHome { agent, closed }) = signal else {
-                            break Next::Idle;
+                        let (agent, closed) = match signal {
+                            None => break Next::Idle,
+                            Some(Signal::BadReceipt { agent, why }) => {
+                                tracing::error!(
+                                    board = %id, %agent, %home, error = %why,
+                                    "a receipt from the board failed a check; stopping the board"
+                                );
+                                break Next::BadReceipt(why);
+                            }
+                            Some(Signal::CheckHome { agent, closed }) => (agent, closed),
                         };
                         match refresh_home(&self.store, self.fetcher.as_ref(), &ticket).await {
                             Ok(Refresh::Changed { from, to }) => {
@@ -330,6 +339,7 @@ impl Daemon {
                 Next::Restart => continue,
                 Next::Shutdown => return BoardEnd::Shutdown,
                 Next::Fork => return BoardEnd::Fork,
+                Next::BadReceipt(why) => return BoardEnd::BadReceipt(why),
                 Next::Idle => {
                     tracing::error!(board = %id, "every subscription on this board has stopped");
                     return BoardEnd::Stopped;
@@ -342,6 +352,7 @@ impl Daemon {
         self,
         board: String,
         home: String,
+        board_key: String,
         agent: AgentConfig,
         mut stop: watch::Receiver<bool>,
         signals: mpsc::UnboundedSender<Signal>,
@@ -351,6 +362,7 @@ impl Daemon {
         let (done_tx, done_rx) = watch::channel(false);
         let mut syncer = tokio::spawn(self.clone().syncer(
             board.clone(),
+            board_key,
             agent.id.clone(),
             home.clone(),
             api,
@@ -439,6 +451,7 @@ impl Daemon {
         let (done_tx, done_rx) = watch::channel(false);
         let mut syncer = tokio::spawn(self.clone().syncer(
             board.clone(),
+            board_key.clone(),
             agent.id.clone(),
             home.clone(),
             api,
@@ -493,6 +506,7 @@ impl Daemon {
     async fn syncer(
         self,
         board: String,
+        board_key: String,
         agent: String,
         home: String,
         api: Arc<dyn BoardApi>,
@@ -522,6 +536,7 @@ impl Daemon {
                 api.as_ref(),
                 self.dispatcher.as_ref(),
                 &board,
+                &board_key,
                 &agent,
                 &home,
             )
@@ -542,6 +557,17 @@ impl Daemon {
                     } else {
                         idle = 0;
                     }
+                }
+                Err(SyncError::Receipt(bad)) => {
+                    // Retrying cannot help: the board signed something it
+                    // should not have, or someone else did. Tell the board
+                    // supervisor, which stops the board, and read no more.
+                    let _ = signals.send(Signal::BadReceipt {
+                        agent: agent.clone(),
+                        why: bad.to_string(),
+                    });
+                    let _ = done.wait_for(|d| *d).await;
+                    return;
                 }
                 Err(e) => {
                     failures = failures.saturating_add(1);
@@ -778,18 +804,23 @@ pub enum BoardEnd {
     Stopped,
     /// The store failed.
     Failed(String),
+    /// A receipt from the board failed a check ([`crate::receipts`]).
+    BadReceipt(String),
 }
 
 enum Signal {
     /// Check whether the board moved. `closed` is true for a 4403 close,
     /// false for a `moved` refusal.
     CheckHome { agent: String, closed: bool },
+    /// A receipt failed a check: stop the board.
+    BadReceipt { agent: String, why: String },
 }
 
 enum Next {
     Restart,
     Shutdown,
     Fork,
+    BadReceipt(String),
     Idle,
 }
 
