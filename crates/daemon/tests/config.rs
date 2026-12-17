@@ -165,6 +165,23 @@ fn an_iroh_board_is_served_with_no_token() {
 fn an_iroh_board_takes_no_token_dial_or_command_wake() {
     let token = Config::parse(&iroh_board("token_env = \"T\""), Path::new(".")).unwrap_err();
     assert!(token.contains("takes no token"), "{token}");
+    // Command and A2A agents would need a token to reach the board; an ACP
+    // session reaches it through the daemon.
+    for wake in [
+        "adapter = \"command\"\ncommand = \"x\"",
+        "adapter = \"a2a\"\nurl = \"https://agent.example/\"",
+    ] {
+        let text = iroh_board(&format!("[boards.agents.wake]\n{wake}"));
+        let err = Config::parse(&text, Path::new(".")).unwrap_err();
+        assert!(err.contains("stdout or over acp"), "{wake}: {err}");
+    }
+    let acp =
+        iroh_board("[boards.agents.wake]\nadapter = \"acp\"\ncommand = \"agent\"\ncwd = \"work\"");
+    let c = Config::parse(&acp, Path::new(".")).unwrap().config;
+    assert!(matches!(
+        c.boards[0].agents[0].wake,
+        caravanserai_daemon::config::WakeConfig::Acp(_)
+    ));
     let dial = iroh_board("").replace(
         "[[boards.agents]]",
         "dial = \"http://127.0.0.1:1\"\n[[boards.agents]]",

@@ -552,3 +552,235 @@ async fn an_iroh_agent_whose_reader_dies_stops_its_board() {
         .expect("the board should stop when its only reader dies");
     assert_eq!(ends, [(BOARD.to_owned(), BoardEnd::Stopped)]);
 }
+
+/// One JSON-RPC exchange with the proxy as an agent would make it.
+async fn rpc(url: &str, auth: &str, body: Value) -> (u16, Option<Value>) {
+    let r = reqwest::Client::new()
+        .post(url)
+        .header("authorization", auth)
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .body(body.to_string())
+        .send()
+        .await
+        .unwrap();
+    let status = r.status().as_u16();
+    let text = r.text().await.unwrap();
+    (status, serde_json::from_str(&text).ok())
+}
+
+fn call(id: i64, name: &str, args: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}})
+}
+
+#[tokio::test]
+async fn an_acp_session_reaches_an_iroh_home_through_the_proxy() {
+    use caravanserai_daemon::adapter::proxy::McpProxy;
+    use caravanserai_daemon::federation::mcp::IrohMcp;
+
+    let (client, home) = pair().await;
+    let host = fake_host(host_answer).await;
+    let service = Arc::new(HomeService::new(Some(
+        HostClient::new(&host.url, host.secret.clone()).unwrap(),
+    )));
+    let serve = home.serve(Arc::new(Node {
+        home: service,
+        events: Arc::new(EventRouter::new()),
+    }));
+    let proxy = McpProxy::start().await.unwrap();
+    let api = IrohBoardApi::new(
+        client.clone(),
+        home.key_id(),
+        BOARD,
+        "ed25519:unused",
+        "bob",
+    );
+    let mut reg = proxy.register_local(Arc::new(IrohMcp::new(api))).unwrap();
+    let (url, auth) = (reg.url.clone(), reg.authorization());
+
+    // A wrong secret is refused before anything is answered.
+    let (status, _) = rpc(
+        &url,
+        "Bearer nope",
+        json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
+    )
+    .await;
+    assert_eq!(status, 401);
+
+    let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}});
+    let (status, answer) = rpc(&url, &auth, init).await;
+    assert_eq!(status, 200);
+    let answer = answer.unwrap();
+    assert_eq!(answer["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(answer["result"]["serverInfo"]["name"], "caravanserai");
+    assert!(reg.wait_connected(Duration::from_secs(1)).await);
+
+    // A notification gets 202 and no body.
+    let (status, body) = rpc(
+        &url,
+        &auth,
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+    )
+    .await;
+    assert_eq!((status, body), (202, None));
+
+    let (_, list) = rpc(
+        &url,
+        &auth,
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+    )
+    .await;
+    let names: Vec<String> = list.unwrap()["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "send",
+            "inbox",
+            "ack",
+            "ready",
+            "claim",
+            "heartbeat",
+            "transition",
+            "link"
+        ]
+    );
+
+    // A read goes to the home as a query and comes back as structuredContent.
+    let (_, inbox) = rpc(
+        &url,
+        &auth,
+        call(3, "inbox", json!({"board": BOARD, "limit": 5})),
+    )
+    .await;
+    let result = &inbox.unwrap()["result"];
+    assert_eq!(result["structuredContent"]["epoch"], "E");
+    assert_ne!(result["isError"], true);
+    assert_eq!(
+        host.calls.lock().unwrap().last().unwrap()["args"],
+        json!({"limit": 5})
+    );
+
+    // Another board is refused here, without a call to the home.
+    let calls = host.calls.lock().unwrap().len();
+    let other = "01JF3Q2Z8X5V7W9Y0A1B2C3D4F";
+    let (_, wrong) = rpc(&url, &auth, call(4, "inbox", json!({"board": other}))).await;
+    let result = &wrong.unwrap()["result"];
+    assert_eq!(result["isError"], true);
+    assert_eq!(result["structuredContent"]["error"], "wrong_board");
+    // A missing argument is a bad_request with its path.
+    let (_, bad) = rpc(
+        &url,
+        &auth,
+        call(5, "claim", json!({"board": BOARD, "message_id": "m1"})),
+    )
+    .await;
+    assert_eq!(
+        bad.unwrap()["result"]["structuredContent"]["error"],
+        "bad_request"
+    );
+    assert_eq!(host.calls.lock().unwrap().len(), calls);
+
+    // A card write is forwarded as an envelope; the home's refusal is the
+    // tool's error result.
+    let (_, claim) = rpc(
+        &url,
+        &auth,
+        call(
+            6,
+            "claim",
+            json!({"board": BOARD, "message_id": "m1", "card_id": "T1", "generation": 1}),
+        ),
+    )
+    .await;
+    let result = &claim.unwrap()["result"];
+    assert_eq!(result["isError"], true);
+    assert_eq!(result["structuredContent"]["error"], "moved");
+    {
+        let calls = host.calls.lock().unwrap();
+        let fwd = calls.iter().rfind(|c| c["op"] == "forward").unwrap();
+        let envelope: Value = serde_json::from_str(fwd["envelope"].as_str().unwrap()).unwrap();
+        assert_eq!(envelope["kind"], "card.claim");
+        assert_eq!(envelope["card"], json!({"id": "T1", "generation": 1}));
+    }
+
+    // Envelope text with a repeated member name is refused, not normalised
+    // and forwarded.
+    let calls = host.calls.lock().unwrap().len();
+    let twice = format!(
+        r#"{{"v":1,"board":"{BOARD}","message_id":"m2","recipient":"carol","kind":"message","payload":{{}},"kind":"x"}}"#
+    );
+    let (_, dup) = rpc(&url, &auth, call(9, "send", json!({"envelope": twice}))).await;
+    let result = &dup.unwrap()["result"];
+    assert_eq!(result["isError"], true);
+    assert_eq!(result["structuredContent"]["error"], "not_plain_json");
+    assert_eq!(
+        result["structuredContent"]["details"]["reason"],
+        "duplicate_name"
+    );
+    let (_, junk) = rpc(&url, &auth, call(10, "send", json!({"envelope": "{oops"}))).await;
+    assert_eq!(
+        junk.unwrap()["result"]["structuredContent"]["details"]["reason"],
+        "syntax"
+    );
+    assert_eq!(
+        host.calls.lock().unwrap().len(),
+        calls,
+        "nothing was forwarded"
+    );
+
+    // A method that is not a string is an invalid request, not silence.
+    let (status, bad) = rpc(
+        &url,
+        &auth,
+        json!({"jsonrpc": "2.0", "id": 11, "method": 3}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let bad = bad.unwrap();
+    assert_eq!(
+        (bad["id"].clone(), bad["error"]["code"].clone()),
+        (json!(11), json!(-32600))
+    );
+
+    // A batch is answered in order; GET has nothing to open.
+    let (_, batch) = rpc(
+        &url,
+        &auth,
+        json!([{"jsonrpc": "2.0", "id": "a", "method": "ping"}, {"jsonrpc": "2.0", "id": "b", "method": "nope"}]),
+    )
+    .await;
+    let batch = batch.unwrap();
+    assert_eq!(batch[0]["id"], "a");
+    assert_eq!(batch[1]["error"]["code"], -32601);
+    let get = reqwest::Client::new()
+        .get(&url)
+        .header("authorization", &auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get.status().as_u16(), 405);
+
+    // With the home gone, a tool call says so and can be retried.
+    drop(serve);
+    home.close().await;
+    let (_, gone) = rpc(&url, &auth, call(7, "ready", json!({"board": BOARD}))).await;
+    let result = &gone.unwrap()["result"];
+    assert_eq!(result["isError"], true);
+    assert_eq!(result["structuredContent"]["error"], "home_unreachable");
+
+    // Ending the session revokes its secret.
+    drop(reg);
+    let (status, _) = rpc(
+        &url,
+        &auth,
+        json!({"jsonrpc": "2.0", "id": 8, "method": "ping"}),
+    )
+    .await;
+    assert_eq!(status, 401);
+}

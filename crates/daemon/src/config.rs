@@ -36,10 +36,11 @@
 //!
 //! A board whose home is another machine (`home=iroh:<key_id>`) is reached
 //! over iroh, with this machine's key. Its agents give no token: the home's
-//! peer policy names this machine instead. They are woken on stdout only,
-//! for now. The machine key is made on first run and never leaves the
-//! machine; the daemon logs its `key_id` at start, for the home's peer
-//! policy. A machine that is a home for other machines names its Bun host's
+//! peer policy names this machine instead. They are woken on stdout or over
+//! ACP, whose sessions the daemon serves the board's MCP tools itself; a
+//! command or A2A wake needs an HTTPS home, for now. The machine key is
+//! made on first run and never leaves the machine; the daemon logs its
+//! `key_id` at start, for the home's peer policy. A machine that is a home for other machines names its Bun host's
 //! loopback federation endpoint and the secret file that host keeps:
 //!
 //! ```toml
@@ -623,11 +624,12 @@ impl Config {
                     None => WakeConfig::Stdout,
                     Some(w) => parse_wake(w, base, &format!("{at}.wake"))?,
                 };
-                // The command, ACP and A2A wakes give the agent the board's MCP
-                // tools through the daemon's proxy, which reaches HTTPS homes only.
-                if iroh && wake != WakeConfig::Stdout {
+                // An ACP session reaches an iroh home through the daemon, which
+                // answers its MCP requests itself. A command or A2A agent would
+                // need a board token and an HTTPS home to reach the board.
+                if iroh && matches!(wake, WakeConfig::Command(_) | WakeConfig::A2a(_)) {
                     return Err(format!(
-                        "{at}.wake: an agent on an iroh home is woken on stdout only, for now"
+                        "{at}.wake: an agent on an iroh home is woken on stdout or over acp, for now"
                     ));
                 }
                 agents.push(AgentConfig {

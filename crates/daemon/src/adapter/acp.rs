@@ -19,6 +19,11 @@
 //!    session that never connects is ended and the wake fails,
 //! 5. sends the wake prompt with `session/prompt`.
 //!
+//! On a board whose home is reached over iroh, step 3 registers a local
+//! route instead: the daemon answers the session's MCP requests itself and
+//! carries each tool call to the home over its own federation link (see
+//! [`crate::federation::mcp`]). The agent sees the same eight tools either way.
+//!
 //! Later wakes on the card go to the same session as new prompts, one turn
 //! at a time ([`super::Slots`]). A session idle for `idle_timeout` is ended,
 //! as is one whose board home changed.
@@ -43,6 +48,9 @@ use super::group::ProcessGroup;
 use super::proxy::{McpProxy, Registration};
 use super::{Adapter, MCP_SERVER_NAME, Run, Wake, log_lines};
 use crate::config::{AcpWake, Permission, TokenSource};
+use crate::daemon::FederationSlot;
+use crate::federation::client::IrohBoardApi;
+use crate::federation::mcp::IrohMcp;
 use crate::{BoxFut, Endpoint};
 
 /// The ACP protocol version the daemon speaks.
@@ -543,6 +551,14 @@ pub struct AcpAdapter {
     token: TokenSource,
     spawner: Spawner,
     sessions: Sessions,
+    iroh: Option<IrohSide>,
+}
+
+/// What a session needs to reach a board whose home is reached over iroh.
+struct IrohSide {
+    federation: FederationSlot,
+    /// The board key from the ticket.
+    board_key: String,
 }
 
 impl AcpAdapter {
@@ -573,7 +589,19 @@ impl AcpAdapter {
             token,
             spawner,
             sessions: Arc::default(),
+            iroh: None,
         }
+    }
+
+    /// Let sessions reach the board when its home is an iroh home, over
+    /// `federation`. `board_key` is the board key from the ticket. Without
+    /// this, a wake from an iroh home fails.
+    pub fn over_iroh(mut self, federation: FederationSlot, board_key: String) -> Self {
+        self.iroh = Some(IrohSide {
+            federation,
+            board_key,
+        });
+        self
     }
 
     /// How many sessions are open.
@@ -625,8 +653,29 @@ impl AcpAdapter {
                     .into(),
             );
         }
-        let upstream = format!("{}/mcp", self.endpoint.url(&wake.home));
-        let mut registration = self.proxy.register(upstream, self.token.clone())?;
+        let mut registration = match crate::federation::iroh_home(&wake.home) {
+            Some(key) => {
+                let side = self.iroh.as_ref().ok_or(
+                    "the board's home is reached over iroh, and this agent was not set up for it",
+                )?;
+                let federated =
+                    side.federation.get().await.ok_or(
+                        "the iroh endpoint is not running, so the board cannot be reached",
+                    )?;
+                let api = IrohBoardApi::new(
+                    federated.federation,
+                    key,
+                    &wake.board,
+                    &side.board_key,
+                    &wake.agent,
+                );
+                self.proxy.register_local(Arc::new(IrohMcp::new(api)))?
+            }
+            None => {
+                let upstream = format!("{}/mcp", self.endpoint.url(&wake.home));
+                self.proxy.register(upstream, self.token.clone())?
+            }
+        };
         let new = conn
             .call(
                 "session/new",

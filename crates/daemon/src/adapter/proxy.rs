@@ -16,6 +16,13 @@
 //!
 //! Requests and responses pass through unchanged otherwise, response bodies
 //! streamed, so Streamable HTTP's SSE answers work.
+//!
+//! A board with an iroh home has no HTTP server to forward to. Its sessions
+//! get a local route instead ([`McpProxy::register_local`]): the proxy
+//! answers each JSON-RPC message in process with a [`LocalMcp`], which
+//! reaches the home over the daemon's own federation link. Such a route
+//! holds no token at all. It is stateless, like the home's own server: POST
+//! only, JSON answers, no sessions.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -35,6 +42,7 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 use crate::config::TokenSource;
+use crate::federation::mcp::LocalMcp;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 type Body = BoxBody<Bytes, BoxError>;
@@ -42,9 +50,19 @@ type Body = BoxBody<Bytes, BoxError>;
 /// The largest request body forwarded.
 const BODY_LIMIT: usize = 4 * 1024 * 1024;
 
+/// Where a session's requests go.
+enum Target {
+    /// Forwarded to a board's `/mcp` URL with the agent's token.
+    Http {
+        upstream: String,
+        token: TokenSource,
+    },
+    /// Answered in this process.
+    Local(Arc<dyn LocalMcp>),
+}
+
 struct Route {
-    upstream: String,
-    token: TokenSource,
+    target: Target,
     connected: watch::Sender<bool>,
 }
 
@@ -173,6 +191,15 @@ impl McpProxy {
     /// A new way in that forwards to `upstream` (a board's `/mcp` URL) with
     /// the token from `token`.
     pub fn register(&self, upstream: String, token: TokenSource) -> Result<Registration, String> {
+        self.add(Target::Http { upstream, token })
+    }
+
+    /// A new way in that `handler` answers in this process.
+    pub fn register_local(&self, handler: Arc<dyn LocalMcp>) -> Result<Registration, String> {
+        self.add(Target::Local(handler))
+    }
+
+    fn add(&self, target: Target) -> Result<Registration, String> {
         let mut raw = [0u8; 32];
         getrandom::fill(&mut raw).map_err(|e| format!("mcp proxy: no randomness: {e}"))?;
         let secret: String = raw.iter().map(|b| format!("{b:02x}")).collect();
@@ -180,14 +207,7 @@ impl McpProxy {
         self.routes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                secret.clone(),
-                Arc::new(Route {
-                    upstream,
-                    token,
-                    connected,
-                }),
-            );
+            .insert(secret.clone(), Arc::new(Route { target, connected }));
         Ok(Registration {
             url: format!("http://{}/mcp", self.addr),
             secret,
@@ -452,10 +472,18 @@ async fn handle(
         Ok(b) => b.to_bytes(),
         Err(_) => return Ok(plain(StatusCode::PAYLOAD_TOO_LARGE, "request too large")),
     };
+    let (upstream_url, token) = match &route.target {
+        Target::Http { upstream, token } => (upstream, token),
+        Target::Local(handler) => {
+            return Ok(
+                answer_locally(handler.as_ref(), &route.connected, &parts.method, &body).await,
+            );
+        }
+    };
     let init_id = (parts.method == hyper::Method::POST)
         .then(|| initialize_id(&body))
         .flatten();
-    let token = match route.token.read() {
+    let token = match token.read() {
         Ok(t) => t,
         Err(e) => {
             tracing::warn!(error = %e, "mcp proxy: cannot read the agent's board token");
@@ -471,7 +499,7 @@ async fn handle(
     // answer as it passes, and does not decompress.
     headers.remove(header::ACCEPT_ENCODING);
     let upstream = client
-        .request(parts.method, route.upstream.as_str())
+        .request(parts.method, upstream_url.as_str())
         .headers(headers)
         .bearer_auth(token.secret())
         .body(body)
@@ -480,7 +508,7 @@ async fn handle(
     let upstream = match upstream {
         Ok(r) => r,
         Err(e) => {
-            tracing::warn!(upstream = %route.upstream, error = %e, "mcp proxy: the board did not answer");
+            tracing::warn!(upstream = %upstream_url, error = %e, "mcp proxy: the board did not answer");
             return Ok(plain(StatusCode::BAD_GATEWAY, "the board did not answer"));
         }
     };
@@ -527,6 +555,84 @@ async fn handle(
     Ok(response
         .body(body)
         .unwrap_or_else(|_| plain(StatusCode::BAD_GATEWAY, "bad upstream response")))
+}
+
+fn json_response(status: StatusCode, v: &serde_json::Value) -> Response<Body> {
+    let mut r = Response::new(
+        Full::new(Bytes::from(v.to_string()))
+            .map_err(|never| match never {})
+            .boxed(),
+    );
+    *r.status_mut() = status;
+    r.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/json"),
+    );
+    r
+}
+
+/// Answer a request on a local route: one JSON-RPC message or a batch,
+/// answered in order. Marks the route connected when an `initialize` gets
+/// a result.
+async fn answer_locally(
+    handler: &dyn LocalMcp,
+    connected: &watch::Sender<bool>,
+    method: &hyper::Method,
+    body: &[u8],
+) -> Response<Body> {
+    if method != hyper::Method::POST {
+        // Stateless: no SSE stream to open and no session to end.
+        let mut r = plain(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+        r.headers_mut()
+            .insert(header::ALLOW, header::HeaderValue::from_static("POST"));
+        return r;
+    }
+    let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(body) else {
+        let error = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": {"code": -32700, "message": "parse error"},
+        });
+        return json_response(StatusCode::BAD_REQUEST, &error);
+    };
+    let init_id = initialize_id(body);
+    let (messages, batch) = match parsed {
+        serde_json::Value::Array(batch) if !batch.is_empty() => (batch, true),
+        serde_json::Value::Array(_) => {
+            let error = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": {"code": -32600, "message": "an empty batch"},
+            });
+            return json_response(StatusCode::BAD_REQUEST, &error);
+        }
+        one => (vec![one], false),
+    };
+    let mut answers = Vec::new();
+    for m in messages {
+        if let Some(a) = handler.message(m).await {
+            answers.push(a);
+        }
+    }
+    if let Some(id) = &init_id {
+        let all = serde_json::Value::Array(answers.clone());
+        if init_outcome(&all, id) == Some(true) {
+            connected.send_replace(true);
+        }
+    }
+    match (answers.len(), batch) {
+        (0, _) => {
+            let mut r = Response::new(
+                Full::new(Bytes::new())
+                    .map_err(|never| match never {})
+                    .boxed(),
+            );
+            *r.status_mut() = StatusCode::ACCEPTED;
+            r
+        }
+        (1, false) => json_response(StatusCode::OK, &answers[0]),
+        _ => json_response(StatusCode::OK, &serde_json::Value::Array(answers)),
+    }
 }
 
 #[cfg(test)]

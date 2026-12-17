@@ -146,7 +146,6 @@ async fn run(path: &Path) -> Result<(), String> {
     }
     let endpoint = config.endpoint();
     let mut daemon = Daemon::new(store.clone(), endpoint.clone())?;
-    daemon.dispatcher = Arc::new(router_for(&config.boards, &endpoint).await?);
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
         stop_signal().await;
@@ -177,6 +176,7 @@ async fn run(path: &Path) -> Result<(), String> {
         federation: slot.clone(),
     });
     daemon.federation = slot.clone();
+    daemon.dispatcher = Arc::new(router_for(&config.boards, &endpoint, &slot).await?);
 
     let ends = if home_only {
         let mut shutdown = shutdown_rx.clone();
