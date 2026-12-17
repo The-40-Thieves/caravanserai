@@ -235,7 +235,8 @@ describe.skipIf(!wasmPresent || !binaryPresent)("the daemon against a Bun host",
     const prePush = (stdin: string, extra: string[] = []) =>
       spawn(["pre-push", "--config", configPath, ...extra, "origin", "https://git.example/repo"], { cwd: repo, stdin });
     const held = prePush(pushing);
-    expect(await held.exited, held.err.join("\n")).toBe(0);
+    const heldCode = await held.exited;
+    if (heldCode !== 0) throw new Error(`pre-push exited ${heldCode}:\n${held.err.join("\n")}`);
     expect(held.err.join("\n")).toContain("is held at lease epoch 1");
     // A branch with no card passes, unless every branch must have one.
     const other = `refs/heads/other ${sha} refs/heads/other ${"0".repeat(40)}\n`;

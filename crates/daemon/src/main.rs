@@ -297,12 +297,14 @@ async fn stop_signal() {
 
 async fn claim(path: &Path, c: Claim) -> Result<(), String> {
     let (config, store) = load(path)?;
-    let receipt = at_home(&config, &store, &c.board, &c.agent, |api| {
+    let slot = one_shot_endpoint(&config);
+    let outcome = at_home(&config, &store, &slot, &c.board, &c.agent, |api| {
         let (store, c) = (store.clone(), c.clone());
         async move { pickup::claim(&store, api.as_ref(), &c).await }
     })
-    .await?
-    .map_err(|e| match e {
+    .await;
+    close_endpoint(&slot).await;
+    let receipt = outcome?.map_err(|e| match e {
         ClaimError::Api(ApiError::Refused(r)) => {
             serde_json::to_string(&r).unwrap_or_else(|_| r.to_string())
         }
@@ -313,11 +315,12 @@ async fn claim(path: &Path, c: Claim) -> Result<(), String> {
 }
 
 /// Run `op` against the board's current home as `agent`, following one
-/// move. The outer error is a failure to reach the home at all; the inner
+/// move. An iroh home is reached through `slot`, which the caller closes. The outer error is a failure to reach the home at all; the inner
 /// result is `op`'s.
 async fn at_home<T, F, Fut>(
     config: &Config,
     store: &Store,
+    slot: &FederationSlot,
     board_id: &str,
     agent_id: &str,
     mut op: F,
@@ -337,30 +340,12 @@ where
         .call(move |s| current_home(s, &t))
         .await
         .map_err(|e| e.to_string())?;
-    // An iroh home is reached through this machine's own endpoint, bound for
-    // this one call the first time the home is an iroh home: at the start, or
-    // after following a move to one.
-    let slot = {
-        let fc = config.federation.clone();
-        FederationSlot::lazy(Arc::new(move || {
-            let fc = fc.clone();
-            Box::pin(async move {
-                let machine = Arc::new(machine_key(&fc.key)?);
-                let fed = Federation::bind(machine, BindOptions { relay: fc.relay }).await?;
-                Ok(Federated {
-                    federation: fed,
-                    events: Arc::new(EventRouter::new()),
-                    poll: std::time::Duration::from_secs(120),
-                })
-            })
-        }))
-    };
     let fetcher = FederatedFetcher {
         inner: Arc::new(HttpFetcher::new(endpoint.clone())?),
         federation: slot.clone(),
     }; // One more try after following a move.
     let mut followed = false;
-    let result = loop {
+    loop {
         let api: Arc<dyn BoardApi> = match iroh_home(&home) {
             Some(key) => match slot.get().await {
                 Some(f) => Arc::new(IrohBoardApi::new(
@@ -390,11 +375,34 @@ where
             }
             other => break Ok(other),
         }
-    };
+    }
+}
+
+/// This machine's iroh endpoint for one-shot commands. An iroh home is
+/// reached through it, bound the first time a call needs one (at the start,
+/// or after following a move to one) and shared by every later call until
+/// [`close_endpoint`].
+fn one_shot_endpoint(config: &Config) -> FederationSlot {
+    let fc = config.federation.clone();
+    FederationSlot::lazy(Arc::new(move || {
+        let fc = fc.clone();
+        Box::pin(async move {
+            let machine = Arc::new(machine_key(&fc.key)?);
+            let fed = Federation::bind(machine, BindOptions { relay: fc.relay }).await?;
+            Ok(Federated {
+                federation: fed,
+                events: Arc::new(EventRouter::new()),
+                poll: std::time::Duration::from_secs(120),
+            })
+        })
+    }))
+}
+
+/// Close the endpoint, if a call bound it.
+async fn close_endpoint(slot: &FederationSlot) {
     if let Some(f) = slot.current() {
         f.federation.close().await;
     }
-    result
 }
 
 /// The pre-push guard: refuse the push unless every card a pushed branch is
@@ -416,6 +424,9 @@ async fn pre_push(
     let (config, store) = load(path)?;
     let mut refused = Vec::new();
     let mut confirmed = Vec::new();
+    // One iroh endpoint for every card in the push, bound only if one of
+    // them has an iroh home.
+    let slot = one_shot_endpoint(&config);
     for b in &cards {
         let pickup = match guard::held_pickup(&store, b) {
             Ok(p) => p,
@@ -435,7 +446,7 @@ async fn pre_push(
         // Taken before the heartbeat leaves, so the lease it renews is held
         // at least until `held_until` of this instant.
         let sent = std::time::Instant::now();
-        let outcome = at_home(&config, &store, &b.board, &pickup.agent, |api| {
+        let outcome = at_home(&config, &store, &slot, &b.board, &pickup.agent, |api| {
             let (key, pickup) = (key.clone(), pickup.clone());
             async move {
                 guard::confirm(api.as_ref(), &key, &pickup, lease_ms, max_wait)
@@ -460,6 +471,7 @@ async fn pre_push(
             )),
         }
     }
+    close_endpoint(&slot).await;
     // Checking later cards can take longer than an earlier card's lease
     // (a rate-limit wait), so each must still be held now.
     for b in guard::lapsed(&confirmed, std::time::Instant::now()) {
