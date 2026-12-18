@@ -54,6 +54,40 @@ fn a_checkpoint_blocked_by_a_reader_is_an_error() {
 }
 
 #[test]
+fn a_version_2_store_gains_the_pending_claims_table() {
+    let dir = common::temp_dir("store-v2");
+    let path = dir.join("daemon.sqlite");
+    {
+        let s = Store::open(&path).unwrap();
+        s.set_dispatched(B, "codex@cave", "E1", 3).unwrap();
+    }
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("DROP TABLE pending_claims; UPDATE schema_version SET version = 2;")
+        .unwrap();
+    drop(conn);
+    let s = Store::open(&path).unwrap();
+    assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION);
+    assert_eq!(s.dispatched(B, "codex@cave").unwrap().unwrap().dseq, 3);
+    // The first ID is kept; a second one offered for the same claim is not.
+    assert_eq!(
+        s.pending_claim(B, "codex@cave", "THE-1", 3, "A", 1)
+            .unwrap(),
+        "A"
+    );
+    assert_eq!(
+        s.pending_claim(B, "codex@cave", "THE-1", 3, "B", 2)
+            .unwrap(),
+        "A"
+    );
+    // Another generation is another claim.
+    assert_eq!(
+        s.pending_claim(B, "codex@cave", "THE-1", 4, "C", 3)
+            .unwrap(),
+        "C"
+    );
+}
+
+#[test]
 fn a_version_1_store_gains_the_receipt_tables() {
     let dir = common::temp_dir("store-v1");
     let path = dir.join("daemon.sqlite");
@@ -61,10 +95,11 @@ fn a_version_1_store_gains_the_receipt_tables() {
         let s = Store::open(&path).unwrap();
         s.set_dispatched(B, "codex@cave", "E1", 3).unwrap();
     }
-    // Make it a version 1 store: no receipt tables yet.
+    // Make it a version 1 store: no receipt or pending-claim tables yet.
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute_batch(
-        "DROP TABLE receipts_seen; DROP TABLE receipt_order; UPDATE schema_version SET version = 1;",
+        "DROP TABLE receipts_seen; DROP TABLE receipt_order; DROP TABLE pending_claims;
+         UPDATE schema_version SET version = 1;",
     )
     .unwrap();
     drop(conn);

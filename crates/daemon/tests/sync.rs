@@ -232,6 +232,102 @@ async fn a_claim_records_the_pickup_from_the_receipt() {
     assert_eq!(store.release(B, "THE-1", 2, 2000).unwrap(), 1);
 }
 
+fn claim_receipt() -> serde_json::Value {
+    json!({
+        "v": 1, "board": B, "seq": 42, "sender": AGENT, "message_id": "x",
+        "envelope": "sha256:00", "prev": "sha256:00", "committed_at": 1234,
+        "card": {"id": "THE-1", "generation": 4, "lease_epoch": 2},
+        "key": "ed25519:k", "sig": "s"
+    })
+}
+
+fn refusal(code: &str) -> ApiError {
+    ApiError::Refused(caravanserai_daemon::api::Refusal {
+        code: code.into(),
+        message: code.into(),
+        details: None,
+    })
+}
+
+fn claim_ids(board: &FakeBoard) -> Vec<String> {
+    board
+        .claims
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|c| c.0.clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_claim_whose_answer_was_lost_is_retried_with_the_same_message_id() {
+    let store = Store::open_in_memory().unwrap();
+    let board = FakeBoard::default();
+    *board.claim_result.lock().unwrap() = Some(Err(ApiError::Transport("reset".into())));
+    assert!(claim(&store, &board, &claim_req()).await.is_err());
+    *board.claim_result.lock().unwrap() = Some(Ok(claim_receipt()));
+    claim(&store, &board, &claim_req()).await.unwrap();
+
+    let ids = claim_ids(&board);
+    assert_eq!(ids.len(), 2);
+    assert_eq!(
+        ids[0], ids[1],
+        "the board's duplicate check replays the receipt"
+    );
+}
+
+#[tokio::test]
+async fn a_claim_retried_at_the_new_home_keeps_its_message_id() {
+    let store = Store::open_in_memory().unwrap();
+    let board = FakeBoard::default();
+    *board.claim_result.lock().unwrap() = Some(Err(refusal("moved")));
+    assert!(claim(&store, &board, &claim_req()).await.is_err());
+    let new_home = FakeBoard::default();
+    *new_home.claim_result.lock().unwrap() = Some(Ok(claim_receipt()));
+    claim(&store, &new_home, &claim_req()).await.unwrap();
+
+    assert_eq!(claim_ids(&board), claim_ids(&new_home));
+}
+
+#[tokio::test]
+async fn a_claim_left_pending_by_a_crash_is_finished_with_its_message_id() {
+    let store = Store::open_in_memory().unwrap();
+    // A run that crashed after the board committed the claim, before the
+    // pickup row was stored, left only its pending claim behind.
+    let left = store
+        .pending_claim(B, AGENT, "THE-1", 3, "01JPENDING00000000000000AA", 1)
+        .unwrap();
+    assert_eq!(left, "01JPENDING00000000000000AA");
+
+    let board = FakeBoard::default();
+    *board.claim_result.lock().unwrap() = Some(Ok(claim_receipt()));
+    let (_, pickup) = claim(&store, &board, &claim_req()).await.unwrap();
+    assert_eq!(
+        claim_ids(&board),
+        vec!["01JPENDING00000000000000AA".to_string()]
+    );
+    assert_eq!(store.pickups_for_card(B, "THE-1").unwrap(), vec![pickup]);
+
+    // Stored: the next claim of the card is a new write with a new ID.
+    claim(&store, &board, &claim_req()).await.unwrap();
+    let ids = claim_ids(&board);
+    assert_ne!(ids[0], ids[1]);
+}
+
+#[tokio::test]
+async fn a_refused_claim_is_not_retried_with_its_message_id() {
+    let store = Store::open_in_memory().unwrap();
+    let board = FakeBoard::default();
+    *board.claim_result.lock().unwrap() = Some(Err(refusal("stale_generation")));
+    assert!(claim(&store, &board, &claim_req()).await.is_err());
+    assert!(claim(&store, &board, &claim_req()).await.is_err());
+    let ids = claim_ids(&board);
+    assert_ne!(
+        ids[0], ids[1],
+        "the board committed nothing, so a retry is a new write"
+    );
+}
+
 #[tokio::test]
 async fn a_refused_claim_records_nothing() {
     let store = Store::open_in_memory().unwrap();

@@ -892,6 +892,8 @@ struct AgentLog {
     prompts: Mutex<Vec<String>>,
     permission: Mutex<Vec<Value>>,
     mcp_headers: Mutex<Vec<String>>,
+    /// The `_meta` of each `session/new` and `session/prompt`, by method.
+    metas: Mutex<Vec<(String, Value)>>,
     /// Never answer `session/prompt`: a turn that does not end.
     hang: std::sync::atomic::AtomicBool,
 }
@@ -911,6 +913,12 @@ fn fake_agent(log: Arc<AgentLog>, connect: bool, http: bool) -> Spawner {
             while let Ok(Some(line)) = lines.next_line().await {
                 let msg: Value = serde_json::from_str(&line).unwrap();
                 let id = msg["id"].clone();
+                if let Some(m @ ("session/new" | "session/prompt")) = msg["method"].as_str() {
+                    log.metas
+                        .lock()
+                        .unwrap()
+                        .push((m.to_owned(), msg["params"]["_meta"].clone()));
+                }
                 let reply = match msg["method"].as_str() {
                     Some("initialize") => {
                         json!({ "protocolVersion": 1, "agentCapabilities": { "mcpCapabilities": { "http": http } } })
@@ -1006,6 +1014,41 @@ async fn fake_board() -> (Endpoint, Arc<Seen>) {
     // The ticket home is https; dial the fake board's loopback origin.
     let endpoint = Endpoint::new(move |home| home.replacen("https://a.example", &origin, 1));
     (endpoint, seen)
+}
+
+#[tokio::test]
+async fn an_acp_session_and_each_prompt_carry_the_card_in_meta() {
+    let (endpoint, _board) = fake_board().await;
+    let proxy = McpProxy::start().await.unwrap();
+    let log = Arc::new(AgentLog::default());
+    let (token, _token) = token_file("board-token-for-codex");
+    let adapter = AcpAdapter::with_spawner(
+        acp_cfg(true),
+        proxy,
+        endpoint,
+        token,
+        fake_agent(log.clone(), true, true),
+    );
+    let w = wake(&[1, 4], Some("THE-1919"));
+    adapter.start(&w).await.unwrap().await;
+
+    let metas = log.metas.lock().unwrap().clone();
+    assert_eq!(metas.len(), 2);
+    let (method, new) = &metas[0];
+    assert_eq!(method, "session/new");
+    assert_eq!(
+        new["caravanserai"],
+        json!({ "board": w.board, "agent": w.agent, "card": "THE-1919" })
+    );
+    let (method, prompt) = &metas[1];
+    assert_eq!(method, "session/prompt");
+    assert_eq!(
+        prompt["caravanserai"],
+        json!({
+            "board": w.board, "agent": w.agent, "card": "THE-1919",
+            "epoch": w.epoch, "dseq": 4
+        })
+    );
 }
 
 #[tokio::test]

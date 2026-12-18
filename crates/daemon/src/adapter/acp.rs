@@ -713,6 +713,15 @@ impl AcpAdapter {
                         "url": registration.url,
                         "headers": [{ "name": "Authorization", "value": registration.authorization() }],
                     }],
+                    // The session is the card's: its transcript keeps the
+                    // card even where the harness drops the prompt header.
+                    "_meta": {
+                        "caravanserai": {
+                            "board": wake.board,
+                            "agent": wake.agent,
+                            "card": wake.card,
+                        }
+                    },
                 }),
                 cfg.connect_timeout,
             )
@@ -843,6 +852,15 @@ impl Adapter for AcpAdapter {
                     json!({
                         "sessionId": session.id,
                         "prompt": [{ "type": "text", "text": wake.prompt() }],
+                        "_meta": {
+                            "caravanserai": {
+                                "board": wake.board,
+                                "agent": wake.agent,
+                                "card": wake.card,
+                                "epoch": wake.epoch,
+                                "dseq": wake.highest(),
+                            }
+                        },
                     }),
                 )
                 .await;
