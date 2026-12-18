@@ -93,8 +93,10 @@ async fn a_failed_dispatch_logs_nothing() {
 
 #[tokio::test]
 async fn an_off_log_leaves_no_file() {
+    // A real store, so the default log path (beside `state`) is a place
+    // the log could write to.
     let dir = temp_dir("off");
-    let store = Store::open_in_memory().unwrap();
+    let store = Store::open(&dir.join("daemon.sqlite")).unwrap();
     assert!(!store.events().is_on());
     let board = FakeBoard::with_page(EPOCH, vec![item(1, "assign", None)]);
     sync(
@@ -108,7 +110,39 @@ async fn an_off_log_leaves_no_file() {
     )
     .await
     .unwrap();
-    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
+    let names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        names.iter().all(|n| n.starts_with("daemon.sqlite")),
+        "{names:?}"
+    );
+}
+
+#[tokio::test]
+async fn clones_made_before_the_log_is_set_write_to_it() {
+    let path = temp_dir("clones").join("events.jsonl");
+    let store = Store::open_in_memory().unwrap();
+    let early = store.clone();
+    let _store = store.with_events(EventLog::open(EventLogConfig {
+        path: path.clone(),
+        max_bytes: 1 << 20,
+        keep: 1,
+    }));
+    let board = FakeBoard::with_page(EPOCH, vec![item(1, "assign", None)]);
+    sync(
+        &early,
+        board.as_ref(),
+        &Recorder::default(),
+        B,
+        &test_key(),
+        AGENT,
+        HOME,
+    )
+    .await
+    .unwrap();
+    assert_eq!(lines(&path).len(), 1);
 }
 
 #[tokio::test]
@@ -150,6 +184,7 @@ async fn a_claim_is_logged_as_sent_with_its_session() {
         (Some("m-c"), Some("sess-1"))
     );
     assert_eq!(e["sender"], AGENT);
+    assert_eq!(e["recipient"], "@board");
 }
 
 /// A delivered expiry of THE-1's lease at epoch 3, committed at seq 210.

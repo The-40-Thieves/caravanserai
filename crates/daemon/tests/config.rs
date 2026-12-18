@@ -606,7 +606,11 @@ fn the_event_log_is_off_unless_its_section_is_given() {
     assert_eq!(set.path, base.join("logs/ev.jsonl"));
     assert_eq!((set.max_bytes, set.keep), (4096, 0));
 
-    for bad in ["max_bytes = 0", "path = \" \"", "level = \"info\""] {
+    for (bad, want) in [
+        ("max_bytes = 0", "event_log.max_bytes: must be above 0"),
+        ("path = \" \"", "event_log.path: must name a file"),
+        ("level = \"info\"", "unknown field `level`"),
+    ] {
         let t = text.replace("[event_log]\n", &format!("[event_log]\n{bad}\n"));
         let t = if bad.starts_with("max_bytes") {
             t.replace("max_bytes = 4096\n", "")
@@ -615,6 +619,7 @@ fn the_event_log_is_off_unless_its_section_is_given() {
         } else {
             t
         };
-        assert!(Config::parse(&t, base).is_err(), "{bad}");
+        let err = Config::parse(&t, base).unwrap_err();
+        assert!(err.contains(want), "{bad}: {err}");
     }
 }

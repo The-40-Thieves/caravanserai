@@ -151,9 +151,11 @@ pub async fn claim(
         .call(move |s| s.record_claimed(&p, generation))
         .await
         .map_err(ClaimError::Store)?;
-    store
-        .events()
-        .record(&Event::sent(&c.board, &c.agent, "card.claim", &receipt).in_session(&c.session));
+    store.events().record(
+        &Event::sent(&c.board, &c.agent, "card.claim", &receipt)
+            .in_session(&c.session)
+            .to(Some("@board".into())),
+    );
     Ok((receipt, pickup))
 }
 
@@ -381,6 +383,10 @@ pub struct WriteCall {
     /// The envelope kind the tool sends, such as `card.transition`.
     pub kind: String,
     pub recipient: Option<String>,
+    /// The card the write names: `card_id`, or the envelope's `card.id`.
+    /// A receipt names the card only for card kinds, so an agent message
+    /// about a card is joined by this.
+    pub card: Option<String>,
 }
 
 /// The write tool calls in a JSON-RPC value: one message or a batch. A call
@@ -403,6 +409,7 @@ pub fn write_calls(v: &Value) -> Vec<WriteCall> {
                 message_id: text(args, "message_id")?,
                 kind: format!("card.{tool}"),
                 recipient: Some("@board".into()),
+                card: text(args, "card_id"),
             }),
             "send" => {
                 // The envelope, as an object or as JSON text.
@@ -416,6 +423,7 @@ pub fn write_calls(v: &Value) -> Vec<WriteCall> {
                     message_id: text(&envelope, "message_id")?,
                     kind: text(&envelope, "kind")?,
                     recipient: text(&envelope, "recipient"),
+                    card: envelope.get("card").and_then(|c| text(c, "id")),
                 })
             }
             _ => None,
@@ -445,9 +453,11 @@ pub fn written(
     else {
         return Ok(None);
     };
-    Ok(Some(
-        crate::events::Event::sent(board, agent, &call.kind, &receipt)
-            .in_session(session)
-            .to(call.recipient.clone()),
-    ))
+    let mut event = crate::events::Event::sent(board, agent, &call.kind, &receipt)
+        .in_session(session)
+        .to(call.recipient.clone());
+    if event.card.is_none() {
+        event.card = call.card.clone();
+    }
+    Ok(Some(event))
 }

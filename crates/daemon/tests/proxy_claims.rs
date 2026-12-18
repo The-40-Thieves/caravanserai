@@ -407,7 +407,8 @@ fn send_call(id: i64, message_id: &str) -> Value {
         "name": "send",
         "arguments": { "envelope": {
             "v": 1, "board": B, "message_id": message_id, "recipient": "lead@cave",
-            "kind": "message", "payload": { "text": "a private note" }
+            "kind": "message", "card": { "id": CARD },
+            "payload": { "text": "a private note" }
         }}
     }})
 }
@@ -446,7 +447,9 @@ async fn every_signed_write_through_the_proxy_is_logged_as_sent() {
             (Some(CARD), Some(5))
         );
         assert_eq!(got[2]["recipient"], "lead@cave");
-        assert!(got[2].get("card").is_none());
+        // The receipt names no card for an agent kind; the envelope's is kept.
+        assert_eq!(got[2]["card"], CARD);
+        assert_eq!(got[0]["recipient"], "@board");
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(
             !text.contains("private note") && !text.contains("done"),

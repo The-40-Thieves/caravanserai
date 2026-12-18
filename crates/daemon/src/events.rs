@@ -175,10 +175,11 @@ impl Event {
     }
 }
 
+/// Writes lines to the live file. The file is opened for each line, so a
+/// rotation by another process (a `claim` or `pre-push` run beside the
+/// daemon) is seen at once: the next line goes to the new live file.
 struct Writer {
     cfg: EventLogConfig,
-    file: Option<File>,
-    size: u64,
 }
 
 impl Writer {
@@ -186,9 +187,16 @@ impl Writer {
         rotated(&self.cfg.path, n)
     }
 
-    fn rotate(&mut self) -> std::io::Result<()> {
-        self.file = None;
+    fn rotate(&self) -> std::io::Result<()> {
         let keep = self.cfg.keep;
+        // Files past `keep`, left by a larger `keep` before.
+        let mut n = keep.max(1);
+        while self.rotated(n).exists() {
+            if n > keep {
+                remove(&self.rotated(n))?;
+            }
+            n += 1;
+        }
         if keep == 0 {
             remove(&self.cfg.path)?;
         } else {
@@ -198,40 +206,35 @@ impl Writer {
             }
             rename(&self.cfg.path, &self.rotated(1))?;
         }
-        self.size = 0;
         Ok(())
     }
 
-    fn open(&mut self) -> std::io::Result<&mut File> {
-        if self.file.is_none() {
-            if let Some(dir) = self.cfg.path.parent().filter(|d| !d.as_os_str().is_empty()) {
-                std::fs::create_dir_all(dir)?;
-            }
-            let mut o = OpenOptions::new();
-            o.create(true).append(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                o.mode(0o600);
-            }
-            let f = o.open(&self.cfg.path)?;
-            self.size = f.metadata()?.len();
-            self.file = Some(f);
+    fn open(&self) -> std::io::Result<File> {
+        if let Some(dir) = self.cfg.path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
         }
-        Ok(self.file.as_mut().expect("opened above"))
+        let mut o = OpenOptions::new();
+        o.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.mode(0o600);
+        }
+        o.open(&self.cfg.path)
     }
 
-    fn write(&mut self, line: &[u8]) -> std::io::Result<()> {
-        self.open()?;
-        if self.size > 0 && self.size + line.len() as u64 > self.cfg.max_bytes {
+    fn write(&self, line: &[u8]) -> std::io::Result<()> {
+        let size = match std::fs::metadata(&self.cfg.path) {
+            Ok(m) => m.len(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(e),
+        };
+        if size > 0 && size + line.len() as u64 > self.cfg.max_bytes {
             self.rotate()?;
         }
-        self.open()?.write_all(line)?;
-        self.size += line.len() as u64;
-        Ok(())
+        self.open()?.write_all(line)
     }
 }
-
 /// The path of rotated file `n`: `events.jsonl` becomes `events.<n>.jsonl`.
 pub fn rotated(path: &Path, n: u32) -> PathBuf {
     let stem = path
@@ -279,13 +282,9 @@ impl EventLog {
         EventLog(None)
     }
 
-    /// A log written as `cfg` says. The file is opened on the first event.
+    /// A log written as `cfg` says. Nothing is created before the first event.
     pub fn open(cfg: EventLogConfig) -> EventLog {
-        EventLog(Some(Arc::new(Mutex::new(Writer {
-            cfg,
-            file: None,
-            size: 0,
-        }))))
+        EventLog(Some(Arc::new(Mutex::new(Writer { cfg }))))
     }
 
     /// Whether events are written.
@@ -304,10 +303,8 @@ impl EventLog {
             }
         };
         line.push(b'\n');
-        let mut w = w.lock().unwrap_or_else(|e| e.into_inner());
+        let w = w.lock().unwrap_or_else(|e| e.into_inner());
         if let Err(e) = w.write(&line) {
-            // Reopened on the next event.
-            w.file = None;
             tracing::warn!(path = %w.cfg.path.display(), error = %e, "event log: cannot write an event");
         }
     }
@@ -461,5 +458,52 @@ mod tests {
             Path::new("/s/events.2.jsonl")
         );
         assert_eq!(rotated(Path::new("/s/events"), 1), Path::new("/s/events.1"));
+    }
+
+    #[test]
+    fn a_rotation_by_another_writer_is_followed() {
+        let d = dir();
+        let path = d.join("events.jsonl");
+        let cfg = |keep| EventLogConfig {
+            path: path.clone(),
+            max_bytes: 1 << 20,
+            keep,
+        };
+        // The daemon's log, and a second process's on the same file.
+        let daemon = EventLog::open(cfg(0));
+        daemon.record(&Event::delivered("B", "a@x", "E", &item()));
+        // The other process rotates with keep = 0: the live file goes.
+        std::fs::remove_file(&path).unwrap();
+        let mut i = item();
+        i.dseq = 8;
+        daemon.record(&Event::delivered("B", "a@x", "E", &i));
+        let got: Vec<i64> = lines(&path)
+            .iter()
+            .map(|v| v["dseq"].as_i64().unwrap())
+            .collect();
+        assert_eq!(got, vec![8]);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_lower_keep_removes_the_files_past_it() {
+        let d = dir();
+        let path = d.join("events.jsonl");
+        for n in 1..=4 {
+            std::fs::write(rotated(&path, n), "{}\n").unwrap();
+        }
+        std::fs::write(&path, "{}\n").unwrap();
+        let log = EventLog::open(EventLogConfig {
+            path: path.clone(),
+            max_bytes: 4,
+            keep: 1,
+        });
+        log.record(&Event::delivered("B", "a@x", "E", &item()));
+        assert!(rotated(&path, 1).exists());
+        for n in 2..=4 {
+            assert!(!rotated(&path, n).exists(), "{n}");
+        }
+        assert_eq!(lines(&path).len(), 1);
+        let _ = std::fs::remove_dir_all(d);
     }
 }

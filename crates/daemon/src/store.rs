@@ -89,7 +89,8 @@ pub struct Pickup {
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
-    events: crate::events::EventLog,
+    /// Shared by every clone, like the connection.
+    events: Arc<std::sync::RwLock<crate::events::EventLog>>,
 }
 
 impl std::fmt::Debug for Store {
@@ -278,19 +279,23 @@ impl Store {
         tx.commit()?;
         Ok(Store {
             conn: Arc::new(Mutex::new(conn)),
-            events: crate::events::EventLog::off(),
+            events: Arc::default(),
         })
     }
 
-    /// The same store, writing board events to `events`.
-    pub fn with_events(mut self, events: crate::events::EventLog) -> Store {
-        self.events = events;
+    /// The same store, writing board events to `events`. Every clone of
+    /// the store, made before or after, writes to it too.
+    pub fn with_events(self, events: crate::events::EventLog) -> Store {
+        *self.events.write().unwrap_or_else(|e| e.into_inner()) = events;
         self
     }
 
     /// The event log: off unless [`Store::with_events`] set one.
-    pub fn events(&self) -> &crate::events::EventLog {
-        &self.events
+    pub fn events(&self) -> crate::events::EventLog {
+        self.events
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {

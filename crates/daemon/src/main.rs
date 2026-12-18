@@ -467,7 +467,8 @@ async fn pre_push(
                         "card.heartbeat",
                         &receipt,
                     )
-                    .in_session(&pickup.session),
+                    .in_session(&pickup.session)
+                    .to(Some("@board".into())),
                 );
                 eprintln!(
                     "caravanserai-daemon: card {} on board {} is held at lease epoch {}",

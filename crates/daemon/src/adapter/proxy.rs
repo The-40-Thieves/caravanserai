@@ -870,19 +870,20 @@ async fn answer_locally(
         one => (vec![one], false),
     };
     let mut answers = Vec::new();
+    let mut pending = pending;
     for m in messages {
-        if let Some(a) = handler.message(m).await {
-            answers.push(a);
+        let Some(a) = handler.message(m).await else {
+            continue;
+        };
+        // Recorded as each answer comes, so the writes that committed are
+        // recorded even if the session goes before the batch ends.
+        if let Some(pending) = pending.as_mut() {
+            let found = pending.see(&a, route);
+            if let Some(log) = route.claims.as_ref().filter(|_| !found.is_empty()) {
+                record(log, found).await;
+            }
         }
-    }
-    if let Some(mut pending) = pending {
-        let mut found = Seen::default();
-        for a in &answers {
-            found.extend(pending.see(a, route));
-        }
-        if let Some(log) = route.claims.as_ref().filter(|_| !found.is_empty()) {
-            record(log, found).await;
-        }
+        answers.push(a);
     }
     match (answers.len(), batch) {
         (0, _) => {
