@@ -154,14 +154,22 @@ pub async fn card_touches(
     parse_touches(&stdout)
 }
 
-/// The files a push changes, by repo key, each with its path as git gives
-/// it. `dir` is in the repository being pushed: git runs the hook there.
-pub fn pushed_files(dir: &Path, updates: &[Update]) -> Result<BTreeMap<String, String>, String> {
+/// The files a push changes: each repo key with every path git gives for
+/// it. Keys fold case, so `Notes.md` and `notes.md` share one key and both
+/// paths are kept.
+pub type PushedFiles = BTreeMap<String, BTreeSet<String>>;
+
+/// The files a push changes. `dir` is in the repository being pushed: git
+/// runs the hook there.
+pub fn pushed_files(dir: &Path, updates: &[Update]) -> Result<PushedFiles, String> {
     let root = repo_root(dir)?;
-    let mut files = BTreeMap::new();
+    let mut files = PushedFiles::new();
     for u in updates.iter().filter(|u| !u.is_delete()) {
         for path in changed_paths(dir, u)? {
-            files.insert(repo_key(&root, &path), path);
+            files
+                .entry(repo_key(&root, &path))
+                .or_default()
+                .insert(path);
         }
     }
     Ok(files)
@@ -182,7 +190,9 @@ fn repo_root(dir: &Path) -> Result<String, String> {
 }
 
 /// The paths an update changes: against the remote's commit when git has
-/// it, otherwise every commit not yet on any remote branch.
+/// it, otherwise every commit not yet on any remote branch. A rename counts
+/// as its old and its new path, and a merge commit as the files that differ
+/// from every parent, conflict resolutions included.
 fn changed_paths(dir: &Path, u: &Update) -> Result<Vec<String>, String> {
     let new_ref = u.remote_sha.bytes().all(|b| b == b'0');
     if !new_ref
@@ -193,6 +203,7 @@ fn changed_paths(dir: &Path, u: &Update) -> Result<Vec<String>, String> {
                 "core.quotePath=false",
                 "diff",
                 "--name-only",
+                "--no-renames",
                 "-z",
                 &u.remote_sha,
                 &u.local_sha,
@@ -208,6 +219,8 @@ fn changed_paths(dir: &Path, u: &Update) -> Result<Vec<String>, String> {
             "core.quotePath=false",
             "log",
             "--name-only",
+            "--no-renames",
+            "--diff-merges=combined",
             "-z",
             "--format=",
             &u.local_sha,
@@ -221,7 +234,6 @@ fn changed_paths(dir: &Path, u: &Update) -> Result<Vec<String>, String> {
 fn split_names(out: &[u8]) -> Vec<String> {
     String::from_utf8_lossy(out)
         .split('\0')
-        .map(|s| s.trim_matches('\n'))
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .collect()
@@ -281,14 +293,11 @@ impl Overlap {
 }
 
 /// The overlap between the pushed files and one other card's.
-pub fn overlap(
-    pushed: &BTreeMap<String, String>,
-    other: &Pickup,
-    files: &[TouchedFile],
-) -> Option<Overlap> {
+pub fn overlap(pushed: &PushedFiles, other: &Pickup, files: &[TouchedFile]) -> Option<Overlap> {
     let paths: BTreeSet<&String> = files
         .iter()
         .filter_map(|f| pushed.get(&f.repo_key))
+        .flatten()
         .collect();
     if paths.is_empty() {
         return None;
@@ -310,11 +319,7 @@ pub struct Report {
 }
 
 /// Compare the pushed files with each other card's, read with `touches`.
-pub async fn report<F, Fut>(
-    others: &[Pickup],
-    pushed: &BTreeMap<String, String>,
-    touches: F,
-) -> Report
+pub async fn report<F, Fut>(others: &[Pickup], pushed: &PushedFiles, touches: F) -> Report
 where
     F: Fn(Pickup) -> Fut,
     Fut: Future<Output = Result<Vec<TouchedFile>, String>>,

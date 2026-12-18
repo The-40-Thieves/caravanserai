@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
@@ -10,7 +10,7 @@ use std::time::Duration;
 use caravanserai_daemon::config::AgentGraphConfig;
 use caravanserai_daemon::guard::{Binding, Update};
 use caravanserai_daemon::overlap::{
-    MAX_PATHS, Overlap, TouchedFile, card_touches, other_held, overlap, parse_touches,
+    MAX_PATHS, Overlap, PushedFiles, TouchedFile, card_touches, other_held, overlap, parse_touches,
     pushed_files, repo_key, report,
 };
 use caravanserai_daemon::store::{Pickup, Store};
@@ -36,6 +36,16 @@ fn binding(card: &str) -> Binding {
         board: B.into(),
         card: card.into(),
     }
+}
+
+fn pushed(pairs: &[(&str, &str)]) -> PushedFiles {
+    let mut out = PushedFiles::new();
+    for (key, path) in pairs {
+        out.entry((*key).to_owned())
+            .or_default()
+            .insert((*path).to_owned());
+    }
+    out
 }
 
 fn touched(key: &str) -> TouchedFile {
@@ -141,9 +151,10 @@ fn an_overlap_names_ten_paths_and_counts_the_rest() {
 
 #[test]
 fn an_overlap_is_the_pushed_files_another_card_touched() {
-    let pushed = BTreeMap::from([
-        ("e:/cave::a.rs".to_owned(), "a.rs".to_owned()),
-        ("e:/cave::b.rs".to_owned(), "B.rs".to_owned()),
+    let pushed = pushed(&[
+        ("e:/cave::a.rs", "a.rs"),
+        ("e:/cave::b.rs", "B.rs"),
+        ("e:/cave::b.rs", "b.rs"),
     ]);
     let other = pickup(B, "THE-2", 1, 1);
     let files = [
@@ -152,14 +163,15 @@ fn an_overlap_is_the_pushed_files_another_card_touched() {
         touched("e:/cave::z.rs"),
     ];
     let o = overlap(&pushed, &other, &files).unwrap();
-    assert_eq!(o.paths, vec!["B.rs".to_owned()]);
+    // Both paths under the folded key are named.
+    assert_eq!(o.paths, vec!["B.rs".to_owned(), "b.rs".to_owned()]);
     assert_eq!(o.agent, other.agent);
     assert!(overlap(&pushed, &other, &[touched("e:/cave::z.rs")]).is_none());
 }
 
 #[tokio::test]
 async fn a_card_whose_files_cannot_be_read_is_reported_unchecked() {
-    let pushed = BTreeMap::from([("e:/cave::a.rs".to_owned(), "a.rs".to_owned())]);
+    let pushed = pushed(&[("e:/cave::a.rs", "a.rs")]);
     let others = [pickup(B, "THE-2", 1, 1), pickup(B, "THE-3", 1, 2)];
     let r = report(&others, &pushed, |p| async move {
         if p.card == "THE-2" {
@@ -175,7 +187,7 @@ async fn a_card_whose_files_cannot_be_read_is_reported_unchecked() {
     assert!(r.unchecked[0].contains("card THE-3"), "{:?}", r.unchecked);
 
     // Nothing pushed, nothing asked.
-    let r = report(&others, &BTreeMap::new(), |_| async {
+    let r = report(&others, &PushedFiles::new(), |_| async {
         panic!("agent-graph was asked with nothing pushed")
     })
     .await;
@@ -207,6 +219,10 @@ fn git(dir: &Path, args: &[&str]) -> String {
             "commit.gpgsign=false",
             "-c",
             "core.autocrlf=false",
+            // Lets the index hold a name Windows refuses, such as one with
+            // a newline.
+            "-c",
+            "core.protectNTFS=false",
         ])
         .args(args)
         .output()
@@ -254,12 +270,9 @@ fn pushed_files_are_keyed_by_the_main_checkout_from_a_worktree() {
         remote_sha: base,
     };
     let files = pushed_files(&wt, std::slice::from_ref(&update)).unwrap();
-    let want = BTreeMap::from([
-        (repo_key(&root, "b.rs"), "b.rs".to_owned()),
-        (
-            repo_key(&root, "src/New Name.rs"),
-            "src/New Name.rs".to_owned(),
-        ),
+    let want = pushed(&[
+        (&repo_key(&root, "b.rs"), "b.rs"),
+        (&repo_key(&root, "src/New Name.rs"), "src/New Name.rs"),
     ]);
     assert_eq!(files, want);
 
@@ -286,4 +299,119 @@ fn pushed_files_are_keyed_by_the_main_checkout_from_a_worktree() {
         ..update
     };
     assert!(pushed_files(&wt, &[delete]).unwrap().is_empty());
+}
+
+/// A repository in a fresh folder, with one commit of `old.rs`, and that
+/// commit as `origin/main`.
+fn repo(name: &str) -> (std::path::PathBuf, String, String) {
+    let dir = temp_dir(name).join("repo");
+    std::fs::create_dir_all(&dir).unwrap();
+    git(&dir, &["init", "-q", "-b", "main"]);
+    let base = commit(&dir, &["old.rs"]);
+    git(&dir, &["update-ref", "refs/remotes/origin/main", &base]);
+    let root = git(&dir, &["rev-parse", "--show-toplevel"]);
+    (dir, base, root)
+}
+
+fn update_to(local_sha: &str, remote_sha: &str) -> Update {
+    Update {
+        local_ref: "refs/heads/feat".into(),
+        local_sha: local_sha.into(),
+        remote_ref: "refs/heads/feat".into(),
+        remote_sha: remote_sha.into(),
+    }
+}
+
+fn keys(files: &PushedFiles) -> BTreeSet<&str> {
+    files.keys().map(String::as_str).collect()
+}
+
+#[test]
+fn a_rename_pushes_its_old_and_new_path() {
+    let (dir, base, root) = repo("overlap-rename");
+    git(&dir, &["mv", "old.rs", "new.rs"]);
+    git(&dir, &["commit", "-q", "-m", "rename"]);
+    let head = git(&dir, &["rev-parse", "HEAD"]);
+    let want = BTreeSet::from([repo_key(&root, "old.rs"), repo_key(&root, "new.rs")]);
+    let want: BTreeSet<&str> = want.iter().map(String::as_str).collect();
+
+    let diff = pushed_files(&dir, &[update_to(&head, &base)]).unwrap();
+    assert_eq!(keys(&diff), want);
+    let log = pushed_files(&dir, &[update_to(&head, ZERO)]).unwrap();
+    assert_eq!(keys(&log), want);
+}
+
+#[test]
+fn a_merge_on_a_new_branch_pushes_its_conflict_resolution() {
+    let (dir, _, root) = repo("overlap-merge");
+    commit(&dir, &["f.rs"]);
+    git(&dir, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    git(&dir, &["checkout", "-q", "-b", "a"]);
+    std::fs::write(dir.join("f.rs"), "a").unwrap();
+    git(&dir, &["commit", "-q", "-am", "a"]);
+    git(&dir, &["checkout", "-q", "-b", "b", "main"]);
+    std::fs::write(dir.join("f.rs"), "b").unwrap();
+    git(&dir, &["commit", "-q", "-am", "b"]);
+    git(&dir, &["update-ref", "refs/remotes/origin/a", "a"]);
+    git(&dir, &["update-ref", "refs/remotes/origin/b", "b"]);
+
+    git(&dir, &["checkout", "-q", "-b", "feat", "a"]);
+    let merged = Command::new("git")
+        .current_dir(&dir)
+        .args(["merge", "-q", "b"])
+        .output()
+        .unwrap();
+    assert!(!merged.status.success(), "the merge was meant to conflict");
+    std::fs::write(dir.join("f.rs"), "ab").unwrap();
+    git(&dir, &["add", "f.rs"]);
+    git(&dir, &["commit", "-q", "--no-edit"]);
+    let head = git(&dir, &["rev-parse", "HEAD"]);
+
+    let files = pushed_files(&dir, &[update_to(&head, ZERO)]).unwrap();
+    assert_eq!(
+        keys(&files),
+        BTreeSet::from([repo_key(&root, "f.rs").as_str()])
+    );
+}
+
+/// Commit `paths` straight into the index, so names the file system may
+/// refuse (two that differ only in case, or one with a newline) still go in.
+fn commit_index(dir: &Path, paths: &[&str]) -> String {
+    let blob = git(dir, &["hash-object", "-w", "--stdin"]);
+    for p in paths {
+        git(
+            dir,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("100644,{blob},{p}"),
+            ],
+        );
+    }
+    git(dir, &["commit", "-q", "-m", "index"]);
+    git(dir, &["rev-parse", "HEAD"])
+}
+
+#[test]
+fn paths_that_differ_only_in_case_share_a_key_and_both_are_kept() {
+    let (dir, base, root) = repo("overlap-case");
+    let head = commit_index(&dir, &["Notes.md", "notes.md"]);
+    let files = pushed_files(&dir, &[update_to(&head, &base)]).unwrap();
+    assert_eq!(
+        files,
+        pushed(&[
+            (&repo_key(&root, "notes.md"), "Notes.md"),
+            (&repo_key(&root, "notes.md"), "notes.md"),
+        ])
+    );
+}
+
+#[test]
+fn a_path_with_a_newline_keeps_it() {
+    let (dir, base, root) = repo("overlap-newline");
+    let name = "\nlead.rs";
+    let head = commit_index(&dir, &[name]);
+    let files = pushed_files(&dir, &[update_to(&head, &base)]).unwrap();
+    assert_eq!(files, pushed(&[(&repo_key(&root, name), name)]));
 }
