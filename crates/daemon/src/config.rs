@@ -50,12 +50,23 @@
 //! host_secret_file = "federation.secret"
 //! relay = true                              # iroh relays; default true
 //! ```
+//!
+//! The event log agent-graph reads ([`crate::events`]) is off unless the
+//! config has an `[event_log]` section. Every key is optional:
+//!
+//! ```toml
+//! [event_log]
+//! path = "events.jsonl"      # default: beside `state`
+//! max_bytes = 10485760       # rotate past this size; default 10 MiB
+//! keep = 5                   # rotated files kept; default 5
+//! ```
 
 use std::path::{Path, PathBuf};
 
 use caravanserai_core::{Ticket, is_agent_id};
 
 use crate::Endpoint;
+use crate::events::{DEFAULT_KEEP, DEFAULT_MAX_BYTES, EventLogConfig};
 use serde::Deserialize;
 
 /// A parsed config.
@@ -67,6 +78,8 @@ pub struct Config {
     pub boards: Vec<BoardConfig>,
     /// The machine key and this machine's role as a home (THE-1929).
     pub federation: FederationConfig,
+    /// The event log, when the config has an `[event_log]` section.
+    pub event_log: Option<EventLogConfig>,
 }
 
 /// Federation over iroh (spec/v1.md section 12.5).
@@ -314,6 +327,15 @@ struct RawConfig {
     #[serde(default)]
     boards: Vec<RawBoard>,
     federation: Option<RawFederation>,
+    event_log: Option<RawEventLog>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawEventLog {
+    path: Option<String>,
+    max_bytes: Option<u64>,
+    keep: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -707,11 +729,16 @@ impl Config {
         }
         let state = resolve(base, raw.state.trim());
         let federation = parse_federation(raw.federation, base, &state)?;
+        let event_log = raw
+            .event_log
+            .map(|e| parse_event_log(e, base, &state))
+            .transpose()?;
         Ok(Loaded {
             config: Config {
                 state,
                 boards,
                 federation,
+                event_log,
             },
             warnings,
         })
@@ -837,6 +864,23 @@ fn parse_federation(
         key,
         host,
         relay: raw.relay.unwrap_or(true),
+    })
+}
+
+fn parse_event_log(raw: RawEventLog, base: &Path, state: &Path) -> Result<EventLogConfig, String> {
+    let path = match raw.path {
+        Some(p) if p.trim().is_empty() => return Err("event_log.path: must name a file".into()),
+        Some(p) => resolve(base, p.trim()),
+        None => state.with_file_name("events.jsonl"),
+    };
+    let max_bytes = raw.max_bytes.unwrap_or(DEFAULT_MAX_BYTES);
+    if max_bytes == 0 {
+        return Err("event_log.max_bytes: must be above 0".into());
+    }
+    Ok(EventLogConfig {
+        path,
+        max_bytes,
+        keep: raw.keep.unwrap_or(DEFAULT_KEEP),
     })
 }
 

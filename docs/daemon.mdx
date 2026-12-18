@@ -45,6 +45,7 @@ token_env = "CLAUDE_BOARD_TOKEN"
 | `state` | yes | The daemon's own SQLite file. Must not be empty. Its directory must be private: see [State directory](#state-directory). |
 | `boards` | no | The boards to serve. `run` refuses a config with no boards, unless this machine is a home for others (`federation.host`). |
 | `federation` | no | The machine key, and this machine's role as a home. See [Federation](#federation). |
+| `event_log` | no | The JSON-lines log of board events that agent-graph reads. Off unless given. See [Event log](#event-log). |
 
 ### `[[boards]]`
 
@@ -80,8 +81,9 @@ The daemon refuses to start on any of these:
 
 - On a board with an `iroh:` home: an `iroh:` locator that is not a machine `key_id`, an agent with a token, a `wake` other than `stdout`, or a `dial`.
 - A `federation.host` without `federation.host_secret_file` or the other way round, or a `host` that is not a loopback origin.
+- An empty `event_log.path`, or an `event_log.max_bytes` of 0.
 
-Relative paths (`state`, `token_file`, and a wake `command` with a separator or `cwd`) are relative to the config file's directory.
+Relative paths (`state`, `token_file`, `event_log.path`, and a wake `command` with a separator or `cwd`) are relative to the config file's directory.
 
 ### State directory
 
@@ -108,6 +110,28 @@ dial = "http://127.0.0.1:8787"
 
 When the daemon dials a home whose host is the ticket home's, it uses `dial`'s origin and keeps the path. Homes elsewhere (after a move) are dialed as written.
 
+### Event log
+
+The daemon can write one JSON line per board event it sees or makes, for [agent-graph](https://github.com/The-40-Thieves/agent-graph) to read and join to sessions by card ID. It is off unless the config has an `[event_log]` section:
+
+```toml
+[event_log]
+path = "state/events.jsonl"   # default: events.jsonl beside state
+max_bytes = 10485760          # rotate past this size; default 10 MiB
+keep = 5                      # rotated files kept; default 5
+```
+
+Three events are written:
+
+| `event` | When |
+| -- | -- |
+| `delivered` | An inbox delivery the daemon handed on to an agent, after the daemon stores that it did. |
+| `sent` | A board write that committed with a receipt: a claim by `caravanserai-daemon claim`, the heartbeat of the [pre-push guard](#pre-push), and every `send`, `claim`, `heartbeat`, `transition` and `link` an ACP session makes through the daemon's proxy whose receipt is signed by the ticket's board key. |
+| `released` | A pickup the daemon ended because the agent lost the card. See [A lost lease stops the run](#a-lost-lease-stops-the-run). |
+
+A line carries `v` (1), `at` (when the daemon wrote it, in Unix milliseconds), `board`, `agent` and `event`, and when known `kind`, `card`, `generation`, `lease_epoch`, `sender`, `recipient`, `message_id`, `seq`, `dseq`, `epoch`, `committed_at`, `session` and `reason`. Fields the daemon does not know are left out. A line never carries a payload or a message body.
+
+When a line would take the file past `max_bytes`, the file becomes `events.1.jsonl`, older files move up one, and the file past `keep` is deleted. On Unix the daemon creates the file with mode `0600`. A failed write is logged as a warning, and the daemon goes on.
 ## Federation
 
 A board whose home is on another machine has a ticket home `iroh:<key_id>`, where `key_id` is that machine's key. The daemon reaches it over [iroh](https://iroh.computer), with signed federation frames (spec section 12.5), and needs no token:

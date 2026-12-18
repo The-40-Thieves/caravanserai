@@ -20,6 +20,7 @@ use caravanserai_core::{hash, jcs};
 use serde_json::{Value, json};
 
 use crate::api::{ApiError, BoardApi, InboxItem, Receipt};
+use crate::events::Event;
 use crate::federation::from_json;
 use crate::store::{Pickup, Store, StoreError};
 
@@ -150,6 +151,9 @@ pub async fn claim(
         .call(move |s| s.record_claimed(&p, generation))
         .await
         .map_err(ClaimError::Store)?;
+    store
+        .events()
+        .record(&Event::sent(&c.board, &c.agent, "card.claim", &receipt).in_session(&c.session));
     Ok((receipt, pickup))
 }
 
@@ -301,31 +305,14 @@ pub fn claimed(
     if call.board != board {
         return Ok(None);
     }
-    let Some(result) = m.get("result").filter(|r| !r.is_null()) else {
+    let Some((body, receipt)) = committed(m, "claim", agent, &call.message_id, board, board_key)?
+    else {
         return Ok(None);
     };
-    let Ok(result) = serde_json::from_value::<rmcp::model::CallToolResult>(result.clone()) else {
-        return Ok(None);
-    };
-    let body = match crate::api::interpret(result) {
-        Ok(body) => body,
-        Err(ApiError::Refused(_)) => return Ok(None),
-        Err(e) => return Err(format!("the claim answer: {e}")),
-    };
-    let receipt = Receipt::from_value(&body).map_err(|e| format!("the claim answer: {e}"))?;
-    let value = jcs::parse_plain(receipt.text.as_bytes())
-        .map_err(|e| format!("the claim receipt is not plain JSON: {e:?}"))?;
-    verify_receipt(&value, board_key, board)
-        .map_err(|e| format!("the claim receipt does not verify: {e}"))?;
     let envelope =
         from_json(&call.envelope(agent)).ok_or("the claim envelope is not plain JSON")?;
     if body.get("envelope").and_then(Value::as_str) != Some(hash(&envelope).as_str()) {
         return Err("the claim receipt is not for the claim the session sent".into());
-    }
-    if body.get("sender").and_then(Value::as_str) != Some(agent)
-        || body.get("message_id").and_then(Value::as_str) != Some(call.message_id.as_str())
-    {
-        return Err("the claim receipt names another sender or message".into());
     }
     let card = receipt
         .card
@@ -342,4 +329,125 @@ pub fn claimed(
         claimed_at: receipt.committed_at,
         released_at: None,
     }))
+}
+
+/// The receipt in the board's answer `m` to a write `what` that `agent`
+/// sent with `message_id`: `Ok(Some)` when the answer is a tool result whose
+/// receipt is signed by `board_key` for `board` (spec 8.3) and names that
+/// sender and message, `Ok(None)` when the board refused or the answer is
+/// not a tool result, `Err` when a receipt does not check out.
+fn committed(
+    m: &Value,
+    what: &str,
+    agent: &str,
+    message_id: &str,
+    board: &str,
+    board_key: &str,
+) -> Result<Option<(Value, Receipt)>, String> {
+    let Some(result) = m.get("result").filter(|r| !r.is_null()) else {
+        return Ok(None);
+    };
+    let Ok(result) = serde_json::from_value::<rmcp::model::CallToolResult>(result.clone()) else {
+        return Ok(None);
+    };
+    let body = match crate::api::interpret(result) {
+        Ok(body) => body,
+        Err(ApiError::Refused(_)) => return Ok(None),
+        Err(e) => return Err(format!("the {what} answer: {e}")),
+    };
+    let receipt = Receipt::from_value(&body).map_err(|e| format!("the {what} answer: {e}"))?;
+    let value = jcs::parse_plain(receipt.text.as_bytes())
+        .map_err(|e| format!("the {what} receipt is not plain JSON: {e:?}"))?;
+    verify_receipt(&value, board_key, board)
+        .map_err(|e| format!("the {what} receipt does not verify: {e}"))?;
+    if body.get("sender").and_then(Value::as_str) != Some(agent)
+        || body.get("message_id").and_then(Value::as_str) != Some(message_id)
+    {
+        return Err(format!(
+            "the {what} receipt names another sender or message"
+        ));
+    }
+    Ok(Some((body, receipt)))
+}
+
+/// A call of one of the board's write tools (`send`, `claim`, `heartbeat`,
+/// `transition`, `link`) seen in a session's MCP traffic, for the event log.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WriteCall {
+    /// The JSON-RPC request id, which the answer carries.
+    pub id: Value,
+    pub board: String,
+    pub message_id: String,
+    /// The envelope kind the tool sends, such as `card.transition`.
+    pub kind: String,
+    pub recipient: Option<String>,
+}
+
+/// The write tool calls in a JSON-RPC value: one message or a batch. A call
+/// without an id, or without the board and message ID it writes under, is
+/// left out.
+pub fn write_calls(v: &Value) -> Vec<WriteCall> {
+    let one = |m: &Value| {
+        if m.get("method").and_then(Value::as_str) != Some("tools/call") {
+            return None;
+        }
+        let params = m.get("params")?;
+        let tool = params.get("name").and_then(Value::as_str)?;
+        let id = m.get("id").filter(|i| !i.is_null())?.clone();
+        let args = params.get("arguments")?;
+        let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
+        match tool {
+            "claim" | "heartbeat" | "transition" | "link" => Some(WriteCall {
+                id,
+                board: text(args, "board")?,
+                message_id: text(args, "message_id")?,
+                kind: format!("card.{tool}"),
+                recipient: Some("@board".into()),
+            }),
+            "send" => {
+                // The envelope, as an object or as JSON text.
+                let envelope = match args.get("envelope")? {
+                    Value::String(s) => serde_json::from_str(s).ok()?,
+                    e => e.clone(),
+                };
+                Some(WriteCall {
+                    id,
+                    board: text(&envelope, "board")?,
+                    message_id: text(&envelope, "message_id")?,
+                    kind: text(&envelope, "kind")?,
+                    recipient: text(&envelope, "recipient"),
+                })
+            }
+            _ => None,
+        }
+    };
+    match v {
+        Value::Array(batch) => batch.iter().filter_map(one).collect(),
+        m => one(m).into_iter().collect(),
+    }
+}
+
+/// Read the board's answer `m` to `call`, made by `agent` on `board` in
+/// `session`: the `sent` event when the board committed the write with a
+/// receipt that checks out ([`committed`]), `Ok(None)` when it refused.
+pub fn written(
+    m: &Value,
+    call: &WriteCall,
+    agent: &str,
+    board: &str,
+    board_key: &str,
+    session: &str,
+) -> Result<Option<crate::events::Event>, String> {
+    if call.board != board {
+        return Ok(None);
+    }
+    let Some((_, receipt)) = committed(m, "write", agent, &call.message_id, board, board_key)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(
+        crate::events::Event::sent(board, agent, &call.kind, &receipt)
+            .in_session(session)
+            .to(call.recipient.clone()),
+    ))
 }

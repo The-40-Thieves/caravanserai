@@ -575,3 +575,46 @@ fn bad_wake_tables_are_refused() {
         );
     }
 }
+
+#[test]
+fn the_event_log_is_off_unless_its_section_is_given() {
+    let base = Path::new("/etc/cv");
+    let off = Config::parse(&one_agent("id = \"codex@cave\"\ntoken_env = \"T\""), base).unwrap();
+    assert_eq!(off.config.event_log, None);
+
+    let text = format!(
+        "state = \"state/daemon.sqlite\"\n[event_log]\n[[boards]]\nticket = \"{}\"\n[[boards.agents]]\nid = \"codex@cave\"\ntoken_env = \"T\"\n",
+        ticket(&https())
+    );
+    let on = Config::parse(&text, base)
+        .unwrap()
+        .config
+        .event_log
+        .unwrap();
+    assert_eq!(on.path, base.join("state/events.jsonl"));
+    assert_eq!((on.max_bytes, on.keep), (10 * 1024 * 1024, 5));
+
+    let text = text.replace(
+        "[event_log]\n",
+        "[event_log]\npath = \"logs/ev.jsonl\"\nmax_bytes = 4096\nkeep = 0\n",
+    );
+    let set = Config::parse(&text, base)
+        .unwrap()
+        .config
+        .event_log
+        .unwrap();
+    assert_eq!(set.path, base.join("logs/ev.jsonl"));
+    assert_eq!((set.max_bytes, set.keep), (4096, 0));
+
+    for bad in ["max_bytes = 0", "path = \" \"", "level = \"info\""] {
+        let t = text.replace("[event_log]\n", &format!("[event_log]\n{bad}\n"));
+        let t = if bad.starts_with("max_bytes") {
+            t.replace("max_bytes = 4096\n", "")
+        } else if bad.starts_with("path") {
+            t.replace("path = \"logs/ev.jsonl\"\n", "")
+        } else {
+            t
+        };
+        assert!(Config::parse(&t, base).is_err(), "{bad}");
+    }
+}

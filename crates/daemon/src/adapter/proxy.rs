@@ -53,8 +53,9 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 use crate::config::TokenSource;
+use crate::events::Event;
 use crate::federation::mcp::LocalMcp;
-use crate::pickup::{ClaimCall, claim_calls, claimed};
+use crate::pickup::{ClaimCall, WriteCall, claim_calls, claimed, write_calls, written};
 use crate::store::{Pickup, Store};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -540,10 +541,30 @@ impl Scan {
 }
 
 /// The requests in a body that wait for an answer the proxy reads: the
-/// `initialize`, and the `claim` calls when the route records them.
+/// `initialize`, the `claim` calls when the route records them, and every
+/// write when its store keeps an event log.
 struct Pending {
     init: Option<serde_json::Value>,
     claims: Vec<ClaimCall>,
+    writes: Vec<WriteCall>,
+}
+
+/// What the answers a [`Pending`] saw committed.
+#[derive(Default)]
+struct Seen {
+    pickups: Vec<Pickup>,
+    events: Vec<Event>,
+}
+
+impl Seen {
+    fn is_empty(&self) -> bool {
+        self.pickups.is_empty() && self.events.is_empty()
+    }
+
+    fn extend(&mut self, other: Seen) {
+        self.pickups.extend(other.pickups);
+        self.events.extend(other.events);
+    }
 }
 
 impl Pending {
@@ -555,21 +576,32 @@ impl Pending {
         } else {
             Vec::new()
         };
+        let writes = if route
+            .claims
+            .as_ref()
+            .is_some_and(|l| l.store.events().is_on())
+        {
+            write_calls(&v)
+        } else {
+            Vec::new()
+        };
         let p = Pending {
             init: initialize_id(&v),
             claims,
+            writes,
         };
         (!p.is_empty()).then_some(p)
     }
 
     fn is_empty(&self) -> bool {
-        self.init.is_none() && self.claims.is_empty()
+        self.init.is_none() && self.claims.is_empty() && self.writes.is_empty()
     }
 
     /// Look at a JSON-RPC value from the answer (one message or a batch).
     /// Marks the route connected on a result for `initialize`, and returns
-    /// the pickups of the claims the board committed.
-    fn see(&mut self, v: &serde_json::Value, route: &Route) -> Vec<Pickup> {
+    /// the pickups of the claims the board committed and the events of
+    /// every write it committed.
+    fn see(&mut self, v: &serde_json::Value, route: &Route) -> Seen {
         if let Some(id) = &self.init
             && let Some(ok) = init_outcome(v, id)
         {
@@ -578,7 +610,7 @@ impl Pending {
             }
             self.init = None;
         }
-        let mut found = Vec::new();
+        let mut found = Seen::default();
         let Some(log) = &route.claims else {
             return found;
         };
@@ -587,6 +619,27 @@ impl Pending {
             m => std::slice::from_ref(m),
         };
         for m in messages {
+            if let Some(at) = self.writes.iter().position(|c| m.get("id") == Some(&c.id)) {
+                let call = self.writes.swap_remove(at);
+                match written(
+                    m,
+                    &call,
+                    &log.agent,
+                    &log.board,
+                    &log.board_key,
+                    route.session(),
+                ) {
+                    Ok(Some(e)) => found.events.push(e),
+                    Ok(None) => {}
+                    Err(e) => tracing::warn!(
+                        board = %log.board,
+                        agent = %log.agent,
+                        kind = %call.kind,
+                        error = %e,
+                        "mcp proxy: a write's answer did not check out; no event logged"
+                    ),
+                }
+            }
             let Some(at) = self.claims.iter().position(|c| m.get("id") == Some(&c.id)) else {
                 continue;
             };
@@ -599,7 +652,7 @@ impl Pending {
                 &log.board_key,
                 route.session(),
             ) {
-                Ok(Some(p)) => found.push(p),
+                Ok(Some(p)) => found.pickups.push(p),
                 Ok(None) => {}
                 Err(e) => tracing::warn!(
                     board = %log.board,
@@ -614,9 +667,9 @@ impl Pending {
     }
 }
 
-/// Record the pickups of claims a session made.
-async fn record(log: &ClaimLog, pickups: Vec<Pickup>) {
-    for p in pickups {
+/// Record the pickups of claims a session made, then log its writes.
+async fn record(log: &ClaimLog, seen: Seen) {
+    for p in seen.pickups {
         let (card, epoch, session) = (p.card.clone(), p.lease_epoch, p.session.clone());
         match log.store.call(move |s| s.record_pickup(&p)).await {
             Ok(_) => tracing::info!(
@@ -635,6 +688,9 @@ async fn record(log: &ClaimLog, pickups: Vec<Pickup>) {
                 "mcp proxy: cannot record the pickup of a claim the session made"
             ),
         }
+    }
+    for e in &seen.events {
+        log.store.events().record(e);
     }
 }
 
@@ -733,7 +789,7 @@ async fn handle(
         .and_then(move |chunk| {
             let found = {
                 let mut slot = scan.lock().unwrap_or_else(|e| e.into_inner());
-                let mut found = Vec::new();
+                let mut found = Seen::default();
                 if let Some((s, pending)) = slot.as_mut() {
                     let mut values = Vec::new();
                     s.feed(&chunk, &mut values);
@@ -820,7 +876,10 @@ async fn answer_locally(
         }
     }
     if let Some(mut pending) = pending {
-        let found: Vec<Pickup> = answers.iter().flat_map(|a| pending.see(a, route)).collect();
+        let mut found = Seen::default();
+        for a in &answers {
+            found.extend(pending.see(a, route));
+        }
         if let Some(log) = route.claims.as_ref().filter(|_| !found.is_empty()) {
             record(log, found).await;
         }

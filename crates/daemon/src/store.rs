@@ -89,6 +89,7 @@ pub struct Pickup {
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
+    events: crate::events::EventLog,
 }
 
 impl std::fmt::Debug for Store {
@@ -277,7 +278,19 @@ impl Store {
         tx.commit()?;
         Ok(Store {
             conn: Arc::new(Mutex::new(conn)),
+            events: crate::events::EventLog::off(),
         })
+    }
+
+    /// The same store, writing board events to `events`.
+    pub fn with_events(mut self, events: crate::events::EventLog) -> Store {
+        self.events = events;
+        self
+    }
+
+    /// The event log: off unless [`Store::with_events`] set one.
+    pub fn events(&self) -> &crate::events::EventLog {
+        &self.events
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
