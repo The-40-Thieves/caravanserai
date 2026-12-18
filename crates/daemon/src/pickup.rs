@@ -59,6 +59,22 @@ pub fn message_id() -> String {
     ulid::Ulid::new().to_string()
 }
 
+/// Whether a refusal with this code is answered by sending the same write
+/// again later (spec sections 10 and 12.5), so its message ID must be kept:
+///
+/// * `moved`: retried at the new home, which replays a committed write;
+/// * `home_unreachable`: the forward failed, and the home may still have
+///   committed it;
+/// * `approval_pending`: the sender retries the identical envelope once a
+///   human decides;
+/// * `rate_limited`: refused before anything was stored, retried later.
+pub fn retried_as_sent(code: &str) -> bool {
+    matches!(
+        code,
+        "moved" | "home_unreachable" | "approval_pending" | "rate_limited"
+    )
+}
+
 /// Claim a card and record the pickup. Returns the receipt and the pickup.
 ///
 /// The message ID is stored before the board sees it, and reused until the
@@ -66,7 +82,8 @@ pub fn message_id() -> String {
 /// board's commit and the local insert, or a move to a new home therefore
 /// sends the same ID, and the board's duplicate check (spec step 4) returns
 /// the original receipt instead of committing a second claim. A refusal
-/// other than `moved` commits nothing, so its ID is dropped.
+/// that asks for the same bytes later ([`retried_as_sent`]) keeps the ID;
+/// any other refusal commits nothing, so its ID is dropped.
 pub async fn claim(
     store: &Store,
     api: &dyn BoardApi,
@@ -94,7 +111,7 @@ pub async fn claim(
     let receipt = match api.claim(&id, &c.card, c.generation, c.lease_ms).await {
         Ok(r) => r,
         Err(e) => {
-            if matches!(e, ApiError::Refused(_)) && !e.is_moved() {
+            if matches!(&e, ApiError::Refused(r) if !retried_as_sent(&r.code)) {
                 let (board, agent, card, generation) = (
                     c.board.clone(),
                     c.agent.clone(),

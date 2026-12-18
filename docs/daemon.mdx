@@ -208,7 +208,7 @@ caravanserai-daemon claim --config daemon.toml \
 
 Calls the board's `claim` tool as the agent and records a pickup for the session. Prints the receipt on stdout. A refusal is printed on stderr as the error object, and the exit code is non-zero. If the board has moved, it follows the move once and retries.
 
-The `message_id` is a ULID the daemon stores before it calls the board. Until the pickup is recorded, every claim of the same card at the same generation by the same agent sends that ID again: after a lost answer, after a crash between the board's commit and the local record, and after following a move. The board's duplicate check then returns the original receipt instead of committing a second claim. A refusal other than `moved` commits nothing, so the next claim gets a new ID. For a board with an `iroh:` home it binds the machine key for the one call.
+The `message_id` is a ULID the daemon stores before it calls the board. Until the pickup is recorded, every claim of the same card at the same generation by the same agent sends that ID again: after a lost answer, after a crash between the board's commit and the local record, and after following a move. The board's duplicate check then returns the original receipt instead of committing a second claim. The ID is also kept after `moved`, `home_unreachable` (the home may have committed the claim before the forward failed), `approval_pending` and `rate_limited`, the refusals answered by sending the same write again. Any other refusal commits nothing, so the next claim gets a new ID. For a board with an `iroh:` home it binds the machine key for the one call.
 
 ### pickups
 

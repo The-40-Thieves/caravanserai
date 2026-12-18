@@ -315,6 +315,22 @@ async fn a_claim_left_pending_by_a_crash_is_finished_with_its_message_id() {
 }
 
 #[tokio::test]
+async fn a_claim_refused_for_now_is_retried_with_the_same_message_id() {
+    // Each of these asks for the same bytes again later; for an unreachable
+    // home the first attempt may even have committed.
+    for code in ["home_unreachable", "approval_pending", "rate_limited"] {
+        let store = Store::open_in_memory().unwrap();
+        let board = FakeBoard::default();
+        *board.claim_result.lock().unwrap() = Some(Err(refusal(code)));
+        assert!(claim(&store, &board, &claim_req()).await.is_err());
+        *board.claim_result.lock().unwrap() = Some(Ok(claim_receipt()));
+        claim(&store, &board, &claim_req()).await.unwrap();
+        let ids = claim_ids(&board);
+        assert_eq!(ids[0], ids[1], "{code}");
+    }
+}
+
+#[tokio::test]
 async fn a_refused_claim_is_not_retried_with_its_message_id() {
     let store = Store::open_in_memory().unwrap();
     let board = FakeBoard::default();
