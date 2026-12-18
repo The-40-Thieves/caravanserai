@@ -59,17 +59,73 @@ pub fn message_id() -> String {
     ulid::Ulid::new().to_string()
 }
 
+/// Whether a refusal with this code is answered by sending the same write
+/// again later (spec sections 10 and 12.5), so its message ID must be kept:
+///
+/// * `moved`: retried at the new home, which replays a committed write;
+/// * `home_unreachable`: the forward failed, and the home may still have
+///   committed it;
+/// * `approval_pending`: the sender retries the identical envelope once a
+///   human decides;
+/// * `rate_limited`: refused before anything was stored, retried later.
+pub fn retried_as_sent(code: &str) -> bool {
+    matches!(
+        code,
+        "moved" | "home_unreachable" | "approval_pending" | "rate_limited"
+    )
+}
+
 /// Claim a card and record the pickup. Returns the receipt and the pickup.
+///
+/// The message ID is stored before the board sees it, and reused until the
+/// pickup is stored. A retry after a lost answer, a crash between the
+/// board's commit and the local insert, or a move to a new home therefore
+/// sends the same ID, and the board's duplicate check (spec step 4) returns
+/// the original receipt instead of committing a second claim. A refusal
+/// that asks for the same bytes later ([`retried_as_sent`]) keeps the ID;
+/// any other refusal commits nothing, so its ID is dropped.
 pub async fn claim(
     store: &Store,
     api: &dyn BoardApi,
     c: &Claim,
 ) -> Result<(Receipt, Pickup), ClaimError> {
-    let id = message_id();
-    let receipt = api
-        .claim(&id, &c.card, c.generation, c.lease_ms)
+    let (board, agent, card, generation) = (
+        c.board.clone(),
+        c.agent.clone(),
+        c.card.clone(),
+        c.generation,
+    );
+    let id = store
+        .call(move |s| {
+            s.pending_claim(
+                &board,
+                &agent,
+                &card,
+                generation,
+                &message_id(),
+                crate::now_ms(),
+            )
+        })
         .await
-        .map_err(ClaimError::Api)?;
+        .map_err(ClaimError::Store)?;
+    let receipt = match api.claim(&id, &c.card, c.generation, c.lease_ms).await {
+        Ok(r) => r,
+        Err(e) => {
+            if matches!(&e, ApiError::Refused(r) if !retried_as_sent(&r.code)) {
+                let (board, agent, card, generation) = (
+                    c.board.clone(),
+                    c.agent.clone(),
+                    c.card.clone(),
+                    c.generation,
+                );
+                store
+                    .call(move |s| s.drop_pending_claim(&board, &agent, &card, generation))
+                    .await
+                    .map_err(ClaimError::Store)?;
+            }
+            return Err(ClaimError::Api(e));
+        }
+    };
     let card = receipt
         .card
         .as_ref()
@@ -89,9 +145,9 @@ pub async fn claim(
         claimed_at: receipt.committed_at,
         released_at: None,
     };
-    let p = pickup.clone();
+    let (p, generation) = (pickup.clone(), c.generation);
     store
-        .call(move |s| s.record_pickup(&p))
+        .call(move |s| s.record_claimed(&p, generation))
         .await
         .map_err(ClaimError::Store)?;
     Ok((receipt, pickup))

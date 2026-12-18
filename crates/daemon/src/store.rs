@@ -13,6 +13,8 @@
 //! * `receipts_seen` and `receipt_order`: the hash of each receipt seen per
 //!   board and `seq`, and the last receipt checked per agent, for the
 //!   receipt checks ([`crate::receipts`]).
+//! * `pending_claims`: the message ID of a claim sent before its pickup was
+//!   stored, so a retry sends the same ID and the board replays its receipt.
 //!
 //! The methods are blocking. Async code runs them through [`Store::call`],
 //! which moves the work to tokio's blocking pool.
@@ -26,7 +28,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
 /// The schema version this build writes.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// A store failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,6 +154,19 @@ CREATE TABLE receipt_order (
 );
 ";
 
+/// Version 3: claims sent but not yet stored as pickups.
+const PENDING_CLAIMS: &str = "
+CREATE TABLE pending_claims (
+    board TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    card TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    message_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (board, agent, card, generation)
+);
+";
+
 /// Create `dir` private to this user, or check that an existing one is.
 /// Missing parents are created with the default mode; only `dir` itself is
 /// made private.
@@ -237,6 +252,7 @@ impl Store {
             None => {
                 tx.execute_batch(SCHEMA)?;
                 tx.execute_batch(RECEIPTS)?;
+                tx.execute_batch(PENDING_CLAIMS)?;
                 tx.execute(
                     "INSERT INTO schema_version (version) VALUES (?1)",
                     [SCHEMA_VERSION],
@@ -244,6 +260,11 @@ impl Store {
             }
             Some(1) => {
                 tx.execute_batch(RECEIPTS)?;
+                tx.execute_batch(PENDING_CLAIMS)?;
+                tx.execute("UPDATE schema_version SET version = ?1", [SCHEMA_VERSION])?;
+            }
+            Some(2) => {
+                tx.execute_batch(PENDING_CLAIMS)?;
                 tx.execute("UPDATE schema_version SET version = ?1", [SCHEMA_VERSION])?;
             }
             Some(SCHEMA_VERSION) => {}
@@ -545,6 +566,80 @@ impl Store {
                 p.released_at
             ],
         )?;
+        Ok(n == 1)
+    }
+
+    /// The message ID to send a claim with: the one a claim of the same card
+    /// at the same generation by the same agent was already sent with, or
+    /// else `fresh`, stored before the board sees it.
+    pub fn pending_claim(
+        &self,
+        board: &str,
+        agent: &str,
+        card: &str,
+        generation: i64,
+        fresh: &str,
+        at: i64,
+    ) -> Result<String> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO pending_claims (board, agent, card, generation, message_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (board, agent, card, generation) DO NOTHING",
+            params![board, agent, card, generation, fresh, at],
+        )?;
+        Ok(conn.query_row(
+            "SELECT message_id FROM pending_claims
+             WHERE board = ?1 AND agent = ?2 AND card = ?3 AND generation = ?4",
+            params![board, agent, card, generation],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Forget a pending claim the board refused: it committed nothing, so a
+    /// retry is a new write with a new ID.
+    pub fn drop_pending_claim(
+        &self,
+        board: &str,
+        agent: &str,
+        card: &str,
+        generation: i64,
+    ) -> Result<()> {
+        self.lock().execute(
+            "DELETE FROM pending_claims
+             WHERE board = ?1 AND agent = ?2 AND card = ?3 AND generation = ?4",
+            params![board, agent, card, generation],
+        )?;
+        Ok(())
+    }
+
+    /// Record the pickup of a claim made at `generation` and forget its
+    /// pending claim, in one transaction. Returns false when this claim
+    /// receipt is already recorded.
+    pub fn record_claimed(&self, p: &Pickup, generation: i64) -> Result<bool> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let n = tx.execute(
+            "INSERT INTO pickups (board, card, agent, session, lease_epoch, seq, claimed_at, released_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT (board, seq) DO NOTHING",
+            params![
+                p.board,
+                p.card,
+                p.agent,
+                p.session,
+                p.lease_epoch,
+                p.seq,
+                p.claimed_at,
+                p.released_at
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM pending_claims
+             WHERE board = ?1 AND agent = ?2 AND card = ?3 AND generation = ?4",
+            params![p.board, p.agent, p.card, generation],
+        )?;
+        tx.commit()?;
         Ok(n == 1)
     }
 
