@@ -577,6 +577,39 @@ fn bad_wake_tables_are_refused() {
 }
 
 #[test]
+fn agent_graph_defaults_to_the_program_on_path() {
+    let base = Path::new("/etc/cv");
+    let agent = "id = \"codex@cave\"\ntoken_env = \"T\"";
+    let none = Config::parse(&one_agent(agent), base).unwrap().config;
+    assert_eq!(none.agent_graph.bin, "agent-graph");
+    assert_eq!(none.agent_graph.timeout, Duration::from_millis(5_000));
+
+    let with = |section: &str| {
+        Config::parse(
+            &format!("{}[agent_graph]\n{section}\n", one_agent(agent)),
+            base,
+        )
+    };
+    let bare = with("bin = \"ag\"\ntimeout_ms = 250").unwrap().config;
+    assert_eq!(bare.agent_graph.bin, "ag");
+    assert_eq!(bare.agent_graph.timeout, Duration::from_millis(250));
+    let path = with("bin = \"tools/agent-graph\"").unwrap().config;
+    assert_eq!(
+        Path::new(&path.agent_graph.bin),
+        base.join("tools/agent-graph")
+    );
+
+    for (bad, want) in [
+        ("bin = \" \"", "agent_graph.bin: must name a program"),
+        ("timeout_ms = 0", "agent_graph.timeout_ms: must be above 0"),
+        ("roots = \"x\"", "unknown field `roots`"),
+    ] {
+        let err = with(bad).unwrap_err();
+        assert!(err.contains(want), "{bad}: {err}");
+    }
+}
+
+#[test]
 fn the_event_log_is_off_unless_its_section_is_given() {
     let base = Path::new("/etc/cv");
     let off = Config::parse(&one_agent("id = \"codex@cave\"\ntoken_env = \"T\""), base).unwrap();

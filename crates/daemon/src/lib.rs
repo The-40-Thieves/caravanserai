@@ -20,6 +20,8 @@
 //! * [`sync`]: reading the inbox and dispatching new deliveries.
 //! * [`pickup`]: claims and the pickup record.
 //! * [`guard`]: the git pre-push fencing guard (THE-1928).
+//! * [`overlap`]: the guard's warning when a push changes files another
+//!   held card touched, read from agent-graph (THE-2035).
 //! * [`adapter`]: how a sync's new deliveries reach each agent: the stdout
 //!   line, a command, an ACP session or an A2A message (THE-1927).
 //! * [`federation`]: the machine key and frames over iroh, for boards whose
@@ -38,6 +40,7 @@ pub mod events;
 pub mod federation;
 pub mod guard;
 pub mod home;
+pub mod overlap;
 pub mod pickup;
 pub mod receipts;
 pub mod store;

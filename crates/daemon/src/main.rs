@@ -21,6 +21,7 @@ use caravanserai_daemon::federation::{iroh_home, machine_key};
 use caravanserai_daemon::guard;
 use caravanserai_daemon::home::{HttpFetcher, Refresh, current_home, refresh_home};
 use caravanserai_daemon::install_crypto;
+use caravanserai_daemon::overlap;
 use caravanserai_daemon::pickup::{self, Claim, ClaimError};
 use caravanserai_daemon::store::Store;
 use clap::{Parser, Subcommand};
@@ -79,6 +80,11 @@ enum Command {
         /// heartbeat (a push soon after a claim or heartbeat).
         #[arg(long, default_value_t = 60_000)]
         max_wait_ms: u64,
+        /// Refuse the push when it changes a file another card this daemon
+        /// holds on the same board touched, or when that check cannot run.
+        /// Without it the guard only warns.
+        #[arg(long)]
+        refuse_on_overlap: bool,
         /// git's remote name and URL.
         #[arg(hide = true, num_args = 0..=2)]
         remote: Vec<String>,
@@ -139,10 +145,11 @@ fn main() -> ExitCode {
                 require_card,
                 lease_ms,
                 max_wait_ms,
+                refuse_on_overlap,
                 remote: _,
             } => {
                 let wait = std::time::Duration::from_millis(max_wait_ms);
-                pre_push(&config, require_card, lease_ms, wait).await
+                pre_push(&config, require_card, lease_ms, wait, refuse_on_overlap).await
             }
             Command::Pickups {
                 config,
@@ -415,6 +422,7 @@ async fn pre_push(
     require_card: bool,
     lease_ms: Option<u64>,
     max_wait: std::time::Duration,
+    refuse_on_overlap: bool,
 ) -> Result<(), String> {
     let mut stdin = String::new();
     std::io::Read::read_to_string(&mut std::io::stdin(), &mut stdin)
@@ -485,8 +493,12 @@ async fn pre_push(
         }
     }
     close_endpoint(&slot).await;
-    // Checking later cards can take longer than an earlier card's lease
-    // (a rate-limit wait), so each must still be held now.
+    if refused.is_empty() {
+        refused.extend(overlap_check(&config, &store, &updates, &cards, refuse_on_overlap).await);
+    }
+    // Checking later cards, or the overlap check, can take longer than an
+    // earlier card's lease (a rate-limit wait), so each must still be held
+    // now.
     for b in guard::lapsed(&confirmed, std::time::Instant::now()) {
         refused.push(format!(
             "the lease on card {} on board {} may have passed while later cards were checked; push again",
@@ -499,6 +511,65 @@ async fn pre_push(
         Err(format!("push refused: {}", refused.join("; ")))
     }
 }
+
+/// Warn when the push changes files another card this daemon holds on the
+/// same board also touched (design/0005 section 3). Returns the reasons to
+/// refuse, which are only ever given under `--refuse-on-overlap`.
+async fn overlap_check(
+    config: &Config,
+    store: &Store,
+    updates: &[guard::Update],
+    cards: &[guard::Binding],
+    refuse_on_overlap: bool,
+) -> Vec<String> {
+    let mut refused = Vec::new();
+    let mut cannot_check = |why: String| {
+        if refuse_on_overlap {
+            refused.push(format!(
+                "the overlap check could not run, so the push is refused ({why})"
+            ));
+        } else {
+            eprintln!("caravanserai-daemon: the overlap check could not run ({why})");
+        }
+    };
+    let others = match overlap::other_held(store, cards) {
+        Ok(o) => o,
+        Err(e) => {
+            cannot_check(format!("cannot read the pickups: {e}"));
+            return refused;
+        }
+    };
+    if others.is_empty() {
+        return refused;
+    }
+    let pushed = match overlap::pushed_files(Path::new("."), updates) {
+        Ok(p) => p,
+        Err(e) => {
+            cannot_check(e);
+            return refused;
+        }
+    };
+    let cfg = &config.agent_graph;
+    let report = overlap::report(&others, &pushed, |p| async move {
+        overlap::card_touches(cfg, &p.board, &p.card).await
+    })
+    .await;
+    for why in report.unchecked {
+        cannot_check(why);
+    }
+    for o in &report.overlaps {
+        if refuse_on_overlap {
+            refused.push(format!("the push overlaps {}", o.describe()));
+        } else {
+            eprintln!(
+                "caravanserai-daemon: warning: the push overlaps {}",
+                o.describe()
+            );
+        }
+    }
+    refused
+}
+
 async fn pickups(
     path: &Path,
     card: Option<(String, String)>,
