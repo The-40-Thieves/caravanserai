@@ -11,6 +11,7 @@ use bytes::Bytes;
 use caravanserai_daemon::BoxFut;
 use caravanserai_daemon::adapter::proxy::{ClaimLog, McpProxy, Registration};
 use caravanserai_daemon::config::TokenSource;
+use caravanserai_daemon::events::{EventLog, EventLogConfig};
 use caravanserai_daemon::federation::mcp::LocalMcp;
 use caravanserai_daemon::guard::{Binding, held_pickup};
 use caravanserai_daemon::store::Store;
@@ -43,7 +44,8 @@ fn answer(m: &Value, reply: Reply) -> Option<Value> {
     if m["method"] == "initialize" {
         return Some(json!({ "jsonrpc": "2.0", "id": id, "result": { "protocolVersion": "x" } }));
     }
-    if m["method"] != "tools/call" || m["params"]["name"] != "claim" {
+    let tool = m["params"]["name"].as_str().unwrap_or("");
+    if m["method"] != "tools/call" || !matches!(tool, "claim" | "transition" | "send") {
         return Some(json!({ "jsonrpc": "2.0", "id": id, "result": {} }));
     }
     let args = &m["params"]["arguments"];
@@ -56,13 +58,29 @@ fn answer(m: &Value, reply: Reply) -> Option<Value> {
             }}));
         }
         Reply::Signed(seed) => {
+            let (k, key) = board_key(seed);
+            if tool == "send" {
+                let mut envelope = args["envelope"].clone();
+                envelope["sender"] = json!(AGENT);
+                return Some(signed_answer(
+                    id,
+                    sign_receipt(
+                        &k,
+                        &json!({
+                            "v": 1, "board": B, "seq": 43, "sender": AGENT,
+                            "message_id": envelope["message_id"], "envelope": h(&envelope),
+                            "prev": other_prev(),
+                            "committed_at": 1_797_035_468_175_i64, "key": key
+                        }),
+                    ),
+                ));
+            }
             let envelope = json!({
                 "v": 1, "board": args["board"], "message_id": args["message_id"],
-                "sender": AGENT, "recipient": "@board", "kind": "card.claim",
+                "sender": AGENT, "recipient": "@board", "kind": format!("card.{tool}"),
                 "card": { "id": args["card_id"], "generation": args["generation"] },
                 "payload": {}
             });
-            let (k, key) = board_key(seed);
             sign_receipt(
                 &k,
                 &json!({
@@ -75,10 +93,15 @@ fn answer(m: &Value, reply: Reply) -> Option<Value> {
             )
         }
     };
-    Some(json!({ "jsonrpc": "2.0", "id": id, "result": {
+    Some(signed_answer(id, structured))
+}
+
+/// A tool result carrying `structured`.
+fn signed_answer(id: Value, structured: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "result": {
         "content": [{ "type": "text", "text": structured.to_string() }],
         "structuredContent": structured, "isError": false
-    }}))
+    }})
 }
 
 /// The board's answer to a request body: one message or a batch.
@@ -341,4 +364,138 @@ async fn a_claim_on_a_local_route_records_a_pickup_only_when_signed() {
             assert_eq!(got[0].lease_epoch, 5);
         }
     }
+}
+
+/// A route like [`http_route`], whose store logs events to the file returned.
+async fn logged_route(
+    proxy: &McpProxy,
+    reply: Reply,
+    sse: bool,
+) -> (Registration, TempFile, Store, PathBuf) {
+    let path = std::env::temp_dir()
+        .join(format!("cvs-proxy-events-{}", ulid::Ulid::new()))
+        .join("events.jsonl");
+    let store = Store::open_in_memory()
+        .unwrap()
+        .with_events(EventLog::open(EventLogConfig {
+            path: path.clone(),
+            max_bytes: 1 << 20,
+            keep: 1,
+        }));
+    let (reg, file) = http_route(proxy, &store, reply, sse).await;
+    (reg, file, store, path)
+}
+
+fn event_lines(p: &std::path::Path) -> Vec<Value> {
+    std::fs::read_to_string(p)
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+fn transition_call(id: i64, message_id: &str) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {
+        "name": "transition",
+        "arguments": { "board": B, "message_id": message_id, "card_id": CARD,
+                       "generation": 3, "lease_epoch": 5, "to": "submitted", "reason": "done" }
+    }})
+}
+
+fn send_call(id: i64, message_id: &str) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {
+        "name": "send",
+        "arguments": { "envelope": {
+            "v": 1, "board": B, "message_id": message_id, "recipient": "lead@cave",
+            "kind": "message", "card": { "id": CARD },
+            "payload": { "text": "a private note" }
+        }}
+    }})
+}
+
+#[tokio::test]
+async fn every_signed_write_through_the_proxy_is_logged_as_sent() {
+    for sse in [false, true] {
+        let proxy = McpProxy::start().await.unwrap();
+        let (reg, _token, _store, path) =
+            logged_route(&proxy, Reply::Signed(TICKET_KEY), sse).await;
+        let batch = json!([
+            claim_call(1, "m-1"),
+            transition_call(2, "m-2"),
+            send_call(3, "m-3")
+        ]);
+        post(&reg, &batch).await;
+        let mut got = event_lines(&path);
+        got.sort_by_key(|e| e["message_id"].as_str().unwrap().to_owned());
+        assert_eq!(got.len(), 3, "sse {sse}: {got:?}");
+        let kinds: Vec<&str> = got.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+        assert_eq!(
+            kinds,
+            ["card.claim", "card.transition", "message"],
+            "sse {sse}"
+        );
+        for e in &got {
+            assert_eq!(e["event"], "sent");
+            assert_eq!(
+                (e["agent"].as_str(), e["sender"].as_str()),
+                (Some(AGENT), Some(AGENT))
+            );
+            assert_eq!(e["session"], SESSION);
+        }
+        assert_eq!(
+            (got[1]["card"].as_str(), got[1]["lease_epoch"].as_i64()),
+            (Some(CARD), Some(5))
+        );
+        assert_eq!(got[2]["recipient"], "lead@cave");
+        // The receipt names no card for an agent kind; the envelope's is kept.
+        assert_eq!(got[2]["card"], CARD);
+        assert_eq!(got[0]["recipient"], "@board");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !text.contains("private note") && !text.contains("done"),
+            "{text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn refused_or_wrongly_signed_writes_are_not_logged() {
+    for reply in [Reply::Refused, Reply::Signed(9)] {
+        let proxy = McpProxy::start().await.unwrap();
+        let (reg, _token, _store, path) = logged_route(&proxy, reply, false).await;
+        post(
+            &reg,
+            &json!([transition_call(1, "m-1"), send_call(2, "m-2")]),
+        )
+        .await;
+        assert!(event_lines(&path).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_write_on_a_local_route_is_logged_when_signed() {
+    let proxy = McpProxy::start().await.unwrap();
+    let path = std::env::temp_dir()
+        .join(format!("cvs-proxy-events-{}", ulid::Ulid::new()))
+        .join("events.jsonl");
+    let store = Store::open_in_memory()
+        .unwrap()
+        .with_events(EventLog::open(EventLogConfig {
+            path: path.clone(),
+            max_bytes: 1 << 20,
+            keep: 1,
+        }));
+    let board = Arc::new(LocalBoard {
+        reply: Reply::Signed(TICKET_KEY),
+        seen: Mutex::new(0),
+    });
+    let reg = proxy.register_local(board, Some(log(&store))).unwrap();
+    reg.set_session(SESSION);
+    post(&reg, &transition_call(1, "m-1")).await;
+    let got = event_lines(&path);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(
+        (got[0]["kind"].as_str(), got[0]["session"].as_str()),
+        (Some("card.transition"), Some(SESSION))
+    );
 }

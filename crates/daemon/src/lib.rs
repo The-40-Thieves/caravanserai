@@ -25,6 +25,7 @@
 //! * [`federation`]: the machine key and frames over iroh, for boards whose
 //!   home is `iroh:<key_id>` and for the boards this machine's host serves
 //!   (section 12.5, THE-1929).
+//! * [`events`]: the JSON-lines event log agent-graph reads (THE-2031).
 //! * [`daemon`]: the runner that ties them together.
 
 #![forbid(unsafe_code)]
@@ -33,6 +34,7 @@ pub mod adapter;
 pub mod api;
 pub mod config;
 pub mod daemon;
+pub mod events;
 pub mod federation;
 pub mod guard;
 pub mod home;

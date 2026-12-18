@@ -23,6 +23,7 @@ use serde::Serialize;
 
 use crate::BoxFut;
 use crate::api::{ApiError, BoardApi, InboxItem};
+use crate::events::Event;
 use crate::receipts::Bad;
 use crate::store::{Store, StoreError};
 
@@ -280,6 +281,16 @@ pub async fn sync(
             }
         }
     }
+    // Logged before the cursor is stored: a crash between the two logs a
+    // delivery twice (the same board, agent, epoch and dseq) rather than
+    // never. A delivery handed on again after a failed store is logged
+    // again, as it is dispatched again.
+    let events = store.events();
+    if events.is_on() {
+        for i in fresh.iter().filter(|i| i.dseq > base && i.dseq <= highest) {
+            events.record(&Event::delivered(board, agent, &page.epoch, i));
+        }
+    }
     // Store what was handed on. A new epoch is stored even with nothing new,
     // unless the dispatch failed before handing anything on: then nothing
     // changes, and the next sync starts over.
@@ -345,6 +356,7 @@ async fn stop_lost_runs(
             .unwrap_or_else(crate::now_ms);
         let (b, c, e) = (to.board.to_owned(), card.to_owned(), pickup.lease_epoch);
         store.call(move |s| s.release(&b, &c, e, at)).await?;
+        store.events().record(&Event::released(&pickup, at, &why));
         let stopped = dispatcher.stop(to, card);
         tracing::warn!(
             board = to.board,

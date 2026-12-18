@@ -168,7 +168,10 @@ fn load(path: &Path) -> Result<(Config, Store), String> {
     for w in warnings {
         tracing::warn!("{w}");
     }
-    let store = Store::open(&config.state).map_err(|e| e.to_string())?;
+    let mut store = Store::open(&config.state).map_err(|e| e.to_string())?;
+    if let Some(log) = &config.event_log {
+        store = store.with_events(caravanserai_daemon::events::EventLog::open(log.clone()));
+    }
     Ok((config, store))
 }
 
@@ -456,7 +459,17 @@ async fn pre_push(
         })
         .await;
         match outcome {
-            Ok(Ok(_)) => {
+            Ok(Ok(receipt)) => {
+                store.events().record(
+                    &caravanserai_daemon::events::Event::sent(
+                        &b.board,
+                        &pickup.agent,
+                        "card.heartbeat",
+                        &receipt,
+                    )
+                    .in_session(&pickup.session)
+                    .to(Some("@board".into())),
+                );
                 eprintln!(
                     "caravanserai-daemon: card {} on board {} is held at lease epoch {}",
                     b.card, b.board, pickup.lease_epoch
