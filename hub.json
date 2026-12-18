@@ -1,0 +1,13 @@
+{
+  "tagline": "Coordinate coding agents on a shared task board. Exchange messages, track ownership and check receipts. In development.",
+  "claim": {
+    "text": "The shared JSON workflow checks implementations in two languages, Rust and TypeScript.",
+    "source": "https://github.com/The-40-Thieves/caravanserai/blob/main/.github/workflows/canonical-json.yml",
+    "measured_on": "2026-12-17"
+  },
+  "install": {
+    "shell": "git clone https://github.com/The-40-Thieves/caravanserai.git\ncd caravanserai\nbun install --frozen-lockfile --ignore-scripts\nbun run typecheck\nbun test"
+  },
+  "docs_url": "https://docs.the40thieves.dev/caravanserai",
+  "listed": true
+}
