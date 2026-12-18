@@ -679,6 +679,11 @@ impl Store {
         )
     }
 
+    /// Every pickup on a board, oldest first.
+    pub fn pickups_for_board(&self, board: &str) -> Result<Vec<Pickup>> {
+        self.pickups("WHERE board = ?1 ORDER BY seq", params![board])
+    }
+
     /// Every pickup by a session, oldest first.
     pub fn pickups_for_session(&self, session: &str) -> Result<Vec<Pickup>> {
         self.pickups(

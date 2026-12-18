@@ -60,6 +60,15 @@
 //! max_bytes = 10485760       # rotate past this size; default 10 MiB
 //! keep = 5                   # rotated files kept; default 5
 //! ```
+//!
+//! The pre-push guard asks agent-graph which files other claimed cards
+//! touched ([`crate::overlap`]). Both keys are optional:
+//!
+//! ```toml
+//! [agent_graph]
+//! bin = "agent-graph"        # default: found on PATH
+//! timeout_ms = 5000          # per card; default 5 seconds
+//! ```
 
 use std::path::{Path, PathBuf};
 
@@ -80,6 +89,29 @@ pub struct Config {
     pub federation: FederationConfig,
     /// The event log, when the config has an `[event_log]` section.
     pub event_log: Option<EventLogConfig>,
+    /// How the pre-push guard reaches agent-graph.
+    pub agent_graph: AgentGraphConfig,
+}
+
+/// The agent-graph command the pre-push guard runs to find overlapping work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentGraphConfig {
+    /// The program: a name looked up on PATH, or a path.
+    pub bin: String,
+    /// How long one `card-touches` call may take.
+    pub timeout: std::time::Duration,
+}
+
+/// The default `[agent_graph] timeout_ms`.
+pub const DEFAULT_AGENT_GRAPH_TIMEOUT_MS: u64 = 5_000;
+
+impl Default for AgentGraphConfig {
+    fn default() -> Self {
+        Self {
+            bin: "agent-graph".into(),
+            timeout: std::time::Duration::from_millis(DEFAULT_AGENT_GRAPH_TIMEOUT_MS),
+        }
+    }
 }
 
 /// Federation over iroh (spec/v1.md section 12.5).
@@ -328,6 +360,14 @@ struct RawConfig {
     boards: Vec<RawBoard>,
     federation: Option<RawFederation>,
     event_log: Option<RawEventLog>,
+    agent_graph: Option<RawAgentGraph>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAgentGraph {
+    bin: Option<String>,
+    timeout_ms: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -733,12 +773,18 @@ impl Config {
             .event_log
             .map(|e| parse_event_log(e, base, &state))
             .transpose()?;
+        let agent_graph = raw
+            .agent_graph
+            .map(|a| parse_agent_graph(a, base))
+            .transpose()?
+            .unwrap_or_default();
         Ok(Loaded {
             config: Config {
                 state,
                 boards,
                 federation,
                 event_log,
+                agent_graph,
             },
             warnings,
         })
@@ -882,6 +928,26 @@ fn parse_event_log(raw: RawEventLog, base: &Path, state: &Path) -> Result<EventL
         max_bytes,
         keep: raw.keep.unwrap_or(DEFAULT_KEEP),
     })
+}
+
+fn parse_agent_graph(raw: RawAgentGraph, base: &Path) -> Result<AgentGraphConfig, String> {
+    let defaults = AgentGraphConfig::default();
+    let bin = match raw.bin {
+        Some(b) if b.trim().is_empty() => return Err("agent_graph.bin: must name a program".into()),
+        // A bare name is looked up on PATH; anything with a separator is a
+        // path, relative to the config file like every other path here.
+        Some(b) if b.contains(['/', '\\']) => {
+            resolve(base, b.trim()).to_string_lossy().into_owned()
+        }
+        Some(b) => b.trim().to_owned(),
+        None => defaults.bin,
+    };
+    let timeout = match raw.timeout_ms {
+        Some(0) => return Err("agent_graph.timeout_ms: must be above 0".into()),
+        Some(ms) => std::time::Duration::from_millis(ms),
+        None => defaults.timeout,
+    };
+    Ok(AgentGraphConfig { bin, timeout })
 }
 
 fn resolve(base: &Path, path: &str) -> PathBuf {
