@@ -207,26 +207,29 @@ async fn a_missing_agent_graph_is_a_check_that_could_not_run() {
     assert!(e.contains("cannot run"), "{e}");
 }
 
+/// git in `dir` with an identity and settings of its own, so a test does
+/// not depend on the machine's git config.
+fn git_cmd(dir: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(dir).args([
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "core.autocrlf=false",
+        // Lets the index hold a name Windows refuses, such as one with
+        // a newline.
+        "-c",
+        "core.protectNTFS=false",
+    ]);
+    cmd
+}
+
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .args([
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@example.invalid",
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "core.autocrlf=false",
-            // Lets the index hold a name Windows refuses, such as one with
-            // a newline.
-            "-c",
-            "core.protectNTFS=false",
-        ])
-        .args(args)
-        .output()
-        .unwrap();
+    let out = git_cmd(dir).args(args).output().unwrap();
     assert!(
         out.status.success(),
         "git {args:?}: {}",
@@ -313,6 +316,37 @@ fn repo(name: &str) -> (std::path::PathBuf, String, String) {
     (dir, base, root)
 }
 
+#[test]
+fn a_checkout_with_its_git_dir_elsewhere_is_keyed_by_its_own_folder() {
+    // A submodule keeps its git directory under the superproject's
+    // .git/modules; a separate git dir is the same shape.
+    let dir = temp_dir("overlap-separate");
+    let work = dir.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let gitdir = dir.join("store").join("modules").join("sub");
+    std::fs::create_dir_all(gitdir.parent().unwrap()).unwrap();
+    git(
+        &work,
+        &[
+            "init",
+            "-q",
+            "-b",
+            "main",
+            "--separate-git-dir",
+            gitdir.to_str().unwrap(),
+        ],
+    );
+    let base = commit(&work, &["old.rs"]);
+    let head = commit(&work, &["new.rs"]);
+    let root = git(&work, &["rev-parse", "--show-toplevel"]);
+
+    let files = pushed_files(&work, &[update_to(&head, &base)]).unwrap();
+    assert_eq!(
+        keys(&files),
+        BTreeSet::from([repo_key(&root, "new.rs").as_str()])
+    );
+}
+
 fn update_to(local_sha: &str, remote_sha: &str) -> Update {
     Update {
         local_ref: "refs/heads/feat".into(),
@@ -356,12 +390,9 @@ fn a_merge_on_a_new_branch_pushes_its_conflict_resolution() {
     git(&dir, &["update-ref", "refs/remotes/origin/b", "b"]);
 
     git(&dir, &["checkout", "-q", "-b", "feat", "a"]);
-    let merged = Command::new("git")
-        .current_dir(&dir)
-        .args(["merge", "-q", "b"])
-        .output()
-        .unwrap();
+    let merged = git_cmd(&dir).args(["merge", "-q", "b"]).output().unwrap();
     assert!(!merged.status.success(), "the merge was meant to conflict");
+    git(&dir, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]);
     std::fs::write(dir.join("f.rs"), "ab").unwrap();
     git(&dir, &["add", "f.rs"]);
     git(&dir, &["commit", "-q", "--no-edit"]);

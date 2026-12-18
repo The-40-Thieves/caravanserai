@@ -176,17 +176,29 @@ pub fn pushed_files(dir: &Path, updates: &[Update]) -> Result<PushedFiles, Strin
 }
 
 /// The repository's root, a worktree's being its main checkout's: the
-/// folder holding the common git directory.
+/// folder holding the common git directory when that directory is a
+/// checkout's `.git`. A submodule or a checkout with a separate git
+/// directory keeps it elsewhere, so its root is its own top level.
 fn repo_root(dir: &Path) -> Result<String, String> {
     let out = git(
         dir,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )?;
-    let dir = String::from_utf8_lossy(&out).trim().to_owned();
-    std::path::Path::new(&dir)
-        .parent()
-        .map(|p| p.to_string_lossy().into_owned())
-        .ok_or_else(|| format!("cannot find the repository root from {dir}"))
+    let common = std::path::PathBuf::from(String::from_utf8_lossy(&out).trim());
+    if common.file_name().is_some_and(|n| n == ".git")
+        && let Some(parent) = common.parent()
+    {
+        return Ok(parent.to_string_lossy().into_owned());
+    }
+    let out = git(dir, &["rev-parse", "--show-toplevel"])?;
+    let top = String::from_utf8_lossy(&out).trim().to_owned();
+    if top.is_empty() {
+        return Err(format!(
+            "cannot find the repository root from {}",
+            common.display()
+        ));
+    }
+    Ok(top)
 }
 
 /// The paths an update changes: against the remote's commit when git has

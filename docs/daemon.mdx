@@ -286,7 +286,7 @@ The check runs once, just before the push. A lease that passes while the push is
 Once every lease in the push is confirmed, the guard looks for files the push changes that another card also touched. The other cards are those this daemon picked up on the same boards and has not released, other than the cards being pushed. With none, it stops there.
 
 1. It lists the pushed files: what changed since the remote's commit, or, for a new branch or a remote commit git does not have, every commit no remote branch has. A rename counts as its old and its new path, and a merge commit as the files that differ from every parent, so a conflict resolution counts. A branch delete pushes no files.
-2. For each other card it runs `agent-graph card-touches --card <card> --board <board>` and reads the repo keys of the files that card's sessions touched. A key is the repository root and the file's path in it, lower-cased. A worktree's root is its main checkout, so work in a worktree and in the checkout match.
+2. For each other card it runs `agent-graph card-touches --card <card> --board <board>` and reads the repo keys of the files that card's sessions touched. A key is the repository root and the file's path in it, lower-cased. A worktree's root is its main checkout, so work in a worktree and in the checkout match. A submodule, or a checkout whose git directory is kept elsewhere, is its own root.
 3. For each card whose files the push changes, it prints the card, the agent holding it and up to 10 of those paths, then a count of the rest.
 
 By default this is a warning and the push goes on. With `--refuse-on-overlap` an overlap refuses the push.
