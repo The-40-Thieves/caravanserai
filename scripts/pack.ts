@@ -80,11 +80,12 @@ export function publishedManifest(pkg: string, source: Manifest, versions: Recor
       dependencies[name] = range;
     }
   }
+  if (source.license !== "Apache-2.0") throw new Error(`${pkg}: expected Apache-2.0 license metadata`);
   const manifest: Record<string, unknown> = {
     name: publishedName(pkg),
     version: source.version,
     description: source.description,
-    license: source.license ?? "Apache-2.0",
+    license: source.license,
     type: "module",
     repository: { type: "git", url: "git+https://github.com/The-40-Thieves/caravanserai.git", directory: `packages/${pkg}` },
     exports: exportsMap,
@@ -167,6 +168,8 @@ export function pack(outDir: string): Record<string, string> {
       writeFileSync(join(dir, "wasm.js"), `/** The release build of the board core, for HostOptions.wasm (read it, or pass the URL to fetch). */\nexport const wasmUrl = new URL("./${WASM_NAME}", import.meta.url);\n`);
       writeFileSync(join(dir, "wasm.d.ts"), "/** The release build of the board core, for HostOptions.wasm (read it, or pass the URL to fetch). */\nexport declare const wasmUrl: URL;\n");
       const exportsMap = manifest.exports as Record<string, unknown>;
+      const notices = "THIRD-PARTY-NOTICES.txt";
+      copyFileSync(join(ROOT, "packages", pkg, notices), join(dir, notices));
       exportsMap["./wasm"] = { types: "./wasm.d.ts", default: "./wasm.js" };
       exportsMap[`./${WASM_NAME}`] = `./${WASM_NAME}`;
     }

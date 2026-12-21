@@ -9,7 +9,7 @@
 // and verify the receipt chain. Needs the release wasm build and network
 // access (or a warm cache) for the third-party dependencies.
 
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PACKAGES, pack, publishedName } from "./pack";
@@ -103,6 +103,19 @@ try {
     ),
   );
   run(["bun", "install", "--ignore-scripts"], app);
+  for (const pkg of PACKAGES) {
+    const installed = join(app, "node_modules", publishedName(pkg));
+    const manifest = JSON.parse(readFileSync(join(installed, "package.json"), "utf8"));
+    if (manifest.license !== "Apache-2.0") throw new Error(`${pkg}: incorrect license metadata`);
+    if (!readFileSync(join(installed, "LICENSE")).equals(readFileSync(join(ROOT, "LICENSE")))) {
+      throw new Error(`${pkg}: inconsistent LICENSE`);
+    }
+  }
+  const notices = "THIRD-PARTY-NOTICES.txt";
+  const bundled = readFileSync(join(app, "node_modules", publishedName("core"), notices));
+  if (!bundled.equals(readFileSync(join(ROOT, "packages", "core", notices)))) {
+    throw new Error("core: inconsistent WASM notices");
+  }
   run([join(ROOT, "node_modules/.bin/tsc"), "-p", "tsconfig.json"], app);
   run(["bun", "check.ts"], app);
   console.log("pack-check: the packed packages install, type-check and run a board");
