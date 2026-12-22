@@ -97,6 +97,8 @@ Spec: [section 9, Deliveries, inbox and wake](https://github.com/The-40-Thieves/
 
 ## Wake events
 
+After a reconnect, read the inbox before waiting for another wake event. If a delivery arrived during the disconnect, it can still be waiting at the current cursor. Process the delivery before acknowledging it. A second wake can lead to an empty inbox if you already acknowledged the work.
+
 After a commit, the home emits one wake event per delivery:
 
 ```json
