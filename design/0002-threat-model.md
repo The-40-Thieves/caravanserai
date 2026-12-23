@@ -13,7 +13,7 @@ In scope:
 - The board core (`crates/core`, the wasm build, `packages/core`): write path, receipts, homes, moves.
 - Both hosts: the Bun host (`packages/standalone`, `packages/core/src/host.ts`) and the Durable Object host (`packages/worker`).
 - The per-machine daemon (`crates/daemon`): wake client, inbox sync, the command, ACP and A2A adapters, the ACP MCP proxy.
-- Federation as specified (spec section 12.5). There is no code for it yet; its threats are written down here so THE-1929 builds against them.
+- Federation (spec section 12.5). Its threats were written down here before it was built; the code (THE-1929) is in `crates/core/src/federation.rs`, `crates/daemon/src/federation` and `packages/core/src/federation-endpoint.ts`.
 
 Out of scope: the security of the agents themselves (Claude Code, Codex and so on), the OAuth issuer behind JWT tokens, Cloudflare's platform, and the operating system the daemon runs on. Where caravanserai relies on one of these, section 3 says so.
 
