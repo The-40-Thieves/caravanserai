@@ -172,7 +172,7 @@ host_secret_file = "federation.secret"
 
 The daemon checks every frame (size, signature, clock, replay, sender and receiver) before the host sees it, relays the host's answer back signed with the machine key, and passes the host's wake events on to the machines reading for each agent. A machine that is only a home needs no `[[boards]]`.
 
-Each machine may send 200 frames per second, with a burst of 200. Frames over that are dropped unread and get no reply, so the call fails at the sender and can be run again with the same arguments. To refuse replays, the daemon remembers each frame ID for 10 minutes, up to 120,000 per machine; past that, the machine's new frames are dropped until older IDs expire. The limits are per machine key and cannot be configured.
+Each machine may send 200 frames per second, with a burst of 200. It may have 200 frames unfinished at once, and a frame not finished in 30 seconds is given up. Frames over a limit are dropped unread and get no reply, so the call fails at the sender as for an unreachable home, and can be run again with the same arguments. To refuse replays, the daemon remembers each frame ID for 10 minutes, up to 120,000 per machine; past that, the machine's new frames are dropped until older IDs expire. The limits are per machine key and cannot be configured.
 
 ## Commands
 

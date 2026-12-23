@@ -4,13 +4,14 @@
 //! the sender writes the signed frame and finishes, the receiver writes
 //! the signed `result` or `answer` and finishes. A frame that fails a check
 //! gets no reply: the receiver finishes the stream empty, and the sender
-//! reads that as no answer. An `event` travels on a unidirectional stream.
+//! reads that as no answer, the same as an unreachable home. An `event`
+//! travels on a unidirectional stream.
 //!
 //! Every frame received passes [`check_frame`] (checks 1, 3, 4, 5, the
 //! board half of 7, and 9), then check 2 (`from` is the connection's iroh
 //! endpoint) and check 6 (`(from, id)` not seen in the last 600 seconds).
-//! A peer over its frame rate ([`super::rate`]) has its streams dropped
-//! unread, before any of these.
+//! A peer over its frame rate, or with too many frames unfinished
+//! ([`super::rate`]), has its streams dropped unread, before any of these.
 //! A reply also passes check 8 against the request it answers: from the
 //! machine asked, `re` naming the request, and a receipt or home record
 //! that verifies against the board key.
@@ -38,6 +39,9 @@ const READ_LIMIT: usize = 2 * MAX_FRAME_BYTES;
 /// How long a request waits for its reply, connecting included.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How often state kept for peers that went quiet is forgotten.
+const SWEEP_EVERY: Duration = Duration::from_secs(60);
+
 /// What this machine does with the frames it receives.
 pub trait Handler: Send + Sync {
     /// A checked `forward` or `query`. The reply body, or `None` to send
@@ -50,7 +54,8 @@ pub trait Handler: Send + Sync {
 /// Why a request got no reply this machine accepts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RequestError {
-    /// The home could not be reached, or did not answer in time.
+    /// The home could not be reached, did not answer in time, or sent an
+    /// empty answer: it dropped the frame, and does not say why.
     Unreachable(String),
     /// A reply came but failed a check; it is ignored.
     Dropped(String),
@@ -76,6 +81,22 @@ pub struct BindOptions {
 impl Default for BindOptions {
     fn default() -> Self {
         BindOptions { relay: true }
+    }
+}
+
+/// A frame being read, counted against its peer until this is dropped.
+struct Reading {
+    federation: Arc<Federation>,
+    peer: String,
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        self.federation
+            .rate
+            .lock()
+            .expect("rate lock")
+            .read(&self.peer);
     }
 }
 
@@ -168,7 +189,16 @@ impl Federation {
     pub fn serve(self: &Arc<Self>, handler: Arc<dyn Handler>) -> JoinHandle<()> {
         let me = self.clone();
         tokio::spawn(async move {
-            while let Some(incoming) = me.endpoint.accept().await {
+            let mut sweep = tokio::time::interval(SWEEP_EVERY);
+            loop {
+                let incoming = tokio::select! {
+                    incoming = me.endpoint.accept() => incoming,
+                    _ = sweep.tick() => {
+                        me.sweep();
+                        continue;
+                    }
+                };
+                let Some(incoming) = incoming else { break };
                 let me = me.clone();
                 let handler = handler.clone();
                 tokio::spawn(async move {
@@ -192,19 +222,19 @@ impl Federation {
                 bi = conn.accept_bi() => match bi {
                     Ok((send, recv)) => {
                         // Dropping both ends the stream with no reply.
-                        if !self.allow(&remote) {
+                        let Some(reading) = self.allow(&remote) else {
                             continue;
-                        }
-                        tokio::spawn(self.clone().on_request(remote.clone(), send, recv, handler.clone()));
+                        };
+                        tokio::spawn(self.clone().on_request(reading, send, recv, handler.clone()));
                     }
                     Err(_) => break,
                 },
                 uni = conn.accept_uni() => match uni {
                     Ok(recv) => {
-                        if !self.allow(&remote) {
+                        let Some(reading) = self.allow(&remote) else {
                             continue;
-                        }
-                        tokio::spawn(self.clone().on_event(remote.clone(), recv, handler.clone()));
+                        };
+                        tokio::spawn(self.clone().on_event(reading, recv, handler.clone()));
                     }
                     Err(_) => break,
                 },
@@ -212,17 +242,36 @@ impl Federation {
         }
     }
 
-    /// Whether `remote` may send another frame now.
-    fn allow(&self, remote: &str) -> bool {
+    /// Admit another frame from `remote`, or `None` to drop it.
+    fn allow(self: &Arc<Self>, remote: &str) -> Option<Reading> {
         let ok = self
             .rate
             .lock()
             .expect("rate lock")
             .allow(remote, Instant::now());
         if !ok {
-            tracing::debug!(%remote, "dropped a frame: the peer is over its frame rate");
+            tracing::debug!(%remote, "dropped a frame: the peer is over its frame limits");
+            return None;
         }
-        ok
+        Some(Reading {
+            federation: self.clone(),
+            peer: remote.to_owned(),
+        })
+    }
+
+    /// Read an admitted frame to its end. `None` when the stream fails, is
+    /// too long, or is not finished in the time its sender would wait.
+    async fn read(&self, recv: &mut RecvStream, _reading: Reading) -> Option<Vec<u8>> {
+        tokio::time::timeout(self.timeout, recv.read_to_end(READ_LIMIT))
+            .await
+            .ok()?
+            .ok()
+    }
+
+    /// Forget what is kept for peers that went quiet.
+    fn sweep(&self) {
+        self.rate.lock().expect("rate lock").sweep(Instant::now());
+        self.seen.lock().expect("seen lock").expire(crate::now_ms());
     }
 
     /// Checks 1 to 6 on a frame read from a connection to `remote`.
@@ -251,13 +300,14 @@ impl Federation {
 
     async fn on_request(
         self: Arc<Self>,
-        remote: String,
+        reading: Reading,
         mut send: SendStream,
         mut recv: RecvStream,
         handler: Arc<dyn Handler>,
     ) {
         let reply = async {
-            let bytes = recv.read_to_end(READ_LIMIT).await.ok()?;
+            let remote = reading.peer.clone();
+            let bytes = self.read(&mut recv, reading).await?;
             let frame = match self.check(&bytes, &remote) {
                 Ok(f) => f,
                 Err(reason) => {
@@ -292,11 +342,12 @@ impl Federation {
 
     async fn on_event(
         self: Arc<Self>,
-        remote: String,
+        reading: Reading,
         mut recv: RecvStream,
         handler: Arc<dyn Handler>,
     ) {
-        let Ok(bytes) = recv.read_to_end(READ_LIMIT).await else {
+        let remote = reading.peer.clone();
+        let Some(bytes) = self.read(&mut recv, reading).await else {
             return;
         };
         match self.check(&bytes, &remote) {
@@ -397,8 +448,8 @@ impl Federation {
                 Ok(Ok(bytes)) => bytes,
             };
             if bytes.is_empty() {
-                return Err(RequestError::Dropped(
-                    "the receiver dropped the frame".into(),
+                return Err(RequestError::Unreachable(
+                    "no answer: the receiver dropped the frame".into(),
                 ));
             }
             let reply = self.check(&bytes, to).map_err(RequestError::Dropped)?;

@@ -532,6 +532,19 @@ fn a_full_peer_is_dropped_until_its_ids_leave_the_window() {
 }
 
 #[test]
+fn ids_leave_the_table_with_no_new_frame() {
+    let mut seen = Seen::new();
+    for n in 0..1_000 {
+        assert!(seen.insert("m", &ulid(T0, n), T0));
+    }
+    seen.expire(T0 + 600_000);
+    assert_eq!(seen.len(), 1_000);
+    seen.expire(T0 + 600_001);
+    assert!(seen.is_empty());
+    assert!(seen.insert("m", &ulid(T0, 1), T0 + 600_001));
+}
+
+#[test]
 fn a_future_dated_id_is_remembered_while_check_5_still_takes_it() {
     let mut seen = Seen::new();
     // Dated 300 seconds ahead of the clock that receives it.

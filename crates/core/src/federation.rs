@@ -527,6 +527,22 @@ impl Seen {
     /// Record `(from, id)` at `now`. `false` if it was already seen in the
     /// window, or if `from` holds [`MAX_SEEN_PER_PEER`] ids: drop the frame.
     pub fn insert(&mut self, from: &str, id: &str, now: i64) -> bool {
+        self.expire(now);
+        if self.held.get(from).is_some_and(|n| *n >= MAX_SEEN_PER_PEER) {
+            return false;
+        }
+        if !self.set.insert((from.to_owned(), id.to_owned())) {
+            return false;
+        }
+        *self.held.entry(from.to_owned()).or_default() += 1;
+        self.order.push_back((now, from.to_owned(), id.to_owned()));
+        true
+    }
+
+    /// Forget the ids that left the window. [`Seen::insert`] does this as
+    /// frames arrive; a receiver also calls it on a timer, so a flood's ids
+    /// do not stay in memory once the frames stop.
+    pub fn expire(&mut self, now: i64) {
         while let Some((at, ..)) = self.order.front() {
             // Kept through exactly SEEN_MS: an id dated FRAME_SKEW_MS ahead
             // still passes check 5 at that moment.
@@ -543,15 +559,11 @@ impl Seen {
                 self.set.remove(&(f, i));
             }
         }
-        if self.held.get(from).is_some_and(|n| *n >= MAX_SEEN_PER_PEER) {
-            return false;
+        if self.set.capacity() > 4 * self.set.len().max(64) {
+            self.set.shrink_to_fit();
+            self.order.shrink_to_fit();
+            self.held.shrink_to_fit();
         }
-        if !self.set.insert((from.to_owned(), id.to_owned())) {
-            return false;
-        }
-        *self.held.entry(from.to_owned()).or_default() += 1;
-        self.order.push_back((now, from.to_owned(), id.to_owned()));
-        true
     }
 
     pub fn len(&self) -> usize {
