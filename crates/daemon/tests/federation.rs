@@ -15,6 +15,7 @@ use caravanserai_daemon::BoxFut;
 use caravanserai_daemon::api::{ApiError, BoardApi};
 use caravanserai_daemon::federation::client::{EventRouter, IrohBoardApi, Node, home_record};
 use caravanserai_daemon::federation::home::{HomeService, HostClient};
+use caravanserai_daemon::federation::rate::FrameRate;
 use caravanserai_daemon::federation::transport::{BindOptions, Federation, Handler, RequestError};
 use caravanserai_daemon::federation::{Machine, from_json, to_json};
 use serde_json::{Value, json};
@@ -114,6 +115,65 @@ async fn a_query_gets_its_checked_answer_and_a_dropped_one_gets_none() {
     let events = echo.events.lock().unwrap();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].from, a.key_id());
+}
+
+#[tokio::test]
+async fn a_peer_over_its_frame_rate_is_dropped_and_another_is_not() {
+    let (a, b) = pair().await;
+    let c = Federation::bind(
+        Arc::new(Machine::from_seed([3; 32])),
+        BindOptions { relay: false },
+    )
+    .await
+    .unwrap()
+    .with_timeout(Duration::from_secs(5));
+    c.learn(b.addr());
+    let echo = Arc::new(Echo::default());
+    let _serve = b.serve(echo.clone());
+    // Three frames each, and no refill while the test runs.
+    b.set_frame_rate(FrameRate::new(0.0, 3.0));
+    let ask = async |from: &Arc<Federation>| {
+        from.request(
+            b.key_id(),
+            BOARD,
+            FrameType::Query,
+            inbox_query("bob"),
+            "ed25519:unused",
+        )
+        .await
+    };
+
+    ask(&a).await.unwrap();
+    // A frame that fails a check counts too: it cost a read and a parse.
+    assert_eq!(a.exchange_raw(b.key_id(), b"junk").await.unwrap(), b"");
+    ask(&a).await.unwrap();
+    ask(&a).await.unwrap_err();
+    // Events are frames as well.
+    let event = from_json(&json!({
+        "v": 1, "board": BOARD, "recipient": "bob", "epoch": EPOCH, "dseq": 1, "seq": 1, "kind": "message"
+    }))
+    .unwrap();
+    let _ = a.event(b.key_id(), BOARD, event).await;
+
+    // Another machine has its own allowance, and b's own request to a, with
+    // the reply that comes back, does not use a's.
+    ask(&c).await.unwrap();
+    let _a_serves = a.serve(Arc::new(Echo::default()));
+    b.request(
+        a.key_id(),
+        BOARD,
+        FrameType::Query,
+        inbox_query("bob"),
+        "ed25519:unused",
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(echo.events.lock().unwrap().is_empty());
+
+    // With an allowance again, a is answered.
+    b.set_frame_rate(FrameRate::default());
+    ask(&a).await.unwrap();
 }
 
 #[tokio::test]

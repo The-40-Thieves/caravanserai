@@ -5,8 +5,8 @@
 mod common;
 
 use caravanserai_core::federation::{
-    self, Dropped, FrameType, MAX_FRAME_BYTES, MachineKey, QueryTool, Seen, check_frame,
-    check_time, frame, ulid_ms, verify_reply,
+    self, Dropped, FrameType, MAX_FRAME_BYTES, MAX_SEEN_PER_PEER, MachineKey, QueryTool, Seen,
+    check_frame, check_time, frame, ulid_ms, verify_reply,
 };
 use caravanserai_core::jcs::Value;
 use caravanserai_core::{Board, Ed25519Signer, Error, ReadyCard, Refusal, obj, ready_value};
@@ -510,6 +510,25 @@ fn a_replay_inside_the_window_is_seen() {
     assert!(seen.insert("m", &id, T0 + 600_001));
     assert!(check_time(&id, T0 + 600_001).is_err());
     assert_eq!(seen.len(), 1);
+}
+
+#[test]
+fn a_full_peer_is_dropped_until_its_ids_leave_the_window() {
+    let mut seen = Seen::new();
+    // The first id arrives alone, the rest a second later.
+    assert!(seen.insert("m", &ulid(T0, 0), T0));
+    for n in 1..MAX_SEEN_PER_PEER as u64 {
+        assert!(seen.insert("m", &ulid(T0, n), T0 + 1_000));
+    }
+    let new = ulid(T0, MAX_SEEN_PER_PEER as u64);
+    assert!(!seen.insert("m", &new, T0 + 1_000));
+    assert_eq!(seen.len(), MAX_SEEN_PER_PEER);
+    // Nothing was forgotten to make room, and other peers are not affected.
+    assert!(!seen.insert("m", &ulid(T0, 0), T0 + 600_000));
+    assert!(seen.insert("other", &new, T0 + 600_000));
+    // One id leaves the window: there is room for one more.
+    assert!(seen.insert("m", &new, T0 + 600_001));
+    assert!(!seen.insert("m", &ulid(T0, 999_999), T0 + 600_001));
 }
 
 #[test]

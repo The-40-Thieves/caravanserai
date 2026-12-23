@@ -9,13 +9,15 @@
 //! Every frame received passes [`check_frame`] (checks 1, 3, 4, 5, the
 //! board half of 7, and 9), then check 2 (`from` is the connection's iroh
 //! endpoint) and check 6 (`(from, id)` not seen in the last 600 seconds).
+//! A peer over its frame rate ([`super::rate`]) has its streams dropped
+//! unread, before any of these.
 //! A reply also passes check 8 against the request it answers: from the
 //! machine asked, `re` naming the request, and a receipt or home record
 //! that verifies against the board key.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use caravanserai_core::federation::{
     Frame, FrameType, MAX_FRAME_BYTES, QueryTool, Seen, check_frame, frame, verify_reply,
@@ -25,6 +27,7 @@ use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
 use iroh::{Endpoint, EndpointAddr, PublicKey, RelayMode};
 use tokio::task::JoinHandle;
 
+use super::rate::FrameRate;
 use super::{ALPN, Machine, endpoint_of, key_id_of};
 use crate::BoxFut;
 
@@ -84,6 +87,9 @@ pub struct Federation {
     endpoint: Endpoint,
     machine: Arc<Machine>,
     seen: Mutex<Seen>,
+    /// Frames each peer may still send. Asked for every stream a peer opens,
+    /// not for the reply to a request this machine sent.
+    rate: Mutex<FrameRate>,
     /// Open connections by remote endpoint, reused across requests. The
     /// map's lock is held only to find a peer's slot; a dial holds that
     /// peer's slot alone, so a slow or unreachable machine delays no other.
@@ -119,6 +125,7 @@ impl Federation {
             endpoint,
             machine,
             seen: Mutex::new(Seen::new()),
+            rate: Mutex::new(FrameRate::default()),
             conns: Mutex::new(HashMap::new()),
             addrs: Mutex::new(HashMap::new()),
             timeout: REQUEST_TIMEOUT,
@@ -134,6 +141,12 @@ impl Federation {
             }
             Err(shared) => shared,
         }
+    }
+
+    /// Another frame rate per peer, for tests.
+    #[doc(hidden)]
+    pub fn set_frame_rate(&self, rate: FrameRate) {
+        *self.rate.lock().expect("rate lock") = rate;
     }
 
     /// This machine's `key_id`.
@@ -178,18 +191,38 @@ impl Federation {
             tokio::select! {
                 bi = conn.accept_bi() => match bi {
                     Ok((send, recv)) => {
+                        // Dropping both ends the stream with no reply.
+                        if !self.allow(&remote) {
+                            continue;
+                        }
                         tokio::spawn(self.clone().on_request(remote.clone(), send, recv, handler.clone()));
                     }
                     Err(_) => break,
                 },
                 uni = conn.accept_uni() => match uni {
                     Ok(recv) => {
+                        if !self.allow(&remote) {
+                            continue;
+                        }
                         tokio::spawn(self.clone().on_event(remote.clone(), recv, handler.clone()));
                     }
                     Err(_) => break,
                 },
             }
         }
+    }
+
+    /// Whether `remote` may send another frame now.
+    fn allow(&self, remote: &str) -> bool {
+        let ok = self
+            .rate
+            .lock()
+            .expect("rate lock")
+            .allow(remote, Instant::now());
+        if !ok {
+            tracing::debug!(%remote, "dropped a frame: the peer is over its frame rate");
+        }
+        ok
     }
 
     /// Checks 1 to 6 on a frame read from a connection to `remote`.
@@ -208,7 +241,10 @@ impl Federation {
             .expect("seen lock")
             .insert(&frame.from, &frame.id, now)
         {
-            return Err("check 6: (from, id) was seen in the last 600 seconds".into());
+            return Err(
+                "check 6: (from, id) was seen in the last 600 seconds, or the peer's table is full"
+                    .into(),
+            );
         }
         Ok(frame)
     }

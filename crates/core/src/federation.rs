@@ -17,7 +17,7 @@
 //! names an agent with [`Board::query`]. Both ask peer policy
 //! ([`Host::peer`]) first.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::envelope::{is_agent_id, is_board_id, is_key_id};
 use crate::json::{as_int, canonical, get, get_str, obj, s};
@@ -501,12 +501,22 @@ fn verifying_key(key_id: &str) -> Option<VerifyingKey> {
     (!vk.is_weak()).then_some(vk)
 }
 
+/// The most ids [`Seen`] keeps for one peer: 200 frames per second for all
+/// of [`SEEN_MS`] (threat model section 6).
+pub const MAX_SEEN_PER_PEER: usize = 120_000;
+
 /// Check 6: the `(from, id)` pairs a receiver has accepted in the last
 /// [`SEEN_MS`]. A frame whose id is older than that already fails check 5.
+///
+/// A peer has at most [`MAX_SEEN_PER_PEER`] ids here. Past that its new
+/// frames are dropped until old ids leave the window. No id leaves early:
+/// its frame could then be replayed.
 #[derive(Debug, Default)]
 pub struct Seen {
     set: HashSet<(String, String)>,
     order: VecDeque<(i64, String, String)>,
+    /// Ids held per peer. A peer with none has no entry.
+    held: HashMap<String, usize>,
 }
 
 impl Seen {
@@ -515,7 +525,7 @@ impl Seen {
     }
 
     /// Record `(from, id)` at `now`. `false` if it was already seen in the
-    /// window: drop the frame.
+    /// window, or if `from` holds [`MAX_SEEN_PER_PEER`] ids: drop the frame.
     pub fn insert(&mut self, from: &str, id: &str, now: i64) -> bool {
         while let Some((at, ..)) = self.order.front() {
             // Kept through exactly SEEN_MS: an id dated FRAME_SKEW_MS ahead
@@ -524,12 +534,22 @@ impl Seen {
                 break;
             }
             if let Some((_, f, i)) = self.order.pop_front() {
+                if let Some(n) = self.held.get_mut(&f) {
+                    *n -= 1;
+                    if *n == 0 {
+                        self.held.remove(&f);
+                    }
+                }
                 self.set.remove(&(f, i));
             }
+        }
+        if self.held.get(from).is_some_and(|n| *n >= MAX_SEEN_PER_PEER) {
+            return false;
         }
         if !self.set.insert((from.to_owned(), id.to_owned())) {
             return false;
         }
+        *self.held.entry(from.to_owned()).or_default() += 1;
         self.order.push_back((now, from.to_owned(), id.to_owned()));
         true
     }
