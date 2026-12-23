@@ -184,4 +184,37 @@ mod tests {
         rate.read("a");
         assert!(rate.allow("a", t));
     }
+
+    #[test]
+    fn a_peer_within_its_rate_never_fills_the_replay_table() {
+        use caravanserai_core::federation::{MAX_SEEN_PER_PEER, Seen};
+        let mut rate = FrameRate::default();
+        let mut seen = Seen::new();
+        let start = Instant::now();
+        let mut id = 0;
+        let mut insert = |ms: u64| {
+            id += 1;
+            assert!(seen.insert("a", &id.to_string(), ms as i64), "id {id}");
+            seen.len()
+        };
+        // The worst case: a full set of unfinished frames, all finished as
+        // the window begins, then the burst, then the full rate.
+        assert_eq!((0..500).filter(|_| rate.allow("a", start)).count(), 200);
+        let mut most = 0;
+        for ms in (2_000..=612_000).step_by(5) {
+            let now = start + Duration::from_millis(ms);
+            if ms == 2_000 {
+                for _ in 0..200 {
+                    rate.read("a");
+                    insert(ms);
+                }
+            }
+            while rate.allow("a", now) {
+                rate.read("a");
+                most = most.max(insert(ms));
+            }
+        }
+        // And the cap is no larger than that needs.
+        assert!(most > MAX_SEEN_PER_PEER - 10, "{most}");
+    }
 }

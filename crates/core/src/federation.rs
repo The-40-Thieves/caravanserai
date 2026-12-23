@@ -501,9 +501,11 @@ fn verifying_key(key_id: &str) -> Option<VerifyingKey> {
     (!vk.is_weak()).then_some(vk)
 }
 
-/// The most ids [`Seen`] keeps for one peer: 200 frames per second for all
-/// of [`SEEN_MS`] (threat model section 6).
-pub const MAX_SEEN_PER_PEER: usize = 120_000;
+/// The most ids [`Seen`] keeps for one peer (threat model section 6): 200
+/// frames per second for all of [`SEEN_MS`], a burst of 200, and 200 frames
+/// that were still being read when the window began. A peer within its frame
+/// rate never reaches it.
+pub const MAX_SEEN_PER_PEER: usize = 120_400;
 
 /// Check 6: the `(from, id)` pairs a receiver has accepted in the last
 /// [`SEEN_MS`]. A frame whose id is older than that already fails check 5.
