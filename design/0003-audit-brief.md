@@ -44,10 +44,12 @@ Priority order. The first four are where a bug costs the most.
 | 4 | Homes and moves | `crates/core/src/home.rs`, `locate.rs`; `packages/core/src/home.ts`, `seal.ts`, `host.ts` (`prepareImport`, `move`, `import`, `releaseKey`); the same operations in `packages/worker/src/object.ts` | Import of a chain that should not verify; a moved board still accepting writes at the old home; the sealing scheme, and what it is bound to; seed and import key handling |
 | 5 | Identity and policy | `packages/standalone/src/tokens.ts`, `policy.ts`; `packages/worker/src/worker.ts`, `object.ts` | Ways to act as another agent; edge-policy bypass (T2); the DO trusting `x-caravanserai-agent` from anywhere but its Worker |
 | 6 | Host surfaces | `packages/core/src/a2a.ts`, `mcp.ts`, `tools.ts`, `wake.ts`, `hub.ts`, `admission.ts`, `metrics-endpoint.ts` | Unauthenticated routes; token handling on WebSocket upgrade; admission limits that can be sidestepped |
-| 7 | Daemon: running agents | `crates/daemon/src/adapter` (all), `config.rs`, `store.rs`, `events.rs` | Ways a payload or a home's reply makes the daemon run something it was not configured to run; the MCP proxy's per-session secret; tokens sent to the wrong place by the A2A or webhook adapter; file permissions; logs or the event log leaking tokens, URLs or payloads |
+| 7 | Daemon: wakes and running agents | The rest of `crates/daemon/src`, especially `daemon.rs`, `wake.rs`, `sync.rs`, `home.rs`, `adapter` (all), `config.rs`, `store.rs`, `events.rs` | A wake, inbox page or home record trusted before it is checked; a home change followed without proof; ways a payload or a home's reply makes the daemon run something it was not configured to run; the MCP proxy's per-session secret; tokens sent to the wrong place by the A2A or webhook adapter; file permissions; logs or the event log leaking tokens, URLs or payloads |
 | 8 | Daemon: leases and the pre-push guard | `crates/daemon/src/pickup.rs`, `guard.rs`, `overlap.rs`, and claims seen by `adapter/proxy.rs` | A push the guard lets through without a lease held at the home; a pickup recorded for a claim the board did not commit; git or `agent-graph` output that misleads the guard |
 | 9 | Packaging and release | `scripts/pack.ts`, `pack-check.ts`, `wasm-notices.py`; `.github/workflows/release-packages.yml` | A published package that differs from the source it names; who can start a publish; exposure of the npm token |
 | 10 | Conformance suite | `packages/conformance`, `crates/core/tests/federation.rs`, `crates/daemon/tests/iroh_conformance.rs` | Security cases that are missing or pass for the wrong reason. Both hosts run the suite, so a gap here is a gap in both |
+
+All of `crates/daemon/src` is in scope. Rows 2, 3 and 8 pull out the parts with their own risks, and row 7 is everything else.
 
 Only the Bun host serves federation. The Durable Object host is always an HTTPS home and takes no federated frames.
 
@@ -75,7 +77,7 @@ Section 7.1 of the threat model tracks every finding. Check it against the commi
 - TypeScript: `bun install`, then `bun test`. With the wasm build present, the conformance suite runs against both hosts.
 - The daemon against a real Bun host: `cargo build --locked -p caravanserai-daemon`, then `bun test` with `CARAVANSERAI_DAEMON_E2E=1`.
 - Federation over iroh, with the wasm build and `bun install` done: `cargo test --locked -p caravanserai-daemon --test iroh_conformance` with `CARAVANSERAI_IROH_E2E=1`. It runs three machines on one, with relays off.
-- Both variables turn a skipped test into a failure when something it needs is missing. CI sets them (`.github/workflows/canonical-json.yml`).
+- Make sure nothing was skipped. `CARAVANSERAI_IROH_E2E=1` fails if bun or the wasm build is missing. `CARAVANSERAI_DAEMON_E2E=1` fails only if the daemon binary is missing; without the wasm build those tests are still skipped. Setting `CI=1` as well makes a missing wasm build fail every TypeScript suite that needs it. The CI workflow (`.github/workflows/canonical-json.yml`) runs with all three.
 - The npm packages as a consumer installs them: `bun run pack:check`, after the wasm build (needs Python 3.11 or later).
 - The Durable Object host's tests start `wrangler dev` themselves from `packages/worker/test/fixture/wrangler.jsonc`, under Node (wrangler does not forward requests under Bun). Deploying one is in `docs/hosts/durable-object.mdx`.
 - The daemon's setup, federation included, is in `docs/daemon.mdx`; the Bun host's in `docs/standalone.mdx`.
