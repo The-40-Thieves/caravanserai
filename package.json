@@ -11,7 +11,7 @@
     "vectors": "bun spec/vectors/generate.ts",
     "vectors:check": "bun spec/vectors/generate.ts --check",
     "pack": "bun scripts/pack.ts",
-    "pack:check": "bun scripts/pack-check.ts"
+    "pack:check": "python3 scripts/wasm-notices.py --check && bun scripts/pack-check.ts"
   },
   "devDependencies": {
     "@types/bun": "1.4.5",

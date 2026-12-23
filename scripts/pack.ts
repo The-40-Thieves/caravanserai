@@ -18,6 +18,22 @@ const ROOT = resolve(import.meta.dir, "..");
 const WASM_NAME = "caravanserai_core_wasm.wasm";
 const WASM = join(ROOT, "target/wasm32-unknown-unknown/release", WASM_NAME);
 
+/** The Rust standard library's notices, as published in core. */
+export const STD_NOTICES = "RUST-STD-NOTICES.html";
+
+/**
+ * The notices the pinned Rust toolchain ships for its standard library,
+ * which is linked into the wasm build but is not in Cargo.lock. Taken from
+ * the toolchain rather than committed, so they follow its version.
+ */
+export function stdNoticesPath(): string {
+  const r = Bun.spawnSync(["rustc", "--print", "sysroot"], { cwd: ROOT, stderr: "inherit" });
+  if (r.exitCode !== 0) throw new Error(`rustc --print sysroot failed with exit code ${r.exitCode}`);
+  const path = join(r.stdout.toString().trim(), "share/doc/rust/COPYRIGHT-library.html");
+  if (!existsSync(path)) throw new Error(`the Rust toolchain has no standard library notices at ${path}`);
+  return path;
+}
+
 /** The packages published, in dependency order. */
 export const PACKAGES = ["jcs", "core", "standalone", "conformance"] as const;
 
@@ -80,11 +96,12 @@ export function publishedManifest(pkg: string, source: Manifest, versions: Recor
       dependencies[name] = range;
     }
   }
+  if (source.license !== "Apache-2.0") throw new Error(`${pkg}: expected Apache-2.0 license metadata`);
   const manifest: Record<string, unknown> = {
     name: publishedName(pkg),
     version: source.version,
     description: source.description,
-    license: source.license ?? "Apache-2.0",
+    license: source.license,
     type: "module",
     repository: { type: "git", url: "git+https://github.com/The-40-Thieves/caravanserai.git", directory: `packages/${pkg}` },
     exports: exportsMap,
@@ -167,6 +184,9 @@ export function pack(outDir: string): Record<string, string> {
       writeFileSync(join(dir, "wasm.js"), `/** The release build of the board core, for HostOptions.wasm (read it, or pass the URL to fetch). */\nexport const wasmUrl = new URL("./${WASM_NAME}", import.meta.url);\n`);
       writeFileSync(join(dir, "wasm.d.ts"), "/** The release build of the board core, for HostOptions.wasm (read it, or pass the URL to fetch). */\nexport declare const wasmUrl: URL;\n");
       const exportsMap = manifest.exports as Record<string, unknown>;
+      const notices = "THIRD-PARTY-NOTICES.txt";
+      copyFileSync(join(ROOT, "packages", pkg, notices), join(dir, notices));
+      copyFileSync(stdNoticesPath(), join(dir, STD_NOTICES));
       exportsMap["./wasm"] = { types: "./wasm.d.ts", default: "./wasm.js" };
       exportsMap[`./${WASM_NAME}`] = `./${WASM_NAME}`;
     }
