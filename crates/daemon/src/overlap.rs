@@ -175,17 +175,34 @@ pub fn pushed_files(dir: &Path, updates: &[Update]) -> Result<PushedFiles, Strin
     Ok(files)
 }
 
-/// The repository's root, a worktree's being its main checkout's: the
-/// folder holding the common git directory when that directory is a
-/// checkout's `.git`. A submodule or a checkout with a separate git
-/// directory keeps it elsewhere, so its root is its own top level.
+/// The repository's root, as agent-graph finds it. A linked worktree, or a
+/// bare repository, whose common git directory is a `.git` has the folder
+/// holding that `.git`. Anything else is its own top level: a git directory
+/// kept elsewhere, as a submodule's is, says nothing about where the
+/// checkout is, even when it is named `.git`.
 fn repo_root(dir: &Path) -> Result<String, String> {
     let out = git(
         dir,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--is-bare-repository",
+            "--git-dir",
+            "--git-common-dir",
+        ],
     )?;
-    let common = std::path::PathBuf::from(String::from_utf8_lossy(&out).trim());
-    if common.file_name().is_some_and(|n| n == ".git")
+    let out = String::from_utf8_lossy(&out);
+    let mut lines = out.lines();
+    let (Some(bare), Some(git_dir), Some(common)) = (lines.next(), lines.next(), lines.next())
+    else {
+        return Err(format!(
+            "cannot find the git directory from {}",
+            dir.display()
+        ));
+    };
+    let common = Path::new(common);
+    if (bare == "true" || Path::new(git_dir) != common)
+        && common.file_name().is_some_and(|n| n == ".git")
         && let Some(parent) = common.parent()
     {
         return Ok(parent.to_string_lossy().into_owned());

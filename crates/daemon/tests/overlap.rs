@@ -347,6 +347,72 @@ fn a_checkout_with_its_git_dir_elsewhere_is_keyed_by_its_own_folder() {
     );
 }
 
+#[test]
+fn a_separate_git_dir_named_dot_git_is_not_taken_for_a_checkouts() {
+    // agent-graph keys a file by the nearest folder holding a `.git`,
+    // whatever the git directory it points to is called.
+    let dir = temp_dir("overlap-separate-dot-git");
+    let work = dir.join("work");
+    let store = dir.join("store");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&store).unwrap();
+    git(
+        &work,
+        &[
+            "init",
+            "-q",
+            "-b",
+            "main",
+            "--separate-git-dir",
+            store.join(".git").to_str().unwrap(),
+        ],
+    );
+    let base = commit(&work, &["old.rs"]);
+    let head = commit(&work, &["new.rs"]);
+    let root = git(&work, &["rev-parse", "--show-toplevel"]);
+
+    let files = pushed_files(&work, &[update_to(&head, &base)]).unwrap();
+    assert_eq!(
+        keys(&files),
+        BTreeSet::from([repo_key(&root, "new.rs").as_str()])
+    );
+}
+
+#[test]
+fn a_bare_dot_git_and_its_worktrees_are_keyed_by_the_folder_holding_it() {
+    let dir = temp_dir("overlap-bare");
+    let bare = dir.join("project").join(".git");
+    std::fs::create_dir_all(&bare).unwrap();
+    git(&bare, &["init", "-q", "--bare", "-b", "main"]);
+    let wt = dir.join("project").join("main");
+    git(
+        &bare,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--orphan",
+            "-b",
+            "main",
+            wt.to_str().unwrap(),
+        ],
+    );
+    let base = commit(&wt, &["old.rs"]);
+    let head = commit(&wt, &["new.rs"]);
+    let top = git(&wt, &["rev-parse", "--show-toplevel"]);
+    let root = top.strip_suffix("/main").unwrap();
+
+    for from in [&wt, &bare] {
+        let files = pushed_files(from, &[update_to(&head, &base)]).unwrap();
+        assert_eq!(
+            keys(&files),
+            BTreeSet::from([repo_key(root, "new.rs").as_str()]),
+            "from {}",
+            from.display()
+        );
+    }
+}
+
 fn update_to(local_sha: &str, remote_sha: &str) -> Update {
     Update {
         local_ref: "refs/heads/feat".into(),
