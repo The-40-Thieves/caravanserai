@@ -1,6 +1,6 @@
 # Audit brief: independent security review
 
-Status: **open** 2026-12-15 (THE-2003, finding F-01). Updated 2026-12-23, against `main` at 1742489.
+Status: **open** 2026-12-15 (THE-2003, finding F-01). Updated 2026-12-23, against `main` at 54f73fb.
 
 This is the brief for an outside reviewer. It says what to review, what is already known, how to build and test, and what to hand back. The threat model (`design/0002-threat-model.md`) is the authors' own review; this audit is the check on it, so the reviewer should treat it as a map, not as a list of things already proven safe.
 
@@ -40,7 +40,7 @@ Priority order. The first four are where a bug costs the most.
 | -- | -- | -- | -- |
 | 1 | Write path | `crates/core/src/write.rs`, `envelope.rs`, `schema.rs`, `card.rs`; `crates/core-wasm` | Any write that skips policy, leases or idempotency; schema checks that the wasm and native builds apply differently |
 | 2 | Receipts and the chain | `crates/core/src/receipt.rs`, `read.rs`, `crates/jcs`, `packages/jcs`; the daemon's checks in `crates/daemon/src/receipts.rs` | Signing input that two canonicalizers produce differently; a receipt that verifies for content it does not cover; a forged, replayed or forked receipt the daemon accepts |
-| 3 | Federation | `crates/core/src/federation.rs`; `crates/daemon/src/federation` (all); `packages/core/src/federation-endpoint.ts`, `host.ts` (`forward`, `query`); `peerPolicy` in `packages/standalone/src/policy.ts` | A frame accepted although it fails one of the nine checks of spec section 12.5; a machine speaking for an agent its peer policy does not list; replay; what a machine with no peer policy row can reach or cost the home; the limits in the threat model's section 6; ways around the loopback endpoint's secret, bind address and `Host` check |
+| 3 | Federation | `crates/core/src/federation.rs`; `crates/daemon/src/federation` (all); `packages/core/src/federation-endpoint.ts`, `host.ts` (`forward`, `query`); `peerPolicy` in `packages/standalone/src/policy.ts` | A frame accepted although it fails one of the nine checks of spec section 12.5; a machine speaking for an agent its peer policy does not list; replay; what a machine with no peer policy row can reach or cost the home; the frame limits in the threat model's section 6, now built (`rate.rs` and `Seen`), and ways past them other than the one in section 4; ways around the loopback endpoint's secret, bind address and `Host` check |
 | 4 | Homes and moves | `crates/core/src/home.rs`, `locate.rs`; `packages/core/src/home.ts`, `seal.ts`, `host.ts` (`prepareImport`, `move`, `import`, `releaseKey`); the same operations in `packages/worker/src/object.ts` | Import of a chain that should not verify; a moved board still accepting writes at the old home; the sealing scheme, and what it is bound to; seed and import key handling |
 | 5 | Identity and policy | `packages/standalone/src/tokens.ts`, `policy.ts`; `packages/worker/src/worker.ts`, `object.ts` | Ways to act as another agent; edge-policy bypass (T2); the DO trusting `x-caravanserai-agent` from anywhere but its Worker |
 | 6 | Host surfaces | `packages/core/src/a2a.ts`, `mcp.ts`, `tools.ts`, `wake.ts`, `hub.ts`, `admission.ts`, `metrics-endpoint.ts` | Unauthenticated routes; token handling on WebSocket upgrade; admission limits that can be sidestepped |
@@ -68,7 +68,9 @@ These are open or accepted on purpose. The reviewer does not need to report them
 | F-11 Two homes hold the board key after a move | Medium | Until the operator calls `releaseKey()` on the old home; the old home logs a warning |
 | F-15 Same-user agents read each other's tokens | Medium | Documented: one OS user per agent |
 
-Section 7.1 of the threat model tracks every finding. Check it against the commit under review: more may have changed by the time the audit starts.
+One known gap has no finding number yet, and the reviewer's view on its severity is wanted. The federation frame limits are per machine key: 200 frames per second, 200 unfinished frames and 120,400 remembered IDs for each. A machine key costs nothing to make, and the daemon applies the limits before peer policy, which only the host has. So a sender with many keys gets a full allowance for each one, and nothing bounds the total work and memory they cost the home. Without a peer policy row they still cannot write to a board or read more of it than its home record, which any machine may ask for. A single limit for all machines would let strangers use up the allowance of real peers. The likely fix is one small shared allowance for machines not in peer policy, which needs the daemon to know the policy.
+
+Section 7.1 of the threat model tracks every numbered finding. Check it against the commit under review: more may have changed by the time the audit starts.
 
 ## 5. Building and testing
 
