@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use caravanserai_core::federation::{Frame, FrameType, QueryTool, home_query_body, query_body};
+use caravanserai_core::federation::{
+    Frame, FrameType, MAX_SEEN_PER_PEER, QueryTool, Seen, home_query_body, query_body,
+};
 use caravanserai_core::jcs;
 use caravanserai_daemon::BoxFut;
 use caravanserai_daemon::api::{ApiError, BoardApi};
@@ -182,6 +184,32 @@ async fn a_peer_over_its_frame_rate_is_dropped_and_another_is_not() {
     // With an allowance again, a is answered.
     b.set_frame_rate(FrameRate::default());
     ask(&a).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_peer_with_a_full_replay_table_can_still_answer() {
+    let (a, b) = pair().await;
+    let _a_serves = a.serve(Arc::new(Echo::default()));
+    let _b_serves = b.serve(Arc::new(Echo::default()));
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as i64;
+    let mut seen = Seen::new();
+    for n in 0..MAX_SEEN_PER_PEER {
+        assert!(seen.insert(a.key_id(), &n.to_string(), now));
+    }
+    b.set_seen(seen);
+    let ask = async |from: &Arc<Federation>, to: &Arc<Federation>| {
+        from.request(
+            to.key_id(),
+            BOARD,
+            FrameType::Query,
+            inbox_query("bob"),
+            "ed25519:unused",
+        )
+        .await
+    };
+    let full = ask(&a, &b).await.unwrap_err();
+    assert!(matches!(full, RequestError::Unreachable(_)), "{full:?}");
+    ask(&b, &a).await.unwrap();
 }
 
 #[tokio::test]

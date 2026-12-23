@@ -532,6 +532,33 @@ fn a_full_peer_is_dropped_until_its_ids_leave_the_window() {
 }
 
 #[test]
+fn replies_are_remembered_but_take_none_of_the_peers_room() {
+    let mut seen = Seen::new();
+    for n in 0..1_000 {
+        assert!(seen.insert_reply("m", &ulid(T0, n), T0));
+    }
+    for n in 1_000..1_000 + MAX_SEEN_PER_PEER as u64 {
+        assert!(seen.insert("m", &ulid(T0, n), T0 + 1));
+    }
+    // The peer's table is full, and it can still answer.
+    assert!(!seen.insert("m", &ulid(T0, 900_000), T0 + 1));
+    let reply = ulid(T0, 900_001);
+    assert!(seen.insert_reply("m", &reply, T0 + 1));
+    // Check 6 holds for replies, whichever way the id comes back.
+    assert!(!seen.insert_reply("m", &reply, T0 + 1));
+    assert!(!seen.insert_reply("m", &ulid(T0, 1_000), T0 + 1));
+    // Replies leaving the window free no room for frames.
+    assert!(!seen.insert("m", &ulid(T0, 900_000), T0 + 600_001));
+    assert_eq!(seen.len(), MAX_SEEN_PER_PEER + 1);
+    // An id seen in a reply is seen for a frame as well.
+    assert!(seen.insert("m", &ulid(T0, 900_000), T0 + 600_002));
+    seen.expire(T0 + 1_200_003);
+    assert!(seen.is_empty());
+    assert!(seen.insert_reply("m", &reply, T0));
+    assert!(!seen.insert("m", &reply, T0));
+}
+
+#[test]
 fn ids_leave_the_table_with_no_new_frame() {
     let mut seen = Seen::new();
     for n in 0..1_000 {

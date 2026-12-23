@@ -513,11 +513,15 @@ pub const MAX_SEEN_PER_PEER: usize = 120_400;
 /// A peer has at most [`MAX_SEEN_PER_PEER`] ids here. Past that its new
 /// frames are dropped until old ids leave the window. No id leaves early:
 /// its frame could then be replayed.
+///
+/// Replies to this machine's own requests are remembered too, but do not
+/// count towards the cap: see [`Seen::insert_reply`].
 #[derive(Debug, Default)]
 pub struct Seen {
     set: HashSet<(String, String)>,
-    order: VecDeque<(i64, String, String)>,
-    /// Ids held per peer. A peer with none has no entry.
+    /// `(at, counted, from, id)`, oldest first.
+    order: VecDeque<(i64, bool, String, String)>,
+    /// Counted ids held per peer. A peer with none has no entry.
     held: HashMap<String, usize>,
 }
 
@@ -533,11 +537,28 @@ impl Seen {
         if self.held.get(from).is_some_and(|n| *n >= MAX_SEEN_PER_PEER) {
             return false;
         }
-        if !self.set.insert((from.to_owned(), id.to_owned())) {
+        if !self.record(from, id, now, true) {
             return false;
         }
         *self.held.entry(from.to_owned()).or_default() += 1;
-        self.order.push_back((now, from.to_owned(), id.to_owned()));
+        true
+    }
+
+    /// [`Seen::insert`] for the reply to a request this machine sent. There
+    /// is one per request, so this machine's own sending bounds them, not
+    /// the peer. They take no room from the peer's frames, and a peer whose
+    /// table is full can still answer.
+    pub fn insert_reply(&mut self, from: &str, id: &str, now: i64) -> bool {
+        self.expire(now);
+        self.record(from, id, now, false)
+    }
+
+    fn record(&mut self, from: &str, id: &str, now: i64, counted: bool) -> bool {
+        if !self.set.insert((from.to_owned(), id.to_owned())) {
+            return false;
+        }
+        self.order
+            .push_back((now, counted, from.to_owned(), id.to_owned()));
         true
     }
 
@@ -551,8 +572,8 @@ impl Seen {
             if now - *at <= SEEN_MS {
                 break;
             }
-            if let Some((_, f, i)) = self.order.pop_front() {
-                if let Some(n) = self.held.get_mut(&f) {
+            if let Some((_, counted, f, i)) = self.order.pop_front() {
+                if let Some(n) = self.held.get_mut(&f).filter(|_| counted) {
                     *n -= 1;
                     if *n == 0 {
                         self.held.remove(&f);

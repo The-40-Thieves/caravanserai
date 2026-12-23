@@ -170,6 +170,12 @@ impl Federation {
         *self.rate.lock().expect("rate lock") = rate;
     }
 
+    /// Another replay table, for tests.
+    #[doc(hidden)]
+    pub fn set_seen(&self, seen: Seen) {
+        *self.seen.lock().expect("seen lock") = seen;
+    }
+
     /// This machine's `key_id`.
     pub fn key_id(&self) -> &str {
         self.machine.key_id()
@@ -274,8 +280,22 @@ impl Federation {
         self.seen.lock().expect("seen lock").expire(crate::now_ms());
     }
 
-    /// Checks 1 to 6 on a frame read from a connection to `remote`.
+    /// Checks 1 to 6 on a frame `remote` sent on a stream it opened.
     fn check(&self, bytes: &[u8], remote: &str) -> Result<Frame, String> {
+        self.check_with(bytes, remote, Seen::insert)
+    }
+
+    /// Checks 1 to 6 on what `remote` sent back on a stream opened here.
+    fn check_reply(&self, bytes: &[u8], remote: &str) -> Result<Frame, String> {
+        self.check_with(bytes, remote, Seen::insert_reply)
+    }
+
+    fn check_with(
+        &self,
+        bytes: &[u8],
+        remote: &str,
+        insert: fn(&mut Seen, &str, &str, i64) -> bool,
+    ) -> Result<Frame, String> {
         let now = crate::now_ms();
         let frame = check_frame(bytes, self.key_id(), now).map_err(|d| d.to_string())?;
         // 2. `from` is the connection's endpoint.
@@ -284,12 +304,8 @@ impl Federation {
         }
         // 6. not seen. Run last, so a frame failing another check never
         // takes an id.
-        if !self
-            .seen
-            .lock()
-            .expect("seen lock")
-            .insert(&frame.from, &frame.id, now)
-        {
+        let mut seen = self.seen.lock().expect("seen lock");
+        if !insert(&mut seen, &frame.from, &frame.id, now) {
             return Err(
                 "check 6: (from, id) was seen in the last 600 seconds, or the peer's table is full"
                     .into(),
@@ -452,7 +468,9 @@ impl Federation {
                     "no answer: the receiver dropped the frame".into(),
                 ));
             }
-            let reply = self.check(&bytes, to).map_err(RequestError::Dropped)?;
+            let reply = self
+                .check_reply(&bytes, to)
+                .map_err(RequestError::Dropped)?;
             // 8. a reply to this request, verified against the board key.
             if reply.kind != expected || reply.re() != Some(id.as_str()) || reply.board != board {
                 return Err(RequestError::Dropped(
