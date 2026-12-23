@@ -1,75 +1,92 @@
 # Audit brief: independent security review
 
-Status: **open** 2026-12-15 (THE-2003, finding F-01). Written against `main` at d574a4e.
+Status: **open** 2026-12-15 (THE-2003, finding F-01). Updated 2026-12-23, against `main` at 1742489.
 
 This is the brief for an outside reviewer. It says what to review, what is already known, how to build and test, and what to hand back. The threat model (`design/0002-threat-model.md`) is the authors' own review; this audit is the check on it, so the reviewer should treat it as a map, not as a list of things already proven safe.
 
 ## 1. Why now
 
-The threat model's other High findings are fixed and merged:
+The audit has to finish before the Reliquary-TC integration or the standalone package reaches outside users. The first npm publish (THE-2023) waits for it.
+
+The code is ready for it. Every other High finding in the threat model has a fix merged, and so do most of the Medium and Low ones:
 
 | Finding | Fix | Ticket |
 | -- | -- | -- |
 | F-02 A2A URL in logs | Daemon redacts to scheme, host and port | THE-1998 |
 | F-03 State directory permissions | 0700 directory, 0600 key and database on Unix | THE-1999 |
-| F-04 Identity from a user-chosen claim | Load-time warning when `agentClaim` is not `sub`; docs | THE-2000 |
+| F-04, F-05 Identity from a user-chosen claim; subject `*` rows | Load-time warnings; docs | THE-2000 |
+| F-06 Peer suffix patterns and multi-`@` IDs | `*@<suffix>` matches only an ID with exactly one `@` | THE-2018 |
+| F-07, F-13, F-14, F-16 Daemon hygiene | Epoch check, child output at `debug`, one clear error for a refused token, output and turn limits | THE-2004 |
+| F-08 Tokens in WebSocket URLs | Docs: short-lived tokens only | THE-2005 |
+| F-09 Run continues after the lease moves | Daemon releases the pickup and stops the run, for leases claimed through the daemon | THE-2016, THE-2017 |
+| F-10 No client-side receipt verification | Daemon checks every receipt it receives | THE-2006 |
+| F-11 Seed crosses in plaintext on a move | Seed sealed to a one-off key of the new home; warning until `releaseKey()` | THE-2005, THE-2019 |
 | F-12 Payloads as untrusted model input | Docs next to `permission = "allow"`, untrusted-payload section | THE-2001 |
-| F-17 Admission admits everything | Section 6 defaults in both hosts | THE-2002 |
+| F-17 Admission admits everything | Write and read limits in both hosts | THE-2002 |
 
-The audit has to finish before the Reliquary-TC integration or the standalone package reaches outside users.
+These fixes are in scope. None has been checked by anyone but the authors and automated review.
 
-## 2. Phases
+## 2. One pass
 
-Federation (spec section 12.5, THE-1929) has no code yet, so the audit runs in two phases. THE-2003 closes after phase 2.
+The first version of this brief split the audit in two, because federation (spec section 12.5) had no code yet. It is now merged (THE-1929), with conformance cases 18, 19 and 22 run end to end over iroh (THE-2020). So the audit is one pass over everything in section 3, and THE-2003 closes when its findings are filed.
 
-- **Phase 1, now:** everything in section 3 except federation.
-- **Phase 2, when THE-1929 merges:** federation (machine keys, `forward` frames, peer policy, encrypted seed transfer on move), plus a re-check of whatever phase 1 changed.
+If time is short, take the areas in the order given.
 
 ## 3. Scope
 
-Priority order. The first three are where a bug costs the most.
+Priority order. The first four are where a bug costs the most.
 
 | # | Area | Code | What to look for |
 | -- | -- | -- | -- |
 | 1 | Write path | `crates/core/src/write.rs`, `envelope.rs`, `schema.rs`, `card.rs`; `crates/core-wasm` | Any write that skips policy, leases or idempotency; schema checks that the wasm and native builds apply differently |
-| 2 | Receipts and the chain | `crates/core/src/receipt.rs`, `read.rs`, `crates/jcs`, `packages/jcs` | Signing input that two canonicalizers produce differently; a receipt that verifies for content it does not cover |
-| 3 | Homes and moves | `crates/core/src/home.rs`, `locate.rs`; `packages/core/src/home.ts`, `host.ts` (`move`, `import`, `releaseKey`) | Import of a chain that should not verify; a moved board still accepting writes at the old home; seed handling |
-| 4 | Identity and policy | `packages/standalone/src/tokens.ts`, `policy.ts`; `packages/worker/src/worker.ts`, `object.ts` | Ways to act as another agent; edge-policy bypass (T2); the DO trusting `x-caravanserai-agent` from anywhere but its Worker |
-| 5 | Host surfaces | `packages/core/src/a2a.ts`, `mcp.ts`, `tools.ts`, `wake.ts`, `hub.ts`, `admission.ts`, `metrics-endpoint.ts` | Unauthenticated routes; token handling on WebSocket upgrade; admission limits that can be sidestepped |
-| 6 | Daemon | `crates/daemon/src` (all), especially `adapter/proxy.rs`, `adapter/acp.rs`, `config.rs`, `store.rs` | Ways a payload or a home's reply makes the daemon run something it was not configured to run; the proxy's per-session secret; file permissions; logs that leak tokens or URLs |
-| 7 | Conformance suite | `packages/conformance` | Security cases that are missing or pass for the wrong reason. Both hosts run it, so a gap here is a gap in both |
+| 2 | Receipts and the chain | `crates/core/src/receipt.rs`, `read.rs`, `crates/jcs`, `packages/jcs`; the daemon's checks in `crates/daemon/src/receipts.rs` | Signing input that two canonicalizers produce differently; a receipt that verifies for content it does not cover; a forged, replayed or forked receipt the daemon accepts |
+| 3 | Federation | `crates/core/src/federation.rs`; `crates/daemon/src/federation` (all); `packages/core/src/federation-endpoint.ts`, `host.ts` (`forward`, `query`); `peerPolicy` in `packages/standalone/src/policy.ts` | A frame accepted although it fails one of the nine checks of spec section 12.5; a machine speaking for an agent its peer policy does not list; replay; what a machine with no peer policy row can reach or cost the home; the limits in the threat model's section 6; ways around the loopback endpoint's secret, bind address and `Host` check |
+| 4 | Homes and moves | `crates/core/src/home.rs`, `locate.rs`; `packages/core/src/home.ts`, `seal.ts`, `host.ts` (`prepareImport`, `move`, `import`, `releaseKey`); the same operations in `packages/worker/src/object.ts` | Import of a chain that should not verify; a moved board still accepting writes at the old home; the sealing scheme, and what it is bound to; seed and import key handling |
+| 5 | Identity and policy | `packages/standalone/src/tokens.ts`, `policy.ts`; `packages/worker/src/worker.ts`, `object.ts` | Ways to act as another agent; edge-policy bypass (T2); the DO trusting `x-caravanserai-agent` from anywhere but its Worker |
+| 6 | Host surfaces | `packages/core/src/a2a.ts`, `mcp.ts`, `tools.ts`, `wake.ts`, `hub.ts`, `admission.ts`, `metrics-endpoint.ts` | Unauthenticated routes; token handling on WebSocket upgrade; admission limits that can be sidestepped |
+| 7 | Daemon: running agents | `crates/daemon/src/adapter` (all), `config.rs`, `store.rs`, `events.rs` | Ways a payload or a home's reply makes the daemon run something it was not configured to run; the MCP proxy's per-session secret; tokens sent to the wrong place by the A2A or webhook adapter; file permissions; logs or the event log leaking tokens, URLs or payloads |
+| 8 | Daemon: leases and the pre-push guard | `crates/daemon/src/pickup.rs`, `guard.rs`, `overlap.rs`, and claims seen by `adapter/proxy.rs` | A push the guard lets through without a lease held at the home; a pickup recorded for a claim the board did not commit; git or `agent-graph` output that misleads the guard |
+| 9 | Packaging and release | `scripts/pack.ts`, `pack-check.ts`, `wasm-notices.py`; `.github/workflows/release-packages.yml` | A published package that differs from the source it names; who can start a publish; exposure of the npm token |
+| 10 | Conformance suite | `packages/conformance`, `crates/core/tests/federation.rs`, `crates/daemon/tests/iroh_conformance.rs` | Security cases that are missing or pass for the wrong reason. Both hosts run the suite, so a gap here is a gap in both |
 
-Out of scope, as in the threat model section 1: the agents themselves, the OAuth issuer, Cloudflare's platform and the operating system. Projects caravanserai borrows ideas from (Lightbulb, Reason Network, apparitor, ASP, mcp_agent_mail_rust) are out of scope as code; borrowed designs are in scope where caravanserai implements them.
+Only the Bun host serves federation. The Durable Object host is always an HTTPS home and takes no federated frames.
+
+The overlap check (`overlap.rs`) is a warning about duplicated work, not a security control. It is in scope only where it could weaken the guard it runs after.
+
+Out of scope, as in the threat model section 1: the agents themselves, the OAuth issuer, Cloudflare's platform and the operating system. iroh and other dependencies are out of scope as code; how caravanserai uses them is in scope. Projects caravanserai borrows ideas from (Lightbulb, Reason Network, apparitor, ASP, mcp_agent_mail_rust) are out of scope as code; borrowed designs are in scope where caravanserai implements them.
 
 ## 4. Known and accepted
 
-These findings are open on purpose, with the fix planned in the ticket shown. The reviewer does not need to report them again, but should report if one is worse than the threat model says.
+These are open or accepted on purpose. The reviewer does not need to report them again, but should report if one is worse than described here or in the threat model.
 
-| Finding | Severity | Planned fix |
+| Finding | Severity | What remains |
 | -- | -- | -- |
-| F-06 Peer suffix patterns and multi-`@` IDs | Medium | Conformance case in THE-1929 |
-| F-09 Run continues after the lease moves | Medium | THE-1928 |
-| F-10 No client-side receipt verification | Medium | Daemon feature; co-signing in THE-1925 |
-| F-11 Old home keeps the seed until `releaseKey()` | Medium | Warning shipped (THE-2005); encrypted transfer in THE-1929 |
+| F-09 Run continues after the lease moves | Medium | A lease claimed outside the daemon, by an agent calling the board with its own token, has no pickup, so its run is not stopped |
+| F-10 A home can drop the newest receipts | Medium | The daemon sees only its own agents' receipts, so it cannot notice. Co-signing is planned (THE-1925) |
+| F-11 Two homes hold the board key after a move | Medium | Until the operator calls `releaseKey()` on the old home; the old home logs a warning |
 | F-15 Same-user agents read each other's tokens | Medium | Documented: one OS user per agent |
 
-F-07, F-13, F-14 and F-16 were fixed in the daemon under THE-2004, and F-08 in the docs under THE-2005, so they are not listed. Section 7.1 of the threat model tracks every finding. Check the rest against the commit under review: more may be fixed by the time the audit starts.
+Section 7.1 of the threat model tracks every finding. Check it against the commit under review: more may have changed by the time the audit starts.
 
 ## 5. Building and testing
 
-- Rust: `cargo test --workspace` (Rust 1.88 or later).
-- The wasm core, which both hosts load: `rustup target add wasm32-unknown-unknown`, then `cargo build --locked -p caravanserai-core-wasm --target wasm32-unknown-unknown --release`. Build it before the TypeScript tests: without `target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm`, both hosts' conformance suites are skipped, not failed.
+- Rust: `cargo test --workspace`. `rust-toolchain.toml` pins 1.100.1, and rustup installs it, with the wasm target, on first use.
+- The wasm core, which both hosts load: `cargo build --locked -p caravanserai-core-wasm --target wasm32-unknown-unknown --release`. Build it before the TypeScript tests: without `target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm`, both hosts' conformance suites are skipped, not failed.
 - TypeScript: `bun install`, then `bun test`. With the wasm build present, the conformance suite runs against both hosts.
+- The daemon against a real Bun host: `cargo build --locked -p caravanserai-daemon`, then `bun test` with `CARAVANSERAI_DAEMON_E2E=1`.
+- Federation over iroh, with the wasm build and `bun install` done: `cargo test --locked -p caravanserai-daemon --test iroh_conformance` with `CARAVANSERAI_IROH_E2E=1`. It runs three machines on one, with relays off.
+- Both variables turn a skipped test into a failure when something it needs is missing. CI sets them (`.github/workflows/canonical-json.yml`).
+- The npm packages as a consumer installs them: `bun run pack:check`, after the wasm build (needs Python 3.11 or later).
 - The Durable Object host's tests start `wrangler dev` themselves from `packages/worker/test/fixture/wrangler.jsonc`, under Node (wrangler does not forward requests under Bun). Deploying one is in `docs/hosts/durable-object.mdx`.
-- The daemon's setup is in `docs/daemon.mdx`; the Bun host's in `docs/standalone.mdx`.
+- The daemon's setup, federation included, is in `docs/daemon.mdx`; the Bun host's in `docs/standalone.mdx`.
 
-The reviewer gets read access to the repository and may run anything locally. Testing against hosted homes needs the operator's agreement first.
+The repository is public, and the reviewer may run anything locally. Testing against hosted homes needs the operator's agreement first.
 
 ## 6. What to hand back
 
-- One finding per issue: where (file and line, or route), what an attacker does, what they get, and how to reproduce it. A failing test or conformance case is the best reproduction.
+- One finding per report: where (file and line, or route), what an attacker does, what they get, and how to reproduce it. A failing test or conformance case is the best reproduction.
 - Severity on the threat model's scale (High, Medium, Low), with a sentence on why.
 - A short note on anything in the threat model the reviewer disagrees with, including assumptions A1 to A4.
 - The commit the review was done against.
 
-Findings go to the maintainers privately, not in public issues, until fixed. Each accepted finding becomes a Linear ticket under THE-1913, linked from THE-2003, and is added to the threat model's findings table.
+Findings go to the maintainers privately, not in public issues or pull requests, until fixed. Use GitHub's private vulnerability reporting: "Report a vulnerability" on the repository's Security tab. Each accepted finding becomes a Linear ticket under THE-1913, linked from THE-2003, and is added to the threat model's findings table.
