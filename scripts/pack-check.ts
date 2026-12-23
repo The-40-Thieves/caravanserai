@@ -107,8 +107,10 @@ try {
     const installed = join(app, "node_modules", publishedName(pkg));
     const manifest = JSON.parse(readFileSync(join(installed, "package.json"), "utf8"));
     if (manifest.license !== "Apache-2.0") throw new Error(`${pkg}: incorrect license metadata`);
-    if (!readFileSync(join(installed, "LICENSE")).equals(readFileSync(join(ROOT, "LICENSE")))) {
-      throw new Error(`${pkg}: inconsistent LICENSE`);
+    for (const file of ["LICENSE", "NOTICE"]) {
+      if (!readFileSync(join(installed, file)).equals(readFileSync(join(ROOT, file)))) {
+        throw new Error(`${pkg}: inconsistent ${file}`);
+      }
     }
   }
   const notices = "THIRD-PARTY-NOTICES.txt";

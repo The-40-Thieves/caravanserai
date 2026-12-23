@@ -191,7 +191,7 @@ export function pack(outDir: string): Record<string, string> {
       exportsMap[`./${WASM_NAME}`] = `./${WASM_NAME}`;
     }
     writeFileSync(join(dir, "package.json"), `${JSON.stringify(manifest, null, 2)}\n`);
-    copyFileSync(join(ROOT, "LICENSE"), join(dir, "LICENSE"));
+    for (const file of ["LICENSE", "NOTICE"]) copyFileSync(join(ROOT, file), join(dir, file));
     const readme = join(ROOT, "packages", pkg, "README.md");
     if (existsSync(readme)) copyFileSync(readme, join(dir, "README.md"));
     dirs[pkg] = dir;
