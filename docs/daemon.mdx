@@ -46,6 +46,7 @@ token_env = "CLAUDE_BOARD_TOKEN"
 | `boards` | no | The boards to serve. `run` refuses a config with no boards, unless this machine is a home for others (`federation.host`). |
 | `federation` | no | The machine key, and this machine's role as a home. See [Federation](#federation). |
 | `event_log` | no | The JSON-lines log of board events that agent-graph reads. Off unless given. See [Event log](#event-log). |
+| `agent_graph` | no | How the pre-push guard runs agent-graph for its overlap warning. See [Overlap warning](#overlap-warning). |
 
 ### `[[boards]]`
 
@@ -278,7 +279,30 @@ Each update is checked against the remote branch it writes or deletes, whatever 
 
 With several cards, they are checked in turn. A later card's rate-limit wait can outlast an earlier card's lease, so after the last check the guard refuses the push if any earlier lease may have passed since its heartbeat. It counts each lease from just before that heartbeat was sent, using `--lease-ms` or the 5-minute default. A home that answers `rate_limited` with no wait still costs at least 100 ms per try against `--max-wait-ms`.
 
-The check runs once, just before the push. A lease that passes while the push is in flight is not caught. Warning about pushes that touch files another claimed card covers needs agent-graph metadata (THE-1936) and is not built yet.
+The check runs once, just before the push. A lease that passes while the push is in flight is not caught.
+
+#### Overlap warning
+
+Once every lease in the push is confirmed, the guard looks for files the push changes that another card also touched. The other cards are those this daemon picked up on the same boards and has not released, other than the cards being pushed. With none, it stops there.
+
+1. It lists the pushed files: what changed since the remote's commit, or, for a new branch or a remote commit git does not have, every commit no remote branch has. A rename counts as its old and its new path, and a merge commit as the files that differ from every parent, so a conflict resolution counts. A branch delete pushes no files.
+2. For each other card it runs `agent-graph card-touches --card <card> --board <board>` and reads the repo keys of the files that card's sessions touched. A key is the repository root and the file's path in it, lower-cased. A worktree's root is its main checkout, so work in a worktree and in the checkout match. A submodule, or a checkout whose git directory is kept elsewhere, is its own root.
+3. For each card whose files the push changes, it prints the card, the agent holding it and up to 10 of those paths, then a count of the rest.
+
+By default this is a warning and the push goes on. With `--refuse-on-overlap` an overlap refuses the push.
+
+The check cannot run when agent-graph is missing, takes longer than `timeout_ms`, refuses, returns only part of a card's files, or prints something that is not its answer. The guard then prints one line saying so and pushes anyway; with `--refuse-on-overlap` it refuses. The guard logs agent-graph's exit status and how long it took, never its output.
+
+agent-graph only shows a session whose every touched path is inside its registered roots. Register every folder agents work in, worktree folders included, or their sessions, and any overlap with them, stay hidden. A Codex worktree outside the roots is the usual case. The check also sees only this machine's pickups, and a touch only once agent-graph has ingested its transcript, so a missing warning does not prove there is no overlap.
+
+The optional `[agent_graph]` section sets how the guard runs agent-graph:
+
+```toml
+[agent_graph]
+bin = "agent-graph"   # a name on PATH, or a path, relative to the config file
+timeout_ms = 5000     # per card
+```
+
 ## Waking agents
 
 Give an agent a `[boards.agents.wake]` table to have the daemon reach it directly. The `adapter` key picks how:
