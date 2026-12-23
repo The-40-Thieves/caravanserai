@@ -20,6 +20,7 @@
 pub mod client;
 pub mod home;
 pub mod mcp;
+pub mod rate;
 pub mod transport;
 
 use std::path::Path;

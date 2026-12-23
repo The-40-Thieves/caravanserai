@@ -9,12 +9,15 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use caravanserai_core::federation::{Frame, FrameType, QueryTool, home_query_body, query_body};
+use caravanserai_core::federation::{
+    Frame, FrameType, MAX_SEEN_PER_PEER, QueryTool, Seen, home_query_body, query_body,
+};
 use caravanserai_core::jcs;
 use caravanserai_daemon::BoxFut;
 use caravanserai_daemon::api::{ApiError, BoardApi};
 use caravanserai_daemon::federation::client::{EventRouter, IrohBoardApi, Node, home_record};
 use caravanserai_daemon::federation::home::{HomeService, HostClient};
+use caravanserai_daemon::federation::rate::FrameRate;
 use caravanserai_daemon::federation::transport::{BindOptions, Federation, Handler, RequestError};
 use caravanserai_daemon::federation::{Machine, from_json, to_json};
 use serde_json::{Value, json};
@@ -86,7 +89,8 @@ async fn a_query_gets_its_checked_answer_and_a_dropped_one_gets_none() {
     let result = to_json(reply.reply().unwrap().unwrap()).unwrap();
     assert_eq!(result["agent"], "bob");
 
-    // The handler drops it: the sender hears nothing back.
+    // The handler drops it: the sender hears nothing back, which is the same
+    // to it as a home that is not there.
     let dropped = a
         .request(
             b.key_id(),
@@ -97,7 +101,10 @@ async fn a_query_gets_its_checked_answer_and_a_dropped_one_gets_none() {
         )
         .await
         .unwrap_err();
-    assert!(matches!(dropped, RequestError::Dropped(_)), "{dropped:?}");
+    assert!(
+        matches!(dropped, RequestError::Unreachable(_)),
+        "{dropped:?}"
+    );
 
     // Events arrive on their own streams.
     let event = from_json(&json!({
@@ -114,6 +121,136 @@ async fn a_query_gets_its_checked_answer_and_a_dropped_one_gets_none() {
     let events = echo.events.lock().unwrap();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].from, a.key_id());
+}
+
+#[tokio::test]
+async fn a_peer_over_its_frame_rate_is_dropped_and_another_is_not() {
+    let (a, b) = pair().await;
+    let c = Federation::bind(
+        Arc::new(Machine::from_seed([3; 32])),
+        BindOptions { relay: false },
+    )
+    .await
+    .unwrap()
+    .with_timeout(Duration::from_secs(5));
+    c.learn(b.addr());
+    let echo = Arc::new(Echo::default());
+    let _serve = b.serve(echo.clone());
+    // Three frames each, and no refill while the test runs.
+    b.set_frame_rate(FrameRate::new(0.0, 3.0, 200));
+    let ask = async |from: &Arc<Federation>| {
+        from.request(
+            b.key_id(),
+            BOARD,
+            FrameType::Query,
+            inbox_query("bob"),
+            "ed25519:unused",
+        )
+        .await
+    };
+
+    ask(&a).await.unwrap();
+    // A frame that fails a check counts too: it cost a read and a parse.
+    assert_eq!(a.exchange_raw(b.key_id(), b"junk").await.unwrap(), b"");
+    ask(&a).await.unwrap();
+    let limited = ask(&a).await.unwrap_err();
+    assert!(
+        matches!(limited, RequestError::Unreachable(_)),
+        "{limited:?}"
+    );
+    // Events are frames as well.
+    let event = from_json(&json!({
+        "v": 1, "board": BOARD, "recipient": "bob", "epoch": EPOCH, "dseq": 1, "seq": 1, "kind": "message"
+    }))
+    .unwrap();
+    let _ = a.event(b.key_id(), BOARD, event).await;
+
+    // Another machine has its own allowance, and b's own request to a, with
+    // the reply that comes back, does not use a's.
+    ask(&c).await.unwrap();
+    let _a_serves = a.serve(Arc::new(Echo::default()));
+    b.request(
+        a.key_id(),
+        BOARD,
+        FrameType::Query,
+        inbox_query("bob"),
+        "ed25519:unused",
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(echo.events.lock().unwrap().is_empty());
+
+    // With an allowance again, a is answered.
+    b.set_frame_rate(FrameRate::default());
+    ask(&a).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_peer_with_a_full_replay_table_can_still_answer() {
+    let (a, b) = pair().await;
+    let _a_serves = a.serve(Arc::new(Echo::default()));
+    let _b_serves = b.serve(Arc::new(Echo::default()));
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as i64;
+    let mut seen = Seen::new();
+    for n in 0..MAX_SEEN_PER_PEER {
+        assert!(seen.insert(a.key_id(), &n.to_string(), now));
+    }
+    b.set_seen(seen);
+    let ask = async |from: &Arc<Federation>, to: &Arc<Federation>| {
+        from.request(
+            to.key_id(),
+            BOARD,
+            FrameType::Query,
+            inbox_query("bob"),
+            "ed25519:unused",
+        )
+        .await
+    };
+    let full = ask(&a, &b).await.unwrap_err();
+    assert!(matches!(full, RequestError::Unreachable(_)), "{full:?}");
+    ask(&b, &a).await.unwrap();
+}
+
+#[tokio::test]
+async fn unfinished_frames_are_capped_and_time_out() {
+    let (_a, b) = pair().await;
+    let b = b.with_timeout(Duration::from_millis(1_500));
+    b.set_frame_rate(FrameRate::new(200.0, 200.0, 2));
+    let _serve = b.serve(Arc::new(Echo::default()));
+
+    let stalled = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .relay_mode(iroh::RelayMode::Disabled)
+        .secret_key(iroh::SecretKey::from_bytes(&[3; 32]))
+        .bind()
+        .await
+        .unwrap();
+    let conn = stalled
+        .connect(b.addr(), caravanserai_daemon::federation::ALPN)
+        .await
+        .unwrap();
+    // Two requests that start and never finish.
+    let mut open = Vec::new();
+    for _ in 0..2 {
+        let (mut send, recv) = conn.open_bi().await.unwrap();
+        send.write_all(b"{").await.unwrap();
+        open.push((send, recv));
+    }
+    // A third is dropped at once, long before the others time out.
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    send.write_all(b"{").await.unwrap();
+    let ended = tokio::time::timeout(Duration::from_millis(700), recv.read_to_end(1)).await;
+    assert_eq!(ended.expect("dropped at once").unwrap(), b"");
+    // The first two are given up after the timeout, with no answer.
+    for (_send, mut recv) in open {
+        let ended = tokio::time::timeout(Duration::from_secs(5), recv.read_to_end(1)).await;
+        assert_eq!(ended.expect("timed out by the receiver").unwrap(), b"");
+    }
+    // So there is room again: this one is read, not dropped at once.
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    send.write_all(b"{").await.unwrap();
+    let open = tokio::time::timeout(Duration::from_millis(500), recv.read_to_end(1)).await;
+    assert!(open.is_err(), "{open:?}");
 }
 
 #[tokio::test]
@@ -272,7 +409,8 @@ async fn a_home_relays_to_its_host_and_an_agent_reads_over_iroh() {
         );
     }
 
-    // Check 7: a board the host never served is dropped, so no reply.
+    // Check 7: a board the host never served is dropped. With no reply, the
+    // agent sees what it sees for an unreachable home.
     let other = "01JF3Q2Z8X5V7W9Y0A1B2C3D4F";
     let api_other = IrohBoardApi::new(
         client.clone(),
@@ -283,7 +421,7 @@ async fn a_home_relays_to_its_host_and_an_agent_reads_over_iroh() {
     );
     assert!(matches!(
         api_other.inbox(None).await,
-        Err(ApiError::Protocol(_))
+        Err(ApiError::Transport(_))
     ));
 
     // A home query for a board this machine holds no record of.

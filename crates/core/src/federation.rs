@@ -17,7 +17,7 @@
 //! names an agent with [`Board::query`]. Both ask peer policy
 //! ([`Host::peer`]) first.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::envelope::{is_agent_id, is_board_id, is_key_id};
 use crate::json::{as_int, canonical, get, get_str, obj, s};
@@ -501,12 +501,28 @@ fn verifying_key(key_id: &str) -> Option<VerifyingKey> {
     (!vk.is_weak()).then_some(vk)
 }
 
+/// The most ids [`Seen`] keeps for one peer (threat model section 6): 200
+/// frames per second for all of [`SEEN_MS`], a burst of 200, and 200 frames
+/// that were still being read when the window began. A peer within its frame
+/// rate never reaches it.
+pub const MAX_SEEN_PER_PEER: usize = 120_400;
+
 /// Check 6: the `(from, id)` pairs a receiver has accepted in the last
 /// [`SEEN_MS`]. A frame whose id is older than that already fails check 5.
+///
+/// A peer has at most [`MAX_SEEN_PER_PEER`] ids here. Past that its new
+/// frames are dropped until old ids leave the window. No id leaves early:
+/// its frame could then be replayed.
+///
+/// Replies to this machine's own requests are remembered too, but do not
+/// count towards the cap: see [`Seen::insert_reply`].
 #[derive(Debug, Default)]
 pub struct Seen {
     set: HashSet<(String, String)>,
-    order: VecDeque<(i64, String, String)>,
+    /// `(at, counted, from, id)`, oldest first.
+    order: VecDeque<(i64, bool, String, String)>,
+    /// Counted ids held per peer. A peer with none has no entry.
+    held: HashMap<String, usize>,
 }
 
 impl Seen {
@@ -515,23 +531,62 @@ impl Seen {
     }
 
     /// Record `(from, id)` at `now`. `false` if it was already seen in the
-    /// window: drop the frame.
+    /// window, or if `from` holds [`MAX_SEEN_PER_PEER`] ids: drop the frame.
     pub fn insert(&mut self, from: &str, id: &str, now: i64) -> bool {
+        self.expire(now);
+        if self.held.get(from).is_some_and(|n| *n >= MAX_SEEN_PER_PEER) {
+            return false;
+        }
+        if !self.record(from, id, now, true) {
+            return false;
+        }
+        *self.held.entry(from.to_owned()).or_default() += 1;
+        true
+    }
+
+    /// [`Seen::insert`] for the reply to a request this machine sent. There
+    /// is one per request, so this machine's own sending bounds them, not
+    /// the peer. They take no room from the peer's frames, and a peer whose
+    /// table is full can still answer.
+    pub fn insert_reply(&mut self, from: &str, id: &str, now: i64) -> bool {
+        self.expire(now);
+        self.record(from, id, now, false)
+    }
+
+    fn record(&mut self, from: &str, id: &str, now: i64, counted: bool) -> bool {
+        if !self.set.insert((from.to_owned(), id.to_owned())) {
+            return false;
+        }
+        self.order
+            .push_back((now, counted, from.to_owned(), id.to_owned()));
+        true
+    }
+
+    /// Forget the ids that left the window. [`Seen::insert`] does this as
+    /// frames arrive; a receiver also calls it on a timer, so a flood's ids
+    /// do not stay in memory once the frames stop.
+    pub fn expire(&mut self, now: i64) {
         while let Some((at, ..)) = self.order.front() {
             // Kept through exactly SEEN_MS: an id dated FRAME_SKEW_MS ahead
             // still passes check 5 at that moment.
             if now - *at <= SEEN_MS {
                 break;
             }
-            if let Some((_, f, i)) = self.order.pop_front() {
+            if let Some((_, counted, f, i)) = self.order.pop_front() {
+                if let Some(n) = self.held.get_mut(&f).filter(|_| counted) {
+                    *n -= 1;
+                    if *n == 0 {
+                        self.held.remove(&f);
+                    }
+                }
                 self.set.remove(&(f, i));
             }
         }
-        if !self.set.insert((from.to_owned(), id.to_owned())) {
-            return false;
+        if self.set.capacity() > 4 * self.set.len().max(64) {
+            self.set.shrink_to_fit();
+            self.order.shrink_to_fit();
+            self.held.shrink_to_fit();
         }
-        self.order.push_back((now, from.to_owned(), id.to_owned()));
-        true
     }
 
     pub fn len(&self) -> usize {
