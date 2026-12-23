@@ -12,7 +12,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { PACKAGES, pack, publishedName } from "./pack";
+import { PACKAGES, STD_NOTICES, pack, publishedName, stdNoticesPath } from "./pack";
 
 const ROOT = resolve(import.meta.dir, "..");
 
@@ -115,6 +115,12 @@ try {
   const bundled = readFileSync(join(app, "node_modules", publishedName("core"), notices));
   if (!bundled.equals(readFileSync(join(ROOT, "packages", "core", notices)))) {
     throw new Error("core: inconsistent WASM notices");
+  }
+  const std = readFileSync(join(app, "node_modules", publishedName("core"), STD_NOTICES));
+  if (!std.equals(readFileSync(stdNoticesPath()))) throw new Error("core: inconsistent Rust standard library notices");
+  // The crates std itself links into the wasm build: its allocator and its maps.
+  for (const crate of ["dlmalloc", "hashbrown"]) {
+    if (!std.includes(`${crate}-`)) throw new Error(`core: the Rust standard library notices do not cover ${crate}`);
   }
   run([join(ROOT, "node_modules/.bin/tsc"), "-p", "tsconfig.json"], app);
   run(["bun", "check.ts"], app);
