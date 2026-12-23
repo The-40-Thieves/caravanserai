@@ -378,6 +378,25 @@ fn a_separate_git_dir_named_dot_git_is_not_taken_for_a_checkouts() {
     );
 }
 
+// Windows refuses a newline in a folder name.
+#[cfg(unix)]
+#[test]
+fn a_checkout_in_a_folder_with_a_newline_is_keyed_by_it() {
+    let dir = temp_dir("overlap-newline").join("project\nwork");
+    std::fs::create_dir_all(&dir).unwrap();
+    git(&dir, &["init", "-q", "-b", "main"]);
+    let base = commit(&dir, &["old.rs"]);
+    let head = commit(&dir, &["new.rs"]);
+    let root = git(&dir, &["rev-parse", "--show-toplevel"]);
+    assert!(root.ends_with("project\nwork"), "{root:?}");
+
+    let files = pushed_files(&dir, &[update_to(&head, &base)]).unwrap();
+    assert_eq!(
+        keys(&files),
+        BTreeSet::from([repo_key(&root, "new.rs").as_str()])
+    );
+}
+
 #[test]
 fn a_bare_dot_git_and_its_worktrees_are_keyed_by_the_folder_holding_it() {
     let dir = temp_dir("overlap-bare");

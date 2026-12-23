@@ -181,39 +181,27 @@ pub fn pushed_files(dir: &Path, updates: &[Update]) -> Result<PushedFiles, Strin
 /// kept elsewhere, as a submodule's is, says nothing about where the
 /// checkout is, even when it is named `.git`.
 fn repo_root(dir: &Path) -> Result<String, String> {
-    let out = git(
-        dir,
-        &[
-            "rev-parse",
-            "--path-format=absolute",
-            "--is-bare-repository",
-            "--git-dir",
-            "--git-common-dir",
-        ],
-    )?;
-    let out = String::from_utf8_lossy(&out);
-    let mut lines = out.lines();
-    let (Some(bare), Some(git_dir), Some(common)) = (lines.next(), lines.next(), lines.next())
-    else {
-        return Err(format!(
-            "cannot find the git directory from {}",
-            dir.display()
-        ));
+    // One question per call: a path can hold a newline, so answers printed
+    // together cannot be told apart.
+    let ask = |args: &[&str]| -> Result<String, String> {
+        let out = git(
+            dir,
+            &[&["rev-parse", "--path-format=absolute"], args].concat(),
+        )?;
+        let out = String::from_utf8_lossy(&out);
+        Ok(out.strip_suffix('\n').unwrap_or(&out).to_owned())
     };
-    let common = Path::new(common);
-    if (bare == "true" || Path::new(git_dir) != common)
-        && common.file_name().is_some_and(|n| n == ".git")
-        && let Some(parent) = common.parent()
+    let common = ask(&["--git-common-dir"])?;
+    let common_path = Path::new(&common);
+    if common_path.file_name().is_some_and(|n| n == ".git")
+        && let Some(parent) = common_path.parent()
+        && (ask(&["--git-dir"])? != common || ask(&["--is-bare-repository"])? == "true")
     {
         return Ok(parent.to_string_lossy().into_owned());
     }
-    let out = git(dir, &["rev-parse", "--show-toplevel"])?;
-    let top = String::from_utf8_lossy(&out).trim().to_owned();
+    let top = ask(&["--show-toplevel"])?;
     if top.is_empty() {
-        return Err(format!(
-            "cannot find the repository root from {}",
-            common.display()
-        ));
+        return Err(format!("cannot find the repository root from {common}"));
     }
     Ok(top)
 }
