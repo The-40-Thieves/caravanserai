@@ -1,0 +1,8 @@
+caravanserai
+Copyright 2026 Mohammed Manzoorul Islam d/b/a The 40 Thieves
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+The npm package @the-40-thieves/caravanserai-core bundles third-party
+components, which keep their own licenses. Their notices ship in that package
+as THIRD-PARTY-NOTICES.txt and RUST-STD-NOTICES.html.

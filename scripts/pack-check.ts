@@ -12,7 +12,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { PACKAGES, STD_NOTICES, pack, publishedName, stdNoticesPath } from "./pack";
+import { PACKAGES, STD_NOTICES, checkLegalFiles, pack, publishedName, stdNoticesPath } from "./pack";
 
 const ROOT = resolve(import.meta.dir, "..");
 
@@ -107,9 +107,7 @@ try {
     const installed = join(app, "node_modules", publishedName(pkg));
     const manifest = JSON.parse(readFileSync(join(installed, "package.json"), "utf8"));
     if (manifest.license !== "Apache-2.0") throw new Error(`${pkg}: incorrect license metadata`);
-    if (!readFileSync(join(installed, "LICENSE")).equals(readFileSync(join(ROOT, "LICENSE")))) {
-      throw new Error(`${pkg}: inconsistent LICENSE`);
-    }
+    checkLegalFiles(pkg, installed);
   }
   const notices = "THIRD-PARTY-NOTICES.txt";
   const bundled = readFileSync(join(app, "node_modules", publishedName("core"), notices));

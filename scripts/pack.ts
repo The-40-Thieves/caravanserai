@@ -34,6 +34,18 @@ export function stdNoticesPath(): string {
   return path;
 }
 
+/** The repository's own legal files, copied from the root into every package. */
+const LEGAL_FILES = ["LICENSE", "NOTICE"] as const;
+
+/** Throw unless the package at `dir` holds the same legal files as `root`. */
+export function checkLegalFiles(pkg: string, dir: string, root = ROOT): void {
+  for (const file of LEGAL_FILES) {
+    const packed = join(dir, file);
+    if (!existsSync(packed)) throw new Error(`${pkg}: missing ${file}`);
+    if (!readFileSync(packed).equals(readFileSync(join(root, file)))) throw new Error(`${pkg}: inconsistent ${file}`);
+  }
+}
+
 /** The packages published, in dependency order. */
 export const PACKAGES = ["jcs", "core", "standalone", "conformance"] as const;
 
@@ -191,7 +203,7 @@ export function pack(outDir: string): Record<string, string> {
       exportsMap[`./${WASM_NAME}`] = `./${WASM_NAME}`;
     }
     writeFileSync(join(dir, "package.json"), `${JSON.stringify(manifest, null, 2)}\n`);
-    copyFileSync(join(ROOT, "LICENSE"), join(dir, "LICENSE"));
+    for (const file of LEGAL_FILES) copyFileSync(join(ROOT, file), join(dir, file));
     const readme = join(ROOT, "packages", pkg, "README.md");
     if (existsSync(readme)) copyFileSync(readme, join(dir, "README.md"));
     dirs[pkg] = dir;
