@@ -118,6 +118,9 @@ impl std::fmt::Display for ClaimError {
 
 impl std::error::Error for ClaimError {}
 
+/// Why a claim that was recorded before holds nothing now.
+pub(crate) const RELEASED: &str = "its pickup is released";
+
 /// A new message ID for a tool that writes: a ULID.
 pub fn message_id() -> String {
     ulid::Ulid::new().to_string()
@@ -223,9 +226,12 @@ pub async fn claim(
         .map_err(ClaimError::Store)?;
     let lost = match recorded {
         Recorded::New => None,
-        // The same command run twice at once: the session has its pickup.
-        Recorded::Before { session } if session == c.session => return Ok((receipt, pickup)),
-        Recorded::Before { session } => return Err(ClaimError::Taken { session }),
+        // The same command run twice at once.
+        Recorded::Before { released: true, .. } => {
+            return Err(ClaimError::Lost(RELEASED.into()));
+        }
+        Recorded::Before { session, .. } if session == c.session => return Ok((receipt, pickup)),
+        Recorded::Before { session, .. } => return Err(ClaimError::Taken { session }),
         Recorded::Lost { at, why } => Some((at, why)),
     };
     store.events().record(

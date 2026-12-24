@@ -716,6 +716,17 @@ async fn acp_adapter(
     upstream: String,
     agent: Spawner,
 ) -> AcpAdapter {
+    limited_acp_adapter(store, token, upstream, agent, None).await
+}
+
+/// The same, with a limit on how long a turn may take.
+async fn limited_acp_adapter(
+    store: &Store,
+    token: TokenSource,
+    upstream: String,
+    agent: Spawner,
+    turn_timeout: Option<Duration>,
+) -> AcpAdapter {
     AcpAdapter::with_spawner(
         AcpWake {
             program: "fake-agent".into(),
@@ -725,7 +736,7 @@ async fn acp_adapter(
             permission: Permission::Reject,
             connect_timeout: std::time::Duration::from_secs(5),
             idle_timeout: std::time::Duration::from_secs(60),
-            turn_timeout: None,
+            turn_timeout,
             mcp_check: false,
         },
         McpProxy::start().await.unwrap(),
@@ -1204,6 +1215,48 @@ async fn a_run_whose_claim_was_lost_before_it_was_recorded_is_stopped() {
     }
 }
 
+/// A session sends again a claim that was recorded for an earlier one, and the
+/// board answers with the same receipt. The run goes on while the lease does,
+/// and not once the daemon has read that it is gone.
+#[tokio::test]
+async fn a_run_that_repeats_a_claim_whose_lease_is_gone_is_stopped() {
+    // Woken for the card, and for another one.
+    for (card, lost, stopped) in [
+        (CARD, true, true),
+        (CARD, false, false),
+        ("THE-1", true, false),
+    ] {
+        let store = Store::open_in_memory().unwrap();
+        let (token, _file) = token_file();
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let first = claiming_adapter(&store, token, got.clone()).await;
+        let _run = first.start(&wake_for(Some(CARD))).await.unwrap();
+        assert!(eventually(|| got.lock().unwrap().len() == 1).await);
+        assert_eq!(pickups(&store)[0].released_at, None);
+        if lost {
+            read_the_expiry(&store).await;
+            assert!(pickups(&store)[0].released_at.is_some());
+        }
+        let (token, _file) = token_file();
+        let next = claiming_adapter(&store, token, got.clone()).await;
+        let mut run = next.start(&wake_for(Some(card))).await.unwrap();
+        let what = format!("card {card}, lost {lost}");
+        if stopped {
+            tokio::time::timeout(Duration::from_secs(10), run)
+                .await
+                .expect("the run went on without its lease");
+            assert_eq!(next.sessions(), 0, "{what}");
+        } else {
+            assert!(eventually(|| got.lock().unwrap().len() == 2).await);
+            let wait = Duration::from_millis(100);
+            let ended = tokio::time::timeout(wait, &mut run).await;
+            assert!(ended.is_err(), "{what}");
+            assert_eq!(next.sessions(), 1, "{what}");
+        }
+        assert_eq!(pickups(&store).len(), 1, "{what}");
+    }
+}
+
 /// The receipt for `call`, a claim made after the lease at epoch 5 expired:
 /// at `seq`, lease epoch 6.
 fn next_claim(call: &Value, seq: i64) -> Value {
@@ -1665,11 +1718,10 @@ async fn a_run_that_wins_its_card_again_just_before_the_daemon_stops_it_goes_on(
     let answers = got.clone();
     let dispatcher = StopsAfter(router, move || {
         open.send_replace(true);
-        let began = std::time::Instant::now();
-        while answers.lock().unwrap().len() < 2 {
-            assert!(began.elapsed() < Duration::from_secs(10), "no answer");
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        let answered = eventually(|| answers.lock().unwrap().len() == 2);
+        let answered =
+            tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(answered));
+        assert!(answered, "no answer");
     });
 
     read_inbox(&store, &board, &dispatcher).await;
@@ -1879,6 +1931,41 @@ async fn a_session_that_must_end_does_not_wait_for_its_open_claims() {
     assert_ne!(write.await.unwrap(), Some(200));
     // Its secret no longer opens anything.
     assert_eq!(call_with(server, send_call(3, "m-3")).await, Some(401));
+}
+
+/// A turn runs into its limit while the board has yet to answer a claim made in
+/// it. The run and its session end at once, and the claim is still recorded.
+#[tokio::test]
+async fn a_claim_open_when_its_turn_runs_too_long_is_still_recorded() {
+    let store = Store::open_in_memory().unwrap();
+    let (open, opened) = watch::channel(false);
+    let (upstream, asked) = board_holding(
+        "application/json",
+        move |_| until(Some(opened.clone())),
+        |m| {
+            let answer = answer(m, Reply::Signed(TICKET_KEY)).unwrap();
+            vec![(Duration::ZERO, answer.to_string().into_bytes())]
+        },
+    )
+    .await;
+    let agent = prompted_agent(|server| {
+        Box::pin(async move {
+            tokio::spawn(call_with(server, claim_call(1, "m-1")));
+            false
+        })
+    });
+    let (token, _file) = token_file();
+    let limit = Some(Duration::from_secs(2));
+    let adapter = limited_acp_adapter(&store, token, upstream, agent, limit).await;
+    let run = adapter.start(&wake_for(Some(CARD))).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), run)
+        .await
+        .expect("the run waited for the claim");
+    assert_eq!(adapter.sessions(), 0, "the session is not kept");
+    assert_eq!(asked.load(Ordering::SeqCst), 1, "the board has the claim");
+    assert_eq!(pickups(&store).len(), 0);
+    open.send_replace(true);
+    assert!(eventually(|| pickups(&store).len() == 1).await);
 }
 
 /// POST `call` to the MCP server an agent was given; the status, or `None`

@@ -160,33 +160,44 @@ mod tests {
         }
     }
 
-    /// The same values as in `packages/core/test/federation.test.ts`, so the
-    /// two halves of the link cannot drift apart.
+    /// The values the host's test reads too, so the two halves of the link
+    /// cannot drift apart.
     #[test]
     fn the_link_macs_match_the_hosts() {
-        let secret = "s".repeat(40);
-        let nonce = "0123456789abcdef0123456789abcdef";
-        let body = br#"{"op":"home"}"#;
+        let file = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../packages/core/test/link-macs.json"
+        );
+        let values: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        let text = |name: &str| values[name].as_str().unwrap();
+        let number = |name: &str| values[name].as_u64().unwrap();
+        let (secret, nonce) = (text("secret"), text("nonce"));
+        let time = values["time"].as_i64().unwrap();
         assert_eq!(
             authorization(
-                &secret,
-                "POST",
-                "/federation",
-                1_700_000_000_000,
+                secret,
+                text("method"),
+                text("path"),
+                time,
                 nonce,
-                body
+                text("body").as_bytes()
             ),
             format!(
-                "Caravanserai 1700000000000.{nonce}.a8a9ff5dbd3613469ddcaadcaab3d00b18a18c2ac7509a81d1437103b9bb129e.7f4bf6dc24baf65ff28d3a9d7d98512e505d8ff367a852fe55d57f3384d9fcdb"
+                "Caravanserai {time}.{nonce}.{}.{}",
+                text("bodyHash"),
+                text("requestMac")
             )
         );
+        let answer = text("answer").as_bytes();
+        let status = u16::try_from(number("status")).unwrap();
         assert_eq!(
-            response_mac(&secret, nonce, 200, b"{}"),
-            "1f6459419bdb66ef44a9cf3ef5764272b30e0f74ca3841b5fbdc33578e4c7cb4"
+            response_mac(secret, nonce, status, answer),
+            text("responseMac")
         );
         assert_eq!(
-            line_mac(&secret, nonce, 7, b"{}"),
-            "72c5de7747f39ab6637727c44cb68c7e733f2032fd6a63f389cad2e208bca610"
+            line_mac(secret, nonce, number("line"), answer),
+            text("lineMac")
         );
     }
 

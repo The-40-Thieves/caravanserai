@@ -415,7 +415,7 @@ export function serveFederation(options: FederationEndpointOptions): ReturnType<
  * Windows the mode is not applied: keep the file in a directory only the
  * operator can read. Never log the value. `modes` is for tests.
  */
-export function federationSecret(file: string, modes: FileModes = { stat: (fd) => fstatSync(fd), chmod: fchmodSync }): string {
+export function federationSecret(file: string, modes: FileModes = FILE_MODES): string {
   try {
     const fd = openSync(file, "wx", 0o600);
     let written = false;
@@ -449,6 +449,8 @@ interface FileModes {
   stat(fd: number): { mode: number; uid: number };
   chmod(fd: number, mode: number): void;
 }
+
+const FILE_MODES: FileModes = { stat: (fd) => fstatSync(fd), chmod: fchmodSync };
 
 /** Give the open `file` mode 0600 if other users can use it, or throw. */
 function makePrivate(fd: number, file: string, modes: FileModes): void {

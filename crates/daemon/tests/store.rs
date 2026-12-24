@@ -242,18 +242,21 @@ fn the_newest_lease_ends_are_kept() {
 fn the_newest_receipts_seen_are_kept_however_far_apart() {
     let dir = common::temp_dir("store-kept");
     let path = dir.join("daemon.sqlite");
-    let s = Store::open(&path).unwrap();
     let seen = |seq: i64| Seen {
         dseq: 1,
         seq,
         hash: format!("h{seq}"),
         prev: "p".into(),
     };
+    // A process drops the old ones when it first adds one.
     let check = |agent: &str, seq: i64| {
+        let s = Store::open(&path).unwrap();
         s.check_receipts(B, agent, "E1", &[seen(seq)])
             .unwrap()
             .unwrap();
+        s
     };
+    check("codex@cave", 10 * KEPT);
     let conn = rusqlite::Connection::open(&path).unwrap();
     let kept = || -> (i64, i64) {
         conn.query_row("SELECT COUNT(*), MIN(seq) FROM receipts_seen", [], |r| {
@@ -263,7 +266,6 @@ fn the_newest_receipts_seen_are_kept_however_far_apart() {
     };
     // An agent sees few of a board's receipts: these are far apart, and all
     // are kept, in whatever order they are read.
-    check("codex@cave", 10 * KEPT);
     check("claude@cave", 10);
     assert_eq!(kept(), (2, 10));
 
@@ -281,8 +283,17 @@ fn the_newest_receipts_seen_are_kept_however_far_apart() {
     check("heir@cave", 11 * KEPT);
     assert_eq!(kept(), (KEPT, 500));
     // An old receipt is checked, but takes no newer one's place.
-    check("lead@cave", 12);
+    let s = check("lead@cave", 12);
     assert_eq!(kept(), (KEPT, 500));
+    // After that it drops them with every 1,000th, not with each one.
+    for i in 1..1_000 {
+        let own = s.check_own_receipt(B, &seen(11 * KEPT + 2 * i)).unwrap();
+        own.unwrap();
+    }
+    assert_eq!(kept(), (KEPT + 999, 500));
+    s.check_own_receipt(B, &seen(12 * KEPT)).unwrap().unwrap();
+    // 500, 1003, 1006 and so on went: as many as came.
+    assert_eq!(kept(), (KEPT, 1000 + 3 * 1_000));
     // Another board's receipts are its own.
     s.check_receipts("other-board", "codex@cave", "E1", &[seen(1)])
         .unwrap()
@@ -495,17 +506,22 @@ fn a_delivery_whose_receipt_is_no_longer_kept_can_be_read_again() {
         rusqlite::params![B, KEPT - 3],
     )
     .unwrap();
-    s.check_receipts(B, "claude@cave", "E1", &[seen(1, 10 * KEPT)])
-        .unwrap()
-        .unwrap();
+    // A process drops the old ones when it first adds one.
+    let add = |dseq: i64, seq: i64| {
+        let other = Store::open(&path).unwrap();
+        let page = [seen(dseq, seq)];
+        other
+            .check_receipts(B, "claude@cave", "E1", &page)
+            .unwrap()
+            .unwrap();
+    };
+    add(1, 10 * KEPT);
     assert_eq!(s.receipts_known(B).unwrap(), KEPT);
     let oldest: i64 = conn
         .query_row("SELECT MIN(seq) FROM receipts_seen", [], |r| r.get(0))
         .unwrap();
     assert_eq!(oldest, 20);
-    s.check_receipts(B, "claude@cave", "E1", &[seen(2, 10 * KEPT + 5)])
-        .unwrap()
-        .unwrap();
+    add(2, 10 * KEPT + 5);
     // Nobody acked them, so they are read again, and again after that.
     for _ in 0..2 {
         check(&[seen(1, 10), seen(2, 20), seen(3, 1_000)]).unwrap();
@@ -729,7 +745,8 @@ fn pickups_round_trip_and_release() {
     assert_eq!(
         s.record_pickup(&pickup("THE-1", "sess-x", 1, 10)).unwrap(),
         Recorded::Before {
-            session: "sess-a".into()
+            session: "sess-a".into(),
+            released: false,
         }
     );
     s.record_pickup(&pickup("THE-1", "sess-b", 2, 20)).unwrap();

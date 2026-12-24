@@ -29,7 +29,7 @@
 //! The methods are blocking. Async code runs them through [`Store::call`],
 //! which moves the work to tokio's blocking pool.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -109,7 +109,11 @@ pub enum Recorded {
     New,
     /// This claim receipt was recorded before (a retried claim returns the
     /// same receipt), for the session named here.
-    Before { session: String },
+    Before {
+        session: String,
+        /// The pickup is released: the lease of the claim is gone.
+        released: bool,
+    },
     /// A delivery read before this call shows that the lease is gone
     /// ([`Store::record_lease_ends`]): the pickup is stored as released.
     Lost {
@@ -160,6 +164,10 @@ pub struct Store {
     conn: Arc<Mutex<Connection>>,
     /// Shared by every clone, like the connection.
     events: Arc<std::sync::RwLock<crate::events::EventLog>>,
+    /// How many receipts of each board this process has remembered since it
+    /// last dropped the board's old ones. A board it has yet to do that for
+    /// is not in here.
+    added: Arc<Mutex<HashMap<String, usize>>>,
 }
 
 impl std::fmt::Debug for Store {
@@ -335,8 +343,6 @@ pub fn private_dir(dir: &Path) -> Result<()> {
 /// The fork and `prev` checks of `page` against the receipts seen before and
 /// against each other.
 fn check_links(tx: &Transaction<'_>, board: &str, page: &[Seen]) -> Result<Result<(), Bad>> {
-    use std::collections::HashMap;
-
     let stored_hash = |seq: i64| -> Result<Option<String>> {
         Ok(tx
             .query_row(
@@ -425,23 +431,10 @@ fn check_links(tx: &Transaction<'_>, board: &str, page: &[Seen]) -> Result<Resul
 const DROP_OLD_RECEIPTS: &str = "DELETE FROM receipts_seen WHERE board = ?1 AND seq <=
     (SELECT seq FROM receipts_seen WHERE board = ?1 ORDER BY seq DESC LIMIT 1 OFFSET ?2)";
 
-/// Remember the receipts of `page`, and keep the board's [`KEPT`] newest,
-/// whichever agent saw them. A page read again adds nothing, so it drops
-/// nothing either.
-fn remember(tx: &Transaction<'_>, board: &str, page: &[Seen]) -> Result<()> {
-    let mut added = 0;
-    for s in page {
-        added += tx.execute(
-            "INSERT INTO receipts_seen (board, seq, hash, prev) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (board, seq) DO NOTHING",
-            params![board, s.seq, s.hash, s.prev],
-        )?;
-    }
-    if added > 0 {
-        tx.execute(DROP_OLD_RECEIPTS, params![board, KEPT])?;
-    }
-    Ok(())
-}
+/// How many receipts of a board a process adds before it drops the old ones
+/// again. That walks all the board has, with the store locked, so it is not
+/// done for every write.
+const DROP_EVERY: usize = 1_000;
 
 /// Store the pickup `p`, unless its claim receipt is recorded already: as
 /// released, when a delivery read before shows its lease is gone.
@@ -462,12 +455,16 @@ fn insert_pickup(tx: &Transaction<'_>, p: &Pickup) -> Result<Recorded> {
         ],
     )?;
     if n == 0 {
-        let session = tx.query_row(
-            "SELECT session FROM pickups WHERE board = ?1 AND seq = ?2",
+        return Ok(tx.query_row(
+            "SELECT session, released_at IS NOT NULL FROM pickups WHERE board = ?1 AND seq = ?2",
             params![p.board, p.seq],
-            |r| r.get(0),
-        )?;
-        return Ok(Recorded::Before { session });
+            |r| {
+                Ok(Recorded::Before {
+                    session: r.get(0)?,
+                    released: r.get(1)?,
+                })
+            },
+        )?);
     }
     let end: Option<(i64, String)> = tx
         .query_row(
@@ -694,6 +691,7 @@ impl Store {
         Ok(Store {
             conn: Arc::new(Mutex::new(conn)),
             events: Arc::default(),
+            added: Arc::default(),
         })
     }
 
@@ -976,7 +974,7 @@ impl Store {
             }
             last = Some((s.dseq, s.seq));
         }
-        remember(&tx, board, page)?;
+        self.remember(&tx, board, page)?;
         if let Some((dseq, seq)) = last {
             tx.execute(
                 "INSERT INTO receipt_order (board, agent, epoch, dseq, seq) VALUES (?1, ?2, ?3, ?4, ?5)
@@ -1020,9 +1018,35 @@ impl Store {
         if let Err(bad) = check_links(&tx, board, page)? {
             return Ok(Err(bad));
         }
-        remember(&tx, board, page)?;
+        self.remember(&tx, board, page)?;
         tx.commit()?;
         Ok(Ok(()))
+    }
+
+    /// Remember the receipts of `page`, whichever agent saw them. The board's
+    /// [`KEPT`] newest are kept. Older ones are dropped with the first receipt
+    /// this process adds and with every [`DROP_EVERY`]th or so after it.
+    fn remember(&self, tx: &Transaction<'_>, board: &str, page: &[Seen]) -> Result<()> {
+        let mut new = 0;
+        for s in page {
+            new += tx.execute(
+                "INSERT INTO receipts_seen (board, seq, hash, prev) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (board, seq) DO NOTHING",
+                params![board, s.seq, s.hash, s.prev],
+            )?;
+        }
+        if new == 0 {
+            return Ok(());
+        }
+        let mut added = self.added.lock().unwrap_or_else(|e| e.into_inner());
+        match added.get_mut(board) {
+            Some(n) if *n + new < DROP_EVERY => *n += new,
+            _ => {
+                tx.execute(DROP_OLD_RECEIPTS, params![board, KEPT])?;
+                added.insert(board.to_owned(), 0);
+            }
+        }
+        Ok(())
     }
 
     /// How many receipts of `board` are remembered.

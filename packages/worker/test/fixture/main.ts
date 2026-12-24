@@ -255,7 +255,7 @@ const worker = (boards: (env: Env) => Namespace, origin: string | undefined, sig
       // Issued for one board's resource: refused at every other one.
       const bound = boardTokenOf(token);
       if (bound) {
-        const audience = resource.replace(/[^/]+$/, bound.board);
+        const audience = resource.slice(0, resource.lastIndexOf("/") + 1) + bound.board;
         return { props: {}, audience, userId: bound.agent, clientId: "test-client", scope: [] };
       }
       // `{token}~{seconds}`: the token, expiring at that Unix time.

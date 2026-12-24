@@ -90,7 +90,7 @@ use crate::events::Event;
 use crate::federation::mcp::LocalMcp;
 use crate::http::Clients;
 use crate::json;
-use crate::pickup::{ClaimCall, WriteCall, claim_calls, claimed, write_calls, written};
+use crate::pickup::{ClaimCall, RELEASED, WriteCall, claim_calls, claimed, write_calls, written};
 use crate::receipts::check_own;
 use crate::store::{Pickup, Recorded, Store, StoreError};
 use crate::sync::stop_lost_runs;
@@ -267,6 +267,8 @@ impl Route {
             return true;
         }
         if c.open == 0 {
+            // It holds none now. A session between turns is not ended.
+            c.held = 0;
             return false;
         }
         let held = c.held;
@@ -1060,13 +1062,22 @@ async fn record(route: Arc<Route>, seen: Seen) -> Result<(), BoxError> {
         let mut released = Vec::new();
         for p in seen.pickups.iter().filter(|p| !refused.contains(&p.seq)) {
             match store_pickup(log, p).await {
+                // The session sent a claim again whose lease ended since.
+                Ok(Recorded::Before { released: true, .. }) => {
+                    let ends = lost_card(&route, p).await;
+                    tracing::warn!(
+                        board = %log.board,
+                        agent = %log.agent,
+                        card = %p.card,
+                        lease_epoch = p.lease_epoch,
+                        session = %route.session(),
+                        reason = RELEASED,
+                        "mcp proxy: the lease of a claim the session repeated is gone{}",
+                        if ends { "; ending the session" } else { "" }
+                    );
+                }
                 Ok(Recorded::Lost { at, why }) => {
-                    let ends = route.card.get() == Some(&p.card)
-                        && !holds_again(&route, p.seq).await
-                        && !route.claims_again(p.seq, WRITE_WAIT);
-                    if ends {
-                        route.unrecorded.send_replace(true);
-                    }
+                    let ends = lost_card(&route, p).await;
                     tracing::warn!(
                         board = %log.board,
                         agent = %log.agent,
@@ -1079,8 +1090,8 @@ async fn record(route: Arc<Route>, seen: Seen) -> Result<(), BoxError> {
                     );
                     released.push(Event::released(p, at, &why));
                 }
-                Ok(recorded @ (Recorded::New | Recorded::Before { .. })) => {
-                    if recorded == Recorded::New && route.card.get() == Some(&p.card) {
+                Ok(Recorded::New | Recorded::Before { .. }) => {
+                    if route.card.get() == Some(&p.card) {
                         let mut c = route.claiming();
                         c.held = c.held.max(p.seq);
                     }
@@ -1177,6 +1188,19 @@ async fn join_receipt(log: &ClaimLog, r: &Receipt) -> Result<(), String> {
     keep_trying(|| check_own(&log.store, &r.text, &log.board, &log.board_key))
         .await?
         .map_err(|bad| bad.to_string())
+}
+
+/// End the session if the claim of `p`, whose lease is gone, was how it held the
+/// card it was woken for: it neither holds the card again nor waits for the
+/// answer to another claim of it. Returns whether it ends.
+async fn lost_card(route: &Arc<Route>, p: &Pickup) -> bool {
+    let ends = route.card.get() == Some(&p.card)
+        && !holds_again(route, p.seq).await
+        && !route.claims_again(p.seq, WRITE_WAIT);
+    if ends {
+        route.unrecorded.send_replace(true);
+    }
+    ends
 }
 
 async fn store_pickup(log: &ClaimLog, p: &Pickup) -> Result<Recorded, String> {
@@ -1785,6 +1809,50 @@ mod tests {
         .await;
         assert!(*route.unrecorded.borrow());
         assert!(!route.claims_again(10, LONG));
+    }
+
+    /// Claims an earlier session made, sent again by this one: one whose lease
+    /// ended, and a later one that still holds the card.
+    #[tokio::test]
+    async fn a_session_goes_on_while_one_of_the_claims_it_repeats_holds_its_card() {
+        let pickup = |seq| Pickup {
+            board: BOARD.into(),
+            card: "THE-1".into(),
+            agent: "codex@cave".into(),
+            session: "earlier".into(),
+            lease_epoch: seq / 10,
+            seq,
+            claimed_at: seq,
+            released_at: None,
+        };
+        let repeats = async |route: &Arc<Route>, seqs: &[i64]| {
+            let open = seqs.iter().map(|_| OpenClaim::of(route, "THE-1"));
+            let seen = Seen {
+                receipts: Vec::new(),
+                events: Vec::new(),
+                open: open.map(Option::unwrap).collect(),
+                pickups: seqs.iter().map(|&seq| pickup(seq)).collect(),
+            };
+            record(route.clone(), seen).await.unwrap();
+            *route.unrecorded.borrow()
+        };
+        for (repeated, ends) in [([10].as_slice(), true), (&[10, 20], false), (&[20], false)] {
+            let store = Store::open_in_memory().unwrap();
+            for seq in [10, 20] {
+                store.record_pickup(&pickup(seq)).unwrap();
+            }
+            assert_eq!(store.release(BOARD, "THE-1", 1, 15).unwrap(), 1);
+            let route = a_claiming_route(&store).await;
+            assert_eq!(repeats(&route, repeated).await, ends, "{repeated:?}");
+            if ends {
+                continue;
+            }
+            // Between turns it loses that one too: the old one no longer passes.
+            assert_eq!(store.release(BOARD, "THE-1", 2, 25).unwrap(), 1);
+            assert!(!route.claims_again(20, LONG));
+            assert!(!*route.unrecorded.borrow());
+            assert!(repeats(&route, &[10]).await, "{repeated:?}");
+        }
     }
 
     /// Claims of its card that overlap, so that one is always unanswered.

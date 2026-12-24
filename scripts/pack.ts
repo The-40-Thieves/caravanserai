@@ -232,9 +232,9 @@ export function packTarballs(dirs: Record<string, string>, outDir: string): void
 /** Each package's tarball in `dir`, which must hold one per package at its version and nothing else. */
 export function findTarballs(dir: string): Record<string, string> {
   const expected = Object.fromEntries(PACKAGES.map((pkg) => [pkg, tarballName(pkg)]));
-  const found = readdirSync(dir).sort();
-  const wanted = Object.values(expected).sort();
-  if (found.join() !== wanted.join()) throw new Error(`expected ${wanted.join(", ")} in ${dir}, found ${found.join(", ") || "nothing"}`);
+  const found = readdirSync(dir);
+  const wanted = Object.values(expected);
+  if (found.length !== wanted.length || !wanted.every((name) => found.includes(name))) throw new Error(`expected ${wanted.join(", ")} in ${dir}, found ${found.join(", ") || "nothing"}`);
   return Object.fromEntries(PACKAGES.map((pkg) => [pkg, join(dir, expected[pkg]!)]));
 }
 

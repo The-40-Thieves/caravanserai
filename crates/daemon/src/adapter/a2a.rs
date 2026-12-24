@@ -161,7 +161,7 @@ impl Adapter for A2aAdapter {
             if let Some(err) = answer.get("error").filter(|e| !e.is_null()) {
                 let message = err.get("message").and_then(Value::as_str).unwrap_or("");
                 let code = err.get("code").and_then(Value::as_i64).unwrap_or(0);
-                tracing::debug!(target: AGENT_TEXT, agent = %wake.agent, card = wake.card.as_deref().unwrap_or("none"), %origin, code, message = ?log_text(message), "the A2A endpoint answered with an error");
+                tracing::debug!(target: AGENT_TEXT, agent = %wake.agent, card = wake.card.as_deref().unwrap_or("none"), %origin, code, text = ?log_text(message), "the A2A endpoint answered with an error");
                 // The daemon logs this error by default: the code alone.
                 return Err(format!("POST {origin}: A2A error {code}"));
             }

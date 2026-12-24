@@ -91,6 +91,9 @@ impl ToolClient {
             let mut values = Vec::new();
             scan.feed(&chunk, &mut values);
             for v in values.iter().filter(|v| !v.is_empty()) {
+                if v.len() > limit {
+                    return Err(StreamableHttpError::ResponseBodyTooLarge { max_size: limit });
+                }
                 // A stream may carry notifications before the answer.
                 if let m @ (ServerJsonRpcMessage::Response(_) | ServerJsonRpcMessage::Error(_)) =
                     message(v)?
@@ -194,5 +197,65 @@ impl StreamableHttpClient for ToolClient {
         self.0
             .get_stream(uri, session_id, last_event_id, auth, headers)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    /// A home that answers one request with `body`, all of it at once.
+    async fn home_answering(kind: &str, body: &str) -> String {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            let _ = stream.read(&mut request).await.unwrap();
+            stream.write_all(answer.as_bytes()).await.unwrap();
+        });
+        format!("http://{addr}/mcp")
+    }
+
+    /// The limit holds for an answer that comes whole, in one chunk.
+    #[tokio::test]
+    async fn an_answer_over_the_limit_is_refused_however_it_arrives() {
+        crate::install_crypto();
+        let call = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "ready" }
+        });
+        let call: ClientJsonRpcMessage = serde_json::from_value(call).unwrap();
+        let answer = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "result": { "content": [], "isError": false }
+        })
+        .to_string();
+        let event = format!("data: {answer}\n\n");
+        for (kind, body) in [("application/json", &answer), ("text/event-stream", &event)] {
+            for (limit, fits) in [(answer.len(), true), (answer.len() - 1, false)] {
+                let mut limits = StreamableHttpResponseLimits::default();
+                limits.max_json_response_size = limit;
+                limits.max_sse_event_size = limit;
+                let uri = home_answering(kind, body).await;
+                let got = ToolClient(reqwest::Client::new())
+                    .call_tool(&uri, &call, None, None, HashMap::new(), limits)
+                    .await;
+                match got {
+                    Ok(_) => assert!(fits, "{kind}"),
+                    Err(StreamableHttpError::ResponseBodyTooLarge { max_size }) => {
+                        assert!(!fits, "{kind}");
+                        assert_eq!(max_size, limit);
+                    }
+                    Err(e) => panic!("{kind}: {e}"),
+                }
+            }
+        }
     }
 }

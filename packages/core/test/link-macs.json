@@ -1,0 +1,15 @@
+{
+  "secret": "ssssssssssssssssssssssssssssssssssssssss",
+  "method": "POST",
+  "path": "/federation",
+  "time": 1700000000000,
+  "nonce": "0123456789abcdef0123456789abcdef",
+  "body": "{\"op\":\"home\"}",
+  "bodyHash": "a8a9ff5dbd3613469ddcaadcaab3d00b18a18c2ac7509a81d1437103b9bb129e",
+  "requestMac": "7f4bf6dc24baf65ff28d3a9d7d98512e505d8ff367a852fe55d57f3384d9fcdb",
+  "answer": "{}",
+  "status": 200,
+  "responseMac": "1f6459419bdb66ef44a9cf3ef5764272b30e0f74ca3841b5fbdc33578e4c7cb4",
+  "line": 7,
+  "lineMac": "72c5de7747f39ab6637727c44cb68c7e733f2032fd6a63f389cad2e208bca610"
+}

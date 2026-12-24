@@ -198,15 +198,13 @@ function authorization(method: string, path: string, body = "", n = nonce(), tim
 }
 
 test("the MACs of the link are the daemon's", () => {
-  // The same values as in crates/daemon src/federation/link.rs.
-  const n = "0123456789abcdef0123456789abcdef";
-  const body = sha('{"op":"home"}');
-  expect(body).toBe("a8a9ff5dbd3613469ddcaadcaab3d00b18a18c2ac7509a81d1437103b9bb129e");
-  expect(requestMac(SECRET, "POST", FEDERATION_PATH, "1700000000000", n, body)).toBe(
-    "7f4bf6dc24baf65ff28d3a9d7d98512e505d8ff367a852fe55d57f3384d9fcdb",
-  );
-  expect(responseMac(SECRET, n, 200, "{}")).toBe("1f6459419bdb66ef44a9cf3ef5764272b30e0f74ca3841b5fbdc33578e4c7cb4");
-  expect(lineMac(SECRET, n, 7, "{}")).toBe("72c5de7747f39ab6637727c44cb68c7e733f2032fd6a63f389cad2e208bca610");
+  // crates/daemon src/federation/link.rs reads the same values.
+  const v = JSON.parse(readFileSync(new URL("./link-macs.json", import.meta.url), "utf8"));
+  expect(v.path).toBe(FEDERATION_PATH);
+  expect(sha(v.body)).toBe(v.bodyHash);
+  expect(requestMac(v.secret, v.method, v.path, String(v.time), v.nonce, v.bodyHash)).toBe(v.requestMac);
+  expect(responseMac(v.secret, v.nonce, v.status, v.answer)).toBe(v.responseMac);
+  expect(lineMac(v.secret, v.nonce, v.line, v.answer)).toBe(v.lineMac);
 });
 
 describe.skipIf(!present)("federation endpoint", () => {

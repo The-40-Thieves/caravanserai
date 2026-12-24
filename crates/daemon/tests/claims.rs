@@ -627,3 +627,20 @@ async fn a_restored_board_whose_new_receipts_miss_the_ones_seen_is_noticed() {
     assert!(r.is_ok(), "{r:?}");
     assert_eq!(handed_on, [1, 2]);
 }
+
+#[tokio::test]
+async fn a_claim_sent_again_after_its_pickup_was_released_is_not_held() {
+    let store = Store::open_in_memory().unwrap();
+    let core = Core::new();
+    let c = request("s", None);
+    let (_, p) = claim(&store, &core, &c, &test_key()).await.unwrap();
+    // The board answers with the same receipt, which says nothing of the lease.
+    assert!(claim(&store, &core, &c, &test_key()).await.is_ok());
+    store
+        .release(BOARD_ID, CARD, p.lease_epoch, p.claimed_at + 1)
+        .unwrap();
+    let e = claim(&store, &core, &c, &test_key()).await.unwrap_err();
+    assert!(matches!(e, ClaimError::Lost(_)), "{e}");
+    let sent = core.sent();
+    assert!(sent.iter().all(|s| s.0 == sent[0].0), "{sent:?}");
+}

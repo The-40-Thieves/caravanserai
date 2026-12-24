@@ -190,7 +190,7 @@ impl AcpConn {
                             Some(e) => {
                                 let code = e.get("code").and_then(Value::as_i64).unwrap_or(0);
                                 let text = e.get("message").and_then(Value::as_str).unwrap_or("");
-                                tracing::debug!(target: AGENT_TEXT, agent = %ctx.agent, card = ctx.card.as_deref().unwrap_or("none"), code, message = ?log_text(text), "acp: the agent answered with an error");
+                                tracing::debug!(target: AGENT_TEXT, agent = %ctx.agent, card = ctx.card.as_deref().unwrap_or("none"), code, text = ?log_text(text), "acp: the agent answered with an error");
                                 Err(RpcError {
                                     code,
                                     message: "the agent answered with an error".into(),
@@ -971,7 +971,8 @@ impl Adapter for AcpAdapter {
                     }
                 };
                 // Left unfinished, the guard ends the session and, with it,
-                // the agent's processes (F-16).
+                // the agent's processes (F-16). For the claims still open the
+                // proxy waits as long as for any write, and records them.
                 let answer = tokio::select! {
                     biased;
                     // Holds while the session does, and so does its sender.
@@ -1163,8 +1164,8 @@ mod tests {
         assert_eq!(id(json!(7)), None);
     }
 
-    #[tokio::test]
-    async fn an_error_the_agent_answers_with_keeps_its_text_out_of_the_wake_error() {
+    /// The wake error of a call the agent answers with an error, "words-1".
+    async fn refused_call() -> String {
         let (client, agent) = tokio::io::duplex(4096);
         let (read, write) = tokio::io::split(client);
         let conn = AcpConn::start(Box::new(read), Box::new(write), ctx(Permission::Reject));
@@ -1173,8 +1174,27 @@ mod tests {
             "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"words-1\"}}\n";
         let call = conn.call("initialize", json!({}), Duration::from_secs(5));
         let (answer, _) = tokio::join!(call, agent_write.write_all(line.as_bytes()));
-        let e = answer.unwrap_err();
+        answer.unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn an_error_the_agent_answers_with_keeps_its_text_out_of_the_wake_error() {
+        let e = refused_call().await;
         assert!(e.contains("-32000") && !e.contains("words-1"), "{e}");
+    }
+
+    #[test]
+    fn the_text_of_an_error_the_agent_answers_with_has_a_field_of_its_own() {
+        let talk = || {
+            let mut one_thread = tokio::runtime::Builder::new_current_thread();
+            let runtime = one_thread.enable_all().build().unwrap();
+            runtime.block_on(refused_call());
+        };
+        // As in `text_the_agent_wrote_is_logged_at_debug_only`.
+        talk();
+        std::thread::sleep(Duration::from_millis(50));
+        let debug = logged(tracing::Level::DEBUG, talk);
+        assert!(debug.contains("text=\"words-1\""), "{debug}");
     }
 
     #[test]

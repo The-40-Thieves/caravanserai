@@ -560,12 +560,11 @@ mod tests {
         let (b, _) = a.connect("b", t).unwrap();
         let (first, _) = a.connect("a", t).unwrap();
         let (second, _) = a.connect("a", t).unwrap();
-        a.connect("a", t).unwrap();
+        let (third, _) = a.connect("a", t).unwrap();
         assert_eq!(a.admit(first, t), None);
         assert!(a.admit(b, t).is_some());
         // With frames open on all of its own, it gets no more.
         a.admit(second, t).unwrap();
-        let (third, _) = (3u64, ());
         a.admit(third, t).unwrap();
         assert!(a.connect("a", t).is_none());
     }

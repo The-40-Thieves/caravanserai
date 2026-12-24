@@ -47,8 +47,8 @@ use crate::api::{InboxItem, InboxPage};
 use crate::federation::from_json;
 use crate::store::{Store, StoreError};
 
-/// How many receipts per board keep their hash: the newest ones seen, by
-/// `seq`, however far apart they are.
+/// How many receipts per board keep their hash at least: the newest ones seen,
+/// by `seq`, however far apart they are. Older ones are dropped now and then.
 pub const KEPT: i64 = 100_000;
 
 /// Which check failed.

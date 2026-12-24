@@ -169,7 +169,7 @@ export default function (driver: () => HostDriver): void {
       expect(r.slice(0, cancel.seq)).toEqual(before.r);
       const last = e.slice(cancel.seq);
       expect(last.map((x) => x.kind)).toEqual([...deps.map(() => "card.cascade"), "board.move"]);
-      expect(last.slice(0, -1).map((x) => x.card.id).sort()).toEqual(deps);
+      expect(new Set(last.slice(0, -1).map((x) => x.card.id))).toEqual(new Set(deps));
     } finally {
       await alice.close();
     }
