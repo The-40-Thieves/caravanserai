@@ -22,7 +22,8 @@
           "hosts/bun",
           "hosts/durable-object",
           "standalone",
-          "daemon"
+          "daemon",
+          "upgrading"
         ]
       },
       {

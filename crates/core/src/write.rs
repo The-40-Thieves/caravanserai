@@ -106,6 +106,22 @@ pub enum Sent {
     ExpireFirst(String),
 }
 
+/// What [`Board::cascade_next`] did.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Cascade {
+    Committed(Committed),
+    /// It dropped as many entries as one call may, and wrote nothing. Call it
+    /// again.
+    Dropped,
+    /// The queue is empty.
+    Empty,
+}
+
+/// The most queue entries one [`Board::cascade_next`] drops because their
+/// dependent is already terminal, so a queue of them never holds the store
+/// in one transaction.
+const CASCADE_DROPS: usize = 100;
+
 thread_local! {
     /// Boards with a write in progress on this thread.
     static BUSY: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -191,9 +207,10 @@ fn stored_message(host: &mut dyn Host, sender: &str, message_id: &str) -> Result
 /// The `board_usage` key holding the canonical bytes of every stored envelope.
 const STORED_BYTES: &str = "stored_bytes";
 
-/// Canonical bytes of every envelope the board stores. Counted by schema
-/// migration 2 and by an import, then kept in `board_usage` as each message
-/// commits; counted again only if the row has gone missing.
+/// Canonical bytes of every envelope the board stores. Counted when a store
+/// is first opened at schema version 3 and by an import, then kept in
+/// `board_usage` as each message commits. If the row has gone missing, it is
+/// counted again, and so is every sender's total.
 pub(crate) fn stored_bytes(host: &mut dyn Host) -> Result<i64> {
     let read = |host: &mut dyn Host| -> Result<Option<i64>> {
         let rows = host.sql(
@@ -205,8 +222,30 @@ pub(crate) fn stored_bytes(host: &mut dyn Host) -> Result<i64> {
     if let Some(v) = read(host)? {
         return Ok(v);
     }
-    host.sql(crate::schema::COUNT_STORED_BYTES, &[])?;
+    count_stored_bytes(host)?;
     Ok(read(host)?.unwrap_or(0))
+}
+
+/// Count the board's and every sender's stored bytes from the messages.
+pub(crate) fn count_stored_bytes(host: &mut dyn Host) -> Result<()> {
+    for statement in crate::schema::COUNT_STORED_BYTES {
+        host.sql(statement, &[])?;
+    }
+    Ok(())
+}
+
+/// Canonical bytes of the stored envelopes `sender` sent. Read it after
+/// [`stored_bytes`], which counts the totals when they are missing.
+fn sender_stored_bytes(host: &mut dyn Host, sender: &str) -> Result<i64> {
+    let rows = host.sql(
+        "SELECT stored_bytes FROM sender_usage WHERE sender = ?",
+        &[sender.into()],
+    )?;
+    Ok(rows
+        .first()
+        .and_then(|r| r.first())
+        .and_then(Sql::int)
+        .unwrap_or(0))
 }
 
 /// Deliveries to `recipient` past its acknowledged cursor. Each recipient's
@@ -359,6 +398,7 @@ impl<S: Signer> Board<S> {
             bytes: env.canonical.len() as i64,
             lease_ms: leased.then(|| env.payload_int("lease_ms").unwrap_or(LEASE_MS_DEFAULT)),
             stored_bytes: stored_bytes(host)?,
+            sender_stored_bytes: sender_stored_bytes(host, &env.sender)?,
             ..Admission::default()
         };
         if env.kind.is_agent() {
@@ -379,11 +419,14 @@ impl<S: Signer> Board<S> {
             Kind::Transition => env
                 .payload_str("to")
                 .is_some_and(|to| TERMINAL.contains(&to)),
-            _ => match &env.reply_to {
+            // Only the result closes the assign. Any number of progress and
+            // message replies may follow one assign, so they are ordinary.
+            Kind::Result => match &env.reply_to {
                 Some(reply_to) => stored_message(host, &env.recipient, reply_to)?
                     .is_some_and(|m| m.kind == "assign" && !m.closed && m.recipient == env.sender),
                 None => false,
             },
+            _ => false,
         };
         Ok(a)
     }
@@ -417,18 +460,19 @@ impl<S: Signer> Board<S> {
         })
     }
 
-    /// Write the next queued cascade, in its own transaction. `None` when the
-    /// queue is empty. Entries whose dependent is already terminal are dropped.
-    pub fn cascade_next(&self, host: &mut dyn Host) -> Result<Option<Committed>> {
+    /// Write the next queued cascade, in its own transaction. Entries before
+    /// it whose dependent is already terminal are dropped, at most 100 in
+    /// one call.
+    pub fn cascade_next(&self, host: &mut dyn Host) -> Result<Cascade> {
         enter(&self.id, || {
             let now = host.now();
-            loop {
+            for _ in 0..CASCADE_DROPS {
                 let rows = host.sql(
                     "SELECT pos, dependent, cause FROM cascade_queue ORDER BY pos LIMIT 1",
                     &[],
                 )?;
                 let Some(r) = rows.into_iter().next() else {
-                    return Ok(None);
+                    return Ok(Cascade::Empty);
                 };
                 let (pos, dependent, cause) = (
                     r[0].int().unwrap_or_default(),
@@ -448,15 +492,16 @@ impl<S: Signer> Board<S> {
                     obj([("cause", s(&cause)), ("reason", s("prerequisite_failed"))]),
                 )?;
                 if let Some(c) = self.board_write(host, &env, now)? {
-                    return Ok(Some(c));
+                    return Ok(Cascade::Committed(c));
                 }
             }
+            Ok(Cascade::Dropped)
         })
     }
 
     /// Whether any cascade is queued, without writing one. A queued entry whose
     /// dependent is already terminal still counts, though
-    /// [`Board::cascade_next`] will drop it and may return `None`.
+    /// [`Board::cascade_next`] will drop it and may write nothing.
     pub fn cascades_queued(&self, host: &mut dyn Host) -> Result<bool> {
         let rows = host.sql("SELECT 1 FROM cascade_queue LIMIT 1", &[])?;
         Ok(!rows.is_empty())
@@ -680,10 +725,10 @@ impl<S: Signer> Board<S> {
         let mut new_prerequisites: Vec<(String, String)> = Vec::new();
         match env.kind {
             Kind::Create => {
-                if let Some(Value::Array(items)) = get(&env.payload, "prerequisites") {
+                if let Some(Value::Array(items)) = env.payload_get("prerequisites") {
                     for item in items {
                         let p = get_str(item, "card").unwrap_or_default().to_owned();
-                        let f = get_str(item, "on_failure").unwrap_or("block").to_owned();
+                        let f = get_str(item, "on_failure").unwrap_or_default().to_owned();
                         self.check_prerequisite(
                             host,
                             &p,
@@ -928,12 +973,22 @@ impl<S: Signer> Board<S> {
                 env.canonical.as_str().into(),
             ],
         )?;
-        // Counted from the row when missing, so this only adds to a total
-        // that already holds every earlier message.
+        // The totals are counted from the messages when missing, so these
+        // only add to ones that already hold every earlier message.
         host.sql(
             "UPDATE board_usage SET v = v + ? WHERE k = ?",
             &[(env.canonical.len() as i64).into(), STORED_BYTES.into()],
         )?;
+        if env.sender != BOARD {
+            host.sql(
+                "INSERT INTO sender_usage (sender, stored_bytes) VALUES (?, ?) \
+                 ON CONFLICT (sender) DO UPDATE SET stored_bytes = stored_bytes + excluded.stored_bytes",
+                &[
+                    env.sender.as_str().into(),
+                    (env.canonical.len() as i64).into(),
+                ],
+            )?;
+        }
         if env.kind == Kind::Result
             && let Some(req) = stored_message(
                 host,
@@ -1080,7 +1135,7 @@ impl<S: Signer> Board<S> {
                     lease_expires_at: None,
                     awaiting: None,
                     title: env.payload_str("title").unwrap_or_default().to_owned(),
-                    body: get(&env.payload, "body").map(canonical),
+                    body: env.payload_get("body").map(canonical),
                 };
                 c.insert(host)?;
                 c
@@ -1140,5 +1195,102 @@ impl<S: Signer> Board<S> {
             )?;
         }
         Ok(Some(card))
+    }
+}
+
+/// A replayed or outdated board envelope at the write itself. The public
+/// calls build each envelope from the card as it is, so they cannot make one.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::{Fixture, card_env, text, tx};
+
+    /// A board where bob's claim of card T1, under lease epoch 1, has expired
+    /// but the expiry is not written yet.
+    fn lapsed() -> Fixture {
+        let mut f = Fixture::new();
+        f.host.allow("alice", BOARD, "card.create");
+        f.host.allow("bob", BOARD, "card.claim");
+        f.send(
+            "alice",
+            &card_env("c", "card.create", r#"{"id":"T1"}"#, r#"{"title":"t"}"#),
+        )
+        .receipt();
+        claim(&mut f, "claim-1", 1);
+        f
+    }
+
+    fn claim(f: &mut Fixture, id: &str, generation: i64) {
+        let card = format!(r#"{{"id":"T1","generation":{generation}}}"#);
+        f.send(
+            "bob",
+            &card_env(id, "card.claim", &card, r#"{"lease_ms":1000}"#),
+        )
+        .receipt();
+        f.host.now += 1_000;
+    }
+
+    /// Write the expiry of T1 under `epoch`, as `expire` builds it.
+    fn write_expiry(f: &mut Fixture, epoch: i64) -> Option<Committed> {
+        let board = &f.board;
+        let env = board
+            .board_envelope(
+                &format!("board.expire.{}.{epoch}", sha_hex(b"T1")),
+                "card.expire",
+                Some("T1"),
+                obj([("lease_epoch", n(epoch))]),
+            )
+            .unwrap();
+        tx(&mut f.host, |h| {
+            let now = h.now();
+            board.board_write(h, &env, now)
+        })
+        .unwrap()
+    }
+
+    fn counts(f: &mut Fixture) -> Vec<Sql> {
+        f.query_one(
+            "SELECT (SELECT COUNT(*) FROM messages), (SELECT v FROM meta WHERE k = 'seq'), \
+             (SELECT generation FROM cards), (SELECT holder FROM cards)",
+        )
+    }
+
+    #[test]
+    fn a_replayed_expiry_writes_nothing() {
+        let mut f = lapsed();
+        assert!(write_expiry(&mut f, 1).is_some());
+        // The card as it was before the expiry: only the stored envelope
+        // can tell that this one was written already.
+        f.host
+            .sql(
+                "UPDATE cards SET state = 'working', holder = 'bob', lease_expires_at = 1",
+                &[],
+            )
+            .unwrap();
+        let before = counts(&mut f);
+        assert!(write_expiry(&mut f, 1).is_none());
+        assert_eq!(counts(&mut f), before);
+    }
+
+    #[test]
+    fn an_expiry_for_an_earlier_lease_writes_nothing() {
+        let mut f = lapsed();
+        // The first lease ends without an expiry, and a second one runs out.
+        f.host
+            .sql(
+                "UPDATE cards SET state = 'submitted', holder = NULL, lease_expires_at = NULL",
+                &[],
+            )
+            .unwrap();
+        claim(&mut f, "claim-2", 2);
+        let before = counts(&mut f);
+        assert_eq!(before[3].text(), Some("bob"));
+        assert!(write_expiry(&mut f, 1).is_none());
+        assert_eq!(counts(&mut f), before);
+        // The lease that did run out still expires.
+        let c = write_expiry(&mut f, 2).unwrap();
+        let receipt = crate::common::parse(&c.receipt);
+        let id = text(crate::common::get(&receipt, &["message_id"]));
+        assert!(id.ends_with(".2"), "{id}");
     }
 }

@@ -13,6 +13,7 @@ The TypeScript side of the board core: the wasm loader, the board shell, the Bun
 | `@caravanserai/core/hub` | The partyline v1 hub, shared by the Bun and Durable Object hosts. |
 | `@caravanserai/core/metrics` | The metrics recorder and its Prometheus text exposition. Workers-safe. |
 | `@caravanserai/core/metrics-endpoint` | `serveMetrics`, the optional `/metrics` scrape endpoint for the Bun host. |
+| `@caravanserai/core/export-size` | The size of a board's export, for the check both hosts make before a move. |
 | `@caravanserai/core/federation-endpoint` | `serveFederation`, the loopback endpoint the home machine's daemon hands federated frames to. |
 | `@caravanserai/core/telemetry` | OpenTelemetry spans around MCP tool calls and board writes. Workers-safe. |
 | `@caravanserai/core/a2a` | The outward A2A projection: cards as tasks, the Agent Card, and the Bun host's A2A handler. Shared with the Durable Object host. |
@@ -31,7 +32,8 @@ This is a [partyline](https://github.com/sagikazarmark/partyline) v1 WebSocket i
 - **Storage.** Each event is stored in the board's own SQLite, in the same transaction as the write that produced it. It is sent once that write has committed. A refused write sends nothing.
 - **Retention.** Each append trims the channel to its last 1,000 events and drops events older than 24 hours; whichever limit is reached first wins. Trimming happens only on append, so an idle channel can hold older events until its next one. A reconnect replays the missed events still kept, or gets `reset` when some are gone.
 - **Heartbeat.** The text `ping` is answered with `pong`.
-- **Refusals.** A refused stream is accepted, then closed: 4400 for a malformed request, 4401 for a missing or refused token, 4403 for another agent's channel, an unknown board or a moved board, 4426 for another protocol version, and 1011 when the token check or the board fails. The checks run in the Durable Object host's order.
+- **Refusals.** A refused stream is accepted, then closed: 4400 for a malformed request, 4401 for a missing, refused or expired token, 4403 for another agent's channel, an unknown board or a moved board, 4426 for another protocol version, and 1011 when the token check or the board fails. The checks run in the Durable Object host's order.
+- **Expiry.** An open stream closes with 4401 at the `expiresAt` its token check returned (a JWT's `exp`). The client reconnects with a new token, from its cursor. A token without an expiry keeps its stream open.
 - **Moves.** Moving a board closes its open wake sockets with 4403.
 
 One `Bun.serve` serves MCP, the home route, the A2A projection and the wake stream:
@@ -42,6 +44,7 @@ const home = homeHandler(host);
 const a2a = a2aHandler({ host, authenticate, locator });
 const mcp = mcpHandler({ host, authenticate });
 Bun.serve({
+  maxRequestBodySize: 2 * MAX_BODY_BYTES, // from @caravanserai/core/mcp; Bun's default is 128 MiB
   websocket: wake.websocket,
   async fetch(req, server) {
     const r = await wake.fetch(req, server);
@@ -51,7 +54,9 @@ Bun.serve({
 });
 ```
 
-`wakeHandler`'s and `a2aHandler`'s `authenticate` are also given the board, so a deployment can check a token against that board's resource. Pass `a2aHandler` the same `locator` as the `BoardHost`, so each Agent Card names the board's public endpoint.
+`wakeHandler`'s and `a2aHandler`'s `authenticate` are also given the board, so a deployment can check a token against that board's resource; so is `mcpHandler`'s when it has the `board` option, which makes it serve that board only. The check returns the agent id, or `{ agent, expiresAt?, boards? }`: a token with `boards` is refused on any other board, and an MCP call that names one gets `wrong_board`. Pass `a2aHandler` the same `locator` as the `BoardHost`, so each Agent Card names the board's public endpoint.
+
+The MCP and A2A handlers read at most `MAX_BODY_BYTES` (4 MiB) of a request, and the MCP handler at most 512 KiB of one without a token; a larger body gets 413 `too_large`. Give `Bun.serve` twice that limit, as above: Bun refuses a body over its own limit before a handler runs, with an empty 413 or a closed connection. Failures on the host's side reach callers as fixed messages, with the details in each handler's `onError`.
 
 ## A2A projection
 
@@ -67,8 +72,8 @@ The wire format is the released A2A 1.0 (the protocol's latest release; there is
 - **Methods.** `GetTask` (by card id) and `ListTasks` (most recently updated first, then by card id; at most 100 a page, default 50; filters `status` and `contextId`). `SendMessage`, `SendStreamingMessage`, `CancelTask`, `SubscribeToTask`, the push notification methods and `GetExtendedAgentCard` are not supported by this read-only endpoint: they get `UnsupportedOperationError` (-32004) and write nothing. Other method names get -32601. Batches and notifications are refused with -32600. `statusTimestampAfter` gets -32004, because a card keeps no status timestamp.
 - **Projection.** A card is a Task: its id is the card id, its `contextId` is the board, its state is the card state in A2A 1.0 form (`working` is `TASK_STATE_WORKING`). `auth-required` and `unknown` never occur. `metadata.caravanserai` holds the board, `generation` (send it back as `card.generation` through the board's tools; A2A has no write precondition), the title and the owner. Cards have no message history or artifacts, so tasks have none.
 - **Who sees what.** An agent sees exactly what the board's read tools show it. As a party to a card (its owner, reviewer, or holder) it sees the card's record: `lease_epoch`, `reviewer`, `holder` and `awaiting` are added to the metadata. A card in its `ready` list shows only what `ready` shows. Any other card is `TaskNotFoundError`, the same as a card that does not exist. A passed lease shows as released, the way `ready` counts it.
-- **Errors.** JSON-RPC errors come back with HTTP 200. A host failure is -32603 with a fixed message; the details go to `onError`.
-- **Agent Card signing.** Optional. The board key signs receipts and home records only (spec section 8.3), so cards get a key of their own: pass `cardSigner`. The signature is a JWS (`alg` EdDSA, `typ` JOSE, your `kid`) over the RFC 8785 form of the card without `signatures` (A2A section 8.4). `verifyAgentCard` checks one.
+- **Errors.** JSON-RPC errors come back with HTTP 200. A host failure is -32603 with a fixed message; the details go to `onError`. A read over the agent's read limit is -32603 too (A2A files it under system errors), with an `ErrorInfo` whose `reason` is `RATE_LIMITED` and a `RetryInfo` with how long to wait.
+- **Agent Card signing.** Optional. The board key signs receipts, home records and move exports only (spec section 8.3), so cards get a key of their own: pass `cardSigner`. It needs `locator`: a signed card never names an address taken from the request, so `a2aHandler` throws without it. The signature is a JWS (`alg` EdDSA, `typ` JOSE, your `kid`) over the RFC 8785 form of the card without `signatures` (A2A section 8.4). `verifyAgentCard` checks one.
 - **Moves and unknown boards.** A moved board answers both paths with 409 `moved` before the token check, as the MCP endpoint does. A board this host does not have gets 404 `wrong_board`.
 
 ## Federation
@@ -89,13 +94,14 @@ serveFederation({ host, secret, port: 7466 });
 | `query` | `board`, `machine`, `agent`, `tool` (`inbox`, `ack` or `ready`), `args`? | `host.query`: peer policy first, then the tool; an `inbox` or `ready` answer stays within the frame limit |
 | `home` | `board` | `host.home`: the board's newest home record |
 
-Status 200 means the body is the board's answer (`{"ok"}`, `{"duplicate"}`, an error body or `{"host_error"}`) for the daemon's reply frame. Any other status is the endpoint's own: 401 without the secret, 403 for a foreign Host header, 400 for a malformed request, 413 past the size limit.
+Status 200 means the body is the board's answer (`{"ok"}`, `{"duplicate"}`, an error body or `{"host_error"}`) for the daemon's reply frame. A `host_error` has a fixed message; the details go to the `onError` option (default `console.error`). Any other status is the endpoint's own: 401 for a request that is not signed with the secret, 403 for a foreign Host header, 400 for a malformed request, 413 past the size limit.
 
-`GET /federation/events` streams the host's wake events (`host.subscribe`) as JSON lines, behind the same secret. The stream opens with an empty line and sends one about every 15 seconds while idle, so the daemon sees the connection is alive. A reader too slow to keep 1000 events buffered loses events, not the stream: events are hints, and the daemon sends each to the machines reading for its agent (spec section 12.5, "Wake events").
+`GET /federation/events` streams the host's wake events (`host.subscribe`) as JSON lines, each behind its MAC and a space. The stream opens with an empty line and sends one about every 15 seconds while idle, so the daemon sees the connection is alive. A reader too slow to keep 1000 events buffered loses events, not the stream: events are hints, and the daemon sends them to the machines reading for each agent, only the newest for an agent when several wait (spec section 12.5, "Wake events").
 
 - **Peer policy.** The board's `Policy.peer(machine, agent)` decides whether a machine may speak for an agent. No `peer` denies every federated call; a `peer` that throws fails the call as a host error, and nothing is written. `standalonePolicy` builds one from the config's `peers` rows (`@caravanserai/standalone`).
 - **Check 7.** A board this host never served is refused with `wrong_board`, a moved one with `moved`, before peer policy runs.
-- **Local only.** The endpoint binds a loopback address and refuses any other. Every request carries the secret as a bearer, compared in constant time; `federationSecret` creates it once (32 random bytes, owner-only file) and never overwrites it. The Host header must be a loopback name, against DNS rebinding.
+- **Local only.** The endpoint binds a loopback address and refuses any other. The Host header must be a loopback name, against DNS rebinding.
+- **Signed both ways.** The secret is the key both sides sign with (HMAC-SHA256) and is never sent, so a program that takes the port while the host is down does not learn it. `Authorization: Caravanserai <time>.<nonce>.<body hash>.<mac>` covers the method, path, time, nonce and body, and is taken once, within 30 seconds of its time, by a host that was running then. Each answer carries its own MAC in `x-caravanserai-mac`, over the request's nonce, the status and the body. The MAC of an event line covers the nonce and the line's number, so a line cannot be changed, repeated or left out unnoticed. `crates/daemon/src/federation/link.rs` has the exact format. `federationSecret` creates the secret once (32 random bytes, owner-only file) and never overwrites it. On Unix it throws, and writes no secret, where the file system cannot keep the file owner-only.
 
 ## Store schema version
 

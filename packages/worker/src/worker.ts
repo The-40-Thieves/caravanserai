@@ -26,8 +26,9 @@ import {
 import type { AuthInfo } from "@modelcontextprotocol/server";
 import { createMcpHandler } from "agents/mcp/server";
 import { CHANNEL, CLOSE } from "@caravanserai/core/hub";
-import { AGENT_HEADER, type BoardRpc, closedSocket, movedRefusal } from "./object";
+import { AGENT_HEADER, type BoardRpc, closedSocket, EXPIRES_HEADER, movedRefusal } from "./object";
 import { toolServer } from "./mcp";
+import { type OriginOption, originOf, type ServedAt } from "./origin";
 import { boardTasks, boardTools } from "./tools";
 
 export { toolServer } from "./mcp";
@@ -44,12 +45,14 @@ export interface BoardWorkerOptions<Env, Props> {
   /** The Durable Object namespace of the board objects. */
   boards: (env: Env) => DurableObjectNamespace<BoardRpc & Rpc.DurableObjectBranded>;
   /**
-   * This deployment's public origin, `https://{host}`: its boards' home
-   * locators (section 12.2) are `{origin}/boards/{board}`. Default: the
-   * request's origin, which is right behind a public HTTPS route but not
-   * under a local `wrangler dev` (the core accepts only https locators).
+   * This deployment's public origin, `https://{host}`, or a function that
+   * reads it from the environment. Required. `{origin}/boards/{board}` is a
+   * board's home locator (section 12.2) and the audience of its tokens
+   * (RFC 8707), whatever hostname a request comes to. A function that finds
+   * nothing set leaves only local requests served (localhost, 127.0.0.1 or
+   * [::1]), at their own origin and with no home record signed.
    */
-  origin?: (env: Env, request: Request) => string;
+  origin: OriginOption<Env>;
   /** Issuers of tokens for the boards, published in each board's resource metadata. */
   authorizationServers: (env: Env) => string[];
   /**
@@ -83,8 +86,8 @@ export interface BoardWorkerOptions<Env, Props> {
   name?: string;
   version?: string;
   /**
-   * Signs a board's A2A Agent Card. Not the board key, which signs receipts
-   * and home records only (spec section 8.3). Default: cards are unsigned.
+   * Signs a board's A2A Agent Card. Not the board key, which signs receipts,
+   * home records and move exports only (spec section 8.3). Default: cards are unsigned.
    */
   cardSigner?: (env: Env, board: string) => CardSigner | undefined;
   /** Agent Card name, description and provider for a board. */
@@ -115,16 +118,17 @@ export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown
   const info = { name: options.name ?? "caravanserai", version: options.version ?? "1" };
   const identify = options.identify ?? ((auth: OAuthResourceAuth) => auth.userId);
   const report = options.onError ?? ((e, c) => console.error(`board ${c.board}: ${c.during} failed`, e));
-  const origin = options.origin ?? ((_env: Env, request: Request) => new URL(request.url).origin);
+  const servedAt = originOf(options.origin);
 
   /** `GET /boards/{board}/home`: the newest home record, for anyone. */
-  async function home(request: Request, env: Env, board: string): Promise<Response> {
+  async function home(request: Request, env: Env, board: string, at: ServedAt): Promise<Response> {
     if (request.method !== "GET" && request.method !== "HEAD") {
       return new Response("Method Not Allowed", { status: 405, headers: { allow: "GET, HEAD" } });
     }
     let record: string | null;
     try {
-      const locator = `${origin(env, request).replace(/\/$/, "")}/boards/${board}`;
+      // A local fallback is no address to sign for: a record is permanent.
+      const locator = at.local ? undefined : `${at.origin}/boards/${board}`;
       record = await options.boards(env).getByName(board).home(locator);
     } catch (e) {
       report(e, { board, during: "home record" });
@@ -135,12 +139,12 @@ export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown
   }
 
   /** `GET /boards/{board}/.well-known/agent-card.json`: the board's Agent Card, for anyone. */
-  async function card(request: Request, env: Env, board: string): Promise<Response> {
+  async function card(request: Request, env: Env, board: string, origin: string): Promise<Response> {
     try {
       if (!(await options.boards(env).getByName(board).hosted())) {
         return errorResponse({ error: "wrong_board", message: `board ${board} is not hosted here`, status: 404 });
       }
-      const url = `${origin(env, request).replace(/\/$/, "")}/boards/${board}${A2A_PATH}`;
+      const url = `${origin}/boards/${board}${A2A_PATH}`;
       const signer = options.cardSigner?.(env, board);
       return await agentCardResponse(request, board, url, { ...options.agentCard?.(env, board), ...(signer && { signer }) });
     } catch (e) {
@@ -174,9 +178,13 @@ export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown
     }
   }
 
-  const handler = {
+  /**
+   * What the resource server runs behind the token check. `url` is the
+   * request's own URL, without its token: the MCP handler checks a local
+   * request's Host header against it.
+   */
+  const handler = (url: URL) => ({
     async fetch(request: Request, env: Env, ctx: OAuthResourceContext<Props>): Promise<Response> {
-      const url = new URL(request.url);
       const [, board, rest = ""] = BOARD_PATH.exec(url.pathname) ?? [];
       if (!board) return new Response("Not Found", { status: 404 });
       let agent: string | undefined;
@@ -212,7 +220,7 @@ export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown
           extra: { agent, board },
         };
         // The handler serves one exact route; the board is already chosen.
-        const inner = new URL(request.url);
+        const inner = new URL(url);
         inner.pathname = "/mcp";
         return mcp.fetch(new Request(inner, request), { authInfo });
       }
@@ -239,16 +247,18 @@ export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown
         if (id !== agent) return closedSocket(CLOSE.forbidden, "not this agent's channel");
         // A fresh request: only what the object needs, nothing the client sent
         // besides the connect parameters.
-        const forward = new URL(request.url);
+        const headers = new Headers({ upgrade: "websocket", [AGENT_HEADER]: agent });
+        if (ctx.auth.expiresAt !== undefined) headers.set(EXPIRES_HEADER, String(ctx.auth.expiresAt));
+        const forward = new URL(url);
         forward.searchParams.delete("token");
-        return stub.fetch(new Request(forward, { headers: { upgrade: "websocket", [AGENT_HEADER]: agent } }));
+        return stub.fetch(new Request(forward, { headers }));
       }
 
       return new Response("Not Found", { status: 404 });
     },
-  };
+  });
 
-  function resourceServer(origin: string, board: string, issuers: string[]): OAuthResourceServer<Env, Props> {
+  function resourceServer(origin: string, board: string, issuers: string[], url: URL): OAuthResourceServer<Env, Props> {
     return new OAuthResourceServer<Env, Props>({
       resourceMetadata: {
         resource: `${origin}/boards/${board}`,
@@ -256,7 +266,7 @@ export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown
         resource_name: `caravanserai board ${board}`,
       },
       ...(options.requiredScopes && { requiredScopes: options.requiredScopes }),
-      handler,
+      handler: handler(url),
       validateToken: options.validateToken,
     });
   }
@@ -267,14 +277,16 @@ export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown
       const path = BOARD_PATH.exec(url.pathname);
       const board = path?.[1] ?? METADATA_PATH.exec(url.pathname)?.[1];
       if (!board || !ULID.test(board)) return new Response("Not Found", { status: 404 });
+      // Before the board is asked anything: throws with no origin to serve at.
+      const at = servedAt(env, url);
       if (path) {
-        if (path[2] === "/home") return home(request, env, board);
+        if (path[2] === "/home") return home(request, env, board, at);
         const moved = await movedTo(env, board);
         if (moved !== null) {
           // A browser cannot read an upgrade's response: close the socket instead.
           return isUpgrade(request) ? closedSocket(CLOSE.forbidden, "board moved") : errorResponse(movedRefusal(board, moved));
         }
-        if (path[2] === AGENT_CARD_PATH) return card(request, env, board);
+        if (path[2] === AGENT_CARD_PATH) return card(request, env, board, at.origin);
         // As the Bun host: an unknown board is 404 before the token check.
         // A failed check is reported and the request goes on; the board
         // object answers wrong_board itself.
@@ -282,21 +294,21 @@ export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown
           return errorResponse({ error: "wrong_board", message: `board ${board} is not hosted here`, status: 404 });
         }
       }
-      const server = resourceServer(url.origin, board, options.authorizationServers(env));
-
-      let incoming = request;
-      if (isUpgrade(request) && !request.headers.has("authorization")) {
+      const headers = new Headers(request.headers);
+      if (isUpgrade(request) && !headers.has("authorization")) {
         // Browsers cannot set headers on a WebSocket: partyline carries the
         // token in the connect URL. Move it to the header the resource
         // server reads, and keep it out of the URL from here on.
         const token = url.searchParams.get("token");
         if (token) {
-          const headers = new Headers(request.headers);
           headers.set("authorization", `Bearer ${token}`);
           url.searchParams.delete("token");
-          incoming = new Request(url, { headers });
         }
       }
+      const server = resourceServer(at.origin, board, options.authorizationServers(env), url);
+      // The resource server answers only for the resource's own origin, so it
+      // is asked at that origin whatever hostname the request came to.
+      const incoming = new Request(new Request(`${at.origin}${url.pathname}${url.search}`, request), { headers });
       const response = await server.fetch(incoming, env, ctx);
       if (isUpgrade(request) && (response.status === 401 || response.status === 403)) {
         return closedSocket(response.status === 401 ? CLOSE.unauthorized : CLOSE.forbidden, "token refused");

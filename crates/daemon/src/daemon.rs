@@ -11,13 +11,20 @@
 //! How a subscription ends:
 //!
 //! * 4403: the board may have moved. The supervisor refreshes the home
-//!   (section 12.3). A new home restarts every subscription there, fresh,
-//!   with no cursor. Otherwise that subscription stops.
+//!   (section 12.3). A home other than the one being served, found now or
+//!   already stored by another command on this machine, restarts every
+//!   subscription there, fresh, with no cursor. Otherwise that subscription
+//!   retries.
 //! * 4401: partyline retries with backoff; the token is read again on every
 //!   connect, so a rotated token is picked up.
 //! * 4400, 4426: the subscription stops.
 //! * A `moved` refusal from a board call also refreshes the home.
 //! * A fork (two homes with the same `since`) stops the board.
+//!
+//! How a board ends decides what happens to the others
+//! ([`BoardEnd::is_its_homes_doing`]). A home is trusted for its own board
+//! only, so a board its home made unservable stops alone, and the daemon
+//! goes on with the rest. A failure in the daemon itself stops every board.
 //!
 //! A board whose home is `iroh:<key_id>` has no wake socket. Each agent's
 //! syncer reads over iroh ([IrohBoardApi]), is woken by the `event` frames
@@ -25,7 +32,7 @@
 //! event was lost. The iroh endpoint is brought up the first time a board's
 //! current home is an iroh home ([`FederationSlot`]), which may be only
 //! after following a move; without a way to start it such a board is not
-//! served.
+//! served, and a board that moved there stops alone.
 
 use std::pin::pin;
 use std::sync::Arc;
@@ -159,6 +166,9 @@ pub struct Daemon {
     /// The first wait before reading again an inbox that still holds
     /// deliveries (see `syncer`).
     pub follow_up: Duration,
+    /// How often a board that stopped alone is logged as an error again,
+    /// while the others run.
+    pub remind_every: Duration,
     /// Set when this machine reaches iroh homes.
     pub federation: FederationSlot,
 }
@@ -178,15 +188,20 @@ impl Daemon {
             partyline: ClientConfig::default(),
             restart_delay: Duration::from_secs(5),
             follow_up: Duration::from_secs(30),
+            remind_every: Duration::from_secs(60 * 60),
             federation: FederationSlot::default(),
         })
     }
 
     /// Serve every board until `shutdown` turns true, then stop each
-    /// subscription and return how each board ended. The first board that
-    /// ends for any reason but shutdown stops the others too, so the daemon
-    /// exits with a failure a service manager sees instead of running on
-    /// with a board quietly gone.
+    /// subscription and return how each board ended.
+    ///
+    /// A board that its own home made unservable
+    /// ([`BoardEnd::is_its_homes_doing`]) stops alone: the others run on,
+    /// and it is logged as an error at once and every `remind_every`, so it
+    /// is not quietly gone. A board that ends for any other reason but
+    /// shutdown stops the others too. Either way its end is returned, so the
+    /// daemon exits with a failure a service manager sees.
     pub async fn run(
         &self,
         boards: Vec<BoardConfig>,
@@ -200,11 +215,21 @@ impl Daemon {
             let run = self.clone().run_board(board, stop_rx.clone());
             tasks.spawn(async move { (id, run.await) });
         }
-        let mut ends = Vec::new();
+        let mut ends: Vec<(String, BoardEnd)> = Vec::new();
+        let mut remind_at = tokio::time::Instant::now();
         loop {
+            // Before shutdown, only boards that stopped alone have ended.
+            let remind = !ends.is_empty() && !*stop_tx.borrow();
             let result = tokio::select! {
                 () = stopped(&mut shutdown), if !*stop_tx.borrow() => {
                     let _ = stop_tx.send(true);
+                    continue;
+                }
+                () = tokio::time::sleep_until(remind_at), if remind => {
+                    for (board, end) in &ends {
+                        tracing::error!(%board, ?end, "a board is still stopped; fix it and restart the daemon to serve it again");
+                    }
+                    remind_at = tokio::time::Instant::now() + self.remind_every;
                     continue;
                 }
                 result = tasks.join_next() => match result {
@@ -217,8 +242,13 @@ impl Daemon {
                 (String::new(), BoardEnd::Failed(e.to_string()))
             });
             if end.1 != BoardEnd::Shutdown && !*stop_tx.borrow() {
-                tracing::error!(board = %end.0, end = ?end.1, "a board stopped; stopping the others");
-                let _ = stop_tx.send(true);
+                if end.1.is_its_homes_doing() {
+                    tracing::error!(board = %end.0, end = ?end.1, running = tasks.len(), "a board stopped; the others keep running");
+                    remind_at = tokio::time::Instant::now() + self.remind_every;
+                } else {
+                    tracing::error!(board = %end.0, end = ?end.1, "a board stopped; stopping the others");
+                    let _ = stop_tx.send(true);
+                }
             }
             ends.push(end);
         }
@@ -253,7 +283,13 @@ impl Daemon {
                     Some(fed) => Some(fed),
                     None => {
                         tracing::error!(board = %id, %home, "the board's home is an iroh home, and this daemon has no iroh endpoint");
-                        return BoardEnd::Unsupported(home);
+                        // A ticket is the operator's own word. Where the
+                        // board went after it is its home's.
+                        return if ticket.home.starts_with("iroh:") {
+                            BoardEnd::Unsupported(home)
+                        } else {
+                            BoardEnd::OutOfReach(home)
+                        };
                     }
                 }
             } else {
@@ -308,6 +344,14 @@ impl Daemon {
                                 tracing::info!(board = %id, %from, %to, "the board moved; following it");
                                 break Next::Restart;
                             }
+                            // Another command on this machine followed the
+                            // move first, so its new home is already stored.
+                            Ok(Refresh::Same(to) | Refresh::Unverified { home: to, .. })
+                                if to != home =>
+                            {
+                                tracing::info!(board = %id, from = %home, %to, "the board has moved; following it");
+                                break Next::Restart;
+                            }
                             Ok(Refresh::Same(home)) if closed => tracing::error!(
                                 board = %id, %agent, %home,
                                 "the wake socket was closed with 4403 and the board has not moved; retrying with backoff"
@@ -334,7 +378,12 @@ impl Daemon {
             };
 
             let _ = stop_tx.send(true);
-            while agents.join_next().await.is_some() {}
+            // Why every wake stream ended for good on the home's side, or
+            // `None` when some agent's task ended for another reason.
+            let mut closed = Some(String::new());
+            while let Some(end) = agents.join_next().await {
+                closed = closed.and(end.ok().flatten());
+            }
             // A failed receipt check queued behind the signal that ended the
             // loop (a move, say) still stops the board: following the board
             // elsewhere must not forget it.
@@ -362,12 +411,14 @@ impl Daemon {
                 Next::BadReceipt(why) => return BoardEnd::BadReceipt(why),
                 Next::Idle => {
                     tracing::error!(board = %id, "every subscription on this board has stopped");
-                    return BoardEnd::Stopped;
+                    return closed.map_or(BoardEnd::Stopped, BoardEnd::Closed);
                 }
             }
         }
     }
 
+    /// One agent on a board with an HTTPS home. Returns why its wake stream
+    /// ended for good, when that was on the home's side.
     async fn run_agent(
         self,
         board: String,
@@ -376,7 +427,7 @@ impl Daemon {
         agent: AgentConfig,
         mut stop: watch::Receiver<bool>,
         signals: mpsc::UnboundedSender<Signal>,
-    ) {
+    ) -> Option<String> {
         let api = self.apis.api(&home, &board, &agent);
         let wake = Arc::new(Notify::new());
         let (done_tx, done_rx) = watch::channel(false);
@@ -399,39 +450,55 @@ impl Daemon {
         // the board did move, the supervisor stops this task and restarts
         // the board at its new home.
         let mut forbidden: u32 = 0;
-        loop {
-            match self.session(&board, &home, &agent, &wake, &mut stop).await {
-                SessionEnd::Shutdown => break,
-                SessionEnd::Forbidden => {
-                    forbidden = forbidden.saturating_add(1);
-                    let wait = self
-                        .restart_delay
-                        .saturating_mul(1 << (forbidden - 1).min(4))
-                        .min(Duration::from_secs(60));
-                    tracing::warn!(%board, agent = %agent.id, retry_in = ?wait, "the wake socket was closed with 4403; checking whether the board moved");
-                    let _ = signals.send(Signal::CheckHome {
-                        agent: agent.id.clone(),
-                        closed: true,
-                    });
-                    tokio::select! {
-                        () = tokio::time::sleep(wait) => {}
-                        () = stopped(&mut stop) => break,
+        let subscribed = async {
+            loop {
+                match self.session(&board, &home, &agent, &wake, &mut stop).await {
+                    SessionEnd::Shutdown => break None,
+                    SessionEnd::Forbidden => {
+                        forbidden = forbidden.saturating_add(1);
+                        let wait = self
+                            .restart_delay
+                            .saturating_mul(1 << (forbidden - 1).min(4))
+                            .min(Duration::from_secs(60));
+                        tracing::warn!(%board, agent = %agent.id, retry_in = ?wait, "the wake socket was closed with 4403; checking whether the board moved");
+                        let _ = signals.send(Signal::CheckHome {
+                            agent: agent.id.clone(),
+                            closed: true,
+                        });
+                        tokio::select! {
+                            () = tokio::time::sleep(wait) => {}
+                            () = stopped(&mut stop) => break None,
+                        }
                     }
-                }
-                SessionEnd::Fatal(why) => {
-                    tracing::error!(%board, agent = %agent.id, %why, "the wake subscription stopped");
-                    break;
-                }
-                SessionEnd::Retry(why) => {
-                    forbidden = 0;
-                    tracing::warn!(%board, agent = %agent.id, %why, "the wake stream ended; reconnecting");
-                    tokio::select! {
-                        () = tokio::time::sleep(self.restart_delay) => {}
-                        () = stopped(&mut stop) => break,
+                    SessionEnd::Fatal(why) => {
+                        tracing::error!(%board, agent = %agent.id, %why, "the wake subscription stopped");
+                        break Some(why);
+                    }
+                    SessionEnd::Retry(why) => {
+                        forbidden = 0;
+                        tracing::warn!(%board, agent = %agent.id, %why, "the wake stream ended; reconnecting");
+                        tokio::select! {
+                            () = tokio::time::sleep(self.restart_delay) => {}
+                            () = stopped(&mut stop) => break None,
+                        }
                     }
                 }
             }
-        }
+        };
+        let closed = tokio::select! {
+            closed = subscribed => closed,
+            // The syncer ends only when told to, so ending here is a failure
+            // (a panic). Stop the agent loudly rather than follow its wake
+            // stream with nobody reading, as for an iroh home.
+            ended = &mut syncer => {
+                let why = match ended {
+                    Err(e) => e.to_string(),
+                    Ok(()) => "it returned".into(),
+                };
+                tracing::error!(%board, agent = %agent.id, %why, "the inbox reader stopped; the agent is no longer served");
+                return None;
+            }
+        };
 
         let _ = done_tx.send(true);
         if tokio::time::timeout(Duration::from_secs(30), &mut syncer)
@@ -440,10 +507,12 @@ impl Daemon {
         {
             syncer.abort();
         }
+        closed
     }
 
     /// One agent on a board whose home is `iroh:<key_id>`: no socket, a
-    /// syncer woken by the home's `event` frames and by `poll`.
+    /// syncer woken by the home's `event` frames and by `poll`. Nothing the
+    /// home sends ends it, so it always returns `None`.
     #[allow(clippy::too_many_arguments)] // One task's whole state, set once.
     async fn run_iroh_agent(
         self,
@@ -454,10 +523,10 @@ impl Daemon {
         agent: AgentConfig,
         mut stop: watch::Receiver<bool>,
         signals: mpsc::UnboundedSender<Signal>,
-    ) {
+    ) -> Option<String> {
         let Some(key) = iroh_home(&home).map(str::to_owned) else {
             tracing::error!(%board, %home, "not an iroh home");
-            return;
+            return None;
         };
         let api: Arc<dyn BoardApi> = Arc::new(IrohBoardApi::new(
             fed.federation.clone(),
@@ -497,7 +566,7 @@ impl Daemon {
                         Ok(()) => "it returned".into(),
                     };
                     tracing::error!(%board, agent = %agent.id, %why, "the inbox reader stopped; the agent is no longer served");
-                    return;
+                    return None;
                 }
             }
         }
@@ -509,6 +578,7 @@ impl Daemon {
         {
             syncer.abort();
         }
+        None
     }
 
     /// Run syncs when asked, one at a time.
@@ -750,8 +820,9 @@ const REFUSALS_BEFORE_ERROR: u32 = 10;
 /// them: a warning for each of the first few, one error when the run reaches
 /// [`REFUSALS_BEFORE_ERROR`], and `debug` after that. The client keeps
 /// retrying at its backoff ceiling, so a token replaced at the issuer is
-/// picked up without a restart. A received event, or a failure that is not
-/// a 4401, ends the run.
+/// picked up without a restart. A stream that opens, a received event, or a
+/// failure that is not a 4401, ends the run: a home closes a working stream
+/// with 4401 when its token expires, which is no refusal of the next one.
 #[derive(Debug, Default)]
 struct Refusals {
     count: u32,
@@ -774,9 +845,9 @@ impl Refusals {
         };
         let (retry_in, attempt) = match status {
             Status::Unauthorized { retry_in, attempt } => (*retry_in, *attempt),
-            // A socket that opens and is then closed with 4401 reports
-            // both; neither ends the run.
-            Status::Open | Status::Connecting => return Logged::Nothing,
+            // Part of every try. Open comes only with the home's hello, once
+            // it has taken the token.
+            Status::Connecting => return Logged::Nothing,
             _ => {
                 self.count = 0;
                 return Logged::Nothing;
@@ -818,14 +889,37 @@ pub enum BoardEnd {
     Shutdown,
     /// Two homes claim the board (section 12.3).
     Fork,
-    /// The home is of a kind this daemon does not reach yet.
+    /// The ticket's own home is of a kind this daemon cannot reach.
     Unsupported(String),
-    /// Every subscription stopped.
+    /// The board moved to a home this daemon cannot reach: an iroh home, and
+    /// the endpoint did not start.
+    OutOfReach(String),
+    /// Every agent's wake stream ended for good on the home's side, for this
+    /// reason (a 4400 or 4426 close, say).
+    Closed(String),
+    /// Every subscription stopped, not all of them on the home's side.
     Stopped,
     /// The store failed.
     Failed(String),
     /// A receipt from the board failed a check ([`crate::receipts`]).
     BadReceipt(String),
+}
+
+impl BoardEnd {
+    /// The board ended on what its own home served or where it sent the
+    /// board, not on a request to stop or a failure the other boards share.
+    pub fn is_its_homes_doing(&self) -> bool {
+        match self {
+            BoardEnd::Fork
+            | BoardEnd::BadReceipt(_)
+            | BoardEnd::Closed(_)
+            | BoardEnd::OutOfReach(_) => true,
+            BoardEnd::Shutdown
+            | BoardEnd::Unsupported(_)
+            | BoardEnd::Stopped
+            | BoardEnd::Failed(_) => false,
+        }
+    }
 }
 
 enum Signal {
@@ -865,10 +959,8 @@ mod tests {
     fn observe_run(r: &mut Refusals, n: u32) -> Vec<Logged> {
         (1..=n)
             .flat_map(|i| {
-                // Each try opens, then is closed with 4401.
                 [
                     r.observe(&ClientEvent::Status(Status::Connecting), "b", "a"),
-                    r.observe(&ClientEvent::Status(Status::Open), "b", "a"),
                     r.observe(&refused(i), "b", "a"),
                 ]
             })
@@ -885,6 +977,20 @@ mod tests {
         assert_eq!(logged[..9], [Logged::Warn; 9]);
         assert_eq!(logged[9], Logged::Error);
         assert_eq!(logged[10..], [Logged::Debug; 5]);
+    }
+
+    #[test]
+    fn a_stream_closed_when_its_token_expires_is_not_a_run_of_refusals() {
+        // Each stream opens and works until its token expires (4401); the
+        // next one opens with the token read again.
+        let mut r = Refusals::default();
+        for _ in 0..50 {
+            r.observe(&ClientEvent::Status(Status::Connecting), "b", "a");
+            r.observe(&ClientEvent::Status(Status::Open), "b", "a");
+            assert_eq!(r.observe(&refused(1), "b", "a"), Logged::Warn);
+        }
+        // Refused from then on, the count starts at the close.
+        assert_eq!(observe_run(&mut r, 9).last(), Some(&Logged::Error));
     }
 
     #[test]

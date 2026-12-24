@@ -6,7 +6,7 @@ import { expect, test } from "bun:test";
 import type { Agent, BoardHandle, Call, HostDriver, Out } from "../driver";
 import { eventually, quiet } from "../driver";
 
-type Prereq = { card: string; on_failure?: "block" | "cancel" };
+type Prereq = { card: string; on_failure: "block" | "cancel" };
 
 /** Send a `card.create` for `id`, owned by the sender unless `extra.owner` says otherwise. */
 function create(b: BoardHandle, a: Agent, id: string, extra: Record<string, unknown> = {}): Promise<Call> {
@@ -60,7 +60,7 @@ export default function (driver: () => HostDriver): void {
     const b = await driver().board();
     const alice = await b.agent("alice");
     ok(await create(b, alice, "P"));
-    ok(await create(b, alice, "Q", { prerequisites: [{ card: "P" }] }));
+    ok(await create(b, alice, "Q", { prerequisites: [{ card: "P", on_failure: "block" }] }));
 
     // Q waits on P; P waiting on Q closes P -> Q -> P.
     const two = refused(await alice.call("link", { board: b.board, message_id: "l-pq", card_id: "P", generation: 1, prerequisite: "Q" }), "cycle");
@@ -80,8 +80,8 @@ export default function (driver: () => HostDriver): void {
     const b = await driver().board();
     const alice = await b.agent("alice");
     ok(await create(b, alice, "A"));
-    ok(await create(b, alice, "B", { prerequisites: [{ card: "A" }] }));
-    ok(await create(b, alice, "C", { prerequisites: [{ card: "B" }] }));
+    ok(await create(b, alice, "B", { prerequisites: [{ card: "A", on_failure: "block" }] }));
+    ok(await create(b, alice, "C", { prerequisites: [{ card: "B", on_failure: "block" }] }));
     const out = refused(await alice.call("link", { board: b.board, message_id: "l-ac", card_id: "A", generation: 1, prerequisite: "C" }), "cycle");
     expect(out.details.path).toEqual(expect.arrayContaining(["A", "B", "C"]));
     // A link that closes no cycle still works on the same card.
@@ -93,7 +93,7 @@ export default function (driver: () => HostDriver): void {
   test("9: an unknown prerequisite is undeclared_prerequisite, on create and on link", async () => {
     const b = await driver().board();
     const alice = await b.agent("alice");
-    refused(await create(b, alice, "Q", { prerequisites: [{ card: "nope" }] }), "undeclared_prerequisite", { card: "nope" });
+    refused(await create(b, alice, "Q", { prerequisites: [{ card: "nope", on_failure: "block" }] }), "undeclared_prerequisite", { card: "nope" });
     ok(await create(b, alice, "P"));
     refused(await alice.call("link", { board: b.board, message_id: "l1", card_id: "P", generation: 1, prerequisite: "nope" }), "undeclared_prerequisite", {
       card: "nope",
@@ -114,7 +114,7 @@ export default function (driver: () => HostDriver): void {
     ok(await alice.call("transition", { board: b.board, message_id: "reject-R", card_id: "R", generation: 1, to: "rejected" }));
 
     for (const p of ["F", "X", "R"]) {
-      refused(await create(b, alice, `on-${p}`, { prerequisites: [{ card: p }] }), "prerequisite_failed", { card: p });
+      refused(await create(b, alice, `on-${p}`, { prerequisites: [{ card: p, on_failure: "block" }] }), "prerequisite_failed", { card: p });
       refused(
         await alice.call("link", { board: b.board, message_id: `l-${p}`, card_id: "T", generation: 1, prerequisite: p }),
         "prerequisite_failed",
@@ -129,8 +129,8 @@ export default function (driver: () => HostDriver): void {
     const b = await driver().board();
     const alice = await b.agent("alice");
     ok(await create(b, alice, "P"));
-    refused(await create(b, alice, "Q", { prerequisites: [{ card: "P" }, { card: "P", on_failure: "cancel" }] }), "duplicate_prerequisite", { card: "P" });
-    ok(await create(b, alice, "Q", { prerequisites: [{ card: "P" }] }));
+    refused(await create(b, alice, "Q", { prerequisites: [{ card: "P", on_failure: "block" }, { card: "P", on_failure: "cancel" }] }), "duplicate_prerequisite", { card: "P" });
+    ok(await create(b, alice, "Q", { prerequisites: [{ card: "P", on_failure: "block" }] }));
     refused(
       await alice.call("link", { board: b.board, message_id: "l1", card_id: "Q", generation: 1, prerequisite: "P", on_failure: "cancel" }),
       "duplicate_prerequisite",
@@ -253,7 +253,7 @@ export default function (driver: () => HostDriver): void {
     const bob = await b.agent("bob");
     ok(await create(b, alice, "P1"));
     ok(await create(b, alice, "P2"));
-    ok(await create(b, alice, "D", { prerequisites: [{ card: "P1" }, { card: "P2", on_failure: "cancel" }] }));
+    ok(await create(b, alice, "D", { prerequisites: [{ card: "P1", on_failure: "block" }, { card: "P2", on_failure: "cancel" }] }));
 
     const ready = ok(await bob.call("ready", { board: b.board }));
     expect(ready.cards.map((c: Out) => c.id)).toEqual(["P1", "P2"]);
@@ -289,7 +289,11 @@ export default function (driver: () => HostDriver): void {
     const bob = await b.agent("bob");
     ok(await create(b, alice, "P"));
     ok(await create(b, alice, "D", { prerequisites: [{ card: "P", on_failure: "block" }] }));
-    ok(await create(b, alice, "E", { prerequisites: [{ card: "P" }] })); // default on_failure is block
+    // A link that does not say is a block; a create has to say.
+    const unsaid: Record<string, unknown> = { prerequisites: [{ card: "P" }] };
+    refused(await create(b, alice, "E", unsaid), "bad_envelope");
+    ok(await create(b, alice, "E"));
+    ok(await alice.call("link", { board: b.board, message_id: "l-ep", card_id: "E", generation: 1, prerequisite: "P" }));
     await claimAnd(b, bob, "P", 1, "failed");
     await quiet();
 
@@ -299,7 +303,7 @@ export default function (driver: () => HostDriver): void {
     refused(await bob.call("claim", { board: b.board, message_id: "cd", card_id: "D", generation: 1 }), "not_ready");
     // Still submitted and not terminal: its owner can cancel or reject it at generation 1.
     ok(await alice.call("transition", { board: b.board, message_id: "cancel-D", card_id: "D", generation: 1, to: "canceled" }));
-    ok(await alice.call("transition", { board: b.board, message_id: "reject-E", card_id: "E", generation: 1, to: "rejected" }));
+    ok(await alice.call("transition", { board: b.board, message_id: "reject-E", card_id: "E", generation: 2, to: "rejected" }));
     await alice.close();
     await bob.close();
   });

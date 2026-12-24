@@ -84,6 +84,7 @@ fn the_running_total_is_counted_again_when_missing() {
     f.send(A, &env("m3", B, "message", "", "{}")).receipt();
     let a = last(&f);
     assert_eq!(a.stored_bytes, stored_total(&mut f) - a.bytes);
+    assert_eq!(a.sender_stored_bytes, a.stored_bytes);
     // And it keeps counting from there.
     f.send(A, &env("m4", B, "message", "", "{}")).receipt();
     let a = last(&f);
@@ -100,6 +101,82 @@ fn opening_a_board_counts_a_missing_total() {
     assert_eq!(
         f.query_one("SELECT v FROM board_usage WHERE k = 'stored_bytes'")[0].int(),
         Some(stored_total(&mut f))
+    );
+}
+
+/// What `agent` stored, counted from the envelopes.
+fn sent_by(f: &mut Fixture, agent: &str) -> i64 {
+    f.query_one(&format!(
+        "SELECT COALESCE(SUM(length(CAST(envelope AS BLOB))), 0) FROM messages WHERE sender = '{agent}'"
+    ))[0]
+        .int()
+        .unwrap()
+}
+
+#[test]
+fn a_send_carries_what_its_sender_has_stored() {
+    let mut f = board();
+    f.send(A, &env("m1", B, "message", "", r#"{"text":"héllo"}"#))
+        .receipt();
+    assert_eq!(last(&f).sender_stored_bytes, 0);
+    let first = last(&f).bytes;
+    f.send(B, &env("m1", A, "message", "", "{}")).receipt();
+    assert_eq!(last(&f).sender_stored_bytes, 0);
+    f.send(A, &env("m2", B, "message", "", "{}")).receipt();
+    assert_eq!(last(&f).sender_stored_bytes, first);
+    // A refused write and a retry add nothing.
+    f.host.rate_limited.insert(A.into(), 1);
+    f.send(A, &env("m3", B, "message", "", "{}")).code();
+    f.host.rate_limited.clear();
+    f.send(A, &env("m2", B, "message", "", "{}")).receipt();
+    f.send(A, &env("m3", B, "message", "", "{}")).receipt();
+    let a = last(&f);
+    assert_eq!(a.sender_stored_bytes, sent_by(&mut f, A) - a.bytes);
+}
+
+#[test]
+fn what_the_board_writes_itself_is_charged_to_no_sender() {
+    let mut f = board();
+    for (id, more) in [
+        ("T1", ""),
+        (
+            "T2",
+            r#","prerequisites":[{"card":"T1","on_failure":"cancel"}]"#,
+        ),
+    ] {
+        let payload = format!(r#"{{"title":"t"{more}}}"#);
+        let card = format!(r#"{{"id":"{id}"}}"#);
+        f.send(
+            A,
+            &card_env(&format!("create-{id}"), "card.create", &card, &payload),
+        )
+        .receipt();
+    }
+    let claim = r#"{"id":"T1","generation":1}"#;
+    f.send(
+        B,
+        &card_env("c1", "card.claim", claim, r#"{"lease_ms":1000}"#),
+    )
+    .receipt();
+    f.host.now += 1_000;
+    assert!(f.expire("T1"));
+    // Canceling T1 cascades to T2.
+    let cancel = r#"{"id":"T1","generation":3}"#;
+    f.send(
+        A,
+        &card_env("x1", "card.transition", cancel, r#"{"to":"canceled"}"#),
+    )
+    .receipt();
+    assert!(sent_by(&mut f, "@board") > 0);
+    for a in [A, B] {
+        let to = if a == A { B } else { A };
+        f.send(a, &env("last", to, "message", "", "{}")).receipt();
+        let r = last(&f);
+        assert_eq!(r.sender_stored_bytes, sent_by(&mut f, a) - r.bytes);
+    }
+    assert_eq!(
+        f.query_one("SELECT COUNT(*) FROM sender_usage")[0].int(),
+        Some(2)
     );
 }
 
@@ -197,14 +274,18 @@ fn finishing_writes_are_marked() {
     .receipt();
     assert!(last(&f).finishing);
 
-    // A reply to an open assign sent to the sender finishes work in flight;
-    // once the assign is closed, another reply does not.
+    // Only the result that closes an open assign finishes work in flight.
+    // Progress and messages about it are ordinary writes: any number may be
+    // sent while the assign is open.
     f.send(A, &env("job", B, "assign", "", r#"{"task":"t"}"#))
         .receipt();
     assert!(!last(&f).finishing);
     f.send(B, &env("p1", A, "progress", r#""reply_to":"job""#, "{}"))
         .receipt();
-    assert!(last(&f).finishing);
+    assert!(!last(&f).finishing);
+    f.send(B, &env("n1", A, "message", r#""reply_to":"job""#, "{}"))
+        .receipt();
+    assert!(!last(&f).finishing);
     f.send(
         B,
         &env(
@@ -217,7 +298,17 @@ fn finishing_writes_are_marked() {
     )
     .receipt();
     assert!(last(&f).finishing);
-    let _ = f.send(B, &env("p2", A, "progress", r#""reply_to":"job""#, "{}"));
+    // The assign is closed: another result finishes nothing.
+    let _ = f.send(
+        B,
+        &env(
+            "r2",
+            A,
+            "result",
+            r#""reply_to":"job""#,
+            r#"{"status":"completed"}"#,
+        ),
+    );
     assert!(!last(&f).finishing);
 }
 

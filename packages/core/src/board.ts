@@ -3,9 +3,9 @@
 // bun.ts adapts it to bun:sqlite; the Durable Object host adapts it to
 // ctx.storage.sql and transactionSync.
 
-import { checkPlain, PlainJsonError } from "@caravanserai/jcs";
+import { canonicalize, checkPlain, parsePlain, PlainJsonError } from "@caravanserai/jcs";
 import type { HostLimits, Pacer } from "./admission";
-import type { Core, Host, SqlValue } from "./index";
+import { type Core, type Host, reentrantWrite, type SqlValue } from "./index";
 import { type Telemetry, traceWrite } from "./telemetry";
 
 type Json = Record<string, unknown>;
@@ -38,12 +38,14 @@ export interface Options {
    * Called inside each write's transaction, after the core accepted it and
    * before it commits, for the same writes as onCommit. What it stores
    * commits or rolls back with the write. A throw rolls the write back, so
-   * catch anything that must not.
+   * catch anything that must not. The write is still in progress, so a call
+   * to the same board from here is refused with `reentrant_write`.
    */
   beforeCommit?: (committed: Committed) => void;
   /**
    * Called after each write commits, including the expiries and cascades
-   * the shell runs on its own, so the caller can send every wake event.
+   * the shell runs on its own, so the caller can send every wake event. The
+   * write is over, so it may use the board.
    */
   onCommit?: (committed: Committed) => void;
   /**
@@ -72,6 +74,61 @@ export interface Options {
  * request never holds the store for the whole queue.
  */
 export const DRAIN_BATCH = 64;
+
+/**
+ * Longest envelope text the shell hands to the core, in UTF-8 bytes. The
+ * core limits the stored form (262,144 bytes); this limits what is copied
+ * into its memory, which never shrinks, whatever the text is padded with.
+ */
+export const MAX_ENVELOPE_TEXT = 4 * 1024 * 1024;
+
+/** The stored-envelope limit (spec/v1.md section 3.1). */
+const MAX_ENVELOPE_BYTES = 262_144;
+
+const utf8 = new TextEncoder();
+
+function textTooLarge(text: string): Json | undefined {
+  // UTF-8 is never shorter than the string and at most three times as long,
+  // so most texts are judged without encoding them.
+  if (text.length * 3 <= MAX_ENVELOPE_TEXT) return undefined;
+  if (text.length <= MAX_ENVELOPE_TEXT && utf8.encode(text).length <= MAX_ENVELOPE_TEXT) return undefined;
+  return tooLarge("envelope text is too large", MAX_ENVELOPE_TEXT);
+}
+
+function tooLarge(message: string, limit: number): Json {
+  return { error: "too_large", message, details: { limit }, status: 413 };
+}
+
+function notPlain(e: unknown): Json {
+  if (!(e instanceof PlainJsonError)) throw e;
+  return { error: "not_plain_json", message: "envelope is not plain JSON", details: { reason: e.reason }, status: 400 };
+}
+
+/**
+ * The refusal for an envelope that names no board, for a host that picks the
+ * board by the envelope and so has no core to ask. The checks of section 7
+ * step 2 that come before the shape still come first.
+ */
+export function refuseBoardless(envelope: unknown): Json {
+  let value: unknown = envelope;
+  if (typeof envelope === "string") {
+    const large = textTooLarge(envelope);
+    if (large) return large;
+  }
+  try {
+    if (typeof envelope === "string") value = parsePlain(envelope);
+    else checkPlain(envelope);
+  } catch (e) {
+    return notPlain(e);
+  }
+  if (value === null || typeof value !== "object" || (value as Json).v !== 1) {
+    return { error: "unsupported_version", message: "unsupported envelope version", details: { supported: [1] }, status: 400 };
+  }
+  if (utf8.encode(canonicalize(value as Parameters<typeof canonicalize>[0])).length > MAX_ENVELOPE_BYTES) {
+    return tooLarge("stored envelope is too large", MAX_ENVELOPE_BYTES);
+  }
+  return { error: "bad_envelope", message: "envelope needs a board", details: { path: "board" }, status: 400 };
+}
 
 class Rollback extends Error {
   constructor(readonly response: Json) {
@@ -133,6 +190,10 @@ export class Board {
   readonly #telemetry: Telemetry | undefined;
   readonly #pacer: Pacer | undefined;
   readonly #admission: HostLimits | undefined;
+  /** A write is running, from before its transaction until after it. */
+  #busy = false;
+  /** Cascades the last send drained, taken from the next paced drain's batch. */
+  #spent = 0;
 
   constructor(
     readonly core: Core,
@@ -165,6 +226,12 @@ export class Board {
   }
 
   #write(request: Json): Json {
+    // A policy, signer or beforeCommit that calls back into the board. The
+    // core refuses a write inside its own, but not one inside the rest of
+    // the transaction, so the shell refuses all of them, before touching
+    // anything the running write uses.
+    if (this.#busy) return reentrantWrite();
+    this.#busy = true;
     let res: Json;
     // Whether this write committed, for admission's shared capacity.
     let done = false;
@@ -180,6 +247,7 @@ export class Board {
       if (e instanceof Rollback) return e.response;
       throw e;
     } finally {
+      this.#busy = false;
       this.#admission?.finish(done);
     }
     const ok = res.ok;
@@ -251,16 +319,12 @@ export class Board {
       try {
         checkPlain(envelope);
       } catch (e) {
-        if (!(e instanceof PlainJsonError)) throw e;
-        return {
-          error: "not_plain_json",
-          message: "envelope is not plain JSON",
-          details: { reason: e.reason },
-          status: 400,
-        };
+        return notPlain(e);
       }
       text = JSON.stringify(envelope);
     }
+    const large = textTooLarge(text);
+    if (large) return large;
     for (let attempt = 0; attempt < 8; attempt++) {
       const res = this.write({ ...request, envelope: text });
       if (typeof res.expire_first === "string") {
@@ -277,8 +341,10 @@ export class Board {
       // first batch are left for the next drain (the hosts' settle pass),
       // and `cascades_pending` says so to a caller driving the board directly.
       let drained: Drained;
+      this.#spent = 0;
       try {
         drained = this.drainPaced();
+        this.#spent = drained.drained;
       } catch (e) {
         return { ...res, cascade_error: { host_error: e instanceof Error ? e.message : String(e) } };
       }
@@ -319,15 +385,15 @@ export class Board {
     return this.write(from === undefined ? { op: "move", locator } : { op: "move", locator, from });
   }
 
-  /** The moved board's tables, for its new home's `importBoard`. */
+  /** The moved board's tables, signed by the board key, for its new home's `importBoard`. */
   exportBoard(): Json {
     return this.read({ op: "export" });
   }
 
   /**
    * Load a moved board into this fresh store as its home at `locator`,
-   * after verifying the whole chain against this board's key and that its
-   * last write is a `board.move` naming `locator`.
+   * after verifying the export's signature and the whole chain against this
+   * board's key, and that its last write is a `board.move` naming `locator`.
    */
   importBoard(exportText: string, locator: string): Json {
     return this.write({ op: "import", export: exportText, locator });
@@ -335,14 +401,16 @@ export class Board {
 
   /**
    * Run queued cascades, one transaction each, until the queue is empty,
-   * one fails, or `limit` have run. A failed cascade stays queued and is
+   * one fails, or `limit` have run. A step that only drops entries whose
+   * card has already ended counts toward the limit, but writes nothing and
+   * so costs the pacer nothing. A failed cascade stays queued and is
    * returned as `error`. At the limit the queue is checked without writing,
    * and `more` is set only if a cascade is still queued (one whose dependent
    * has since gone terminal counts, so the next drain may run none).
    */
   drain(limit = Number.POSITIVE_INFINITY, pacer?: Pacer): Drained {
     let drained = 0;
-    while (drained < limit) {
+    for (let steps = 0; steps < limit; steps++) {
       const wait = pacer?.wait() ?? 0;
       if (wait > 0) {
         const queued = this.read({ op: "cascades_queued" });
@@ -352,6 +420,7 @@ export class Board {
       const res = this.write({ op: "cascade_next" });
       if (!("ok" in res)) return { drained, error: res };
       if (res.ok === null) return { drained };
+      if (!committed(res.ok)) continue; // dropped
       pacer?.took();
       drained++;
     }
@@ -364,9 +433,15 @@ export class Board {
    * One batch of cascades as the board's pacer allows: at most its batch,
    * stopping early with `wait_ms` when the pacer says to wait. Without a
    * pacer, DRAIN_BATCH with no waiting.
+   *
+   * A send drains a batch itself, and the host's settle pass runs right after
+   * it, before any other client: the first drain after a send has only what
+   * the send left of the batch, so the two together write one.
    */
   drainPaced(): Drained {
-    return this.#pacer ? this.drain(this.#pacer.batch, this.#pacer) : this.drain(DRAIN_BATCH);
+    const batch = Math.max(0, (this.#pacer?.batch ?? DRAIN_BATCH) - this.#spent);
+    this.#spent = 0;
+    return this.drain(batch, this.#pacer);
   }
 }
 

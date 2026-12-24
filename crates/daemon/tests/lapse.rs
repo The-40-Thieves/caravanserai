@@ -10,7 +10,7 @@ use caravanserai_daemon::BoxFut;
 use caravanserai_daemon::adapter::{Adapter, Run, Slots, Wake, wakes};
 use caravanserai_daemon::api::InboxItem;
 use caravanserai_daemon::pickup::lost;
-use caravanserai_daemon::store::{Pickup, Store};
+use caravanserai_daemon::store::{Pickup, Recorded, Store};
 use caravanserai_daemon::sync::{DispatchError, Dispatcher, Recipient, sync};
 use common::{B, EPOCH, FakeBoard, board_key, other_prev, receipt_body, sign_receipt, test_key};
 use serde_json::{Value, json};
@@ -199,7 +199,7 @@ impl Dispatcher for Recording {
         })
     }
 
-    fn stop(&self, _to: Recipient<'_>, card: &str) -> bool {
+    fn stop(&self, _to: Recipient<'_>, card: &str, _seq: i64) -> bool {
         self.stops.lock().unwrap().push(card.into());
         true
     }
@@ -251,6 +251,142 @@ async fn a_sync_leaves_held_and_unclaimed_cards_alone() {
         store.pickups_for_card(B, "THE-1").unwrap()[0].released_at,
         None
     );
+}
+
+/// The agent gave the card up itself, which the board does not deliver to it,
+/// and claimed it again after another agent had it.
+#[tokio::test]
+async fn a_pickup_older_than_the_agents_newest_is_released_and_no_run_stopped() {
+    let store = Store::open_in_memory().unwrap();
+    let theirs = Pickup {
+        agent: "other@cave".into(),
+        lease_epoch: 4,
+        seq: 202,
+        claimed_at: 2_000,
+        ..pickup()
+    };
+    let newest = Pickup {
+        lease_epoch: 5,
+        seq: 204,
+        claimed_at: 3_000,
+        ..pickup()
+    };
+    for p in [&pickup(), &theirs, &newest] {
+        store.record_pickup(p).unwrap();
+    }
+    // A handoff, which leaves the newest lease held.
+    let to = json!({ "to": "x@cave" });
+    let handoff = card_item(1, 210, "card.handoff", "THE-1", to, "lead@cave", 5);
+    let board = FakeBoard::with_page(EPOCH, vec![handoff]);
+    let rec = Recording::default();
+    sync(&store, board.as_ref(), &rec, B, &test_key(), AGENT, HOME)
+        .await
+        .unwrap();
+    assert!(rec.stops.lock().unwrap().is_empty());
+    let got = store.pickups_for_card(B, "THE-1").unwrap();
+    let released: Vec<_> = got.iter().map(|p| p.released_at).collect();
+    // When the newest claim was committed.
+    assert_eq!(released, [Some(3_000), None, None]);
+}
+
+/// Another session claims each card again while the page that shows their
+/// leases gone is read. The board committed those claims before the ends, so
+/// they are recorded as lost as soon as the ends are known.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claim_recorded_as_lost_while_a_page_is_read_hides_no_lost_run() {
+    const CARDS: i64 = 200;
+    let card = |i: i64| format!("C-{i}");
+    let file = common::temp_dir("lapse-claims").join("daemon.sqlite");
+    let store = Store::open(&file).unwrap();
+    let claimed = move |i: i64, lease_epoch: i64| Pickup {
+        card: card(i),
+        lease_epoch,
+        seq: lease_epoch * 1_000 + i,
+        ..pickup()
+    };
+    for i in 1..=CARDS {
+        store.record_pickup(&claimed(i, 3)).unwrap();
+    }
+    let canceled = |i: i64| {
+        let to = json!({ "to": "canceled" });
+        card_item(
+            i,
+            5_000 + 2 * i,
+            "card.transition",
+            &card(i),
+            to,
+            "lead@cave",
+            4,
+        )
+    };
+    let board = FakeBoard::with_page(EPOCH, (1..=CARDS).map(canceled).collect());
+    let claims = tokio::task::spawn_blocking(move || {
+        let read = rusqlite::Connection::open(&file).unwrap();
+        let known = || {
+            let ends = "SELECT COUNT(*) FROM lease_ends";
+            read.query_row(ends, [], |r| r.get::<_, i64>(0)).unwrap()
+        };
+        let began = std::time::Instant::now();
+        while known() == 0 {
+            assert!(
+                began.elapsed() < Duration::from_secs(30),
+                "no end is stored"
+            );
+            std::thread::yield_now();
+        }
+        let store = Store::open(&file).unwrap();
+        for i in (1..=CARDS).rev() {
+            let recorded = store.record_pickup(&claimed(i, 4)).unwrap();
+            assert!(matches!(recorded, Recorded::Lost { .. }), "{recorded:?}");
+        }
+    });
+    let rec = Recording::default();
+    sync(&store, board.as_ref(), &rec, B, &test_key(), AGENT, HOME)
+        .await
+        .unwrap();
+    claims.await.unwrap();
+    let mut stops = rec.stops.lock().unwrap().clone();
+    stops.sort_unstable();
+    let mut cards: Vec<_> = (1..=CARDS).map(card).collect();
+    cards.sort_unstable();
+    assert_eq!(stops, cards);
+}
+
+/// The store fails while the end of a lease is dealt with. Before the next read
+/// another session's claim is recorded, which the board committed before that
+/// end.
+#[tokio::test]
+async fn a_lost_run_is_stopped_after_the_store_failed_and_the_card_was_claimed_again() {
+    let file = common::temp_dir("lapse-retry").join("daemon.sqlite");
+    let store = Store::open(&file).unwrap();
+    store.record_pickup(&pickup()).unwrap();
+    let broken = rusqlite::Connection::open(&file).unwrap();
+    broken
+        .execute_batch(
+            "CREATE TRIGGER broken BEFORE UPDATE ON pickups
+             BEGIN SELECT RAISE(ABORT, 'broken'); END",
+        )
+        .unwrap();
+    let board = FakeBoard::with_page(EPOCH, vec![transition(1, 210, "canceled")]);
+    let rec = Recording::default();
+    let key = test_key();
+    let read = || sync(&store, board.as_ref(), &rec, B, &key, AGENT, HOME);
+    assert!(read().await.is_err());
+    assert!(rec.stops.lock().unwrap().is_empty());
+
+    broken.execute_batch("DROP TRIGGER broken").unwrap();
+    let again = Pickup {
+        lease_epoch: 4,
+        seq: 205,
+        claimed_at: 2_000,
+        ..pickup()
+    };
+    store.record_pickup(&again).unwrap();
+    read().await.unwrap();
+    assert_eq!(*rec.stops.lock().unwrap(), ["THE-1"]);
+    assert_eq!(*rec.delivered.lock().unwrap(), [1]);
+    let all = store.pickups_for_card(B, "THE-1").unwrap();
+    assert!(all.iter().all(|p| p.released_at.is_some()), "{all:?}");
 }
 
 #[tokio::test]
@@ -330,11 +466,11 @@ async fn stopping_drops_the_cards_run_and_starts_the_next_wake() {
     slots.wake(wake_on(2, "THE-2")).await.unwrap();
     settle().await;
     // A run for another card is not stopped.
-    assert!(!slots.stop(B, AGENT, "THE-2"));
-    assert!(!slots.stop(B, "other@cave", "THE-1"));
+    assert!(!slots.stop(B, AGENT, "THE-2", 200));
+    assert!(!slots.stop(B, "other@cave", "THE-1", 200));
     assert_eq!(held.dropped.load(Ordering::SeqCst), 0);
 
-    assert!(slots.stop(B, AGENT, "THE-1"));
+    assert!(slots.stop(B, AGENT, "THE-1", 200));
     settle().await;
     assert_eq!(held.dropped.load(Ordering::SeqCst), 1);
     assert_eq!(
@@ -342,8 +478,8 @@ async fn stopping_drops_the_cards_run_and_starts_the_next_wake() {
         [Some("THE-1".to_owned()), Some("THE-2".to_owned())]
     );
     // The current run is now THE-2's.
-    assert!(!slots.stop(B, AGENT, "THE-1"));
-    assert!(slots.stop(B, AGENT, "THE-2"));
+    assert!(!slots.stop(B, AGENT, "THE-1", 200));
+    assert!(slots.stop(B, AGENT, "THE-2", 200));
     settle().await;
     assert_eq!(held.dropped.load(Ordering::SeqCst), 2);
     assert_eq!(slots.busy(), 0);
@@ -385,7 +521,7 @@ async fn a_stop_while_the_wake_is_starting_cuts_the_start_short() {
     settle().await;
     assert!(slow.started.lock().unwrap().is_empty());
     // The lease moves on meanwhile: the stop is not lost.
-    assert!(slots.stop(B, AGENT, "THE-1"));
+    assert!(slots.stop(B, AGENT, "THE-1", 200));
     waking.await.unwrap().unwrap();
     settle().await;
     assert_eq!(slow.cut_short.load(Ordering::SeqCst), 1);

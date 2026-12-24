@@ -5,8 +5,9 @@
 //! the limit is on the connection's endpoint ID, and is asked before a frame
 //! is read or its signature checked.
 //!
-//! A peer can also open streams and never finish them, so the frames still
-//! being read are counted and capped too.
+//! A peer can also open streams and never finish them, or never read a
+//! reply, so the frames still open are counted and capped too: from the
+//! stream's start until its reply was delivered or given up.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -14,9 +15,9 @@ use std::time::{Duration, Instant};
 /// Frames per second from one peer, and the most it may send at once.
 pub const FRAMES_PER_SECOND: f64 = 200.0;
 
-/// The most frames from one peer being read at once: every stream iroh lets
-/// one connection hold open, 100 of each kind.
-pub const MAX_READING: usize = 200;
+/// The most frames from one peer open at once: every stream iroh lets one
+/// connection hold open, 100 of each kind.
+pub const MAX_OPEN_PER_MACHINE: usize = 200;
 
 /// How often buckets that have filled up again are forgotten.
 const SWEEP: Duration = Duration::from_secs(1);
@@ -25,8 +26,8 @@ const SWEEP: Duration = Duration::from_secs(1);
 struct Bucket {
     tokens: f64,
     at: Instant,
-    /// Frames admitted and not yet read to the end.
-    reading: usize,
+    /// Frames admitted and not yet done with.
+    open: usize,
 }
 
 /// One token bucket per peer.
@@ -34,31 +35,31 @@ struct Bucket {
 pub struct FrameRate {
     per_second: f64,
     burst: f64,
-    max_reading: usize,
+    max_open: usize,
     buckets: HashMap<String, Bucket>,
     swept: Option<Instant>,
 }
 
 impl Default for FrameRate {
     fn default() -> Self {
-        Self::new(FRAMES_PER_SECOND, FRAMES_PER_SECOND, MAX_READING)
+        Self::new(FRAMES_PER_SECOND, FRAMES_PER_SECOND, MAX_OPEN_PER_MACHINE)
     }
 }
 
 impl FrameRate {
-    pub fn new(per_second: f64, burst: f64, max_reading: usize) -> Self {
+    pub fn new(per_second: f64, burst: f64, max_open: usize) -> Self {
         FrameRate {
             per_second,
             burst,
-            max_reading,
+            max_open,
             buckets: HashMap::new(),
             swept: None,
         }
     }
 
     /// Take one frame from `peer`'s allowance at `now`. `false`: it is over
-    /// its rate, or has too many frames unfinished, so drop the frame. After
-    /// `true`, call [`FrameRate::read`] once the frame is read or given up.
+    /// its rate, or has too many frames open, so drop the frame. After `true`,
+    /// call [`FrameRate::done`] once the frame is done with.
     pub fn allow(&mut self, peer: &str, now: Instant) -> bool {
         if self
             .swept
@@ -70,23 +71,28 @@ impl FrameRate {
         let bucket = self.buckets.entry(peer.to_owned()).or_insert(Bucket {
             tokens: burst,
             at: now,
-            reading: 0,
+            open: 0,
         });
         bucket.tokens = refilled(bucket, per_second, burst, now);
         bucket.at = now;
-        if bucket.tokens < 1.0 || bucket.reading >= self.max_reading {
+        if bucket.tokens < 1.0 || bucket.open >= self.max_open {
             return false;
         }
         bucket.tokens -= 1.0;
-        bucket.reading += 1;
+        bucket.open += 1;
         true
     }
 
-    /// One of `peer`'s admitted frames is no longer being read.
-    pub fn read(&mut self, peer: &str) {
+    /// One of `peer`'s admitted frames is done with.
+    pub fn done(&mut self, peer: &str) {
         if let Some(b) = self.buckets.get_mut(peer) {
-            b.reading = b.reading.saturating_sub(1);
+            b.open = b.open.saturating_sub(1);
         }
+    }
+
+    /// `peer`'s open frames.
+    pub fn open(&self, peer: &str) -> usize {
+        self.buckets.get(peer).map_or(0, |b| b.open)
     }
 
     /// Peers with a bucket now.
@@ -105,7 +111,7 @@ impl FrameRate {
         self.swept = Some(now);
         let (per_second, burst) = (self.per_second, self.burst);
         self.buckets
-            .retain(|_, b| b.reading > 0 || refilled(b, per_second, burst, now) < burst);
+            .retain(|_, b| b.open > 0 || refilled(b, per_second, burst, now) < burst);
         if self.buckets.capacity() > 4 * self.buckets.len().max(64) {
             self.buckets.shrink_to_fit();
         }
@@ -148,7 +154,7 @@ mod tests {
         let t = Instant::now();
         for i in 0..1_000 {
             assert!(rate.allow(&format!("once-{i}"), t));
-            rate.read(&format!("once-{i}"));
+            rate.done(&format!("once-{i}"));
         }
         while rate.allow("busy", t) {}
         assert_eq!(rate.len(), 1_001);
@@ -164,7 +170,7 @@ mod tests {
         let t = Instant::now();
         for i in 0..1_000 {
             assert!(rate.allow(&format!("once-{i}"), t));
-            rate.read(&format!("once-{i}"));
+            rate.done(&format!("once-{i}"));
         }
         rate.sweep(t + Duration::from_secs(2));
         assert!(rate.is_empty());
@@ -172,7 +178,7 @@ mod tests {
     }
 
     #[test]
-    fn unfinished_frames_are_capped_and_outlive_a_sweep() {
+    fn open_frames_are_capped_and_outlive_a_sweep() {
         let mut rate = FrameRate::new(200.0, 200.0, 2);
         let t = Instant::now();
         assert!(rate.allow("a", t) && rate.allow("a", t));
@@ -181,7 +187,7 @@ mod tests {
         rate.sweep(t);
         assert!(!rate.allow("a", t));
         assert!(rate.allow("b", t));
-        rate.read("a");
+        rate.done("a");
         assert!(rate.allow("a", t));
     }
 
@@ -205,12 +211,12 @@ mod tests {
             let now = start + Duration::from_millis(ms);
             if ms == 2_000 {
                 for _ in 0..200 {
-                    rate.read("a");
+                    rate.done("a");
                     insert(ms);
                 }
             }
             while rate.allow("a", now) {
-                rate.read("a");
+                rate.done("a");
                 most = most.max(insert(ms));
             }
         }

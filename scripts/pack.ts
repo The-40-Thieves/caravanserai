@@ -1,12 +1,14 @@
 // Build the publishable board packages (THE-2023, design/0004 section 1).
 //
-//   bun scripts/pack.ts [outDir]
+//   bun scripts/pack.ts [outDir] [--version <version>] [--tarballs <dir>]
 //
 // Writes one npm package directory per workspace package to `outDir`
 // (default `dist/npm`): compiled JavaScript and type declarations, one file
 // per source file, a package.json with the published name, and for core the
 // release wasm build. Nothing under `packages/` changes: the workspace names
 // `@caravanserai/*` become `@the-40-thieves/caravanserai-*` here.
+// `--version` refuses to build unless every package is at that version, and
+// `--tarballs` also packs each package into `dir`, as npm publishes it.
 //
 // Needs the release wasm build first:
 //   cargo build --locked -p caravanserai-core-wasm --target wasm32-unknown-unknown --release
@@ -212,6 +214,30 @@ export function pack(outDir: string): Record<string, string> {
   return dirs;
 }
 
+/** The file name `bun pm pack` gives a package's tarball. */
+export function tarballName(pkg: string): string {
+  return `${publishedName(pkg).slice(1).replace("/", "-")}-${readManifest(pkg).version}.tgz`;
+}
+
+/** Pack built package directories (from `pack`) into tarballs in `outDir`, emptied first. */
+export function packTarballs(dirs: Record<string, string>, outDir: string): void {
+  rmSync(outDir, { recursive: true, force: true });
+  mkdirSync(outDir, { recursive: true });
+  for (const pkg of PACKAGES) {
+    const r = Bun.spawnSync(["bun", "pm", "pack", "--quiet", "--destination", outDir], { cwd: dirs[pkg], stdout: "inherit", stderr: "inherit" });
+    if (r.exitCode !== 0) throw new Error(`${pkg}: bun pm pack failed with exit code ${r.exitCode}`);
+  }
+}
+
+/** Each package's tarball in `dir`, which must hold one per package at its version and nothing else. */
+export function findTarballs(dir: string): Record<string, string> {
+  const expected = Object.fromEntries(PACKAGES.map((pkg) => [pkg, tarballName(pkg)]));
+  const found = readdirSync(dir).sort();
+  const wanted = Object.values(expected).sort();
+  if (found.join() !== wanted.join()) throw new Error(`expected ${wanted.join(", ")} in ${dir}, found ${found.join(", ") || "nothing"}`);
+  return Object.fromEntries(PACKAGES.map((pkg) => [pkg, join(dir, expected[pkg]!)]));
+}
+
 /** Throw unless every package is at `version` (a release tag names one version for all). */
 export function checkVersion(version: string): void {
   const off = PACKAGES.filter((pkg) => readManifest(pkg).version !== version);
@@ -229,7 +255,15 @@ if (import.meta.main) {
     checkVersion(version);
     args.splice(at, 2);
   }
+  const t = args.indexOf("--tarballs");
+  let tarballs: string | undefined;
+  if (t !== -1) {
+    if (args[t + 1] === undefined) throw new Error("--tarballs needs a directory");
+    tarballs = resolve(args[t + 1]!);
+    args.splice(t, 2);
+  }
   const out = resolve(args[0] ?? join(ROOT, "dist/npm"));
   const dirs = pack(out);
+  if (tarballs !== undefined) packTarballs(dirs, tarballs);
   for (const [pkg, dir] of Object.entries(dirs)) console.log(`${publishedName(pkg)}: ${relative(process.cwd(), dir)}`);
 }

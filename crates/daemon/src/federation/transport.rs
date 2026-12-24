@@ -10,8 +10,9 @@
 //! Every frame received passes [`check_frame`] (checks 1, 3, 4, 5, the
 //! board half of 7, and 9), then check 2 (`from` is the connection's iroh
 //! endpoint) and check 6 (`(from, id)` not seen in the last 600 seconds).
-//! A peer over its frame rate, or with too many frames unfinished
-//! ([`super::rate`]), has its streams dropped unread, before any of these.
+//! Before any of these, [`super::admit`] decides whether the connection and
+//! the frame are taken at all; a frame over a limit is dropped unread. A
+//! frame counts as open until its reply was delivered or given up.
 //! A reply also passes check 8 against the request it answers: from the
 //! machine asked, `re` naming the request, and a receipt or home record
 //! that verifies against the board key.
@@ -24,10 +25,13 @@ use caravanserai_core::federation::{
     Frame, FrameType, MAX_FRAME_BYTES, QueryTool, Seen, check_frame, frame, verify_reply,
 };
 use caravanserai_core::jcs;
-use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
+use iroh::endpoint::{Connection, Incoming, RecvStream, SendStream, presets};
 use iroh::{Endpoint, EndpointAddr, PublicKey, RelayMode};
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
+use super::admit::{Admission, Limits, Stats};
+use super::handshakes::{Handshakes, Source};
 use super::rate::FrameRate;
 use super::{ALPN, Machine, endpoint_of, key_id_of};
 use crate::BoxFut;
@@ -49,6 +53,8 @@ pub trait Handler: Send + Sync {
     fn request(&self, frame: Frame) -> BoxFut<'_, Option<jcs::Value>>;
     /// A checked `event`.
     fn event(&self, frame: Frame) -> BoxFut<'_, ()>;
+    /// Called about once a minute, to forget what has expired.
+    fn sweep(&self) {}
 }
 
 /// Why a request got no reply this machine accepts.
@@ -84,19 +90,49 @@ impl Default for BindOptions {
     }
 }
 
-/// A frame being read, counted against its peer until this is dropped.
-struct Reading {
+/// An accepted connection, counted until this is dropped.
+struct Accepted {
     federation: Arc<Federation>,
-    peer: String,
+    id: u64,
+    machine: String,
+    evict: Arc<Notify>,
 }
 
-impl Drop for Reading {
+impl Drop for Accepted {
+    fn drop(&mut self) {
+        self.federation.admission().disconnect(self.id);
+    }
+}
+
+/// An admitted frame, counted until this is dropped: when its reply was
+/// delivered or given up, or at any earlier end.
+struct Admitted {
+    federation: Arc<Federation>,
+    conn: u64,
+    machine: String,
+    known: bool,
+}
+
+impl Admitted {
+    /// How long the machine may take to send the frame, or to take the
+    /// reply. Asked again for the reply: the machine may be known by then.
+    fn timeout(&self) -> Duration {
+        let admission = self.federation.admission();
+        if self.known || admission.is_known(&self.machine, Instant::now()) {
+            self.federation.timeout
+        } else {
+            self.federation
+                .timeout
+                .min(admission.limits().unknown_frame_timeout)
+        }
+    }
+}
+
+impl Drop for Admitted {
     fn drop(&mut self) {
         self.federation
-            .rate
-            .lock()
-            .expect("rate lock")
-            .read(&self.peer);
+            .admission()
+            .done(self.conn, &self.machine, self.known, Instant::now());
     }
 }
 
@@ -108,9 +144,10 @@ pub struct Federation {
     endpoint: Endpoint,
     machine: Arc<Machine>,
     seen: Mutex<Seen>,
-    /// Frames each peer may still send. Asked for every stream a peer opens,
-    /// not for the reply to a request this machine sent.
-    rate: Mutex<FrameRate>,
+    /// What peers may still open here: connections to this machine and the
+    /// streams on them, not the reply to a request this machine sent.
+    admission: Mutex<Admission>,
+    handshakes: Mutex<Handshakes>,
     /// Open connections by remote endpoint, reused across requests. The
     /// map's lock is held only to find a peer's slot; a dial holds that
     /// peer's slot alone, so a slow or unreachable machine delays no other.
@@ -146,7 +183,8 @@ impl Federation {
             endpoint,
             machine,
             seen: Mutex::new(Seen::new()),
-            rate: Mutex::new(FrameRate::default()),
+            admission: Mutex::new(Admission::new(Limits::default())),
+            handshakes: Mutex::new(Handshakes::default()),
             conns: Mutex::new(HashMap::new()),
             addrs: Mutex::new(HashMap::new()),
             timeout: REQUEST_TIMEOUT,
@@ -167,7 +205,29 @@ impl Federation {
     /// Another frame rate per peer, for tests.
     #[doc(hidden)]
     pub fn set_frame_rate(&self, rate: FrameRate) {
-        *self.rate.lock().expect("rate lock") = rate;
+        self.admission().set_rate(rate);
+    }
+
+    /// Other limits, for tests. Set them before [`Federation::serve`].
+    #[doc(hidden)]
+    pub fn set_limits(&self, limits: Limits) {
+        *self.admission() = Admission::new(limits);
+    }
+
+    /// What is open now, for tests.
+    #[doc(hidden)]
+    pub fn stats(&self) -> Stats {
+        self.admission().stats()
+    }
+
+    /// The handshakes in progress, for tests.
+    #[doc(hidden)]
+    pub fn handshakes(&self) -> usize {
+        self.handshakes.lock().expect("handshakes lock").count()
+    }
+
+    fn admission(&self) -> std::sync::MutexGuard<'_, Admission> {
+        self.admission.lock().expect("admission lock")
     }
 
     /// Another replay table, for tests.
@@ -201,74 +261,124 @@ impl Federation {
                     incoming = me.endpoint.accept() => incoming,
                     _ = sweep.tick() => {
                         me.sweep();
+                        handler.sweep();
                         continue;
                     }
                 };
                 let Some(incoming) = incoming else { break };
-                let me = me.clone();
-                let handler = handler.clone();
-                tokio::spawn(async move {
-                    let conn = match incoming.await {
-                        Ok(conn) => conn,
-                        Err(e) => {
-                            tracing::debug!(error = %e, "an incoming iroh connection failed");
-                            return;
-                        }
-                    };
-                    me.serve_connection(conn, handler).await;
-                });
+                me.handshake(incoming, &handler);
             }
         })
     }
 
+    /// Start one handshake, and serve the connection when it is done.
+    fn handshake(self: &Arc<Self>, incoming: Incoming, handler: &Arc<dyn Handler>) {
+        let (max, unvalidated, timeout) = {
+            let admission = self.admission();
+            let limits = admission.limits();
+            (
+                limits.handshakes,
+                limits.unvalidated_handshakes,
+                limits.handshake_timeout,
+            )
+        };
+        let validated = incoming.remote_addr_validated();
+        let source = Source::of(&incoming.remote_addr());
+        let mut running = self.handshakes.lock().expect("handshakes lock");
+        if !validated && running.count() >= unvalidated {
+            // Costs nothing here until the sender comes back with the token.
+            let _ = incoming.retry();
+            return;
+        }
+        running.make_room(max, &source);
+        let (me, handler) = (self.clone(), handler.clone());
+        let task = tokio::spawn(async move {
+            match tokio::time::timeout(timeout, incoming.into_future()).await {
+                Ok(Ok(conn)) => {
+                    tokio::spawn(me.serve_connection(conn, handler));
+                }
+                Ok(Err(e)) => tracing::debug!(error = %e, "an incoming iroh connection failed"),
+                Err(_) => tracing::debug!("an incoming iroh connection took too long"),
+            }
+        });
+        running.push(source, validated, task.abort_handle());
+    }
+
     async fn serve_connection(self: Arc<Self>, conn: Connection, handler: Arc<dyn Handler>) {
-        let remote = key_id_of(&conn.remote_id());
+        let Some(accepted) = self.accept(&conn) else {
+            conn.close(0u32.into(), b"no room");
+            return;
+        };
+        let idle = tokio::time::sleep(Duration::ZERO);
+        tokio::pin!(idle);
         loop {
             tokio::select! {
                 bi = conn.accept_bi() => match bi {
                     Ok((send, recv)) => {
                         // Dropping both ends the stream with no reply.
-                        let Some(reading) = self.allow(&remote) else {
+                        let Some(admitted) = self.admit(&accepted) else {
                             continue;
                         };
-                        tokio::spawn(self.clone().on_request(reading, send, recv, handler.clone()));
+                        tokio::spawn(self.clone().on_request(admitted, send, recv, handler.clone()));
                     }
                     Err(_) => break,
                 },
                 uni = conn.accept_uni() => match uni {
                     Ok(recv) => {
-                        let Some(reading) = self.allow(&remote) else {
+                        let Some(admitted) = self.admit(&accepted) else {
                             continue;
                         };
-                        tokio::spawn(self.clone().on_event(reading, recv, handler.clone()));
+                        tokio::spawn(self.clone().on_event(admitted, recv, handler.clone()));
                     }
                     Err(_) => break,
                 },
+                () = accepted.evict.notified() => break,
+                () = &mut idle => {
+                    let now = Instant::now();
+                    match self.admission().idle(accepted.id, now) {
+                        Some(left) => idle.as_mut().reset((now + left).into()),
+                        None => break,
+                    }
+                }
             }
         }
+        // The peer dials again when it has something to send.
+        conn.close(0u32.into(), b"idle");
     }
 
-    /// Admit another frame from `remote`, or `None` to drop it.
-    fn allow(self: &Arc<Self>, remote: &str) -> Option<Reading> {
-        let ok = self
-            .rate
-            .lock()
-            .expect("rate lock")
-            .allow(remote, Instant::now());
-        if !ok {
-            tracing::debug!(%remote, "dropped a frame: the peer is over its frame limits");
+    /// Count a new connection, or `None` when there is no room for it.
+    fn accept(self: &Arc<Self>, conn: &Connection) -> Option<Accepted> {
+        let machine = key_id_of(&conn.remote_id());
+        let Some((id, evict)) = self.admission().connect(&machine, Instant::now()) else {
+            tracing::debug!(remote = %machine, "refused a connection: too many are open");
             return None;
-        }
-        Some(Reading {
+        };
+        Some(Accepted {
             federation: self.clone(),
-            peer: remote.to_owned(),
+            id,
+            machine,
+            evict,
+        })
+    }
+
+    /// Admit another frame on a connection, or `None` to drop it.
+    fn admit(self: &Arc<Self>, on: &Accepted) -> Option<Admitted> {
+        let Some(known) = self.admission().admit(on.id, Instant::now()) else {
+            tracing::debug!(remote = %on.machine, "dropped a frame: over the frame limits");
+            return None;
+        };
+        Some(Admitted {
+            federation: self.clone(),
+            conn: on.id,
+            machine: on.machine.clone(),
+            known,
         })
     }
 
     /// Read an admitted frame to its end. `None` when the stream fails, is
-    /// too long, or is not finished in the time its sender would wait.
-    async fn read(&self, recv: &mut RecvStream, _reading: Reading) -> Option<Vec<u8>> {
-        tokio::time::timeout(self.timeout, recv.read_to_end(READ_LIMIT))
+    /// too long, or is not finished in time.
+    async fn read(&self, recv: &mut RecvStream, admitted: &Admitted) -> Option<Vec<u8>> {
+        tokio::time::timeout(admitted.timeout(), recv.read_to_end(READ_LIMIT))
             .await
             .ok()?
             .ok()
@@ -276,13 +386,25 @@ impl Federation {
 
     /// Forget what is kept for peers that went quiet.
     fn sweep(&self) {
-        self.rate.lock().expect("rate lock").sweep(Instant::now());
+        self.admission().sweep(Instant::now());
         self.seen.lock().expect("seen lock").expire(crate::now_ms());
+        // A slot only the map holds, with no open connection in it.
+        self.conns.lock().expect("conns lock").retain(|_, slot| {
+            Arc::strong_count(slot) > 1
+                || slot
+                    .try_lock()
+                    .is_ok_and(|c| c.as_ref().is_some_and(|c| c.close_reason().is_none()))
+        });
     }
 
     /// Checks 1 to 6 on a frame `remote` sent on a stream it opened.
-    fn check(&self, bytes: &[u8], remote: &str) -> Result<Frame, String> {
-        self.check_with(bytes, remote, Seen::insert)
+    fn check(&self, bytes: &[u8], admitted: &Admitted) -> Result<Frame, String> {
+        let insert = if admitted.known {
+            Seen::insert
+        } else {
+            Seen::insert_unknown
+        };
+        self.check_with(bytes, &admitted.machine, insert)
     }
 
     /// Checks 1 to 6 on what `remote` sent back on a stream opened here.
@@ -316,57 +438,81 @@ impl Federation {
 
     async fn on_request(
         self: Arc<Self>,
-        reading: Reading,
+        admitted: Admitted,
         mut send: SendStream,
         mut recv: RecvStream,
         handler: Arc<dyn Handler>,
     ) {
-        let reply = async {
-            let remote = reading.peer.clone();
-            let bytes = self.read(&mut recv, reading).await?;
-            let frame = match self.check(&bytes, &remote) {
-                Ok(f) => f,
-                Err(reason) => {
-                    tracing::debug!(%remote, %reason, "dropped a frame");
-                    return None;
-                }
-            };
-            let kind = match frame.kind {
-                FrameType::Forward => FrameType::Result,
-                FrameType::Query => FrameType::Answer,
-                other => {
-                    tracing::debug!(%remote, kind = other.as_str(), "dropped a frame that is not a request");
-                    return None;
-                }
-            };
-            let (to, board) = (frame.from.clone(), frame.board.clone());
-            let body = handler.request(frame).await?;
-            let id = ulid::Ulid::new().to_string();
-            // Full path: the local `frame` is the request being answered.
-            let unsigned =
-                caravanserai_core::federation::frame(kind, self.key_id(), &to, &board, &id, body);
-            Some(self.machine.signer().sign(unsigned))
-        }
-        .await;
-        if let Some(text) = reply {
+        let Some(text) = self.answer(&admitted, &mut recv, handler).await else {
+            // An empty finish is "no reply". Nothing is kept for it here.
+            drop(admitted);
+            let _ = send.finish();
+            return;
+        };
+        // The frame stays counted until the peer has the reply, so a peer
+        // that does not read one cannot make replies pile up here.
+        let sent = tokio::time::timeout(admitted.timeout(), async {
             let _ = send.write_all(text.as_bytes()).await;
+            let _ = send.finish();
+            let _ = send.stopped().await;
+        })
+        .await;
+        if sent.is_err() {
+            // Only a reset frees what is still unsent.
+            let _ = send.reset(0u32.into());
         }
-        // An empty finish is "no reply".
-        let _ = send.finish();
-        let _ = send.stopped().await;
+    }
+
+    /// Read one request, check it and have it answered. `None`: no reply.
+    async fn answer(
+        &self,
+        admitted: &Admitted,
+        recv: &mut RecvStream,
+        handler: Arc<dyn Handler>,
+    ) -> Option<String> {
+        let remote = admitted.machine.as_str();
+        let bytes = self.read(recv, admitted).await?;
+        let frame = match self.check(&bytes, admitted) {
+            Ok(f) => f,
+            Err(reason) => {
+                tracing::debug!(%remote, %reason, "dropped a frame");
+                return None;
+            }
+        };
+        let kind = match frame.kind {
+            FrameType::Forward => FrameType::Result,
+            FrameType::Query => FrameType::Answer,
+            other => {
+                tracing::debug!(%remote, kind = other.as_str(), "dropped a frame that is not a request");
+                return None;
+            }
+        };
+        let (to, board) = (frame.from.clone(), frame.board.clone());
+        // Any machine may ask for a home record, so an answer to that says
+        // nothing about peer policy.
+        let judged = frame.tool() != Some(QueryTool::Home);
+        let body = handler.request(frame).await?;
+        if judged && is_ok(&body) {
+            self.admission().note_known(remote, Instant::now());
+        }
+        let id = ulid::Ulid::new().to_string();
+        // Full path: the local `frame` is the request being answered.
+        let unsigned =
+            caravanserai_core::federation::frame(kind, self.key_id(), &to, &board, &id, body);
+        Some(self.machine.signer().sign(unsigned))
     }
 
     async fn on_event(
         self: Arc<Self>,
-        reading: Reading,
+        admitted: Admitted,
         mut recv: RecvStream,
         handler: Arc<dyn Handler>,
     ) {
-        let remote = reading.peer.clone();
-        let Some(bytes) = self.read(&mut recv, reading).await else {
+        let remote = admitted.machine.as_str();
+        let Some(bytes) = self.read(&mut recv, &admitted).await else {
             return;
         };
-        match self.check(&bytes, &remote) {
+        match self.check(&bytes, &admitted) {
             Ok(frame) if frame.kind == FrameType::Event => handler.event(frame).await,
             Ok(frame) => {
                 tracing::debug!(%remote, kind = frame.kind.as_str(), "dropped a frame on an event stream");
@@ -424,8 +570,11 @@ impl Federation {
     ) -> Result<Frame, RequestError> {
         let peer = endpoint_of(to)
             .ok_or_else(|| RequestError::Unreachable(format!("{to} is not a machine key_id")))?;
-        let home_query =
-            kind == FrameType::Query && body_str(&body, "tool") == Some(QueryTool::Home.as_str());
+        // What the answer to a query must look like (check 8).
+        let asked = match kind {
+            FrameType::Query => body_str(&body, "tool").and_then(QueryTool::parse),
+            _ => None,
+        };
         let expected = match kind {
             FrameType::Forward => FrameType::Result,
             FrameType::Query => FrameType::Answer,
@@ -477,8 +626,11 @@ impl Federation {
                     "check 8: not the reply to this request".into(),
                 ));
             }
-            verify_reply(&reply, board_key, home_query)
+            verify_reply(&reply, board_key, asked)
                 .map_err(|d| RequestError::Dropped(d.to_string()))?;
+            // This machine calls it, so its events are wanted: they must not
+            // have to share an allowance with machines nobody here knows.
+            self.admission().note_known(to, Instant::now());
             return Ok(reply);
         }
         Err(RequestError::Unreachable(last))
@@ -544,6 +696,11 @@ impl Federation {
     pub async fn close(&self) {
         self.endpoint.close().await;
     }
+}
+
+/// Whether a reply body carries an outcome, not an error.
+fn is_ok(body: &jcs::Value) -> bool {
+    matches!(body, jcs::Value::Object(m) if m.iter().any(|(k, _)| k == "receipt" || k == "result"))
 }
 
 fn body_str<'a>(body: &'a jcs::Value, name: &str) -> Option<&'a str> {

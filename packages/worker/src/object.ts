@@ -9,13 +9,17 @@
 import { Board, checkKey, type Committed, movedTo, type Policy, type Store, storedHomeRecord } from "@caravanserai/core/board";
 import { Core, type Signer, type SqlValue } from "@caravanserai/core";
 import { type HostLimits, rateLimited } from "@caravanserai/core/admission";
+import { exportSize } from "@caravanserai/core/export-size";
 import { ULID } from "@caravanserai/core/ulid";
-import { createSealKey, isSealKey, openSeed, SealError, sealKeyOf, sealSeed } from "@caravanserai/core/seal";
+import { createSealKey, isSealKey, maxExportOf, openSeed, SealError, sealKeyOf, sealSeed, withMaxExport } from "@caravanserai/core/seal";
 import { Lifecycle, type LifecycleJobContext, type LifecycleJobOutcome } from "agents/lifecycle";
 import { DurableObject } from "cloudflare:workers";
 import { CLOSE, Hub, parseCursor } from "@caravanserai/core/hub";
+import { checkMaxExport } from "./export-size";
+import { limited } from "./limits";
 import type { BoardRpc } from "./rpc";
 import { RETRY_MS, type Settled, settle } from "./settle";
+import { attach, expiryMs, live, nextExpiry } from "./wake-expiry";
 
 export type { BoardRpc } from "./rpc";
 
@@ -24,20 +28,46 @@ type Json = Record<string, unknown>;
 interface Open {
   board: Board;
   now: () => number;
-  /** The policy's admission limits, for reads and wake streams. */
+  /** The board's admission limits, for reads and wake streams. */
   admission?: HostLimits;
+  hub: Hub;
 }
 
 /** The one job that expires leases: re-timed to the next lease on every change. */
 const EXPIRY_JOB = "lease-expiry";
-/** The header the Worker sets on a partyline upgrade, after authenticating it. */
+/** The one job that closes wake sockets whose token has expired: timed to the earliest expiry. */
+const WAKE_JOB = "wake-expiry";
+/** The longest the wake job waits: it looks again then, so no token's expiry sets an alarm out of range. */
+const WAKE_JOB_MAX_MS = 24 * 60 * 60 * 1_000;
+/** The headers the Worker sets on a partyline upgrade, after authenticating it: the agent, */
 export const AGENT_HEADER = "x-caravanserai-agent";
+/** and when its token expires (seconds since the Unix epoch), if it does. */
+export const EXPIRES_HEADER = "x-caravanserai-expires";
 
 export interface BoardObjectOptions<Env> {
   /** The compiled core (a wasm import under wrangler). Instantiated once per object. */
   wasm: WebAssembly.Module;
-  /** Host policy for a board. Standalone defaults: `standalonePolicy` in @caravanserai/standalone. */
+  /**
+   * Host policy for a board. Standalone defaults: `standalonePolicy` in
+   * @caravanserai/standalone. A policy without `admission` gets the
+   * hosted defaults (HOSTED_LIMITS in @caravanserai/core/admission).
+   */
   policy: (board: string, env: Env) => Policy;
+  /**
+   * `false` leaves a policy without `admission` unlimited. To change the
+   * limits instead, give the policy an `Admission` of its own.
+   */
+  admission?: false;
+  /**
+   * The largest export `move` hands over and `import` is meant for, in
+   * bytes: a board whose export would be larger refuses to move.
+   * `prepareImport` puts it in the key it returns, so a board's old home,
+   * on either host, refuses the move too. Default 8 MiB, which the memory
+   * of both homes' objects can carry; at most 31 MiB, since one RPC call
+   * or answer carries 32 MiB. Raise it only for a new home with memory to
+   * import it.
+   */
+  maxExportBytes?: number;
   /**
    * The receipt signer (spec section 14), when the deployment holds board
    * keys itself instead of a seed in each object. Boards created with it
@@ -127,11 +157,11 @@ export function closedSocket(code: number, reason: string): Response {
 export function boardObject<Env extends object = Cloudflare.Env>(options: BoardObjectOptions<Env>) {
   const report = options.onError ?? ((e, c) => console.error(`board ${c.board}: ${c.during} failed`, e));
   const warn = options.warn ?? ((m) => console.warn(m));
+  const maxExport = checkMaxExport(options.maxExportBytes);
 
   return class BoardObject extends DurableObject<Env> implements BoardRpc {
     readonly #lifecycle: Lifecycle<Env>;
     readonly #store: Store;
-    readonly #hub: Hub;
     #open: Open | undefined;
 
     constructor(ctx: DurableObjectState, env: Env) {
@@ -141,14 +171,10 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
         sql: (statement, params) => [...sql.exec(statement, ...params).raw()] as SqlValue[][],
         transaction: (fn) => ctx.storage.transactionSync(fn),
       };
-      this.#hub = new Hub(this.#store, (channel) => ctx.getWebSockets(channel), {
-        onError: (e) => report(e, { board: this.#name(), during: "wake" }),
-      });
       // partyline's heartbeat, answered without waking the object.
       ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
-      // The board's key: its signing seed ('seed') or the key id of the
-      // host's signer ('key'). Written once by create() and never replaced.
-      sql.exec("CREATE TABLE IF NOT EXISTS _cv_host (name TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID");
+      // No table is made here: anyone can ask for a board that does not
+      // exist, and that must store nothing.
       // Lifecycle owns the alarm and its job queue; fetch and the socket
       // handlers below stay this class's own.
       this.#lifecycle = Lifecycle.install<Env>(this);
@@ -162,22 +188,18 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
       const identity: Identity = options.signer
         ? { name: "key", value: options.signer(board, this.env).keyId }
         : { name: "seed", value: hex(crypto.getRandomValues(new Uint8Array(32))) };
-      this.#store.transaction(() => {
-        this.#store.sql("INSERT INTO _cv_host (name, value) VALUES (?, ?)", [identity.name, identity.value]);
-      });
-      let key: string;
       try {
-        ({ key } = this.#load(identity));
+        // In one transaction, so a failure leaves nothing behind and the
+        // board can be created again.
+        const { key } = this.#store.transaction(() => {
+          this.#hostRow("INSERT", identity.name, identity.value);
+          return this.#load(identity);
+        });
+        return { board, key };
       } catch (e) {
-        // Leave nothing behind, so the board can be created again. The key
-        // is the only row to remove: #load fails before init, or init fails
-        // and its transaction rolls back. The checkKey after init cannot
-        // throw here: a new board has no receipts to compare against.
         this.#open = undefined;
-        this.#store.transaction(() => this.#store.sql("DELETE FROM _cv_host WHERE name IN ('seed', 'key')", []));
         throw e;
       }
-      return { board, key };
     }
 
     async send(agent: string, envelope: unknown): Promise<Json> {
@@ -189,7 +211,7 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
     }
 
     async ack(agent: string, epoch: string, through: number): Promise<Json> {
-      return this.#with((o) => o.board.write({ op: "ack", agent, epoch, through }));
+      return this.#with((o) => this.#limitRead(o, agent) ?? o.board.write({ op: "ack", agent, epoch, through }));
     }
 
     async ready(agent: string, limit?: number): Promise<Json> {
@@ -197,7 +219,7 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
     }
 
     async cards(agent: string, query: { card?: string; state?: string; after_updated?: number; after?: string; limit?: number }): Promise<Json> {
-      return this.#with((o) => o.board.read({ op: "cards", agent, ...query }));
+      return this.#with((o) => this.#limitRead(o, agent) ?? o.board.read({ op: "cards", agent, ...query }));
     }
 
     async hosted(): Promise<boolean> {
@@ -217,7 +239,7 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
       // Unpaced: the caller asked for everything now.
       do settled = this.#settle(open, false);
       while (settled.state === "more");
-      await this.#schedule(settled.at);
+      await this.#schedule(EXPIRY_JOB, settled.at);
       return settled.state === "done" ? { ok: {} } : { host_error: "lease expiry failed; see onError" };
     }
 
@@ -234,9 +256,11 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
      * The board's newest home record (section 12.3), canonical JSON; null
      * for a board that is not hosted here. A live board signs its first one
      * for `locator`, this home's address; a moved board serves the stored
-     * record naming its new home, without its key.
+     * record naming its new home, without its key. With no `locator` only a
+     * record already signed is served: the first one fixes the board's home,
+     * so it is never signed for an address nobody configured.
      */
-    async home(locator: string): Promise<string | null> {
+    async home(locator?: string): Promise<string | null> {
       const stored = movedTo(this.#store) === undefined ? undefined : storedHomeRecord(this.#store);
       if (stored !== undefined) return stored;
       await this.#lifecycle.start();
@@ -244,6 +268,11 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
       if (!opened.open) {
         if (opened.refused.error === "wrong_board") return null;
         throw refused("home record", opened.refused);
+      }
+      if (locator === undefined) {
+        const record = storedHomeRecord(this.#store);
+        if (record !== undefined) return record;
+        throw refused("home record", { error: "no_origin", message: `board ${this.#name()} has no home record yet, and this deployment has no \`origin\` to sign one for` });
       }
       const res = opened.open.board.homeRecord(locator);
       const record = (res.ok as { record?: unknown } | undefined)?.record;
@@ -253,10 +282,11 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
 
     /**
      * Make the key a board moving here is sealed to (section 12.4 step 3,
-     * F-11) and return its public half, `x25519:<base64url>`, for the old
-     * home's move(). The private half stays in this object until import()
-     * succeeds. Repeating it returns the same key. Refused for a board this
-     * object already holds.
+     * F-11) and return its public half for the old home's move(), with the
+     * largest export this home takes: `x25519:<base64url>;max-export=<bytes>`.
+     * The private half stays in this object until import() succeeds.
+     * Repeating it returns the same key. Refused for a board this object
+     * already holds.
      */
     async prepareImport(): Promise<string> {
       await this.#lifecycle.start();
@@ -265,16 +295,17 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
         throw refused("prepare import", { error: "exists", message: `board ${board} already exists` });
       }
       const existing = this.#importSecret();
-      if (existing !== undefined) return sealKeyOf(existing);
+      if (existing !== undefined) return withMaxExport(sealKeyOf(existing), maxExport);
       const { secret } = await createSealKey();
       // Another call may have stored a key while this one made its own:
       // the first stored wins, and every call returns that one.
-      this.#store.transaction(() => this.#store.sql("INSERT OR IGNORE INTO _cv_host (name, value) VALUES ('import_key', ?)", [secret]));
-      return sealKeyOf(this.#importSecret()!);
+      this.#store.transaction(() => this.#hostRow("INSERT OR IGNORE", "import_key", secret));
+      return withMaxExport(sealKeyOf(this.#importSecret()!), maxExport);
     }
 
     /** The secret prepareImport() made, if any. */
     #importSecret(): string | undefined {
+      if (!this.#hasHostTable()) return undefined;
       const row = this.#store.sql("SELECT value FROM _cv_host WHERE name = 'import_key'", [])[0];
       return row === undefined ? undefined : String(row[0]);
     }
@@ -288,8 +319,9 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
      * home's key from its prepareImport(): the board's seed is returned as
      * `sealedSeed`, sealed to it, never in plaintext (F-11). A board that
      * keeps a seed refuses to move without `to`, before anything commits;
-     * with a host signer it is not needed. Call `releaseKey` once the new
-     * home has imported the board.
+     * with a host signer it is not needed. A board whose export would be
+     * larger than `maxExportBytes`, or than the new home's key says it
+     * takes, refuses to move, also before the move commits. Call `releaseKey` once the new home has imported the board.
      *
      * Repeated for the locator the board already moved to, while its key
      * is still here, it commits nothing and exports the board again, so an
@@ -343,12 +375,18 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
       const opened = this.#opened();
       if (!opened.open) throw refused("move", opened.refused);
       const identity = this.#identity();
+      // The queued cascades commit before the move (section 12.4), so they
+      // are part of the export. None waits until the move below.
+      const drained = opened.open.board.drain();
+      if (drained.error) throw refused("move", drained.error);
+      this.#checkExportSize(maxExportOf(to));
       const moved = opened.open.board.move(locator, from);
       const record = (moved.ok as { record?: unknown } | undefined)?.record;
       if (typeof record !== "string") throw refused("move", moved);
       // The move committed: whatever follows, this home serves no more writes.
       this.#open = undefined;
-      await this.#schedule(null);
+      await this.#schedule(EXPIRY_JOB, null);
+      await this.#schedule(WAKE_JOB, null);
       for (const ws of this.ctx.getWebSockets()) {
         try {
           ws.close(CLOSE.forbidden, "board moved");
@@ -357,6 +395,20 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
         }
       }
       return this.#export(opened.open, record, identity, sealedSeed);
+    }
+
+    /** Refuse to move a board whose export could not be handed over, or is more than the new home takes. */
+    #checkExportSize(theirs = Infinity): void {
+      const { sql } = this.ctx.storage;
+      const max = Math.min(maxExport, theirs);
+      const size = exportSize((statement) => sql.exec(statement).raw() as Iterable<SqlValue[]>, max);
+      if (size <= max) return;
+      const whose = theirs < maxExport ? "its new home takes" : "this home hands over in one answer";
+      throw refused("move", {
+        error: "export_too_large",
+        message: `board ${this.#name()} stays here: its export is over ${max} bytes, the most ${whose} (boardObject's maxExportBytes)`,
+        details: { limit: max },
+      });
     }
 
     async #export(
@@ -435,7 +487,7 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
           if (this.#identity() !== undefined || movedTo(this.#store) !== undefined) {
             throw new ImportRefused({ error: "exists", message: `board ${board} already exists` });
           }
-          this.#store.sql("INSERT INTO _cv_host (name, value) VALUES (?, ?)", [identity.name, identity.value]);
+          this.#hostRow("INSERT", identity.name, identity.value);
           const open = this.#load(identity);
           const imported = open.board.importBoard(exportText, locator);
           const record = (imported.ok as { record?: unknown } | undefined)?.record;
@@ -449,7 +501,7 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
         throw e instanceof ImportRefused ? refused("import", e.response) : e;
       }
       // Leases came with the board: time the expiry job for them.
-      await this.#schedule(this.#settle(loaded).at);
+      await this.#schedule(EXPIRY_JOB, this.#settle(loaded).at);
       return { board, key: loaded.key, record: loaded.record };
     }
 
@@ -480,8 +532,11 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
       const opened = this.#opened();
       // 1011: a server error, which a client retries with backoff.
       if (!opened.open) return closedSocket("error" in opened.refused ? CLOSE.forbidden : 1011, "board unavailable");
+      const expires = request.headers.get(EXPIRES_HEADER);
+      const expiresAt = expires === null ? undefined : expiryMs(expires);
+      if (expires !== null && (expiresAt === undefined || expiresAt <= Date.now())) return closedSocket(CLOSE.unauthorized, "token expired");
       // Too many streams for this agent: 1013, try again later.
-      if (opened.open.admission?.wake(this.ctx.getWebSockets(agent).length)) return closedSocket(1013, "too many wake streams");
+      if (opened.open.admission?.wake(this.#live(agent).length)) return closedSocket(1013, "too many wake streams");
       const params = new URL(request.url).searchParams;
       const v = params.get("v");
       if (v === null) return closedSocket(CLOSE.malformed, "v is required");
@@ -494,7 +549,9 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
       const [client, server] = [pair[0], pair[1]];
       // Tagged with the agent, so a publish finds exactly that agent's sockets.
       this.ctx.acceptWebSocket(server, [agent]);
-      this.#hub.open(server, agent, cursor);
+      if (expiresAt !== undefined) attach(server, expiresAt);
+      opened.open.hub.open(server, agent, cursor);
+      await this.#scheduleWake();
       return new Response(null, { status: 101, webSocket: client });
     }
 
@@ -525,11 +582,16 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
         report(e, { board: this.ctx.id.name ?? "?", during: "open" });
         return;
       }
-      if (open) await this.#schedule(this.#settle(open).at);
+      if (open) await this.#schedule(EXPIRY_JOB, this.#settle(open).at);
     }
 
-    /** The expiry job. Its outcome re-times it from the same state settle read. */
+    /** The expiry jobs. Each outcome re-times its job from the state it just read. */
     async onJob(context: LifecycleJobContext): Promise<LifecycleJobOutcome> {
+      if (context.job.fn === "close") {
+        this.#live();
+        const next = this.#nextWake();
+        return next === null ? undefined : { rescheduleAt: next };
+      }
       if (context.job.fn !== "expire") return undefined;
       const opened = this.#opened();
       // A board that cannot open now is looked at again later.
@@ -548,7 +610,24 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
       return name;
     }
 
+    /** Whether the object's own table exists: only create, import and prepareImport make it. */
+    #hasHostTable(): boolean {
+      return this.#store.sql("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_cv_host'", []).length > 0;
+    }
+
+    /**
+     * Write one row of the object's own table, making the table first. It
+     * holds the board's key, its signing seed ('seed') or the key id of the
+     * host's signer ('key'), written once and never replaced; and the secret
+     * a board moving here is sealed to ('import_key').
+     */
+    #hostRow(insert: "INSERT" | "INSERT OR IGNORE", name: string, value: string): void {
+      this.#store.sql("CREATE TABLE IF NOT EXISTS _cv_host (name TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID", []);
+      this.#store.sql(`${insert} INTO _cv_host (name, value) VALUES (?, ?)`, [name, value]);
+    }
+
     #identity(): Identity | undefined {
+      if (!this.#hasHostTable()) return undefined;
       const rows = this.#store.sql("SELECT name, value FROM _cv_host WHERE name IN ('seed', 'key')", []);
       if (rows.length > 1) throw new Error(`board ${this.#name()} has both a seed and a signer key`);
       const row = rows[0];
@@ -566,7 +645,7 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
 
     #load(identity: Identity): Open & { key: string } {
       const board = this.#name();
-      let policy = options.policy(board, this.env);
+      let policy = limited(options.policy(board, this.env), options.admission);
       let open: Record<string, string>;
       if (identity.name === "seed") {
         if (!/^[0-9a-f]{64}$/.test(identity.value)) throw new Error(`board ${board} has a malformed signing seed`);
@@ -584,7 +663,7 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
       const opened = core.call({ ...policy, sql: () => [] }, { op: "open", board, ...open }) as { ok?: { key: string } };
       if (!opened.ok) throw new Error(`board ${board} did not open: ${JSON.stringify(opened)}`);
       const shell = new Board(core, this.#store, policy, {
-        onCommit: (c) => this.#wake(c),
+        onCommit: (c) => this.#wake(hub, c),
         onCommitError: (e) => report(e, { board, during: "wake" }),
         id: board,
         pacer: policy.admission?.pacer(board),
@@ -592,7 +671,12 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
       const init = shell.init();
       if (!("ok" in init)) throw new Error(`board ${board} store refused: ${JSON.stringify(init)}`);
       checkKey(board, opened.ok.key, shell.lastReceipt());
-      const loaded: Open = { board: shell, now: () => policy.now(), admission: policy.admission };
+      // After init, so a store the core refuses is left as it was. Init
+      // itself commits nothing to publish.
+      const hub = new Hub(this.#store, (channel) => this.#live(channel), {
+        onError: (e) => report(e, { board, during: "wake" }),
+      });
+      const loaded: Open = { board: shell, now: () => policy.now(), admission: policy.admission, hub };
       this.#open = loaded;
       return { ...loaded, key: opened.ok.key };
     }
@@ -605,11 +689,34 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
      * keeps neither. A publish that throws is reported and loses only the
      * hint (spec 9.3); the agent still reads the write from its inbox.
      */
-    #wake(committed: Committed): void {
+    #wake(hub: Hub, committed: Committed): void {
       for (const event of committed.wake) {
         const recipient = (event as { recipient?: unknown }).recipient;
-        if (typeof recipient === "string") this.#hub.publish(recipient, event);
+        if (typeof recipient === "string") hub.publish(recipient, event);
       }
+    }
+
+    /**
+     * The wake sockets, of one agent or all, still open on a good token; an
+     * expired one is closed here. Every publish asks, so no event goes out
+     * on an expired token even if the wake job is late.
+     */
+    #live(agent?: string): WebSocket[] {
+      return live(this.ctx.getWebSockets(agent), Date.now());
+    }
+
+    /** When the wake job should next run, or null when no open socket's token expires. */
+    #nextWake(): number | null {
+      const next = nextExpiry(this.ctx.getWebSockets());
+      return next === null ? null : Math.min(next, Date.now() + WAKE_JOB_MAX_MS);
+    }
+
+    /** Time the wake job for the sockets open now. */
+    async #scheduleWake(): Promise<void> {
+      const next = this.#nextWake();
+      // Nothing to time, or the job already comes early enough: it re-times itself.
+      if (next === null || (this.#lifecycle.jobs.get(WAKE_JOB)?.time ?? Number.POSITIVE_INFINITY) <= next) return;
+      await this.#schedule(WAKE_JOB, next);
     }
 
     /**
@@ -630,7 +737,7 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
       }
       // Whatever the task did, leases and cascades are settled and the
       // expiry job re-timed before the failure, if any, reaches the caller.
-      await this.#schedule(this.#settle(open).at);
+      await this.#schedule(EXPIRY_JOB, this.#settle(open).at);
       if (failure) throw failure.error;
       return result!;
     }
@@ -662,18 +769,18 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
       return limited ? rateLimited(limited) : undefined;
     }
 
-    /** Point the expiry job at `at`, or cancel it when no lease is held. */
-    async #schedule(at: number | null): Promise<void> {
+    /** Point a job at `at`, or cancel it when there is nothing to wait for. */
+    async #schedule(id: typeof EXPIRY_JOB | typeof WAKE_JOB, at: number | null): Promise<void> {
       const jobs = this.#lifecycle.jobs;
-      const job = jobs.get(EXPIRY_JOB);
+      const job = jobs.get(id);
       try {
         if (at === null) {
-          if (job) await jobs.cancel(EXPIRY_JOB);
+          if (job) await jobs.cancel(id);
         } else if (!job || job.time !== at) {
-          await jobs.push({ fn: "expire", id: EXPIRY_JOB, time: at });
+          await jobs.push({ fn: id === EXPIRY_JOB ? "expire" : "close", id, time: at });
         }
       } catch (e) {
-        report(e, { board: this.#name(), during: "lease expiry schedule" });
+        report(e, { board: this.#name(), during: id === EXPIRY_JOB ? "lease expiry schedule" : "wake expiry schedule" });
       }
     }
   };

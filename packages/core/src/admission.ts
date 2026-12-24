@@ -26,10 +26,16 @@ export interface AdmitRequest {
   waiting: number | null;
   /** Canonical bytes of every envelope the board stores. */
   stored_bytes: number;
+  /** Canonical bytes of the stored envelopes `sender` sent. What the board writes itself counts toward no sender. */
+  sender_stored_bytes: number;
   /** For `card.heartbeat` on a held card: when its lease was last set, and its length. */
   renewed_at: number | null;
   held_lease_ms: number | null;
-  /** A heartbeat, a transition to a terminal state, or a reply to an open assign. */
+  /**
+   * A heartbeat, a transition to a terminal state, or the `result` that
+   * closes an open assign. Other replies, `progress` included, are not:
+   * nothing bounds how many an open assign may get.
+   */
   finishing: boolean;
 }
 
@@ -57,15 +63,21 @@ export interface Limits {
   createsPerHour: number | null;
   /** Unacknowledged deliveries per (board, recipient) before agent kinds to it are refused. Default 10,000. */
   waitingDeliveries: number | null;
-  /** Canonical bytes a board stores before all but finishing writes are refused. Default 1 GiB. */
+  /** Canonical bytes a board stores before all but small finishing writes are refused (`FINISHING_BYTES`). Default 1 GiB. */
   storedBytes: number | null;
+  /**
+   * Canonical bytes one sender may have stored on a board before all but
+   * its small finishing writes are refused. Default 256 MiB, a quarter of
+   * the default `storedBytes`; it does not follow a changed one.
+   */
+  storedBytesPerSender: number | null;
   /** Longest `lease_ms` a claim or heartbeat may ask for. Default none (the spec's 1 hour); hosted boards 30 minutes. */
   leaseMsMax: number | null;
   /** Cascade writes per board. Default 100 per second, burst 100. */
   cascades: Rate | null;
   /** Cascades a host writes before letting other work run. Default 10. */
   cascadeBatch: number;
-  /** `inbox` and `ready` reads per (board, agent). Default 20 per second, burst 50. */
+  /** `inbox`, `ready`, `ack` and A2A card reads together, per (board, agent). Default 20 per second, burst 50. */
   readsPerAgent: Rate | null;
   /** Open wake streams per (board, agent). Default 4. */
   wakeConnections: number | null;
@@ -78,6 +90,7 @@ export const DEFAULT_LIMITS: Readonly<Limits> = Object.freeze({
   createsPerHour: 1_000,
   waitingDeliveries: 10_000,
   storedBytes: 1024 ** 3,
+  storedBytesPerSender: 1024 ** 3 / 4,
   leaseMsMax: null,
   cascades: { perSecond: 100, burst: 100 },
   cascadeBatch: 10,
@@ -97,6 +110,20 @@ export const STUCK_RETRY_MS = 60_000;
 
 /** How long a full delivery backlog asks the sender to wait for the reader. */
 export const WAITING_RETRY_MS = 5_000;
+
+/**
+ * Largest finishing write a full board still takes, in canonical bytes, so
+ * that work in flight can always end in short form. A larger one is held to
+ * the cap like any other write.
+ */
+export const FINISHING_BYTES = 4_096;
+
+/**
+ * How far past a stored-bytes cap small finishing writes may go together: a
+ * tenth of the cap. Past that only a small terminal transition is taken.
+ * Each card has at most one, so the open cards bound what they add.
+ */
+export const FINISHING_RESERVE_DIVISOR = 10;
 
 /** Buckets kept per map before full (idle) ones are dropped. */
 export const PRUNE_AT = 10_000;
@@ -176,6 +203,15 @@ export class Buckets {
   }
 }
 
+/** Whether storing `r` on top of `stored` bytes passes `cap` by more than a finishing write may. */
+function overStored(r: AdmitRequest, stored: number, cap: number | null): boolean {
+  if (cap === null) return false;
+  const total = stored + r.bytes;
+  if (total <= cap) return false;
+  if (!r.finishing || r.bytes > FINISHING_BYTES) return true;
+  return r.kind !== "card.transition" && total > cap + Math.floor(cap / FINISHING_RESERVE_DIVISOR);
+}
+
 function checkRate(rate: Rate | null, path: string): void {
   if (rate === null) return;
   if (!(rate.perSecond > 0) || !Number.isFinite(rate.perSecond)) throw new RangeError(`${path}.perSecond must be a positive number`);
@@ -197,6 +233,7 @@ export function checkLimits(limits: Limits): void {
   checkCount(limits.createsPerHour, "createsPerHour");
   checkCount(limits.waitingDeliveries, "waitingDeliveries");
   checkCount(limits.storedBytes, "storedBytes");
+  checkCount(limits.storedBytesPerSender, "storedBytesPerSender");
   checkCount(limits.leaseMsMax, "leaseMsMax");
   checkCount(limits.cascadeBatch, "cascadeBatch");
   checkCount(limits.wakeConnections, "wakeConnections");
@@ -217,7 +254,7 @@ export interface Pacer {
  * and cascade pacing. A policy carries them as `admission`.
  */
 export interface HostLimits {
-  /** Admit an `inbox` or `ready` read, or say how long to wait. */
+  /** Admit an `inbox`, `ready`, `ack` or A2A card read, or say how long to wait. */
   read(board: string, agent: string): Limited | undefined;
   /** Whether an agent with `open` wake streams on a board may open another. */
   wake(open: number): Limited | undefined;
@@ -275,8 +312,11 @@ export class Admission implements HostLimits {
     if (l.leaseMsMax !== null && r.lease_ms !== null && r.lease_ms > l.leaseMsMax) {
       return { retry_after_ms: STUCK_RETRY_MS, limit: "lease_ms" };
     }
-    if (l.storedBytes !== null && !r.finishing && r.stored_bytes + r.bytes > l.storedBytes) {
+    if (overStored(r, r.stored_bytes, l.storedBytes)) {
       return { retry_after_ms: STUCK_RETRY_MS, limit: "stored_bytes" };
+    }
+    if (overStored(r, r.sender_stored_bytes, l.storedBytesPerSender)) {
+      return { retry_after_ms: STUCK_RETRY_MS, limit: "stored_bytes_per_sender" };
     }
     if (l.waitingDeliveries !== null && r.waiting !== null && r.waiting >= l.waitingDeliveries) {
       return { retry_after_ms: WAITING_RETRY_MS, limit: "waiting_deliveries" };
@@ -313,7 +353,7 @@ export class Admission implements HostLimits {
     if (b && committed) b.take(this.#now());
   }
 
-  /** Admit an `inbox` or `ready` read, or say how long to wait. */
+  /** Admit an `inbox`, `ready`, `ack` or A2A card read, or say how long to wait. */
   read(board: string, agent: string): Limited | undefined {
     if (!this.#reads) return undefined;
     const now = this.#now();

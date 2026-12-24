@@ -5,17 +5,23 @@
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import type { ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
+import { connect } from "node:net";
 import { verifyChain } from "@caravanserai/conformance/verify";
-import { createSealKey, openSeed, sealSeed } from "@caravanserai/core/seal";
+import { createSealKey, openSeed, sealSeed, withMaxExport } from "@caravanserai/core/seal";
 import { ulid } from "@caravanserai/core/ulid";
 import { verifyAgentCard } from "@caravanserai/core/a2a";
-import { freePort, partyline, startWrangler, WASM } from "./wrangler";
+import { freePort, partyline, rawPartyline, startWrangler, WASM } from "./wrangler";
 
 const present = existsSync(WASM);
 if (!present && process.env.CI) throw new Error(`wasm module missing at ${WASM.pathname}`);
+
+// Bun kills every child process when a test runs out of time, `wrangler dev`
+// among them, and each test after it would then fail too: allow for a slow
+// machine.
+setDefaultTimeout(30_000);
 
 type Structured = Record<string, any>;
 
@@ -70,12 +76,75 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
     const meta = await fetch(new URL(`/.well-known/oauth-protected-resource/boards/${board}`, base));
     expect(meta.status).toBe(200);
     expect(await meta.json()).toMatchObject({
-      resource: new URL(`/boards/${board}`, base).href.replace(/\/$/, ""),
+      // The configured origin, whatever hostname the request came to.
+      resource: `https://a.home.test/boards/${board}`,
       authorization_servers: ["https://issuer.test"],
     });
     const challenge = await fetch(mcpUrl(), { method: "POST" });
     expect(challenge.status).toBe(401);
     expect(challenge.headers.get("www-authenticate")).toContain(`/.well-known/oauth-protected-resource/boards/${board}`);
+  });
+
+  test("the MCP route takes a body of 4 MiB, and refuses a larger one with 413", async () => {
+    const LIMIT = 4 * 1024 * 1024;
+    const headers = { authorization: "Bearer tok-alice", "content-type": "application/json", accept: "application/json, text/event-stream" };
+    const ping = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" });
+    const taken = await fetch(mcpUrl(), { method: "POST", headers, body: ping.padEnd(LIMIT) });
+    expect(taken.status).toBe(200);
+    expect(await taken.text()).toContain('"result":{');
+    // The answer comes from the declared length, before the body is read, so
+    // only the head is sent: a client still sending may see a reset instead.
+    const head = { ...headers, host: base.host, "content-length": LIMIT + 1 };
+    const socket = connect(Number(base.port), base.hostname);
+    const answer = new Promise<string>((resolve, reject) => {
+      socket.on("data", (d) => resolve(d.toString().split("\r\n")[0]!));
+      socket.on("error", reject);
+    });
+    socket.write(`POST ${mcpUrl().pathname} HTTP/1.1\r\n${Object.entries(head).map(([k, v]) => `${k}: ${v}\r\n`).join("")}\r\n`);
+    expect(await answer).toStartWith("HTTP/1.1 413 ");
+    socket.destroy();
+  });
+
+  test("a board has one resource and one home address, whatever hostname a request comes to", async () => {
+    const b = (await newBoard()).board;
+    const at = { "x-test-host": "other.example" };
+    const meta = await fetch(new URL(`/.well-known/oauth-protected-resource/boards/${b}`, base), { headers: at });
+    expect(await meta.json()).toMatchObject({ resource: `https://a.home.test/boards/${b}` });
+    const challenge = await fetch(mcpUrl(b), { method: "POST", headers: at });
+    expect(challenge.status).toBe(401);
+    expect(challenge.headers.get("www-authenticate")).toContain(
+      `resource_metadata="https://a.home.test/.well-known/oauth-protected-resource/boards/${b}"`,
+    );
+    const listed = await fetch(new URL(`/boards/${b}/a2a`, base), {
+      method: "POST",
+      headers: { ...at, authorization: "Bearer tok-alice", "a2a-version": "1.0" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ListTasks" }),
+    });
+    expect(await listed.json()).toMatchObject({ result: { tasks: [] } });
+    const home = await fetch(new URL(`/boards/${b}/home`, base), { headers: at });
+    expect(await home.json()).toMatchObject({ home: `https://a.home.test/boards/${b}` });
+  });
+
+  test("with no origin configured, only a local request is served, and it signs no home record", async () => {
+    const { board: b, locator } = await newBoard();
+    const at = (path: string, host: string) => fetch(new URL(`/c${path}`, base), { headers: { "x-test-host": host } });
+    // Any other hostname is refused, before the board is reached.
+    expect((await at(`/boards/${b}/home`, "other.example")).status).toBe(500);
+    expect((await at(`/boards/${b}/.well-known/agent-card.json`, "other.example")).status).toBe(500);
+    for (let waited = 0; !wrangler.log().includes("`origin` option") && waited < 10_000; waited += 50) await Bun.sleep(50);
+    expect(wrangler.log()).toContain("`origin` option");
+    // A local one gets the resource it asked for.
+    const meta = await fetch(new URL(`/c/.well-known/oauth-protected-resource/boards/${b}`, base));
+    expect(await meta.json()).toMatchObject({ resource: `${base.origin}/boards/${b}` });
+    const alice = await client("tok-alice", b, "/c");
+    expect((await alice.call("inbox", { board: b })).error).toBe(false);
+    await alice.close();
+    // Its address is no home for the board, so nothing is signed for it,
+    for (const host of ["localhost", "127.0.0.1", "[::1]"]) expect((await at(`/boards/${b}/home`, host)).status).toBe(500);
+    // and the Worker with an origin still signs the first record.
+    expect(await (await fetch(new URL(`/boards/${b}/home`, base))).json()).toMatchObject({ home: locator });
+    // A record already signed is served to anyone.
+    expect(await (await at(`/boards/${b}/home`, "localhost")).json()).toMatchObject({ home: locator });
   });
 
   test("tokens are refused: none, unknown, bound to another resource, or for a non-agent subject", async () => {
@@ -267,6 +336,124 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
     first.close();
   }, 30_000);
 
+  test("admission limits: ack and A2A card reads spend the same reads as inbox", async () => {
+    const { board: b } = await newBoard();
+    const bob = await client("tok-bob", b);
+    const inbox = await bob.call("inbox", { board: b });
+    const ack = () => bob.call("ack", { board: b, epoch: inbox.out.epoch, through: 0 });
+    const list = async () =>
+      (await (
+        await fetch(new URL(`/boards/${b}/a2a`, base), {
+          method: "POST",
+          headers: { authorization: "Bearer tok-bob", "a2a-version": "1.0" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ListTasks" }),
+        })
+      ).json()) as Structured;
+    const oneRead = { readsPerAgent: { perSecond: 0.001, burst: 1 } };
+    await hook(b, "limits", oneRead);
+    expect((await ack()).error).toBe(false);
+    expect(await ack()).toMatchObject({ error: true, out: { error: "rate_limited", details: { limit: "reads_per_agent" } } });
+    expect(await list()).toMatchObject({ error: { code: expect.any(Number) } });
+    await hook(b, "limits", oneRead);
+    expect(await list()).toMatchObject({ result: { tasks: [] } });
+    expect(await list()).toMatchObject({ error: { code: expect.any(Number) } });
+    await bob.close();
+  });
+
+  test("a policy with no admission gets the hosted defaults, unless the deployment turned them off", async () => {
+    const { defaults, off } = (await (await fetch(new URL("/test/defaults", base))).json()) as { defaults: number; off: number };
+    expect(defaults).toBeGreaterThan(0);
+    expect(off).toBe(0);
+  });
+
+  const storage = async (b: string, prefix = "") =>
+    (await (await fetch(new URL(`${prefix}/test/boards/${b}/storage`, base))).json()) as { tables: string[]; instance: string };
+
+  test("requests for a board that was never created store nothing", async () => {
+    const b = ulid();
+    const auth = { authorization: "Bearer tok-bob" };
+    for (const path of ["home", ".well-known/agent-card.json", "mcp", "a2a"]) {
+      await (await fetch(new URL(`/boards/${b}/${path}`, base))).text();
+    }
+    const c = await client("tok-bob", b);
+    expect(await c.call("inbox", { board: b })).toMatchObject({ error: true, out: { error: "wrong_board" } });
+    await c.close();
+    await (await fetch(new URL(`/boards/${b}/a2a`, base), { method: "POST", headers: auth, body: "{}" })).text();
+    expect(await partyline(`ws://${base.host}/boards/${b}/partyline/wake/bob?v=1&token=tok-bob`).closedWith()).toMatchObject({ code: 4403 });
+    expect((await storage(b)).tables).toEqual([]);
+    // The object still takes a board afterwards.
+    await prepare(b);
+    expect((await storage(b, "/b")).tables).toContain("_cv_host");
+  });
+
+  test("a wake stream closes with 4401 when its token expires, with leases still timed", async () => {
+    const { board: b } = await newBoard();
+    await hook(b, "limits", { wakeConnections: 1 });
+    const url = (agent: string, token: string) => `ws://${base.host}/boards/${b}/partyline/wake/${agent}?v=1&token=${token}`;
+    const alice = await client("tok-alice", b);
+    const bob = await client("tok-bob", b);
+    const lease = async (id: string, lease_ms: number) => {
+      await alice.call("send", {
+        envelope: { v: 1, board: b, message_id: `create-${id}`, recipient: "@board", kind: "card.create", card: { id }, payload: { title: id } },
+      });
+      expect((await bob.call("claim", { board: b, message_id: `claim-${id}`, card_id: id, generation: 1, lease_ms })).error).toBe(false);
+    };
+    const kept = partyline(url("alice", "tok-alice"));
+    await kept.until(() => kept.frames.length > 0, "hello");
+    const expired = (id: string) => kept.frames.some((f) => f.t === "event" && f.event.kind === "card.expire" && f.event.card === id);
+    const exp = Math.ceil(Date.now() / 1_000) + 4;
+    // One lease ends before the token does, one after: nothing but the alarm runs meanwhile.
+    await lease("before", 1_000);
+    const stream = rawPartyline(url("bob", `tok-bob~${exp}`));
+    await stream.opened;
+    await lease("after", 8_000);
+    await kept.until(() => expired("before"), "the first lease to expire");
+    expect(Date.now()).toBeLessThan(exp * 1_000);
+    const closed = await stream.closed;
+    expect(closed).toMatchObject({ code: 4401, reason: "token expired" });
+    expect(closed.at).toBeGreaterThanOrEqual(exp * 1_000);
+    expect(expired("after")).toBe(false);
+    await kept.until(() => expired("after"), "the second lease to expire");
+    // A stream whose token has no expiry stays, and the closed one freed its slot.
+    expect(kept.closed()).toBeUndefined();
+    const next = partyline(url("bob", "tok-bob"));
+    await next.until(() => next.frames.length > 0, "hello");
+    next.close();
+    stream.end();
+    kept.close();
+    await alice.close();
+    await bob.close();
+  }, 30_000);
+
+  test("a board too large to export is refused before anything commits", async () => {
+    const { board: b, locator } = await newBoard();
+    const to = await prepare(b);
+    const alice = await client("tok-alice", b);
+    const send = (id: string) => alice.call("send", { envelope: { v: 1, board: b, message_id: id, recipient: "bob", kind: "message", payload: {} } });
+    expect((await send("m1")).error).toBe(false);
+    expect((await hook(b, "pad", { bytes: 9_000_000 })).status).toBe(204);
+    const refused = await hook(b, "move", { locator: homeB(b), to });
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toMatchObject({
+      during: "move",
+      refused: { error: "export_too_large", message: expect.stringContaining("maxExportBytes"), details: { limit: 8 * 1024 * 1024 } },
+    });
+    // A new home that takes less than this one hands over sets the limit.
+    const smaller = await hook(b, "move", { locator: homeB(b), to: withMaxExport(to.split(";")[0]!, 5_000_000) });
+    expect(await smaller.json()).toMatchObject({ during: "move", refused: { error: "export_too_large", details: { limit: 5_000_000 } } });
+    // Nothing moved: the board still takes writes and names this home.
+    expect((await send("m2")).error).toBe(false);
+    expect(await (await fetch(new URL(`/boards/${b}/home`, base))).json()).toMatchObject({ home: locator });
+    // Small enough, it moves. Once moved it is always exported again, whatever its size.
+    await hook(b, "pad", { bytes: 0 });
+    expect((await hook(b, "move", { locator: homeB(b), to })).status).toBe(200);
+    await hook(b, "pad", { bytes: 9_000_000 });
+    const again = await hook(b, "move", { locator: homeB(b), to });
+    expect(again.status).toBe(200);
+    expect(((await again.json()) as { export: string }).export.length).toBeGreaterThan(9_000_000);
+    await alice.close().catch(() => {});
+  }, 30_000);
+
   test("the home record needs no token, and an unknown board has none", async () => {
     const { board: b, key, locator } = await newBoard();
     expect(locator).toBe(`https://a.home.test/boards/${b}`);
@@ -292,7 +479,8 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
     expect(sent.error).toBe(false);
     // A move to this home's own locator is refused, and nothing moves.
     const to = await prepare(b);
-    expect(to).toMatch(/^x25519:[A-Za-z0-9_-]{43}$/);
+    // It says how large an export the new home takes.
+    expect(to).toMatch(/^x25519:[A-Za-z0-9_-]{43};max-export=8388608$/);
     // Repeated, the same key; asked twice at once, still one key.
     expect(await prepare(b)).toBe(to);
     const other = ulid();
@@ -447,11 +635,11 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
     const { board: b } = await newBoard();
     const version = async (prefix = "") =>
       ((await (await fetch(new URL(`${prefix}/test/boards/${b}/schema`, base))).json()) as { version: string | null }).version;
-    expect(await version()).toBe("2");
+    expect(await version()).toBe("3");
     const moved = (await (await hook(b, "move", { locator: homeB(b), to: await prepare(b) })).json()) as { export: string; sealedSeed: string };
     expect(await version("/b")).toBeNull();
     expect((await hook(b, "import", { ...moved, locator: homeB(b) }, "/b")).status).toBe(200);
-    expect(await version("/b")).toBe("2");
+    expect(await version("/b")).toBe("3");
   });
 
   test("a store a newer build stamped is refused untouched, naming both versions", async () => {
@@ -460,7 +648,7 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
     const res = await hook(b, "newer", { version: "9" });
     expect(res.status).toBe(200);
     const out = (await res.json()) as { error: string | null; tables: string[]; meta: [string, string][] };
-    expect(out.error).toContain("store schema version 9 is newer than this build's 2");
+    expect(out.error).toContain("store schema version 9 is newer than this build's 3");
     // No board table was created, and meta holds only the newer version.
     expect(out.tables).not.toContain("messages");
     expect(out.tables).not.toContain("receipts");

@@ -9,6 +9,8 @@
 //!   stream: the signed frame out, the signed reply back. A wake event is
 //!   one unidirectional stream with no reply. Checks 1 to 6 run on every
 //!   frame received, and check 8 on every reply.
+//! * [`handshakes`] and [`admit`]: which connections and frames are taken at
+//!   all.
 //! * [`home`]: the home side. A frame for a board this machine's Bun host
 //!   serves goes to the host's loopback federation endpoint, which runs
 //!   peer policy and the board half of check 7. The host's wake events go
@@ -17,12 +19,18 @@
 //!   whose home is `iroh:<key_id>`: reads become `query` frames, writes
 //!   become `forward` frames.
 
+pub mod admit;
 pub mod client;
+pub mod handshakes;
 pub mod home;
+pub mod link;
 pub mod mcp;
+pub mod outbox;
 pub mod rate;
+pub mod readers;
 pub mod transport;
 
+use std::fs::File;
 use std::path::Path;
 
 use caravanserai_core::federation::MachineKey;
@@ -73,13 +81,23 @@ impl std::fmt::Debug for Machine {
 
 /// Read the machine key in `path`, or create it: 32 random bytes as 64 hex
 /// digits, in a file only the owner can read (on Unix; the daemon's state
-/// directory is already private). An existing key is never replaced.
+/// directory is already private). An existing key is never replaced, and is
+/// made private too: [`read_private`].
 ///
 /// A new key is written whole to a private file beside `path`, then linked
 /// into place. The link fails if a key appeared meanwhile (another daemon
 /// starting at the same moment), and then that key is read instead. So
 /// `path` never holds a partial key, and a failed write leaves nothing behind.
+/// Where the file system keeps no modes, no key is made.
 pub fn machine_key(path: &Path) -> Result<Machine, String> {
+    machine_key_with(path, make_private)
+}
+
+/// [`machine_key`], with the step that makes a new file private.
+fn machine_key_with(
+    path: &Path,
+    private: fn(&Path, &File) -> std::io::Result<()>,
+) -> Result<Machine, String> {
     use std::io::Write;
     let shown = path.display();
     if let Some(machine) = read_machine_key(path)? {
@@ -101,6 +119,8 @@ pub fn machine_key(path: &Path) -> Result<Machine, String> {
         open.mode(0o600);
     }
     let written = open.open(&temp).and_then(|mut file| {
+        // Some file systems keep no modes: look before the key is in it.
+        private(&temp, &file)?;
         file.write_all(format!("{text}\n").as_bytes())?;
         file.sync_all()
     });
@@ -117,7 +137,7 @@ pub fn machine_key(path: &Path) -> Result<Machine, String> {
 /// The key in `path`, `None` when there is no file.
 fn read_machine_key(path: &Path) -> Result<Option<Machine>, String> {
     let shown = path.display();
-    let text = match std::fs::read_to_string(path) {
+    let text = match read_private(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("cannot read the machine key {shown}: {e}")),
@@ -133,6 +153,52 @@ fn read_machine_key(path: &Path) -> Result<Option<Machine>, String> {
     }
     Ok(Some(Machine::from_seed(seed)))
 }
+
+/// Read a file that holds a key. On Unix no other user may use it: one that
+/// is open to others is given mode `0600` when the daemon owns it, and
+/// refused otherwise.
+fn read_private(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut file = File::open(path)?;
+    make_private(path, &file)?;
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(text)
+}
+
+/// On Windows the directory's ACL decides.
+#[cfg(not(unix))]
+fn make_private(_: &Path, _: &File) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Give `file`, open at `path`, mode `0600` if other users can use it.
+#[cfg(unix)]
+fn make_private(path: &Path, file: &File) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let open_to_others = || file.metadata().map(|m| m.mode() & 0o077 != 0);
+    if !open_to_others()? {
+        return Ok(());
+    }
+    let meta = file.metadata()?;
+    let mode = meta.mode() & 0o777;
+    let refused = |why: String| {
+        std::io::Error::other(format!(
+            "other users can use it (mode {mode:o}) and it cannot be made private: {why}; give the daemon's user a copy with mode 600"
+        ))
+    };
+    if meta.uid() != nix::unistd::geteuid().as_raw() {
+        return Err(refused("another user owns it".into()));
+    }
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| refused(e.to_string()))?;
+    if open_to_others()? {
+        return Err(refused("the file system keeps no modes".into()));
+    }
+    tracing::warn!(file = %path.display(), mode = %format!("{mode:o}"), "a key file was open to other users; it has mode 600 now. If someone else may have read it, make a new key");
+    Ok(())
+}
+
 /// The `key_id` of an iroh endpoint.
 pub fn key_id_of(id: &iroh::PublicKey) -> String {
     format!("ed25519:{}", b64url(id.as_bytes()))
@@ -156,9 +222,27 @@ pub fn iroh_home(locator: &str) -> Option<&str> {
         .filter(|k| endpoint_of(k).is_some())
 }
 
-/// A core JSON value as serde_json, through its canonical text.
+/// A core JSON value as serde_json: the same members with the same names,
+/// whatever they are, which parsing its text again would not give
+/// ([`crate::json`]). `None` when it holds a number that is not finite.
 pub fn to_json(v: &jcs::Value) -> Option<serde_json::Value> {
-    serde_json::from_str(&jcs::canonicalize(v).ok()?).ok()
+    use serde_json::{Number, Value};
+    Some(match v {
+        jcs::Value::Null => Value::Null,
+        jcs::Value::Bool(b) => Value::Bool(*b),
+        jcs::Value::Number(x) if x.fract() == 0.0 && x.abs() <= jcs::MAX_SAFE_INTEGER => {
+            Value::from(*x as i64)
+        }
+        jcs::Value::Number(x) => Value::Number(Number::from_f64(*x)?),
+        jcs::Value::String(s) => Value::String(s.clone()),
+        jcs::Value::Array(items) => Value::Array(items.iter().map(to_json).collect::<Option<_>>()?),
+        jcs::Value::Object(members) => Value::Object(
+            members
+                .iter()
+                .map(|(k, v)| Some((k.clone(), to_json(v)?)))
+                .collect::<Option<_>>()?,
+        ),
+    })
 }
 
 /// A serde_json value as a core JSON value. `None` for anything outside
@@ -249,6 +333,52 @@ mod tests {
         }
         std::fs::write(&path, "not a key").unwrap();
         assert!(machine_key(&path).unwrap_err().contains("64 hex digits"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_machine_key_other_users_can_read_is_made_private_or_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("cv-machine-open-{}", ulid::Ulid::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("machine.key");
+        let made = machine_key(&path).unwrap();
+        let mode = || std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        for open in [0o644, 0o640, 0o622] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(open)).unwrap();
+            assert_eq!(machine_key(&path).unwrap().key_id(), made.key_id());
+            assert_eq!(mode(), 0o600);
+        }
+        // One that is private already stays as it is.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        machine_key(&path).unwrap();
+        assert_eq!(mode(), 0o400);
+        std::fs::remove_dir_all(&dir).unwrap();
+        // Another user's file cannot be made private.
+        if !nix::unistd::geteuid().is_root() {
+            let e = machine_key(Path::new("/etc/passwd")).unwrap_err();
+            assert!(e.contains("another user owns it"), "{e}");
+        }
+    }
+
+    #[test]
+    fn no_machine_key_is_made_where_it_cannot_be_kept_private() {
+        let dir = std::env::temp_dir().join(format!("cv-machine-modes-{}", ulid::Ulid::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("machine.key");
+        // The first start says so, and so does the next.
+        for _ in 0..2 {
+            let e = machine_key_with(&path, |_, file| {
+                // No key is in it yet.
+                assert_eq!(file.metadata()?.len(), 0);
+                Err(std::io::Error::other("the file system keeps no modes"))
+            })
+            .unwrap_err();
+            assert!(e.contains("the file system keeps no modes"), "{e}");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        }
+        machine_key(&path).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

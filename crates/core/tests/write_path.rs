@@ -3,7 +3,9 @@
 mod common;
 
 use caravanserai_core::jcs::Value;
-use caravanserai_core::{Approval, Board, Ed25519Signer, Error, Host, Refusal, verify_chain};
+use caravanserai_core::{
+    Approval, Board, CardQuery, Cascade, Ed25519Signer, Error, Host, Refusal, verify_chain,
+};
 use common::*;
 
 const A: &str = "alice";
@@ -889,7 +891,7 @@ fn readiness_prerequisites_and_cycles() {
             &mut f,
             A,
             "Q",
-            r#"{"title":"q","prerequisites":[{"card":"none"}]}"#
+            r#"{"title":"q","prerequisites":[{"card":"none","on_failure":"block"}]}"#
         )
         .code(),
         "undeclared_prerequisite"
@@ -899,7 +901,7 @@ fn readiness_prerequisites_and_cycles() {
             &mut f,
             A,
             "Q",
-            r#"{"title":"q","prerequisites":[{"card":"P"},{"card":"P","on_failure":"cancel"}]}"#
+            r#"{"title":"q","prerequisites":[{"card":"P","on_failure":"block"},{"card":"P","on_failure":"cancel"}]}"#
         )
         .code(),
         "duplicate_prerequisite"
@@ -908,7 +910,7 @@ fn readiness_prerequisites_and_cycles() {
         &mut f,
         A,
         "Q",
-        r#"{"title":"q","prerequisites":[{"card":"P"}]}"#,
+        r#"{"title":"q","prerequisites":[{"card":"P","on_failure":"block"}]}"#,
     )
     .receipt();
     let o = f.send(
@@ -995,6 +997,41 @@ fn readiness_prerequisites_and_cycles() {
 }
 
 #[test]
+fn one_cascade_step_drops_a_bounded_number_of_finished_dependents() {
+    let mut f = cards();
+    create(&mut f, A, "root", r#"{"title":"root"}"#).receipt();
+    create(&mut f, A, "z", r#"{"title":"z"}"#).receipt();
+    // 250 entries for a card that has ended, then one for a card that has not.
+    f.send(
+        A,
+        &card_env(
+            "end",
+            "card.transition",
+            r#"{"id":"root","generation":1}"#,
+            r#"{"to":"canceled"}"#,
+        ),
+    )
+    .receipt();
+    for i in 0..250 {
+        f.query_one(&format!(
+            "INSERT INTO cascade_queue (dependent, cause) VALUES ('root', 'c{i}') RETURNING pos"
+        ));
+    }
+    f.query_one("INSERT INTO cascade_queue (dependent, cause) VALUES ('z', 'root') RETURNING pos");
+    let step = |f: &mut Fixture| {
+        let board = &f.board;
+        tx(&mut f.host, |h| board.cascade_next(h)).unwrap()
+    };
+    let left = |f: &mut Fixture| f.query_one("SELECT COUNT(*) FROM cascade_queue")[0].int();
+    assert_eq!(step(&mut f), Cascade::Dropped);
+    assert_eq!(left(&mut f), Some(151));
+    assert_eq!(step(&mut f), Cascade::Dropped);
+    assert!(matches!(step(&mut f), Cascade::Committed(_)));
+    assert_eq!(card_state(&mut f, "z").0, "canceled");
+    assert_eq!(step(&mut f), Cascade::Empty);
+}
+
+#[test]
 fn cascades_are_breadth_first_in_byte_order() {
     let mut f = cards();
     create(&mut f, A, "root", r#"{"title":"root"}"#).receipt();
@@ -1023,7 +1060,7 @@ fn cascades_are_breadth_first_in_byte_order() {
         &mut f,
         A,
         "blk",
-        r#"{"title":"blk","prerequisites":[{"card":"root"}]}"#,
+        r#"{"title":"blk","prerequisites":[{"card":"root","on_failure":"block"}]}"#,
     )
     .receipt();
     let before = f.receipts.len();
@@ -1602,4 +1639,208 @@ fn every_wake_event_reads_back() {
         WakeEvent::from_value(&bad).is_none(),
         "events carry no payload"
     );
+}
+
+/// The inbox as one query for every row and then the byte cap, to compare
+/// the bounded read against: `(dseq, envelope, receipt)` of each item.
+fn whole_inbox(f: &mut Fixture, agent: &str, limit: usize) -> Vec<(i64, String, String)> {
+    let rows = f
+        .host
+        .sql(
+            "SELECT d.dseq, m.envelope, r.body FROM deliveries d \
+             JOIN messages m ON m.seq = d.seq JOIN receipts r ON r.seq = d.seq \
+             WHERE d.recipient = ? ORDER BY d.dseq",
+            &[agent.into()],
+        )
+        .unwrap();
+    let mut items = Vec::new();
+    let mut bytes = 0;
+    for r in rows.into_iter().take(limit) {
+        let envelope = r[1].text().unwrap().to_owned();
+        bytes += envelope.len();
+        if bytes > 1_048_576 && !items.is_empty() {
+            break;
+        }
+        items.push((
+            r[0].int().unwrap(),
+            envelope,
+            r[2].text().unwrap().to_owned(),
+        ));
+    }
+    items
+}
+
+#[test]
+fn an_inbox_read_takes_from_the_store_only_what_it_returns() {
+    let mut f = messaging();
+    // Mostly large, some small, and some whose bytes outnumber their
+    // characters, so the cap falls in a different place for each limit.
+    for i in 0..30 {
+        let pad = match i % 3 {
+            0 => "x".repeat(250_000),
+            1 => "\u{4e2d}".repeat(80_000),
+            _ => "y".repeat(10),
+        };
+        f.send(
+            A,
+            &env(
+                &format!("m{i}"),
+                B,
+                "message",
+                "",
+                &format!(r#"{{"pad":"{pad}"}}"#),
+            ),
+        )
+        .receipt();
+    }
+    for limit in [1, 2, 7, 200] {
+        let want = whole_inbox(&mut f, B, limit);
+        f.host.sql_bytes = 0;
+        let got = f.board.inbox(&mut f.host, B, Some(limit as i64)).unwrap();
+        let read = f.host.sql_bytes;
+        let returned: usize = got
+            .items
+            .iter()
+            .map(|i| i.envelope.len() + i.receipt.len())
+            .sum();
+        let got: Vec<_> = got
+            .items
+            .into_iter()
+            .map(|i| (i.dseq, i.envelope, i.receipt))
+            .collect();
+        assert_eq!(got, want, "limit {limit}");
+        assert!(
+            read <= returned + 1_024,
+            "limit {limit}: read {read} bytes to return {returned}"
+        );
+    }
+}
+
+#[test]
+fn an_inbox_page_may_hold_exactly_the_cap() {
+    let mut f = messaging();
+    let sized = |id: &str, total: usize| {
+        let bare = env(id, B, "message", "", r#"{"pad":""}"#).len() + r#","sender":"alice""#.len();
+        env(
+            id,
+            B,
+            "message",
+            "",
+            &format!(r#"{{"pad":"{}"}}"#, "x".repeat(total - bare)),
+        )
+    };
+    for i in 0..4 {
+        f.send(A, &sized(&format!("m{i}"), 262_144)).receipt();
+    }
+    f.send(A, &env("m4", B, "message", "", "{}")).receipt();
+    let inbox = f.board.inbox(&mut f.host, B, Some(200)).unwrap();
+    assert_eq!(inbox.items.len(), 4);
+    assert_eq!(
+        inbox.items.iter().map(|i| i.envelope.len()).sum::<usize>(),
+        1_048_576
+    );
+}
+
+#[test]
+fn ready_and_cards_stop_at_the_same_cap_as_the_inbox() {
+    let mut f = cards();
+    let title = "t".repeat(250_000);
+    for i in 0..10 {
+        create(
+            &mut f,
+            A,
+            &format!("T{i}"),
+            &format!(r#"{{"title":"{title}"}}"#),
+        )
+        .receipt();
+    }
+    f.host.sql_bytes = 0;
+    let ready = f.board.ready(&mut f.host, B, Some(200)).unwrap();
+    assert!(f.host.sql_bytes < 1_100_000, "{}", f.host.sql_bytes);
+    assert_eq!(
+        ready.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+        ["T0", "T1", "T2", "T3"]
+    );
+
+    // `cards` pages: what one page leaves out, the next one starts with.
+    let mut seen = Vec::new();
+    let mut after: Option<(i64, String)> = None;
+    loop {
+        f.host.sql_bytes = 0;
+        let page = f
+            .board
+            .cards(
+                &mut f.host,
+                B,
+                CardQuery {
+                    after_updated: after.as_ref().map(|a| a.0),
+                    after: after.as_ref().map(|a| a.1.as_str()),
+                    limit: Some(200),
+                    ..CardQuery::default()
+                },
+            )
+            .unwrap();
+        assert!(f.host.sql_bytes < 1_100_000, "{}", f.host.sql_bytes);
+        assert_eq!(page.total, 10);
+        seen.extend(page.cards.iter().map(|c| c.id.clone()));
+        let last = page.cards.last().unwrap();
+        after = Some((last.updated, last.id.clone()));
+        if !page.more {
+            break;
+        }
+    }
+    assert_eq!(
+        seen,
+        ["T9", "T8", "T7", "T6", "T5", "T4", "T3", "T2", "T1", "T0"]
+    );
+}
+
+#[test]
+fn a_create_prerequisite_must_say_what_its_failure_does() {
+    let mut f = cards();
+    create(&mut f, A, "P", r#"{"title":"p"}"#).receipt();
+    let o = create(
+        &mut f,
+        A,
+        "Q",
+        r#"{"title":"q","prerequisites":[{"card":"P"}]}"#,
+    );
+    assert_eq!(o.code(), "bad_envelope");
+    assert_eq!(
+        text(&o.detail("path")),
+        "/payload/prerequisites/0/on_failure"
+    );
+    // card.link has a default: block.
+    create(&mut f, A, "Q2", r#"{"title":"q"}"#).receipt();
+    f.send(
+        A,
+        &card_env(
+            "l",
+            "card.link",
+            r#"{"id":"Q2","generation":1}"#,
+            r#"{"prerequisite":"P"}"#,
+        ),
+    )
+    .receipt();
+    assert_eq!(
+        f.query_one("SELECT on_failure FROM card_edges WHERE card = 'Q2'")[0].text(),
+        Some("block")
+    );
+}
+
+/// Section 3.1 refuses lone surrogates, not noncharacters; section 3.4
+/// leaves a card's body free-form, nulls included.
+#[test]
+fn noncharacters_and_nulls_in_a_card_body_are_accepted() {
+    let mut f = cards();
+    let payload =
+        r#"{"title":"\ufdd0","body":{"\uffff":"\udbff\udfff","deep":[{"x":null}],"n":null}}"#;
+    create(&mut f, A, "T", payload).receipt();
+    assert_eq!(
+        f.query_one("SELECT title FROM cards WHERE id = 'T'")[0].text(),
+        Some("\u{fdd0}")
+    );
+    // A null directly in the payload is still refused.
+    let o = create(&mut f, A, "U", r#"{"title":"u","body":null}"#);
+    assert_eq!(o.code(), "bad_envelope");
 }

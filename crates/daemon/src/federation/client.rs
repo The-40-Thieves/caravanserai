@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use caravanserai_core::federation::{
     Frame, FrameType, QueryTool, forward_body, home_query_body, query_body,
 };
-use caravanserai_core::jcs;
+use caravanserai_core::{hash, jcs};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::Notify;
@@ -92,11 +92,32 @@ impl IrohBoardApi {
         &self.board
     }
 
+    /// The board key its receipts are checked against.
+    pub(crate) fn board_key(&self) -> &str {
+        &self.board_key
+    }
+
+    /// The agent this API speaks for.
+    pub(crate) fn agent(&self) -> &str {
+        &self.agent
+    }
+
     /// Forward `envelope` (plain JSON) for this agent: the home's receipt as
-    /// JSON, or its refusal.
+    /// JSON, or its refusal. The receipt has to be for this envelope: the
+    /// board key signs one for every write, so its signature alone would let
+    /// a home answer with another's.
     pub(crate) async fn forward(&self, envelope: jcs::Value) -> Result<Value, ApiError> {
-        self.send(FrameType::Forward, forward_body(&self.agent, envelope))
-            .await
+        let envelope = stored(envelope, &self.agent);
+        let hash = hash(&envelope);
+        let receipt = self
+            .send(FrameType::Forward, forward_body(&self.agent, envelope))
+            .await?;
+        if receipt["envelope"] != hash.as_str() || receipt["sender"] != self.agent.as_str() {
+            return Err(ApiError::Protocol(
+                "the receipt is for another envelope".into(),
+            ));
+        }
+        Ok(receipt)
     }
 
     /// Run `tool` at the home for this agent: its output as JSON, or its
@@ -140,6 +161,21 @@ impl IrohBoardApi {
     }
 }
 
+/// The envelope as the home stores and hashes it: with its `sender`
+/// (section 4). One that names another sender is left as it is, for the home
+/// to refuse.
+fn stored(envelope: jcs::Value, agent: &str) -> jcs::Value {
+    match envelope {
+        jcs::Value::Object(mut members) => {
+            if !members.iter().any(|(k, _)| k == "sender") {
+                members.push(("sender".into(), jcs::Value::String(agent.into())));
+            }
+            jcs::Value::Object(members)
+        }
+        other => other,
+    }
+}
+
 fn parse<T: serde::de::DeserializeOwned>(tool: &str, v: Value) -> Result<T, ApiError> {
     serde_json::from_value(v).map_err(|e| ApiError::Protocol(format!("{tool} output: {e}")))
 }
@@ -156,7 +192,7 @@ impl BoardApi for IrohBoardApi {
     fn inbox(&self, limit: Option<u32>) -> BoxFut<'_, Result<InboxPage, ApiError>> {
         Box::pin(async move {
             let v = self.query(QueryTool::Inbox, limit_args(limit)).await?;
-            parse("inbox", v)
+            InboxPage::from_value(v).map_err(|e| ApiError::Protocol(format!("inbox output: {e}")))
         })
     }
 
@@ -342,5 +378,9 @@ impl super::transport::Handler for Node {
                 tracing::debug!(board = %frame.board, from = %frame.from, "dropped a wake event nobody here reads");
             }
         })
+    }
+
+    fn sweep(&self) {
+        self.home.sweep();
     }
 }

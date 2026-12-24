@@ -6,8 +6,8 @@ mod common;
 
 use caravanserai_core::jcs::Value;
 use caravanserai_core::{
-    Approval, Board, Ed25519Signer, Error, Host, HostError, HostSigner, RECEIPT_DOMAIN, Sent,
-    Signer, Sql, b64url, verify_chain,
+    Approval, Board, EXPORT_DOMAIN, Ed25519Signer, Error, Host, HostError, HostSigner,
+    RECEIPT_DOMAIN, Sent, Signer, Sql, b64url, verify_chain,
 };
 use common::*;
 use ed25519_dalek::{Signer as _, SigningKey};
@@ -142,6 +142,29 @@ fn host_signed_receipts_match_seed_signed_receipts() {
     f.host.allow(A, B, "message");
     let by_seed = f.send(A, &env("m1", B, "message", "", r#"{"text":"hi"}"#));
     assert_eq!(by_host.receipt, by_seed.receipt());
+}
+
+#[test]
+fn a_host_signer_signs_an_export_that_another_home_takes() {
+    const NEW: &str = "https://new.example/boards/01JF3Q2Z8X5V7W9Y0A1B2C3D4E";
+    let (board, mut host) = setup(Mode::Key(SigningKey::from_bytes(&[7; 32])));
+    send(&board, &mut host, "m1").unwrap();
+    in_tx(&mut host, |h| board.move_to(h, NEW, None)).unwrap();
+    let dump = in_tx(&mut host, |h| board.export(h)).unwrap();
+    assert!(host.asked.last().unwrap().starts_with(EXPORT_DOMAIN));
+
+    let (board, mut new_home) = setup(Mode::Key(SigningKey::from_bytes(&[7; 32])));
+    in_tx(&mut new_home, |h| board.import(h, &dump, NEW)).unwrap();
+    assert_eq!(count(&mut new_home, "messages"), 2);
+
+    // A signer that fails, or signs with another key, gives no export.
+    for mode in [Mode::Fail, Mode::Key(SigningKey::from_bytes(&[9; 32]))] {
+        host.mode = mode;
+        assert!(matches!(
+            in_tx(&mut host, |h| board.export(h)),
+            Err(Error::Host(_))
+        ));
+    }
 }
 
 #[test]

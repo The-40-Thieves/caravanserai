@@ -3,7 +3,8 @@
 //!
 //! The daemon has checked the frame (checks 1 to 6). It hands the work to
 //! the host's loopback federation endpoint (`@caravanserai/core/
-//! federation-endpoint`), authenticated by the secret file both read. The
+//! federation-endpoint`). Each side proves to the other that it can read the
+//! secret file they share, without sending the secret ([`link`]). The
 //! host runs peer policy and the board half of check 7: a board it never
 //! served comes back `wrong_board`, and the frame is dropped; a board that
 //! moved comes back `moved`, which is the reply.
@@ -11,117 +12,262 @@
 //! **Wake events** (filling a gap in section 12.5, which names the `event`
 //! frame but not who gets one). A machine whose `inbox`, `ack` or `ready`
 //! query for an agent passed peer policy is that agent's reader for the
-//! next [`READER_MS`]; the client side asks again well within that. Each
-//! wake event the host emits goes, as an `event` frame, to the agent's
-//! current readers. A refused query ends the machine's reading at once, so
-//! a peer policy change stops events within [`READER_MS`] at most. Events
-//! are hints: they carry no envelope, and a reader acts on one only by
-//! querying the inbox, which peer policy checks again.
+//! ten minutes ([`Readers`]); the client side asks again well within that.
+//! The wake events the host emits go, as `event` frames, to the agent's
+//! current readers, only the newest for an agent when several wait
+//! ([`Outbox`]). A refused query ends the machine's reading at once, so a
+//! peer policy change stops events within ten minutes at most. Events are
+//! hints: they carry no envelope, and a reader acts on one only by querying
+//! the inbox, which peer policy checks again.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use caravanserai_core::federation::{Frame, FrameType, QueryTool};
 use caravanserai_core::jcs;
 use serde_json::{Value, json};
 
+use super::outbox::{Event, Outbox};
+use super::readers::Readers;
 use super::transport::Federation;
-use super::{from_json, to_json};
-
-/// How long a machine stays an agent's reader after its last allowed query.
-pub const READER_MS: i64 = 10 * 60 * 1000;
+use super::{from_json, link, read_private, to_json};
+use crate::http::Clients;
 
 /// The retry hint sent with `home_unreachable` when the host fails.
 const HOST_RETRY_MS: i64 = 1_000;
 
-/// The most bytes one event line may take.
+/// The most bytes one event line may take, its MAC included.
 const EVENT_LINE_LIMIT: usize = 64 * 1024;
+
+/// The most bytes of an answer read from the host. An answer that fits in a
+/// frame is far below it.
+const ANSWER_LIMIT: usize = 4 * 1024 * 1024;
+
+/// How long the host may take to answer.
+const HOST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long the event stream may go without a line that verifies. The host
+/// sends one about every 15 seconds.
+const STREAM_SILENT: Duration = Duration::from_secs(60);
+
+/// How often frames may make the log say that the host does not answer.
+const WARN_EVERY: Duration = Duration::from_secs(60);
 
 /// The Bun host's loopback federation endpoint.
 #[derive(Debug, Clone)]
 pub struct HostClient {
     base: String,
     secret: PathBuf,
-    client: reqwest::Client,
+    clients: Clients,
+}
+
+/// A request on the link, sent: what its answer is checked with.
+struct Sent {
+    response: reqwest::Response,
+    secret: String,
+    nonce: String,
 }
 
 impl HostClient {
     /// `base` is the endpoint's origin (`http://127.0.0.1:7466`); `secret`
     /// the file `federationSecret()` keeps. The secret is read again on
-    /// every call, and never logged.
+    /// every call, and never sent or logged.
     pub fn new(base: &str, secret: PathBuf) -> Result<Self, String> {
-        crate::install_crypto();
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .build()
-            .map_err(|e| format!("http client: {e}"))?;
+        let clients = Clients::new(|b| {
+            // The host never redirects, and nobody else is to have the call.
+            b.connect_timeout(Duration::from_secs(5))
+                .redirect(reqwest::redirect::Policy::none())
+        })?;
         Ok(HostClient {
             base: base.trim_end_matches('/').to_owned(),
             secret,
-            client,
+            clients,
         })
     }
 
     fn secret(&self) -> Result<String, String> {
-        let text = std::fs::read_to_string(&self.secret).map_err(|e| {
-            format!(
-                "cannot read the federation secret {}: {e}",
-                self.secret.display()
-            )
-        })?;
-        Ok(text.trim().to_owned())
+        let shown = self.secret.display();
+        let text = read_private(&self.secret)
+            .map_err(|e| format!("cannot read the federation secret {shown}: {e}"))?;
+        let text = text.trim();
+        // The host refuses a shorter one too. An empty key would let anyone
+        // answer in its place.
+        if text.len() < 32 {
+            return Err(format!(
+                "the federation secret {shown} is shorter than 32 characters"
+            ));
+        }
+        Ok(text.to_owned())
+    }
+
+    /// Send one authenticated request.
+    async fn send(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Vec<u8>,
+    ) -> Result<Sent, String> {
+        let secret = self.secret()?;
+        let nonce = link::nonce()?;
+        let authorization = link::authorization(
+            &secret,
+            method.as_str(),
+            path,
+            crate::now_ms(),
+            &nonce,
+            &body,
+        );
+        let request = self
+            .clients
+            .for_url(&self.base)
+            .request(method, format!("{}{path}", self.base))
+            .header("authorization", authorization)
+            .header("content-type", "application/json")
+            .body(body);
+        let response = tokio::time::timeout(HOST_TIMEOUT, request.send())
+            .await
+            .map_err(|_| "no answer in time".to_owned())?
+            .map_err(|e| e.to_string())?;
+        Ok(Sent {
+            response,
+            secret,
+            nonce,
+        })
     }
 
     /// One request to `POST /federation`; the board's answer.
     pub async fn call(&self, request: &Value) -> Result<Value, String> {
-        let secret = self.secret()?;
-        let response = self
-            .client
-            .post(format!("{}/federation", self.base))
-            .bearer_auth(secret)
-            .header("content-type", "application/json")
-            .body(request.to_string())
-            .timeout(Duration::from_secs(30))
-            .send()
+        let answer = async {
+            let mut sent = self
+                .send(
+                    reqwest::Method::POST,
+                    "/federation",
+                    request.to_string().into_bytes(),
+                )
+                .await?;
+            let status = sent.response.status();
+            let mac = sent
+                .response
+                .headers()
+                .get(link::RESPONSE_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            let mut body = Vec::new();
+            while let Some(chunk) = sent.response.chunk().await.map_err(|e| e.to_string())? {
+                if body.len() + chunk.len() > ANSWER_LIMIT {
+                    return Err("the answer is too long".to_owned());
+                }
+                body.extend_from_slice(&chunk);
+            }
+            let want = link::response_mac(&sent.secret, &sent.nonce, status.as_u16(), &body);
+            if !mac.is_some_and(|m| link::same(&m, &want)) {
+                return Err(format!(
+                    "HTTP {status}, and the answer does not verify: the host uses another secret, or something else is listening there"
+                ));
+            }
+            if !status.is_success() {
+                return Err(format!("HTTP {status}"));
+            }
+            crate::json::from_slice(&body).map_err(|e| format!("the answer is not JSON: {e}"))
+        };
+        tokio::time::timeout(HOST_TIMEOUT, answer)
             .await
-            .map_err(|e| format!("the host's federation endpoint: {e}"))?;
-        let status = response.status();
-        let text = response
-            .text()
-            .await
-            .map_err(|e| format!("the host's federation endpoint: {e}"))?;
-        if !status.is_success() {
-            return Err(format!(
-                "the host's federation endpoint answered HTTP {status}"
-            ));
-        }
-        serde_json::from_str(&text).map_err(|e| format!("the host's answer is not JSON: {e}"))
+            .unwrap_or_else(|_| Err("no answer in time".to_owned()))
+            .map_err(|e| format!("the host's federation endpoint: {e}"))
     }
 
     /// Open `GET /federation/events`.
-    async fn events(&self) -> Result<reqwest::Response, String> {
-        let secret = self.secret()?;
-        let response = self
-            .client
-            .get(format!("{}/federation/events", self.base))
-            .bearer_auth(secret)
-            .send()
+    async fn events(&self) -> Result<EventLines, String> {
+        let sent = self
+            .send(reqwest::Method::GET, "/federation/events", Vec::new())
             .await
             .map_err(|e| format!("the host's event stream: {e}"))?;
-        if !response.status().is_success() {
+        // Not signed, but only an answer that is not a stream has another
+        // status, and each line of a stream is checked.
+        if !sent.response.status().is_success() {
             return Err(format!(
                 "the host's event stream answered HTTP {}",
-                response.status()
+                sent.response.status()
             ));
         }
-        Ok(response)
+        Ok(EventLines {
+            sent,
+            next: 0,
+            buffer: Vec::new(),
+        })
     }
 }
 
-/// The machines reading each `(board, agent)`, until when.
-type Readers = HashMap<(String, String), HashMap<String, i64>>;
+/// The host's event stream, one checked line at a time.
+struct EventLines {
+    sent: Sent,
+    /// The number of the next line.
+    next: u64,
+    /// What was read and not yet returned.
+    buffer: Vec<u8>,
+}
+
+impl EventLines {
+    /// The next line, without its MAC. An error ends the stream: a line that
+    /// does not verify means one was changed, repeated or left out, or that
+    /// the host is not what is listening.
+    async fn next(&mut self) -> Result<Vec<u8>, String> {
+        let line = tokio::time::timeout(STREAM_SILENT, self.read())
+            .await
+            .map_err(|_| "the host's event stream went silent".to_owned())??;
+        let n = self.next;
+        self.next += 1;
+        let checked = line
+            .split_at_checked(link::MAC_HEX)
+            .and_then(|(mac, rest)| {
+                let rest = rest.strip_prefix(b" ")?;
+                let want = link::line_mac(&self.sent.secret, &self.sent.nonce, n, rest);
+                link::same(std::str::from_utf8(mac).ok()?, &want).then(|| rest.to_vec())
+            });
+        checked.ok_or_else(|| format!("line {n} of the host's event stream does not verify"))
+    }
+
+    async fn read(&mut self) -> Result<Vec<u8>, String> {
+        // Everything before this was searched already.
+        let mut from = 0;
+        loop {
+            if let Some(i) = self.buffer[from..].iter().position(|b| *b == b'\n') {
+                let mut line: Vec<u8> = self.buffer.drain(..=from + i).collect();
+                line.pop();
+                return Ok(line);
+            }
+            if self.buffer.len() > EVENT_LINE_LIMIT {
+                return Err("a line of the host's event stream is too long".into());
+            }
+            from = self.buffer.len();
+            let chunk = self.sent.response.chunk().await;
+            match chunk.map_err(|e| format!("the host's event stream: {e}"))? {
+                Some(chunk) => self.buffer.extend_from_slice(&chunk),
+                None => return Err("the host's event stream ended".into()),
+            }
+        }
+    }
+}
+
+/// Lets one message through per [`WARN_EVERY`]: any machine can send frames,
+/// so a frame must not be able to write a line to the log each time.
+#[derive(Debug, Default)]
+struct Throttle(Mutex<(Option<Instant>, u64)>);
+
+impl Throttle {
+    /// `Some(n)`: say it, and that `n` were left out since the last one.
+    fn ask(&self, now: Instant) -> Option<u64> {
+        let mut state = self.0.lock().expect("throttle lock");
+        let (last, left_out) = &mut *state;
+        if last.is_some_and(|at| now.saturating_duration_since(at) < WARN_EVERY) {
+            *left_out += 1;
+            return None;
+        }
+        *last = Some(now);
+        Some(std::mem::take(left_out))
+    }
+}
 
 /// Answers `forward` and `query` frames for this machine's host, and sends
 /// its wake events out.
@@ -129,7 +275,12 @@ pub struct HomeService {
     /// `None` on a machine that is no board's home: it answers a `home`
     /// query with `wrong_board` and drops the rest (check 7).
     host: Option<HostClient>,
-    readers: Mutex<Readers>,
+    readers: Readers,
+    /// The readers' clock counts from here: their time must not grow when
+    /// the wall clock is set back.
+    started: Instant,
+    outbox: Outbox,
+    warned: Throttle,
 }
 
 impl std::fmt::Debug for HomeService {
@@ -144,7 +295,10 @@ impl HomeService {
     pub fn new(host: Option<HostClient>) -> Self {
         HomeService {
             host,
-            readers: Mutex::new(HashMap::new()),
+            readers: Readers::default(),
+            started: Instant::now(),
+            outbox: Outbox::default(),
+            warned: Throttle::default(),
         }
     }
 
@@ -160,16 +314,22 @@ impl HomeService {
                 let answer = host
                     .call(&json!({"op": "home", "board": frame.board}))
                     .await;
-                return match answer {
-                    Ok(a) => match a.pointer("/ok/record").and_then(Value::as_str) {
-                        Some(text) => match jcs::parse_plain(text.as_bytes()) {
-                            Ok(record) => reply(re, "result", Ok(to_json(&record)?)),
-                            Err(_) => reply(re, "result", Err(unreachable_error())),
-                        },
-                        None => reply(re, "result", Err(refusal_of(&a))),
-                    },
+                let record = match &answer {
+                    Ok(a) if a.get("error").is_some() => {
+                        return reply(re, "result", Err(refusal_of(a)));
+                    }
+                    // The host's own trouble is not the asker's mistake.
+                    Ok(a) => a
+                        .pointer("/ok/record")
+                        .and_then(Value::as_str)
+                        .and_then(|text| jcs::parse_plain(text.as_bytes()).ok())
+                        .ok_or_else(|| host_error(a)),
+                    Err(e) => Err(e.clone()),
+                };
+                return match record {
+                    Ok(record) => reply(re, "result", Ok(to_json(&record)?)),
                     Err(e) => {
-                        tracing::warn!(board = %frame.board, error = %e, "the host did not answer a home query");
+                        self.warn_host(frame, &e);
                         reply(re, "result", Err(unreachable_error()))
                     }
                 };
@@ -198,17 +358,21 @@ impl HomeService {
         };
         // A machine with no host is no board's home.
         let host = self.host.as_ref()?;
+        let agent = frame.agent().unwrap_or_default();
+        let ask = (frame.kind == FrameType::Query).then(|| {
+            self.readers
+                .ask(&frame.board, agent, &frame.from, self.elapsed_ms())
+        });
         let answer = match host.call(&request).await {
             Ok(a) => a,
             Err(e) => {
-                tracing::warn!(board = %frame.board, from = %frame.from, error = %e, "the host did not answer a federated call");
+                self.warn_host(frame, &e);
                 return reply(re, ok, Err(unreachable_error()));
             }
         };
-        let agent = frame.agent().unwrap_or_default();
         if let Some(code) = answer.get("error").and_then(Value::as_str) {
-            if frame.kind == FrameType::Query && code == "unauthenticated" {
-                self.forget(&frame.board, agent, &frame.from);
+            if let Some(ask) = ask.filter(|_| code == "unauthenticated") {
+                ask.refused();
             }
             // Check 7: a board this host never served. No reply.
             if code == "wrong_board" {
@@ -218,61 +382,51 @@ impl HomeService {
             return reply(re, ok, Err(refusal_of(&answer)));
         }
         if answer.get("host_error").is_some() {
-            tracing::warn!(board = %frame.board, from = %frame.from, "the host failed a federated call");
+            self.warn_host(frame, &host_error(&answer));
             return reply(re, ok, Err(unreachable_error()));
         }
-        let value = match frame.kind {
-            FrameType::Forward => {
+        let value = match ask {
+            None => {
                 // `{"ok": {"receipt": text, ...}}` or `{"duplicate": text}`.
                 let text = answer
                     .pointer("/ok/receipt")
                     .or_else(|| answer.get("duplicate"))
                     .and_then(Value::as_str)?;
-                serde_json::from_str(text).ok()?
+                crate::json::from_str(text).ok()?
             }
-            _ => {
-                self.note_reader(&frame.board, agent, &frame.from);
-                answer.get("ok")?.clone()
+            Some(ask) => {
+                let value = answer.get("ok")?.clone();
+                ask.allowed();
+                value
             }
         };
         reply(re, ok, Ok(value))
     }
 
-    fn note_reader(&self, board: &str, agent: &str, machine: &str) {
-        let until = crate::now_ms() + READER_MS;
-        self.readers
-            .lock()
-            .expect("readers lock")
-            .entry((board.to_owned(), agent.to_owned()))
-            .or_default()
-            .insert(machine.to_owned(), until);
-    }
-
-    fn forget(&self, board: &str, agent: &str, machine: &str) {
-        if let Some(m) = self
-            .readers
-            .lock()
-            .expect("readers lock")
-            .get_mut(&(board.to_owned(), agent.to_owned()))
-        {
-            m.remove(machine);
+    /// Log that the host could not serve `frame`, once in a while.
+    fn warn_host(&self, frame: &Frame, error: &str) {
+        match self.warned.ask(Instant::now()) {
+            Some(left_out) => {
+                tracing::warn!(board = %frame.board, from = %frame.from, %error, left_out, "the host could not serve a federated call");
+            }
+            None => {
+                tracing::debug!(board = %frame.board, from = %frame.from, %error, "the host could not serve a federated call");
+            }
         }
     }
 
-    /// The machines reading `(board, agent)` now. Expired ones are removed.
+    fn elapsed_ms(&self) -> i64 {
+        self.started.elapsed().as_millis() as i64
+    }
+
+    /// The machines reading `(board, agent)` now.
     pub fn readers(&self, board: &str, agent: &str) -> Vec<String> {
-        let now = crate::now_ms();
-        let mut all = self.readers.lock().expect("readers lock");
-        let key = (board.to_owned(), agent.to_owned());
-        let Some(m) = all.get_mut(&key) else {
-            return Vec::new();
-        };
-        m.retain(|_, until| *until > now);
-        let out: Vec<String> = m.keys().cloned().collect();
-        if m.is_empty() {
-            all.remove(&key);
-        }
-        out
+        self.readers.of(board, agent, self.elapsed_ms())
+    }
+
+    /// Forget the readers whose time has passed.
+    pub fn sweep(&self) {
+        self.readers.sweep(self.elapsed_ms());
     }
 
     /// Read the host's wake events until `stop`, sending each to the
@@ -289,28 +443,16 @@ impl HomeService {
         loop {
             let mut opened = None;
             let run = async {
-                let mut response = host.events().await?;
+                let mut lines = host.events().await?;
                 opened = Some(tokio::time::Instant::now());
-                let mut line: Vec<u8> = Vec::new();
-                while let Some(chunk) = response
-                    .chunk()
-                    .await
-                    .map_err(|e| format!("the host's event stream: {e}"))?
-                {
-                    for &b in chunk.iter() {
-                        if b != b'\n' {
-                            if line.len() < EVENT_LINE_LIMIT {
-                                line.push(b);
-                            }
-                            continue;
-                        }
-                        if !line.is_empty() && line.len() < EVENT_LINE_LIMIT {
-                            self.send_event(&federation, &line).await;
-                        }
-                        line.clear();
+                loop {
+                    match lines.next().await {
+                        // An empty line says the stream is alive.
+                        Ok(line) if line.is_empty() => {}
+                        Ok(line) => self.send_event(&federation, &line),
+                        Err(e) => break Err::<(), String>(e),
                     }
                 }
-                Err::<(), String>("the host's event stream ended".into())
             };
             let reason = tokio::select! {
                 r = run => r.err().unwrap_or_default(),
@@ -327,7 +469,9 @@ impl HomeService {
         }
     }
 
-    async fn send_event(&self, federation: &Arc<Federation>, line: &[u8]) {
+    /// Hand the event in `line` to the tasks that send to the agent's
+    /// readers.
+    fn send_event(self: &Arc<Self>, federation: &Arc<Federation>, line: &[u8]) {
         let Ok(event) = jcs::parse_plain(line) else {
             return;
         };
@@ -338,15 +482,30 @@ impl HomeService {
         ) else {
             return;
         };
+        let event = Event {
+            board: board.to_owned(),
+            agent: agent.to_owned(),
+            body: Arc::new(event),
+        };
         for machine in self.readers(board, agent) {
-            let federation = federation.clone();
-            let (board, body) = (board.to_owned(), event.clone());
-            // One slow machine must not hold up the others.
-            tokio::spawn(async move {
-                if let Err(e) = federation.event(&machine, &board, body).await {
-                    tracing::debug!(%machine, %board, error = %e, "could not send a wake event");
-                }
-            });
+            if self.outbox.push(&machine, event.clone()) {
+                tokio::spawn(self.clone().send_to(federation.clone(), machine));
+            }
+        }
+    }
+
+    /// Send `machine` what waits for it.
+    async fn send_to(self: Arc<Self>, federation: Arc<Federation>, machine: String) {
+        while let Some(Event { board, agent, body }) = self.outbox.next(&machine) {
+            // It may have been refused while the event waited.
+            if !self.readers(&board, &agent).contains(&machine) {
+                continue;
+            }
+            let body = Arc::unwrap_or_clone(body);
+            if let Err(e) = federation.event(&machine, &board, body).await {
+                tracing::debug!(%machine, %board, error = %e, "could not send a wake event");
+                self.outbox.clear(&machine);
+            }
         }
     }
 }
@@ -402,6 +561,14 @@ fn refusal_of(answer: &Value) -> Value {
     Value::Object(out)
 }
 
+/// What the host said went wrong, for the log.
+fn host_error(answer: &Value) -> String {
+    match answer.get("host_error").and_then(Value::as_str) {
+        Some(e) => format!("the host failed: {e}"),
+        None => "the host's answer is neither a result nor an error".into(),
+    }
+}
+
 fn wrong_board(board: &str) -> Value {
     json!({"error": "wrong_board", "message": format!("this machine holds no home record for board {board}")})
 }
@@ -440,24 +607,380 @@ mod tests {
             (1, Duration::from_secs(1))
         );
     }
+
     #[test]
-    fn readers_expire_and_can_be_forgotten() {
-        let home = HomeService::new(None);
-        home.note_reader("B", "bob", "m1");
-        home.note_reader("B", "bob", "m2");
-        let mut r = home.readers("B", "bob");
-        r.sort();
-        assert_eq!(r, ["m1", "m2"]);
-        home.forget("B", "bob", "m1");
-        assert_eq!(home.readers("B", "bob"), ["m2"]);
-        home.readers
-            .lock()
+    fn one_message_a_minute_passes_and_counts_the_rest() {
+        let t = Throttle::default();
+        let start = Instant::now();
+        assert_eq!(t.ask(start), Some(0));
+        for i in 0..100 {
+            assert_eq!(t.ask(start + Duration::from_millis(i)), None);
+        }
+        assert_eq!(t.ask(start + WARN_EVERY), Some(100));
+        assert_eq!(t.ask(start + WARN_EVERY), None);
+    }
+
+    /// A listener that answers one request with what `answer` makes of its
+    /// authorization header, and hands back all it was sent.
+    async fn listener(
+        answer: impl FnOnce(&str) -> Vec<u8> + Send + 'static,
+    ) -> (HostClient, tokio::task::JoinHandle<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = std::env::temp_dir().join(format!("cv-link-{}", ulid::Ulid::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("federation.secret");
+        std::fs::write(&file, format!("{}\n", secret())).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut sent = Vec::new();
+            // Headers, and a body whose length is given.
+            loop {
+                let mut chunk = [0u8; 4096];
+                let n = stream.read(&mut chunk).await.unwrap();
+                sent.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&sent).to_lowercase();
+                let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                    continue;
+                };
+                let length = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length: "))
+                    .map_or(0, |v| v.parse().unwrap());
+                if body.len() >= length || n == 0 {
+                    break;
+                }
+            }
+            let sent = String::from_utf8(sent).unwrap();
+            let authorization = sent
+                .lines()
+                .find_map(|l| l.strip_prefix("authorization: "))
+                .unwrap()
+                .to_owned();
+            stream.write_all(&answer(&authorization)).await.unwrap();
+            stream.shutdown().await.unwrap();
+            sent
+        });
+        (HostClient::new(&base, file).unwrap(), task)
+    }
+
+    fn secret() -> String {
+        "0123456789abcdef".repeat(4)
+    }
+
+    fn nonce_of(authorization: &str) -> String {
+        authorization.split('.').nth(1).unwrap().to_owned()
+    }
+
+    fn http(status: u16, mac: Option<&str>, body: &str) -> Vec<u8> {
+        let mac = mac.map_or(String::new(), |m| {
+            format!("{}: {m}\r\n", link::RESPONSE_HEADER)
+        });
+        format!("HTTP/1.1 {status} X\r\n{mac}connection: close\r\n\r\n{body}").into_bytes()
+    }
+
+    #[tokio::test]
+    async fn whoever_listens_on_the_hosts_port_never_gets_the_secret() {
+        let (host, sent) = listener(|_| http(200, None, r#"{"ok":{"record":"{}"}}"#)).await;
+        let request = json!({"op": "home", "board": "B"});
+        // Nor is its answer taken for the host's.
+        let e = host.call(&request).await.unwrap_err();
+        assert!(e.contains("does not verify"), "{e}");
+        let sent = sent.await.unwrap();
+        assert!(!sent.contains(&secret()), "{sent}");
+        assert!(sent.ends_with(&request.to_string()));
+        // It is authenticated as the host will check it.
+        let auth = sent
+            .lines()
+            .find_map(|l| l.strip_prefix("authorization: "))
+            .unwrap();
+        let time: i64 = auth
+            .strip_prefix("Caravanserai ")
+            .and_then(|a| a.split('.').next())
             .unwrap()
-            .get_mut(&("B".into(), "bob".into()))
+            .parse()
+            .unwrap();
+        assert!((crate::now_ms() - time).abs() < 10_000);
+        assert_eq!(
+            auth,
+            link::authorization(
+                &secret(),
+                "POST",
+                "/federation",
+                time,
+                &nonce_of(auth),
+                request.to_string().as_bytes()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn an_answer_counts_only_with_its_own_mac() {
+        const BODY: &str = r#"{"ok":1}"#;
+        let call = async |answer: fn(&str) -> Vec<u8>| {
+            let (host, task) = listener(move |a| answer(&nonce_of(a))).await;
+            let out = host.call(&json!({})).await;
+            task.await.unwrap();
+            out
+        };
+        fn mac(nonce: &str, status: u16, body: &str) -> String {
+            link::response_mac(&secret(), nonce, status, body.as_bytes())
+        }
+        assert_eq!(
+            call(|n| http(200, Some(&mac(n, 200, BODY)), BODY)).await,
+            Ok(json!({"ok": 1}))
+        );
+        // The host's own refusal of a request is told apart.
+        let e = call(|n| http(400, Some(&mac(n, 400, BODY)), BODY)).await;
+        assert!(e.as_ref().unwrap_err().contains("HTTP 400"), "{e:?}");
+        assert!(!e.unwrap_err().contains("verify"));
+        // Another request's answer, another status, and another body.
+        let wrong: [fn(&str) -> Vec<u8>; 3] = [
+            |_| http(200, Some(&mac(&"0".repeat(32), 200, BODY)), BODY),
+            |n| http(200, Some(&mac(n, 400, BODY)), BODY),
+            |n| http(200, Some(&mac(n, 200, BODY)), r#"{"ok":2}"#),
+        ];
+        for answer in wrong {
+            let e = call(answer).await.unwrap_err();
+            assert!(e.contains("does not verify"), "{e}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_event_line_that_is_changed_repeated_or_left_out_ends_the_stream() {
+        /// The stream's lines as `(number signed, line signed, line sent)`.
+        type Lines = &'static [(u64, &'static str, &'static str)];
+        let read = async |lines: Lines| {
+            let (host, task) = listener(move |a| {
+                let nonce = nonce_of(a);
+                let body: String = lines
+                    .iter()
+                    .map(|(n, signed, sent)| {
+                        let mac = link::line_mac(&secret(), &nonce, *n, signed.as_bytes());
+                        format!("{mac} {sent}\n")
+                    })
+                    .collect();
+                http(200, None, &body)
+            })
+            .await;
+            let mut stream = host.events().await.unwrap();
+            let mut got = Vec::new();
+            let end = loop {
+                match stream.next().await {
+                    Ok(line) => got.push(String::from_utf8(line).unwrap()),
+                    Err(e) => break e,
+                }
+            };
+            task.await.unwrap();
+            (got, end)
+        };
+        let (got, end) = read(&[(0, "", ""), (1, "{}", "{}"), (2, "", "")]).await;
+        assert_eq!(got, ["", "{}", ""]);
+        assert!(end.contains("ended"), "{end}");
+        let changed: Lines = &[(0, "", ""), (1, "{}", "[]")];
+        let repeated: Lines = &[(0, "", ""), (0, "", "")];
+        let left_out: Lines = &[(0, "", ""), (2, "{}", "{}")];
+        for lines in [changed, repeated, left_out] {
+            let (got, end) = read(lines).await;
+            assert_eq!(got, [""]);
+            assert!(
+                end.contains("line 1 ") && end.contains("does not verify"),
+                "{end}"
+            );
+        }
+    }
+
+    /// Keeps the events it gets.
+    #[derive(Default)]
+    struct Events(Mutex<Vec<Value>>);
+
+    impl super::super::transport::Handler for Events {
+        fn request(&self, _: Frame) -> crate::BoxFut<'_, Option<jcs::Value>> {
+            Box::pin(async { None })
+        }
+
+        fn event(&self, frame: Frame) -> crate::BoxFut<'_, ()> {
+            Box::pin(async move { self.0.lock().unwrap().push(to_json(&frame.body).unwrap()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn readers_that_cannot_be_reached_hold_up_neither_the_home_nor_another() {
+        use super::super::Machine;
+        use super::super::transport::BindOptions;
+        const BOARD: &str = "01JF3Q2Z8X5V7W9Y0A1B2C3D4E";
+        const DEAD: usize = 20;
+        let bind = async |seed: u8| {
+            let machine = Arc::new(Machine::from_seed([seed; 32]));
+            let off = BindOptions { relay: false };
+            Federation::bind(machine, off).await.unwrap()
+        };
+        let (home, live) = (bind(1).await, bind(2).await);
+        // It takes all the home sends.
+        live.set_limits(super::super::admit::Limits {
+            unknown_burst: 1e6,
+            unknown_open: 1_000,
+            ..Default::default()
+        });
+        let got = Arc::new(Events::default());
+        let _serve = live.serve(got.clone());
+        home.learn(live.addr());
+        // Twenty machines behind a port that answers nothing.
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut readers = vec![live.key_id().to_owned()];
+        for seed in 0..DEAD as u8 {
+            let machine = Machine::from_seed([100 + seed; 32]);
+            let mut addr = iroh::EndpointAddr::new(machine.iroh_secret().public());
+            addr.addrs
+                .insert(iroh::TransportAddr::Ip(silent.local_addr().unwrap()));
+            home.learn(addr);
+            readers.push(machine.key_id().to_owned());
+        }
+        let service = Arc::new(HomeService::new(None));
+        let agents = ["a", "b", "c", "d", "e"];
+        for agent in agents {
+            for machine in &readers {
+                service
+                    .readers
+                    .ask(BOARD, agent, machine, service.elapsed_ms())
+                    .allowed();
+            }
+        }
+        let tasks = || {
+            tokio::runtime::Handle::current()
+                .metrics()
+                .num_alive_tasks()
+        };
+        let before = tasks();
+        for dseq in 1..=100 {
+            for agent in agents {
+                let event = json!({
+                    "v": 1, "board": BOARD, "recipient": agent, "epoch": BOARD,
+                    "dseq": dseq, "seq": dseq, "kind": "message"
+                });
+                service.send_event(&home, event.to_string().as_bytes());
+            }
+            tokio::task::yield_now().await;
+        }
+        // One each, and what iroh starts to reach them. Not one per event.
+        let started = tasks() - before;
+        assert!(started <= 10 * (DEAD + 1), "{started}");
+        // Long before a dial is given up, the other has the newest event for
+        // each agent.
+        let newest = || {
+            let got = got.0.lock().unwrap();
+            got.iter().filter(|e| e["dseq"] == 100).count()
+        };
+        for _ in 0..500 {
+            if newest() == agents.len() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(newest(), agents.len());
+
+        // What waits for a machine that was refused meanwhile is not sent.
+        for (agent, dseq) in [("refused", 101), ("a", 102)] {
+            let body = from_json(&json!({
+                "v": 1, "board": BOARD, "recipient": agent, "epoch": BOARD,
+                "dseq": dseq, "seq": dseq, "kind": "message"
+            }));
+            let event = Event {
+                board: BOARD.into(),
+                agent: agent.into(),
+                body: Arc::new(body.unwrap()),
+            };
+            assert!(service.outbox.push(live.key_id(), event));
+            let to = live.key_id().to_owned();
+            service.clone().send_to(home.clone(), to).await;
+        }
+        let has = |dseq| got.0.lock().unwrap().iter().any(|e| e["dseq"] == dseq);
+        for _ in 0..500 {
+            if has(102) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(has(102) && !has(101));
+    }
+
+    #[tokio::test]
+    async fn a_machine_that_cannot_be_reached_is_dialed_once_for_all_that_waits() {
+        use super::super::Machine;
+        use super::super::transport::BindOptions;
+        const BOARD: &str = "01JF3Q2Z8X5V7W9Y0A1B2C3D4E";
+        const DIAL: Duration = Duration::from_millis(500);
+        let off = BindOptions { relay: false };
+        let home = Federation::bind(Arc::new(Machine::from_seed([1; 32])), off)
+            .await
             .unwrap()
-            .insert("m2".into(), 0);
-        assert!(home.readers("B", "bob").is_empty());
-        assert!(home.readers.lock().unwrap().is_empty());
+            .with_timeout(DIAL);
+        // A machine behind a port that answers nothing.
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let machine = Machine::from_seed([100; 32]);
+        let mut addr = iroh::EndpointAddr::new(machine.iroh_secret().public());
+        addr.addrs
+            .insert(iroh::TransportAddr::Ip(silent.local_addr().unwrap()));
+        home.learn(addr);
+        // It reads for twenty agents, and an event for each waits.
+        let to = machine.key_id().to_owned();
+        let service = Arc::new(HomeService::new(None));
+        for i in 0..20 {
+            let agent = format!("a{i}");
+            service
+                .readers
+                .ask(BOARD, &agent, &to, service.elapsed_ms())
+                .allowed();
+            let event = Event {
+                board: BOARD.into(),
+                agent,
+                body: Arc::new(jcs::Value::Null),
+            };
+            assert_eq!(service.outbox.push(&to, event), i == 0);
+        }
+        let start = Instant::now();
+        service.send_to(home, to).await;
+        let took = start.elapsed();
+        assert!(took >= DIAL && took < 10 * DIAL, "{took:?}");
+    }
+
+    #[test]
+    fn a_reader_ends_ten_minutes_after_its_last_query_whatever_the_wall_clock_says() {
+        use super::super::readers::READER_MS;
+        let mut service = HomeService::new(None);
+        let ask = |s: &HomeService| {
+            s.readers.ask("B", "bob", "m", s.elapsed_ms()).allowed();
+        };
+        ask(&service);
+        assert_eq!(service.readers("B", "bob"), ["m"]);
+        // Ten minutes pass, and the wall clock shows the same time as before.
+        service.started -= Duration::from_millis(READER_MS as u64);
+        assert!(service.readers("B", "bob").is_empty());
+        ask(&service);
+        assert_eq!(service.readers("B", "bob"), ["m"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_secret_other_users_can_read_is_made_private_when_it_is_used() {
+        use std::os::unix::fs::PermissionsExt;
+        let (host, task) = listener(|_| Vec::new()).await;
+        let open = std::fs::Permissions::from_mode(0o644);
+        std::fs::set_permissions(&host.secret, open).unwrap();
+        assert_eq!(host.secret().unwrap(), secret());
+        let mode = std::fs::metadata(&host.secret).unwrap().permissions();
+        assert_eq!(mode.mode() & 0o777, 0o600);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_short_secret_is_not_used() {
+        let (host, task) = listener(|_| Vec::new()).await;
+        std::fs::write(&host.secret, "\n").unwrap();
+        let e = host.call(&json!({})).await.unwrap_err();
+        assert!(e.contains("shorter than 32"), "{e}");
+        task.abort();
     }
 
     #[test]

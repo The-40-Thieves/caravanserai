@@ -11,7 +11,8 @@
 //!
 //! 1. finds the daemon's newest pickup of the card ([`crate::pickup::claim`]
 //!    records one with the lease epoch the claim got), and refuses if there
-//!    is none or it was released;
+//!    is none, it was released, or it is by another agent than the one
+//!    pushing ([`pusher`], [`held_pickup`]);
 //! 2. sends a `card.heartbeat` at that epoch, as the agent that claimed it.
 //!    The home accepts a heartbeat only from the current holder at the
 //!    current epoch, with expiry checked first (6.2), so a committed
@@ -20,18 +21,23 @@
 //!    a holder does anyway;
 //! 3. checks the receipt: signed by the ticket's board key for this board
 //!    (8.3), for exactly the heartbeat the guard sent (its envelope hash),
-//!    naming the card at the pickup's epoch.
+//!    naming the card at the pickup's epoch, and in agreement with the
+//!    receipts seen before, which it then joins
+//!    ([`crate::receipts::check_own`]).
 //!
 //! Any refusal, and any failure to reach the home or read its answer,
 //! refuses the push: the guard fails closed (design 0001 D5). Branches with
 //! no card pass unless the hook asks for every branch to have one. An
 //! update is checked against the remote branch it writes (whatever the
-//! source, `HEAD` or a tag included) and against the local branch pushed.
-//! Updates of tags and other refs from no bound branch pass.
+//! source, `HEAD` or a tag included) and against the local branch pushed,
+//! which for `HEAD` is the one checked out. Updates of tags and other refs
+//! from no bound branch pass.
 //!
 //! The guard checks the lease once, just before the push. A lease that
 //! passes during the push itself is not caught; git has no later hook.
 
+use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use caravanserai_core::federation::verify_receipt;
@@ -88,10 +94,17 @@ impl Update {
         branch_name(&self.remote_ref)
     }
 
+    /// The update pushes `HEAD`, which git gives as written: the branch it
+    /// stands for has to be asked for ([`Bindings::head`]).
+    pub fn is_head(&self) -> bool {
+        !self.is_delete() && matches!(self.local_ref.as_str(), "HEAD" | "@")
+    }
+
     /// The branches whose bindings apply: the remote branch updated, and the
-    /// local branch pushed when the source is one. git gives the source as
-    /// it was written (`HEAD`, a tag, a revision), so the target is what
-    /// decides; a bound local branch pushed elsewhere is checked as well.
+    /// local branch pushed when the source names one. git gives the source
+    /// as it was written (`HEAD`, a tag, a revision), so the target is what
+    /// decides; a bound local branch pushed elsewhere is checked as well,
+    /// and [`plan`] adds the current branch for `HEAD`.
     pub fn branches(&self) -> Vec<&str> {
         let mut names: Vec<&str> = self.target().into_iter().collect();
         if !self.is_delete()
@@ -140,6 +153,31 @@ pub trait Bindings {
     /// The card `branch` is tied to, or `None` when it has none. An error
     /// when the binding cannot be read or is incomplete.
     fn binding(&self, branch: &str) -> Result<Option<Binding>, String>;
+
+    /// The branch checked out now, or `None` when `HEAD` is detached.
+    fn head(&self) -> Result<Option<String>, String>;
+}
+
+/// The variable that names the agent in every process a wake starts.
+pub const AGENT_ENV: &str = "CARAVANSERAI_AGENT";
+
+/// The git config key that names the agent working in a repository, beside
+/// `caravanserai.board`.
+pub const AGENT_CONFIG: &str = "caravanserai.agent";
+
+/// The agent pushing, when something names it: the hook's `--agent` option,
+/// then [`AGENT_ENV`], then [`AGENT_CONFIG`], read by `config`. An empty
+/// name counts as none.
+pub fn pusher(
+    option: Option<String>,
+    env: Option<String>,
+    config: impl FnOnce() -> Result<Option<String>, String>,
+) -> Result<Option<String>, String> {
+    let named = |a: Option<String>| a.map(|a| a.trim().to_owned()).filter(|a| !a.is_empty());
+    match named(option).or_else(|| named(env)) {
+        Some(agent) => Ok(Some(agent)),
+        None => Ok(named(config()?)),
+    }
 }
 
 /// The cards to check for a push, each once, in order. With `require`, an
@@ -153,7 +191,8 @@ pub fn plan(
     let mut cards: Vec<Binding> = Vec::new();
     for u in updates {
         let mut bound = false;
-        for branch in u.branches() {
+        let head = if u.is_head() { bindings.head()? } else { None };
+        for branch in u.branches().into_iter().chain(head.as_deref()) {
             if let Some(b) = bindings.binding(branch)? {
                 bound = true;
                 if !cards.contains(&b) {
@@ -175,17 +214,39 @@ pub fn plan(
 }
 
 /// The pickup whose lease the push depends on: the newest of the card, if
-/// it has not been released.
-pub fn held_pickup(store: &Store, b: &Binding) -> Result<Pickup, String> {
+/// it has not been released and is by `agent`, the one pushing. An earlier
+/// holder may still be running here, and its push must not pass on the
+/// lease of the agent that claimed the card after it. When nothing names
+/// the agent, only a card that one agent alone held on this machine passes.
+pub fn held_pickup(store: &Store, b: &Binding, agent: Option<&str>) -> Result<Pickup, String> {
     let pickups = store
         .pickups_for_card(&b.board, &b.card)
         .map_err(|e| e.to_string())?;
+    let holders: BTreeSet<String> = pickups.iter().map(|p| p.agent.clone()).collect();
     let newest = pickups.into_iter().max_by_key(|p| p.seq).ok_or_else(|| {
         format!(
             "card {} on board {} was never claimed through this daemon",
             b.card, b.board
         )
     })?;
+    match agent {
+        Some(agent) if agent != newest.agent => {
+            return Err(format!(
+                "the newest claim of card {} on board {} is by {}, not {agent}, which is pushing",
+                b.card, b.board, newest.agent
+            ));
+        }
+        None if holders.len() > 1 => {
+            let holders: Vec<String> = holders.into_iter().collect();
+            return Err(format!(
+                "several agents held card {} on board {} on this machine ({}), so the one pushing must be named: give pre-push --agent, set {AGENT_ENV}, or run git config {AGENT_CONFIG} <agent>",
+                b.card,
+                b.board,
+                holders.join(", ")
+            ));
+        }
+        _ => {}
+    }
     if newest.released_at.is_some() {
         return Err(format!(
             "the pickup of card {} at lease epoch {} was released",
@@ -202,8 +263,10 @@ pub fn held_pickup(store: &Store, b: &Binding) -> Result<Pickup, String> {
 /// renewal with `rate_limited` (by default within a tenth of the lease), so
 /// a push right after a claim or heartbeat is told to wait. That refusal
 /// says nothing about who holds the lease, so it is never taken as a pass:
-/// the guard waits the `retry_after_ms` the home names and asks again, for
-/// at most `max_wait` in all, then gives up and refuses.
+/// the guard waits the `retry_after_ms` the home names and asks again while
+/// the allowance in `left` lasts, then gives up and refuses. Each wait is
+/// taken off `left`, so a check asked again at a new home, after a move,
+/// goes on with what the old one left.
 ///
 /// The `ApiError` is returned as is, so the caller can follow a `moved`
 /// refusal; every other error refuses the push.
@@ -212,11 +275,23 @@ pub async fn confirm(
     board_key: &str,
     pickup: &Pickup,
     lease_ms: Option<u64>,
-    max_wait: Duration,
+    left: &Cell<Duration>,
 ) -> Result<Receipt, ApiError> {
-    let mut waited = Duration::ZERO;
+    confirm_as("pre-push", api, board_key, pickup, lease_ms, left).await
+}
+
+/// [`confirm`] with heartbeats whose message IDs start with `who`, which
+/// asks.
+pub(crate) async fn confirm_as(
+    who: &str,
+    api: &dyn BoardApi,
+    board_key: &str,
+    pickup: &Pickup,
+    lease_ms: Option<u64>,
+    left: &Cell<Duration>,
+) -> Result<Receipt, ApiError> {
     loop {
-        let message_id = format!("pre-push.{}", ulid::Ulid::new());
+        let message_id = format!("{who}.{}", ulid::Ulid::new());
         match api
             .heartbeat(&message_id, &pickup.card, pickup.lease_epoch, lease_ms)
             .await
@@ -233,12 +308,13 @@ pub async fn confirm(
                     .and_then(|d| d.get("retry_after_ms"))
                     .and_then(serde_json::Value::as_u64)
                     // Never retry sooner than MIN_RETRY, so a home that
-                    // keeps saying 0 ms still uses up the wait budget.
+                    // keeps saying 0 ms still uses up the allowance.
                     .map(|ms| Duration::from_millis(ms).max(MIN_RETRY));
-                match after {
-                    Some(after) if waited + after <= max_wait => {
+                let rest = after.and_then(|after| left.get().checked_sub(after));
+                match (after, rest) {
+                    (Some(after), Some(rest)) => {
+                        left.set(rest);
                         tokio::time::sleep(after).await;
-                        waited += after;
                     }
                     _ => return Err(ApiError::Refused(r)),
                 }
@@ -279,7 +355,7 @@ fn check_receipt(
     let envelope = from_json(&heartbeat_envelope(pickup, message_id, lease_ms))
         .ok_or("the heartbeat envelope is not plain JSON")?;
     if json["envelope"].as_str() != Some(hash(&envelope).as_str()) {
-        return Err("the heartbeat receipt is not for the heartbeat the guard sent".into());
+        return Err("the heartbeat receipt is not for the heartbeat that was sent".into());
     }
     if json["sender"].as_str() != Some(pickup.agent.as_str())
         || json["message_id"].as_str() != Some(message_id)
@@ -317,10 +393,15 @@ pub fn refusal(b: &Binding, e: &ApiError) -> String {
     }
 }
 
-/// Bindings read with `git config` in the current directory.
+/// Bindings read with `git` in the current directory.
 pub struct GitBindings;
 
 impl GitBindings {
+    /// The agent this repository's config names, if it does.
+    pub fn agent() -> Result<Option<String>, String> {
+        Self::get(AGENT_CONFIG)
+    }
+
     fn get(key: &str) -> Result<Option<String>, String> {
         let out = std::process::Command::new("git")
             .args(["config", "--get", key])
@@ -339,6 +420,25 @@ impl GitBindings {
 }
 
 impl Bindings for GitBindings {
+    fn head(&self) -> Result<Option<String>, String> {
+        let out = std::process::Command::new("git")
+            .args(["symbolic-ref", "--quiet", "HEAD"])
+            .output()
+            .map_err(|e| format!("cannot run git symbolic-ref: {e}"))?;
+        match out.status.code() {
+            Some(0) => {
+                let name = String::from_utf8_lossy(&out.stdout);
+                Ok(branch_name(name.trim()).map(str::to_owned))
+            }
+            // Exit 1: HEAD is detached.
+            Some(1) => Ok(None),
+            _ => Err(format!(
+                "git symbolic-ref HEAD failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )),
+        }
+    }
+
     fn binding(&self, branch: &str) -> Result<Option<Binding>, String> {
         let Some(card) = Self::get(&format!("branch.{branch}.caravanserai-card"))? else {
             return Ok(None);

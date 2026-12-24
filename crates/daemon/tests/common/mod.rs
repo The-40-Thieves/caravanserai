@@ -36,11 +36,81 @@ pub fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
-/// An envelope for an inbox item.
+/// Run this binary's test `name` again in a process of its own, as `setup`
+/// prepares it (its environment, its working directory), and check that it
+/// passes. True in that process, where the test goes on; false in the first
+/// one, where it is done.
+pub fn in_child(name: &str, setup: impl FnOnce(&mut std::process::Command)) -> bool {
+    const CHILD: &str = "CVS_TEST_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        return true;
+    }
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", name, "--nocapture"]).env(CHILD, "1");
+    setup(&mut cmd);
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    false
+}
+
+/// What the process logs from now on.
+#[derive(Clone, Default)]
+pub struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl Log {
+    /// Keep everything logged at `debug` and above, in place of a subscriber
+    /// of this process's own. Only for a test in a process of its own
+    /// ([`in_child`]): a log statement that another test registered before
+    /// stays off.
+    pub fn keep() -> Log {
+        let log = Log::default();
+        let writer = log.clone();
+        tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::DEBUG)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish(),
+        )
+        .unwrap();
+        log
+    }
+
+    pub fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+impl std::io::Write for Log {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// An envelope for an inbox item. A card kind goes to `@board`.
 pub fn envelope(kind: &str, card: Option<&str>, message_id: &str) -> Value {
+    envelope_to("codex@cave", kind, card, message_id)
+}
+
+/// The same, with an agent kind addressed to `agent`.
+pub fn envelope_to(agent: &str, kind: &str, card: Option<&str>, message_id: &str) -> Value {
+    let recipient = if kind.starts_with("card.") {
+        "@board"
+    } else {
+        agent
+    };
     let mut e = json!({
         "v": 1, "board": B, "message_id": message_id, "sender": "lead@cave",
-        "recipient": "codex@cave", "kind": kind, "payload": {}
+        "recipient": recipient, "kind": kind, "payload": {}
     });
     if let Some(c) = card {
         e["card"] = json!({ "id": c });
@@ -71,14 +141,22 @@ pub fn other_prev() -> String {
     format!("sha256:{}", "1".repeat(64))
 }
 
-/// The body of a receipt for `envelope` at `seq` (spec section 8.1).
+/// The body of a receipt for `envelope` at `seq` (spec section 8.1). It
+/// names the card for a card kind only.
 pub fn receipt_body(seq: i64, envelope: &Value, prev: &str) -> Value {
     let (_, key) = board_key(7);
-    json!({
+    let mut body = json!({
         "v": 1, "board": B, "seq": seq, "sender": envelope["sender"],
         "message_id": envelope["message_id"], "envelope": h(envelope), "prev": prev,
         "committed_at": 1_797_035_468_174_i64, "key": key
-    })
+    });
+    if envelope["kind"]
+        .as_str()
+        .is_some_and(|k| k.starts_with("card."))
+    {
+        body["card"] = json!({ "id": envelope["card"]["id"], "generation": 9, "lease_epoch": 3 });
+    }
+    body
 }
 
 /// `body` signed with `k` (section 8.3).
@@ -101,6 +179,28 @@ pub type ClaimCall = (String, String, i64, Option<u64>);
 /// One recorded heartbeat: message ID, card, lease epoch, lease_ms.
 pub type HeartbeatCall = (String, String, i64, Option<u64>);
 
+/// How a fake board answers a claim, given the call.
+pub type ClaimReply = Arc<dyn Fn(&ClaimCall) -> Result<Value, ApiError> + Send + Sync>;
+
+/// The body of the receipt for `agent`'s claim `call`, committed at `seq`
+/// under lease epoch 2.
+pub fn claim_body(agent: &str, seq: i64, call: &ClaimCall) -> Value {
+    let (message_id, card, generation, lease_ms) = call;
+    let payload = match lease_ms {
+        Some(l) => json!({ "lease_ms": l }),
+        None => json!({}),
+    };
+    let envelope = json!({
+        "v": 1, "board": B, "message_id": message_id, "sender": agent,
+        "recipient": "@board", "kind": "card.claim",
+        "card": { "id": card, "generation": generation }, "payload": payload
+    });
+    let mut body = receipt_body(seq, &envelope, &other_prev());
+    body["committed_at"] = json!(1234);
+    body["card"] = json!({ "id": card, "generation": generation + 1, "lease_epoch": 2 });
+    body
+}
+
 /// How a fake board answers a heartbeat, given the call.
 pub type HeartbeatReply = Arc<dyn Fn(&HeartbeatCall) -> Result<Value, ApiError> + Send + Sync>;
 
@@ -111,7 +211,7 @@ pub struct FakeBoard {
     pub inbox_calls: AtomicUsize,
     pub acks: AtomicUsize,
     pub claims: Mutex<Vec<ClaimCall>>,
-    pub claim_result: Mutex<Option<Result<Value, ApiError>>>,
+    pub claim_reply: Mutex<Option<ClaimReply>>,
     pub heartbeats: Mutex<Vec<HeartbeatCall>>,
     pub heartbeat_reply: Mutex<Option<HeartbeatReply>>,
     pub inbox_error: Mutex<Option<ApiError>>,
@@ -133,6 +233,47 @@ impl FakeBoard {
             cursor: 0,
             items,
         });
+    }
+
+    /// Answer every claim from now on with `reply`.
+    pub fn answer_claims(
+        &self,
+        reply: impl Fn(&ClaimCall) -> Result<Value, ApiError> + Send + Sync + 'static,
+    ) {
+        *self.claim_reply.lock().unwrap() = Some(Arc::new(reply));
+    }
+
+    /// Commit every claim `agent` makes from now on: at `seq` 42, then 44
+    /// and so on. A message ID sent again gets its first receipt again. Its
+    /// heartbeats, which a claim sent again asks for, commit from `seq` 1001.
+    pub fn commit_claims(&self, agent: &'static str) {
+        let ids = Mutex::new(Vec::<String>::new());
+        self.answer_claims(move |call| {
+            let mut ids = ids.lock().unwrap();
+            let at = ids.iter().position(|id| *id == call.0).unwrap_or_else(|| {
+                ids.push(call.0.clone());
+                ids.len() - 1
+            });
+            let body = claim_body(agent, 42 + 2 * at as i64, call);
+            Ok(sign_receipt(&board_key(7).0, &body))
+        });
+        let seq = std::sync::atomic::AtomicI64::new(1001);
+        *self.heartbeat_reply.lock().unwrap() = Some(Arc::new(move |call| {
+            let (message_id, card, epoch, lease_ms) = call;
+            let payload = match lease_ms {
+                Some(l) => json!({ "lease_ms": l }),
+                None => json!({}),
+            };
+            let envelope = json!({
+                "v": 1, "board": B, "message_id": message_id, "sender": agent,
+                "recipient": "@board", "kind": "card.heartbeat",
+                "card": { "id": card, "lease_epoch": epoch }, "payload": payload
+            });
+            let mut body =
+                receipt_body(seq.fetch_add(2, Ordering::SeqCst), &envelope, &other_prev());
+            body["card"] = json!({ "id": card, "generation": 4, "lease_epoch": epoch });
+            Ok(sign_receipt(&board_key(7).0, &body))
+        }));
     }
 
     pub fn inbox_calls(&self) -> usize {
@@ -185,16 +326,12 @@ impl BoardApi for FakeBoard {
         lease_ms: Option<u64>,
     ) -> BoxFut<'a, Result<Receipt, ApiError>> {
         Box::pin(async move {
-            self.claims.lock().unwrap().push((
-                message_id.into(),
-                card_id.into(),
-                generation,
-                lease_ms,
-            ));
-            match self.claim_result.lock().unwrap().clone() {
-                Some(Ok(v)) => Receipt::from_value(&v),
-                Some(Err(e)) => Err(e),
-                None => Err(ApiError::Transport("no claim result".into())),
+            let call: ClaimCall = (message_id.into(), card_id.into(), generation, lease_ms);
+            self.claims.lock().unwrap().push(call.clone());
+            let reply = self.claim_reply.lock().unwrap().clone();
+            match reply {
+                Some(f) => f(&call).and_then(|v| Receipt::from_value(&v)),
+                None => Err(ApiError::Transport("not faked".into())),
             }
         })
     }
@@ -325,10 +462,15 @@ fn canonical(text: &str) -> String {
     jcs::canonicalize(&jcs::parse_plain(text.as_bytes()).unwrap()).unwrap()
 }
 
-/// A home record signed by `k` (section 12.3).
+/// A home record of board [`B`] signed by `k` (section 12.3).
 pub fn home_record(k: &SigningKey, key: &str, home: &str, since: i64) -> String {
+    home_record_of(k, key, B, home, since)
+}
+
+/// A home record of `board` signed by `k`.
+pub fn home_record_of(k: &SigningKey, key: &str, board: &str, home: &str, since: i64) -> String {
     let body = json!({
-        "v": 1, "board": B, "key": key, "home": home, "since": since,
+        "v": 1, "board": board, "key": key, "home": home, "since": since,
         "issued_at": 1_797_035_468_174_i64
     });
     let mut msg = HOME_DOMAIN.to_vec();

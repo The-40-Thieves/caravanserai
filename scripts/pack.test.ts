@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { checkLegalFiles, publishedManifest } from "./pack";
+import { PACKAGES, checkLegalFiles, findTarballs, publishedManifest, tarballName } from "./pack";
 
 const source = { name: "@caravanserai/core", version: "0.1.0", exports: "./src/index.ts" };
 
@@ -34,5 +34,22 @@ test("a package holds the root LICENSE and NOTICE unchanged", () => {
     }
   } finally {
     rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test("a tarball directory holds one tarball per package at its version and nothing else", () => {
+  const dir = mkdtempSync(join(tmpdir(), "cvs-tarballs-"));
+  try {
+    for (const pkg of PACKAGES) writeFileSync(join(dir, tarballName(pkg)), pkg);
+    expect(tarballName("core")).toMatch(/^the-40-thieves-caravanserai-core-\d+\.\d+\.\d+.*\.tgz$/);
+    expect(findTarballs(dir).core).toBe(join(dir, tarballName("core")));
+    const extra = join(dir, "the-40-thieves-caravanserai-core-0.0.1.tgz");
+    writeFileSync(extra, "another version");
+    expect(() => findTarballs(dir)).toThrow("core-0.0.1.tgz");
+    rmSync(extra);
+    rmSync(join(dir, tarballName("jcs")));
+    expect(() => findTarballs(dir)).toThrow(tarballName("jcs"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

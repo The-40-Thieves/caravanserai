@@ -5,6 +5,7 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import type { Agent, BoardHandle, Call, HostDriver } from "../driver";
+import { need, optionalTest } from "../optional";
 import { THROWING_TOKEN } from "../policy";
 
 type Env = Record<string, unknown>;
@@ -46,11 +47,14 @@ const ok = (r: Call) => {
 const count = async (b: BoardHandle) => (await b.dump()).receipts.length;
 
 /**
- * Connect with a raw token and try one send. A refused token may fail the
- * MCP connect itself (the transport surfaces the host's refusal as a thrown
- * error) or come back as an `unauthenticated` tool error; either is a refusal.
+ * Connect with a raw token and try one call, by default a send. The transport
+ * surfaces a host's HTTP refusal as a thrown error, at connect or at the call.
  */
-async function tryToken(b: BoardHandle, token: string): Promise<{ thrown: string; status?: unknown } | Call> {
+async function tryToken(
+  b: BoardHandle,
+  token: string,
+  call = (agent: Agent) => send(agent, msg(b, `tok-${token}`, "bob")),
+): Promise<{ thrown: string; status?: unknown } | Call> {
   let agent: Agent;
   try {
     agent = await b.withToken(token);
@@ -58,7 +62,7 @@ async function tryToken(b: BoardHandle, token: string): Promise<{ thrown: string
     return { thrown: String(e), status: (e as { code?: unknown }).code };
   }
   try {
-    return await send(agent, msg(b, `tok-${token}`, "bob"));
+    return await call(agent);
   } catch (e) {
     return { thrown: String(e), status: (e as { code?: unknown }).code };
   } finally {
@@ -66,15 +70,16 @@ async function tryToken(b: BoardHandle, token: string): Promise<{ thrown: string
   }
 }
 
+/**
+ * The token check itself refused: an HTTP 401 with the section 10 error
+ * object, before any tool ran. An `unauthenticated` tool error is not enough:
+ * the core refuses a bad agent id too, so it would hide a host that passes on
+ * a subject its token check must refuse (section 14).
+ */
 function expectUnauthenticated(r: { thrown: string; status?: unknown } | Call): void {
-  if ("thrown" in r) {
-    // The MCP transport throws on an HTTP refusal; it must be the token
-    // check's 401 with the section 10 error object, not any other failure.
-    expect(r.status).toBe(401);
-    expect(r.thrown).toContain('"error":"unauthenticated"');
-    return;
-  }
-  refused(r, "unauthenticated");
+  if (!("thrown" in r)) throw new Error(`the token was let through to a tool: ${JSON.stringify(r)}`);
+  expect(r.status).toBe(401);
+  expect(r.thrown).toContain('"error":"unauthenticated"');
 }
 
 export default function (driver: () => HostDriver): void {
@@ -176,6 +181,44 @@ export default function (driver: () => HostDriver): void {
     const r = await tryToken(b, THROWING_TOKEN);
     expect("thrown" in r && r.status).toBe(503);
     expect(await count(b)).toBe(0);
+  });
+
+  optionalTest("1: a token for one board reads and writes no other board", async () => {
+    const a = await driver().board();
+    const b = await driver().board();
+    const token = await need(a, "boardToken")("bob");
+    // On B, the same agent has a message waiting and a card to claim.
+    const alice = await b.agent("alice");
+    ok(await send(alice, msg(b, "m1", "bob")));
+    ok(await send(alice, create(b, "c1", "C1")));
+    const bob = await b.agent("bob");
+    const waiting = (await bob.call("inbox", { board: b.board })).out;
+    expect(waiting.items).toHaveLength(1);
+    const before = await count(b);
+
+    // At B's own endpoint and at A's, every call naming B is refused, either
+    // by the token check or by a tool that does not serve B to this token.
+    for (const at of [b, a]) {
+      for (const [tool, args] of [
+        ["send", { envelope: msg(b, "crossed", "alice") }],
+        ["claim", { board: b.board, message_id: "crossed-claim", card_id: "C1", generation: 1 }],
+        ["inbox", { board: b.board }],
+        ["ready", { board: b.board }],
+        ["ack", { board: b.board, epoch: waiting.epoch, through: waiting.items[0].dseq }],
+      ] as const) {
+        const r = await tryToken(at, token, (agent) => agent.call(tool, args));
+        const refusal = "thrown" in r ? r.thrown : JSON.stringify(r.error && r.out);
+        expect(`${tool}: ${refusal}`).toMatch(/"error":"(?:unauthenticated|wrong_board)"/);
+      }
+    }
+    expect(await count(b)).toBe(before);
+    expect((await bob.call("inbox", { board: b.board })).out).toEqual(waiting);
+
+    // The token is good on its own board.
+    const own = await a.withToken(token);
+    ok(await send(own, msg(a, "own", "alice")));
+    expect(JSON.parse((await a.dump()).envelopes[0]!)).toMatchObject({ sender: "bob", message_id: "own" });
+    for (const agent of [alice, bob, own]) await agent.close();
   });
 
   test("1: a valid agent token connects and writes as that agent", async () => {

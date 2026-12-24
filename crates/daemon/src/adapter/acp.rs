@@ -36,7 +36,7 @@
 use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -46,7 +46,9 @@ use tokio::sync::{oneshot, watch};
 
 use super::group::ProcessGroup;
 use super::proxy::{ClaimLog, McpProxy, Registration};
-use super::{Adapter, MCP_SERVER_NAME, Run, Wake, log_lines};
+use super::{
+    AGENT_TEXT, Adapter, MCP_SERVER_NAME, Run, StopRun, Wake, log_lines, log_text, set_env,
+};
 use crate::config::{AcpWake, Permission, TokenSource};
 use crate::daemon::FederationSlot;
 use crate::federation::client::IrohBoardApi;
@@ -81,14 +83,8 @@ pub type Spawner = Arc<dyn Fn(&AcpWake, &Wake) -> Result<Spawned, String> + Send
 pub fn process_spawner(scrub: Vec<String>) -> Spawner {
     Arc::new(move |cfg: &AcpWake, wake: &Wake| {
         let mut cmd = Command::new(&cfg.program);
-        cmd.args(&cfg.args)
-            .current_dir(&cfg.cwd)
-            .envs(cfg.env.iter().map(|(k, v)| (k, v)))
-            .envs(wake.env());
-        // Last, so no configured variable can put a token back.
-        for name in &scrub {
-            cmd.env_remove(name);
-        }
+        cmd.args(&cfg.args).current_dir(&cfg.cwd);
+        set_env(&mut cmd, &cfg.env, wake, &scrub);
         // Its own process group, so ending the session ends what the agent
         // started too (F-16), the same way as the command adapter.
         #[cfg(unix)]
@@ -114,10 +110,12 @@ pub fn process_spawner(scrub: Vec<String>) -> Spawner {
     })
 }
 
-/// A JSON-RPC error from the agent.
+/// A JSON-RPC error from the agent, or the end of its output.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RpcError {
     pub code: i64,
+    /// In the daemon's words: this ends up in errors the default log shows,
+    /// so the agent's own message is only logged at `debug`.
     pub message: String,
 }
 
@@ -176,7 +174,7 @@ impl AcpConn {
                     tracing::warn!(agent = %ctx.agent, max = ACP_LINE_MAX, "acp: skipped a message longer than the limit");
                     continue;
                 }
-                let Ok(msg) = serde_json::from_str::<Value>(&line.text) else {
+                let Ok(msg) = crate::json::from_str(&line.text) else {
                     tracing::debug!(agent = %ctx.agent, "acp: a line that is not JSON");
                     continue;
                 };
@@ -189,14 +187,15 @@ impl AcpConn {
                             continue;
                         };
                         let result = match msg.get("error") {
-                            Some(e) => Err(RpcError {
-                                code: e.get("code").and_then(Value::as_i64).unwrap_or(0),
-                                message: e
-                                    .get("message")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("no message")
-                                    .to_owned(),
-                            }),
+                            Some(e) => {
+                                let code = e.get("code").and_then(Value::as_i64).unwrap_or(0);
+                                let text = e.get("message").and_then(Value::as_str).unwrap_or("");
+                                tracing::debug!(target: AGENT_TEXT, agent = %ctx.agent, card = ctx.card.as_deref().unwrap_or("none"), code, message = ?log_text(text), "acp: the agent answered with an error");
+                                Err(RpcError {
+                                    code,
+                                    message: "the agent answered with an error".into(),
+                                })
+                            }
                             None => Ok(msg.get("result").cloned().unwrap_or(Value::Null)),
                         };
                         let _ = tx.send(result);
@@ -254,20 +253,29 @@ impl AcpConn {
             .map_err(|e| format!("cannot write to the agent: {e}"))
     }
 
-    /// Send a request. The receiver gets the answer.
+    /// Send a request, which the agent must take within `limit`. The
+    /// receiver gets the answer.
     pub async fn request(
         &self,
         method: &str,
         params: Value,
+        limit: Duration,
     ) -> Result<oneshot::Receiver<Result<Value, RpcError>>, String> {
-        self.send_request(method, params).await.map(|(_, rx)| rx)
+        self.send_request(method, params, limit)
+            .await
+            .map(|(_, rx)| rx)
     }
 
-    /// Send a request; its id and the receiver for its answer.
+    /// Send a request; its id and the receiver for its answer. An agent that
+    /// does not read fills the pipe and would hold the write, or the one
+    /// before it, without end: past `limit` the request fails. Part of it may
+    /// have been written, so the connection is of no more use then, and every
+    /// caller ends the session.
     async fn send_request(
         &self,
         method: &str,
         params: Value,
+        limit: Duration,
     ) -> Result<(u64, oneshot::Receiver<Result<Value, RpcError>>), String> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
@@ -281,22 +289,26 @@ impl AcpConn {
             pending.insert(id, tx);
         }
         let msg = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        if let Err(e) = self.send_line(&msg).await {
+        let sent = tokio::time::timeout(limit, self.send_line(&msg))
+            .await
+            .unwrap_or_else(|_| Err(format!("the agent did not take it within {limit:?}")));
+        if let Err(e) = sent {
             lock(&self.pending).remove(&id);
-            return Err(e);
+            return Err(format!("{method}: {e}"));
         }
         Ok((id, rx))
     }
 
-    /// Send a request and wait up to `limit` for its answer.
+    /// Send a request and wait for its answer, up to `limit` in all.
     pub async fn call(
         &self,
         method: &str,
         params: Value,
         limit: Duration,
     ) -> Result<Value, String> {
-        let (id, rx) = self.send_request(method, params).await?;
-        match tokio::time::timeout(limit, rx).await {
+        let deadline = tokio::time::Instant::now() + limit;
+        let (id, rx) = self.send_request(method, params, limit).await?;
+        match tokio::time::timeout_at(deadline, rx).await {
             Err(_) => {
                 // Nothing will wait for a late answer: forget the request.
                 lock(&self.pending).remove(&id);
@@ -340,23 +352,52 @@ fn answer_request(
                 .and_then(|t| t.get("title"))
                 .and_then(Value::as_str)
                 .unwrap_or("a tool call");
+            let card = ctx.card.as_deref().unwrap_or("none");
+            tracing::debug!(target: AGENT_TEXT, agent = %ctx.agent, card, title = ?log_text(title), "acp: the agent asked for a permission");
             match chosen.and_then(|o| o.get("optionId")) {
                 Some(id) => {
+                    // One of `kinds`, so not text of the agent's own.
                     let kind = chosen
                         .and_then(|o| o.get("kind"))
                         .and_then(Value::as_str)
                         .unwrap_or("");
-                    tracing::info!(agent = %ctx.agent, card = ctx.card.as_deref().unwrap_or("none"), %title, answer = kind, "acp: answered a permission request");
+                    tracing::info!(agent = %ctx.agent, card, answer = kind, "acp: answered a permission request");
                     Ok(json!({ "outcome": { "outcome": "selected", "optionId": id } }))
                 }
                 None => {
-                    tracing::info!(agent = %ctx.agent, %title, "acp: no permission option fits the policy; cancelling it");
+                    tracing::info!(agent = %ctx.agent, card, "acp: no permission option fits the policy; cancelling it");
                     Ok(json!({ "outcome": { "outcome": "cancelled" } }))
                 }
             }
         }
         _ => Err((-32601, format!("the daemon does not offer {method}"))),
     }
+}
+
+/// Why a turn ended, as ACP names it; anything else shows as `unknown`.
+fn stop_reason(answer: &Value) -> &'static str {
+    const REASONS: [&str; 5] = [
+        "end_turn",
+        "max_tokens",
+        "max_turn_requests",
+        "refusal",
+        "cancelled",
+    ];
+    let given = answer.get("stopReason").and_then(Value::as_str);
+    REASONS
+        .into_iter()
+        .find(|r| Some(*r) == given)
+        .unwrap_or("unknown")
+}
+
+/// The session's id from the answer to `session/new`. The daemon logs it and
+/// keeps it with pickups, so one that is long or could break a line is not
+/// taken.
+fn session_id(answer: &Value) -> Option<&str> {
+    answer
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .filter(|s| (1..=256).contains(&s.len()) && !s.contains(char::is_control))
 }
 
 /// True when the text names the board's MCP server as a whole name, not as
@@ -436,7 +477,8 @@ fn on_notification(ctx: &ReaderCtx, method: &str, params: Option<&Value>) -> boo
                 .get("severity")
                 .and_then(Value::as_str)
                 .unwrap_or("info");
-            tracing::warn!(agent = %ctx.agent, %card, %severity, %title, %description, "acp: the agent sent a notice");
+            tracing::warn!(agent = %ctx.agent, %card, "acp: the agent sent a notice; its text is logged at debug");
+            tracing::debug!(target: AGENT_TEXT, agent = %ctx.agent, %card, severity = ?log_text(severity), title = ?log_text(title), description = ?log_text(description), "acp: the agent's notice");
             let meta = update
                 .get("_meta")
                 .map(Value::to_string)
@@ -496,13 +538,25 @@ struct Session {
     last: Mutex<Instant>,
     /// Signalled when a turn ends, so the reaper waits for it.
     turn_ended: Arc<tokio::sync::Notify>,
-    _registration: Registration,
+    /// Turns true when a write the session made could not be recorded, or its
+    /// receipt contradicts one seen before: the session must end, since
+    /// nothing would stop it when a lease goes, or its board has two
+    /// histories. Also when the session's claim of its card was lost before
+    /// it was recorded, which would have stopped its run after, or came to
+    /// nothing after an earlier one was lost.
+    unrecorded: watch::Receiver<bool>,
+    registration: Registration,
     _child: Option<ProcessGroup>,
 }
 
 impl Session {
+    /// Not while it waits to win its card back: it ends if it does not, and
+    /// would take the wake's run with it.
     fn usable_for(&self, wake: &Wake) -> bool {
-        !self.conn.is_closed() && self.home == wake.home
+        !self.conn.is_closed()
+            && !*self.unrecorded.borrow()
+            && !self.registration.waits_for_its_card()
+            && self.home == wake.home
     }
 }
 
@@ -553,9 +607,10 @@ pub struct AcpAdapter {
     sessions: Sessions,
     iroh: Option<IrohSide>,
     claims: Option<Claims>,
+    stop: OnceLock<StopRun>,
 }
 
-/// Where the claims sessions make are recorded.
+/// Where the claims and other writes sessions make are recorded.
 struct Claims {
     store: crate::store::Store,
     /// The board key from the ticket.
@@ -599,14 +654,16 @@ impl AcpAdapter {
             sessions: Arc::default(),
             iroh: None,
             claims: None,
+            stop: OnceLock::new(),
         }
     }
 
     /// Record a pickup in `store` when a session claims a card with the
-    /// board's `claim` tool and the board commits it, with a receipt that
+    /// board's tools and the board commits it, with a receipt that
     /// `board_key` (the ticket's) signed. The pre-push guard and stopping a
     /// run whose lease moved on then cover the claim, as they cover
-    /// `caravanserai-daemon claim`.
+    /// `caravanserai-daemon claim`. The receipt of every write a session makes
+    /// joins the receipts seen before in `store`.
     pub fn record_claims(mut self, store: crate::store::Store, board_key: String) -> Self {
         self.claims = Some(Claims { store, board_key });
         self
@@ -694,14 +751,21 @@ impl AcpAdapter {
                     &side.board_key,
                     &wake.agent,
                 );
+                let store = self.claims.as_ref().map(|c| c.store.clone());
                 self.proxy
-                    .register_local(Arc::new(IrohMcp::new(api)), claims)?
+                    .register_local(Arc::new(IrohMcp::new(api).with_store(store)), claims)?
             }
             None => {
                 let upstream = format!("{}/mcp", self.endpoint.url(&wake.home));
                 self.proxy.register(upstream, self.token.clone(), claims)?
             }
         };
+        if let Some(card) = &wake.card {
+            registration.set_card(card);
+        }
+        if let Some(stop) = self.stop.get() {
+            registration.set_stop(stop.clone());
+        }
         let new = conn
             .call(
                 "session/new",
@@ -726,11 +790,8 @@ impl AcpAdapter {
                 cfg.connect_timeout,
             )
             .await?;
-        let id = new
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or("session/new: the answer has no sessionId")?
+        let id = session_id(&new)
+            .ok_or("session/new: the answer has no sessionId the daemon can use")?
             .to_owned();
         registration.set_session(&id);
         if cfg.mcp_check {
@@ -767,20 +828,22 @@ impl AcpAdapter {
             busy: AtomicBool::new(false),
             last: Mutex::new(Instant::now()),
             turn_ended: Arc::new(tokio::sync::Notify::new()),
-            _registration: registration,
+            unrecorded: registration.unrecorded.clone(),
+            registration,
             _child: spawned.child,
         });
         self.reap(wake.card.clone(), &session);
         Ok(session)
     }
 
-    /// End `session` once it has been idle for `idle_timeout`, or its agent
-    /// has exited.
+    /// End `session` once it has been idle for `idle_timeout`, its agent has
+    /// exited, or it must end ([`Session::unrecorded`]).
     fn reap(&self, card: Option<String>, session: &Arc<Session>) {
         let sessions = self.sessions.clone();
         let weak = Arc::downgrade(session);
         let idle = self.cfg.idle_timeout;
         let mut closed = session.conn.closed.clone();
+        let mut unrecorded = session.unrecorded.clone();
         tokio::spawn(async move {
             loop {
                 // While a turn runs there is nothing to time: wait for it
@@ -801,9 +864,12 @@ impl AcpAdapter {
                     () = sleep => {}
                     () = turn_ended.notified() => {}
                     _ = closed.wait_for(|c| *c) => {}
+                    _ = unrecorded.wait_for(|u| *u) => {}
                 }
                 let Some(s) = weak.upgrade() else { return };
+                // A turn still running ends itself on the same signal.
                 let done = s.conn.is_closed()
+                    || *s.unrecorded.borrow()
                     || (!s.busy.load(Ordering::SeqCst) && lock(&s.last).elapsed() >= idle);
                 if done {
                     let mut map = lock(&sessions);
@@ -819,6 +885,16 @@ impl AcpAdapter {
 }
 
 impl Adapter for AcpAdapter {
+    fn set_stop(&self, stop: StopRun) {
+        let _ = self.stop.set(stop);
+    }
+
+    fn claims_again(&self, card: &str, seq: i64) -> bool {
+        lock(&self.sessions)
+            .get(&Some(card.to_owned()))
+            .is_some_and(|s| s.registration.claims_again(seq))
+    }
+
     fn start<'a>(&'a self, wake: &'a Wake) -> BoxFut<'a, Result<Run, String>> {
         Box::pin(async move {
             let existing = lock(&self.sessions)
@@ -828,8 +904,8 @@ impl Adapter for AcpAdapter {
             let session = match existing {
                 Some(s) => s,
                 None => {
-                    // An old session for the card (exited, or at an old
-                    // home) is ended by dropping it.
+                    // An old session for the card (exited, at an old home, or
+                    // without its card) is ended by dropping it.
                     lock(&self.sessions).remove(&wake.card);
                     let s = self.open(wake).await?;
                     lock(&self.sessions).insert(wake.card.clone(), s.clone());
@@ -845,6 +921,14 @@ impl Adapter for AcpAdapter {
                 card: wake.card.clone(),
                 finished: false,
             };
+            // One deadline for the turn, from before the prompt is sent. The
+            // prompt itself must be taken within `connect_timeout` even when
+            // the turn may run longer: until then the agent's sync waits.
+            let turn_limit = self.cfg.turn_timeout;
+            let deadline = turn_limit.map(|t| tokio::time::Instant::now() + t);
+            let send_limit = turn_limit.map_or(self.cfg.connect_timeout, |t| {
+                t.min(self.cfg.connect_timeout)
+            });
             let rx = session
                 .conn
                 .request(
@@ -862,12 +946,13 @@ impl Adapter for AcpAdapter {
                             }
                         },
                     }),
+                    send_limit,
                 )
                 .await;
             let rx = match rx {
                 Ok(rx) => rx,
                 // The guard, unfinished, ends the session as it drops.
-                Err(e) => return Err(format!("session/prompt: {e}")),
+                Err(e) => return Err(e),
             };
             tracing::info!(
                 agent = %wake.agent,
@@ -876,27 +961,33 @@ impl Adapter for AcpAdapter {
                 through = wake.highest(),
                 "acp: sent a wake prompt"
             );
-            let limit = self.cfg.turn_timeout;
             let run: Run = Box::pin(async move {
                 let (session, card) = (turn.session.clone(), turn.card.clone());
-                let answer = match limit {
-                    None => rx.await,
-                    Some(limit) => match tokio::time::timeout(limit, rx).await {
-                        Ok(answer) => answer,
-                        Err(_) => {
-                            // Left unfinished, the guard ends the session and,
-                            // with it, the agent's processes (F-16).
-                            tracing::warn!(session = %session.id, card = card.as_deref().unwrap_or("none"), ?limit, "acp: the turn ran past turn_timeout_s; ending the session");
-                            return;
-                        }
-                    },
+                let mut unrecorded = session.unrecorded.clone();
+                let past_deadline = async {
+                    match deadline {
+                        Some(d) => tokio::time::sleep_until(d).await,
+                        None => std::future::pending().await,
+                    }
+                };
+                // Left unfinished, the guard ends the session and, with it,
+                // the agent's processes (F-16).
+                let answer = tokio::select! {
+                    biased;
+                    // Holds while the session does, and so does its sender.
+                    _ = unrecorded.wait_for(|u| *u) => {
+                        tracing::error!(session = %session.id, card = card.as_deref().unwrap_or("none"), "acp: a write the session made could not be recorded or trusted, or its claim is lost; ending the session");
+                        return;
+                    }
+                    answer = rx => answer,
+                    () = past_deadline => {
+                        tracing::warn!(session = %session.id, card = card.as_deref().unwrap_or("none"), limit = ?turn_limit, "acp: the turn ran past turn_timeout_s; ending the session");
+                        return;
+                    }
                 };
                 match answer {
                     Ok(Ok(v)) => {
-                        let stop = v
-                            .get("stopReason")
-                            .and_then(Value::as_str)
-                            .unwrap_or("unknown");
+                        let stop = stop_reason(&v);
                         tracing::info!(session = %session.id, card = card.as_deref().unwrap_or("none"), stop_reason = stop, "acp: the turn ended");
                     }
                     Ok(Err(e)) => {
@@ -905,6 +996,20 @@ impl Adapter for AcpAdapter {
                     Err(_) => {
                         tracing::warn!(session = %session.id, card = card.as_deref().unwrap_or("none"), "acp: the agent exited during the turn");
                     }
+                }
+                // The run lasts until the board has answered the claims made
+                // in it: only then is it known whether the session holds the
+                // card, and so whether the next wake can go to it. A session
+                // that has to end does not wait for them.
+                let mut closed = session.conn.closed.clone();
+                tokio::select! {
+                    () = session.registration.claims_answered() => {}
+                    _ = unrecorded.wait_for(|u| *u) => {}
+                    _ = closed.wait_for(|c| *c) => {}
+                }
+                if *session.unrecorded.borrow() {
+                    tracing::warn!(session = %session.id, card = card.as_deref().unwrap_or("none"), "acp: a write the session made could not be recorded or trusted, or its claim is lost; ending the session");
+                    return;
                 }
                 turn.finish();
             });
@@ -982,6 +1087,94 @@ mod tests {
                 .0,
             -32601
         );
+    }
+
+    /// What `f` logs, up to `level`.
+    fn logged(level: tracing::Level, f: impl FnOnce()) -> String {
+        #[derive(Clone, Default)]
+        struct Out(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Out {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                lock(&self.0).extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let out = Out::default();
+        let writer = out.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(level)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        let bytes = lock(&out.0).clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn text_the_agent_wrote_is_logged_at_debug_only() {
+        let talk = || {
+            let mut ask = options();
+            ask["toolCall"]["title"] = json!("cat words-1");
+            for permission in [Permission::Reject, Permission::Allow] {
+                let _ = answer_request(&ctx(permission), "session/request_permission", Some(&ask));
+            }
+            // No option fits the policy: cancelled.
+            let mut none = ask.clone();
+            none["options"] = json!([]);
+            let c = ctx(Permission::Reject);
+            let _ = answer_request(&c, "session/request_permission", Some(&none));
+            let notice = json!({ "update": {
+                "sessionUpdate": "notice", "severity": "words-2",
+                "title": "words-3", "description": "words-4\nwords-5 next line"
+            }});
+            on_notification(&c, "session/update", Some(&notice));
+        };
+        // Have every log statement registered first, by this test or by one
+        // running beside it. One that another test, with no subscriber, is
+        // registering while this one's is set up stays off for good.
+        talk();
+        std::thread::sleep(Duration::from_millis(50));
+        let info = logged(tracing::Level::INFO, talk);
+        assert!(!info.contains("words-"), "{info}");
+        // The daemon's own events stay: three answers and one notice.
+        assert_eq!(info.lines().count(), 4, "{info}");
+        assert!(info.contains("reject_once"), "{info}");
+
+        let debug = logged(tracing::Level::DEBUG, talk);
+        for n in 1..=5 {
+            assert!(debug.contains(&format!("words-{n}")), "{debug}");
+        }
+        // A line break in the text does not start a new log line.
+        assert!(debug.lines().all(|l| !l.starts_with("words-5")), "{debug}");
+    }
+
+    #[test]
+    fn a_session_id_that_does_not_fit_in_a_log_line_is_not_taken() {
+        let id = |id: Value| session_id(&json!({ "sessionId": id })).map(str::to_owned);
+        assert_eq!(id(json!("sess_1/é")), Some("sess_1/é".into()));
+        assert_eq!(id(json!("x".repeat(256))), Some("x".repeat(256)));
+        for bad in ["", "a\nERROR b", "a\u{1b}[2J", &"x".repeat(257)] {
+            assert_eq!(id(json!(bad)), None, "{bad:?}");
+        }
+        assert_eq!(id(json!(7)), None);
+    }
+
+    #[tokio::test]
+    async fn an_error_the_agent_answers_with_keeps_its_text_out_of_the_wake_error() {
+        let (client, agent) = tokio::io::duplex(4096);
+        let (read, write) = tokio::io::split(client);
+        let conn = AcpConn::start(Box::new(read), Box::new(write), ctx(Permission::Reject));
+        let (_agent_read, mut agent_write) = tokio::io::split(agent);
+        let line =
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"words-1\"}}\n";
+        let call = conn.call("initialize", json!({}), Duration::from_secs(5));
+        let (answer, _) = tokio::join!(call, agent_write.write_all(line.as_bytes()));
+        let e = answer.unwrap_err();
+        assert!(e.contains("-32000") && !e.contains("words-1"), "{e}");
     }
 
     #[test]

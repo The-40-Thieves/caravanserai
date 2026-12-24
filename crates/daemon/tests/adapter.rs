@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use caravanserai_daemon::adapter::a2a::A2aAdapter;
-use caravanserai_daemon::adapter::acp::{AcpAdapter, Spawned, Spawner};
+use caravanserai_daemon::adapter::acp::{AcpAdapter, Spawned, Spawner, process_spawner};
 use caravanserai_daemon::adapter::command::CommandAdapter;
 use caravanserai_daemon::adapter::proxy::McpProxy;
 use caravanserai_daemon::adapter::webhook::WebhookAdapter;
@@ -321,6 +321,53 @@ async fn the_command_adapter_passes_the_card_and_the_prompt() {
     );
 }
 
+#[tokio::test]
+async fn a_wake_with_no_card_does_not_show_an_inherited_one() {
+    if !common::in_child(
+        "a_wake_with_no_card_does_not_show_an_inherited_one",
+        |cmd| {
+            cmd.env("CARAVANSERAI_CARD", "THE-OLD")
+                .env("CARAVANSERAI_AGENT", "other@cave");
+        },
+    ) {
+        return;
+    }
+    // Each prints the variables; the command writes them to a file.
+    let dir = common::temp_dir("wake-env");
+    let out = dir.join("out.txt");
+    let (program, print) = if cfg!(windows) {
+        ("cmd", "echo [%CARAVANSERAI_CARD%] [%CARAVANSERAI_AGENT%]")
+    } else {
+        ("sh", "echo \"[$CARAVANSERAI_CARD] [$CARAVANSERAI_AGENT]\"")
+    };
+    let flag = if cfg!(windows) { "/C" } else { "-c" };
+    let shown = |text: &str| {
+        assert!(!text.contains("THE-OLD"), "{text}");
+        assert!(text.contains(&format!("[{AGENT}]")), "{text}");
+    };
+
+    let command = CommandAdapter::new(CommandWake {
+        program: program.into(),
+        args: vec![flag.into(), format!("{print}>out.txt")],
+        cwd: Some(dir.clone()),
+        env: vec![],
+        timeout: Some(Duration::from_secs(30)),
+    });
+    command.start(&wake(&[1], None)).await.unwrap().await;
+    shown(&std::fs::read_to_string(&out).unwrap());
+
+    let cfg = AcpWake {
+        program: program.into(),
+        args: vec![flag.into(), print.into()],
+        ..acp_cfg(false)
+    };
+    let mut spawned = process_spawner(vec![])(&cfg, &wake(&[1], None)).unwrap();
+    let mut text = String::new();
+    spawned.reader.read_to_string(&mut text).await.unwrap();
+    shown(&text);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A command that starts a background `sleep` and writes its pid to a file
 /// in a new temp directory.
 #[cfg(unix)]
@@ -541,7 +588,7 @@ async fn the_a2a_adapter_sends_one_message_per_wake() {
     })
     .unwrap();
     let err = failing.start(&wake(&[3], None)).await.err().unwrap();
-    assert!(err.ends_with("A2A error -32001: busy"), "{err}");
+    assert!(err.ends_with("A2A error -32001"), "{err}");
 
     // `"error": null` beside a result is not an error.
     let (url, _) = serve(Arc::new(|req: &Value| {
@@ -702,6 +749,38 @@ async fn a2a_errors_show_only_the_endpoint_origin() {
         "{err}"
     );
     assert!(!err.contains(secret) && !err.contains(query), "{err}");
+}
+
+#[tokio::test]
+async fn an_a2a_error_message_is_logged_at_debug_only() {
+    if !common::in_child("an_a2a_error_message_is_logged_at_debug_only", |_| {}) {
+        return;
+    }
+    let log = common::Log::keep();
+    let (url, _seen) = serve(Arc::new(|req: &Value| {
+        let message = format!("words-1\nwords-2 {}", "x".repeat(100_000));
+        (
+            200,
+            json!({ "jsonrpc": "2.0", "id": req["id"], "error": { "code": -32001, "message": message } }),
+        )
+    }))
+    .await;
+    let adapter = A2aAdapter::new(A2aWake {
+        url: url.clone(),
+        token: None,
+        timeout: Duration::from_secs(5),
+    })
+    .unwrap();
+    let err = adapter.start(&wake(&[3], None)).await.err().unwrap();
+    assert_eq!(err, format!("POST {url}: A2A error -32001"));
+
+    let log = log.text();
+    let said: Vec<&str> = log.lines().filter(|l| l.contains("words-")).collect();
+    // One line for both: a line break in the text does not start another.
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("DEBUG caravanserai_daemon::wake"));
+    assert!(said[0].contains("words-1\\nwords-2"));
+    assert!(said[0].len() < 70_000, "cut: {}", said[0].len());
 }
 
 #[test]
@@ -883,6 +962,60 @@ async fn webhook_errors_and_debug_output_show_only_the_origin() {
         caravanserai_daemon::adapter::webhook::redacted_origin("not a url secret"),
         "the webhook URL"
     );
+}
+
+#[tokio::test]
+async fn a_loopback_wake_or_board_call_does_not_go_to_the_environments_proxy() {
+    // A proxy that takes no connection: a call sent to it fails.
+    if !common::in_child(
+        "a_loopback_wake_or_board_call_does_not_go_to_the_environments_proxy",
+        |cmd| {
+            for name in ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+                cmd.env(name, "http://127.0.0.1:1");
+            }
+            cmd.env_remove("NO_PROXY").env_remove("no_proxy");
+        },
+    ) {
+        return;
+    }
+    let (url, seen) = serve(Arc::new(|req: &Value| {
+        (
+            200,
+            json!({ "jsonrpc": "2.0", "id": req["id"], "result": {} }),
+        )
+    }))
+    .await;
+    let limit = Duration::from_secs(10);
+    let (token, _token) = token_file("t");
+    let w = wake(&[1], None);
+    webhook(url.clone(), Some(token.clone()), limit)
+        .start(&w)
+        .await
+        .map(drop)
+        .unwrap();
+    let a2a = A2aAdapter::new(A2aWake {
+        url: url.clone(),
+        token: Some(token.clone()),
+        timeout: limit,
+    })
+    .unwrap();
+    a2a.start(&w).await.map(drop).unwrap();
+
+    let proxy = McpProxy::start().await.unwrap();
+    let registration = proxy.register(format!("{url}/mcp"), token, None).unwrap();
+    let status = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(&registration.url)
+        .header("authorization", registration.authorization())
+        .body("{}")
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, 200);
+    assert_eq!(seen.requests.lock().unwrap().len(), 3);
 }
 
 /// What the fake ACP agent did.
@@ -1319,6 +1452,78 @@ async fn a_turn_past_turn_timeout_ends_the_session() {
         .unwrap()
         .await;
     assert_eq!(log.spawns.load(Ordering::SeqCst), 2);
+}
+
+/// An agent on small pipes that answers its first `answered` requests, then
+/// reads nothing more.
+fn agent_that_stops_reading(answered: usize) -> Spawner {
+    Arc::new(move |_cfg: &AcpWake, _wake: &Wake| {
+        // Smaller than any request, so a write waits for the agent to read.
+        let (client_side, agent_side) = tokio::io::duplex(64);
+        let (client_read, client_write) = tokio::io::split(client_side);
+        let (agent_read, mut agent_write) = tokio::io::split(agent_side);
+        tokio::spawn(async move {
+            let mut lines = BufReader::with_capacity(16, agent_read).lines();
+            for _ in 0..answered {
+                let line = lines.next_line().await.unwrap().unwrap();
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                let result = json!({
+                    "protocolVersion": 1,
+                    "agentCapabilities": { "mcpCapabilities": { "http": true } },
+                    "sessionId": "s-1",
+                });
+                let reply = json!({ "jsonrpc": "2.0", "id": msg["id"], "result": result });
+                agent_write
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            std::future::pending::<()>().await;
+        });
+        Ok(Spawned {
+            reader: Box::new(client_read),
+            writer: Box::new(client_write),
+            child: None,
+        })
+    })
+}
+
+#[tokio::test]
+async fn a_request_the_agent_does_not_read_ends_at_its_deadline() {
+    let (endpoint, _board) = fake_board().await;
+    let proxy = McpProxy::start().await.unwrap();
+    let (token, _token) = token_file("t");
+    let short = Duration::from_millis(300);
+    let long = Duration::from_secs(60);
+    // (requests answered, connect_timeout, turn_timeout, the request left)
+    for (answered, connect, turn, method) in [
+        (0, short, None, "initialize"),
+        (1, short, None, "session/new"),
+        // With no turn limit a prompt must still be taken in connect_timeout.
+        (2, short, None, "session/prompt"),
+        (2, long, Some(short), "session/prompt"),
+    ] {
+        let cfg = AcpWake {
+            connect_timeout: connect,
+            turn_timeout: turn,
+            ..acp_cfg(false)
+        };
+        let adapter = AcpAdapter::with_spawner(
+            cfg,
+            proxy.clone(),
+            endpoint.clone(),
+            token.clone(),
+            agent_that_stops_reading(answered),
+        );
+        let w = wake(&[1], Some("C"));
+        let err = tokio::time::timeout(Duration::from_secs(5), adapter.start(&w))
+            .await
+            .unwrap_or_else(|_| panic!("{method} waited past its deadline"))
+            .err()
+            .unwrap();
+        assert!(err.starts_with(method), "{err}");
+        assert_eq!(adapter.sessions(), 0, "{method}: the session is not kept");
+    }
 }
 
 #[tokio::test]

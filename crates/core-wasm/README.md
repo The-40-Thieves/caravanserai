@@ -22,6 +22,11 @@ cargo build -p caravanserai-core-wasm --target wasm32-unknown-unknown --release
 
 `alloc` may grow memory: take `memory.buffer` again after calling it.
 
+A `call` that traps is a bug, and leaves the instance unusable: it still
+counts that write as running. Roll the transaction back, discard the
+instance, and `open` the board in a new one. Nothing is lost, since the
+board's state is in its store.
+
 ## Requests (`call`)
 
 | `op` | Members | `ok` |
@@ -30,7 +35,7 @@ cargo build -p caravanserai-core-wasm --target wasm32-unknown-unknown --release
 | `init` | `nonce` (16 random bytes as 32 hex digits) | `{}` |
 | `send` | `agent`, `envelope` (the envelope's raw JSON text, as a string) | see below |
 | `expire` | `card` | committed or `null` |
-| `cascade_next` | | committed or `null` |
+| `cascade_next` | | committed; `{"dropped": true}` when it only dropped entries whose dependent was already terminal (at most 100 in one call), so call it again; `null` when the queue is empty |
 | `cascades_queued` | | `true` if any cascade is queued (one whose dependent is already terminal counts), else `false` |
 | `next_expiry` | | `{"at": <ms>, "card": <id>}` for the earliest lease, or `null` |
 | `inbox` | `agent`, optional `limit` | `{epoch, cursor, items}` |
@@ -49,7 +54,9 @@ The envelope travels as text so the core sees duplicate member names and
 applies the depth limit to the envelope alone, not to this request. A shell
 that holds a parsed value runs the plain-JSON checks on it first
 (`checkPlain` in `@caravanserai/jcs`), since `JSON.stringify` turns `NaN`
-into `null` and drops `undefined` members.
+into `null` and drops `undefined` members. The core stops parsing once the
+canonical form has to pass the stored-envelope limit, so a text far over it
+never becomes a value; the shell limits the text itself before copying it in.
 
 `init` refuses a store that belongs to another board before changing it. The
 nonce makes the delivery epoch unique even when a store is rebuilt within one
@@ -82,14 +89,15 @@ expiries and cascades included, carries `wake` events for the shell to send;
 | `{"now": true}` | `{"now": <ms>}` |
 | `{"edge": [sender, recipient, action]}` | `{"allow": bool}` |
 | `{"peer": [machine, agent]}` | `{"allow": bool}`; only `forward` and `query` ask it, and anything but `true` denies |
-| `{"admit": {board, sender, kind, recipient, card, bytes, lease_ms, waiting, stored_bytes, renewed_at, held_lease_ms, finishing}}` | `{}` to admit, `{"retry_after_ms": n, "limit"?: name}` to rate-limit |
+| `{"admit": {board, sender, kind, recipient, card, bytes, lease_ms, waiting, stored_bytes, sender_stored_bytes, renewed_at, held_lease_ms, finishing}}` | `{"admit": true}` to admit, `{"retry_after_ms": n, "limit"?: name}` (whole ms, a name of 1 to 64 bytes) to rate-limit; anything else fails the call with `host_error` |
 | `{"approve": <stored envelope>}` | `{"approval": "allow" \| "deny"}` or `{"approval": "hold", "ref": ...}` |
 | `{"sign": <base64url message>}` | `{"sig": <base64url of the 64-byte Ed25519 signature>}` |
 
-`sign` is sent only for a board opened with `key`, once per receipt, inside
-the write's transaction. The message is the exact bytes to sign: the section
-8.3 domain prefix followed by the canonical receipt body. The core checks the
-signature against `key` (strict verification) before storing the receipt; a
+`sign` is sent only for a board opened with `key`: once per receipt, inside
+the write's transaction, and once for a home record (section 12.3) or a move
+export (section 12.4). The message is the exact bytes to sign: the domain
+prefix of its section followed by canonical JSON. The core checks the
+signature against `key` (strict verification) before using it; a
 failed, malformed or wrong signature fails the call with `host_error`, so
 nothing is stored.
 

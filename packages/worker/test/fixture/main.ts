@@ -8,6 +8,11 @@
 // home A at the root, with its public origin `https://a.home.test`, and
 // home B under `/b`, at `https://b.home.test`. Each has its own board
 // class and namespace, since a board object is named by its board id.
+// The boards a host signer signs for are a third home under `/s`, at
+// `https://s.home.test`, for the move and import routes.
+// Under `/c` home A's boards are served again by a Worker with no origin
+// configured, as in a first local run. A test sets the hostname a request
+// arrives on with the header `x-test-host` (then over https).
 // Test-only routes, per home (prefixed with `/b` for home B):
 //
 //   POST /test/boards                 create a board
@@ -23,6 +28,12 @@
 //   GET  /test/boards/{id}/schema     its stored schema version (THE-1935)
 //   POST /test/boards/{id}/newer      create it on a store a newer build stamped:
 //                                     { version } in, the error and what is stored out
+//   GET  /test/boards/{id}/storage    its object's table names, and the instance
+//                                     (new after hibernation)
+//   POST /test/boards/{id}/pad        { bytes } of filler in its export (0: none)
+//   GET  /test/defaults               one board whose policy sets no admission, and
+//                                     one with admission turned off: how many of 60
+//                                     reads at once each refused
 //   GET  /test/spans                  the spans this isolate recorded (THE-1935)
 //
 // Home B signs its boards' A2A Agent Cards with CARD_KEY, a test-only key
@@ -34,9 +45,10 @@
 import { createPrivateKey, sign } from "node:crypto";
 import { type Span, type SpanOptions, trace, type Tracer } from "@opentelemetry/api";
 import wasm from "../../../../target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm";
-import { type Knobs, THROWING_TOKEN, TOKENS, testPolicy } from "@caravanserai/conformance/policy";
+import { boardTokenOf, type Knobs, THROWING_TOKEN, TOKENS, testPolicy } from "@caravanserai/conformance/policy";
 import { Admission, type HostLimits, type Limits } from "@caravanserai/core/admission";
 import { boardObject, boardWorker, createBoard, parseRefusal, type BoardRpc } from "../../src";
+import { hostSigner } from "./signer";
 
 type Namespace = DurableObjectNamespace<BoardRpc & Rpc.DurableObjectBranded>;
 
@@ -44,6 +56,7 @@ interface Env {
   BOARDS: Namespace;
   BOARDS_B: Namespace;
   SIGNED: Namespace;
+  UNLIMITED: Namespace;
 }
 
 /**
@@ -74,15 +87,6 @@ const recordingTracer = {
 } as unknown as Tracer;
 trace.setGlobalTracerProvider({ getTracer: () => recordingTracer });
 
-/** A fixed, test-only board key, held by the "host" rather than the board object. */
-const TEST_KEY = {
-  kty: "OKP",
-  crv: "Ed25519",
-  x: "AOlcmcFTFRr5Dvz-x5EJLC46aqNloNVfdj4z_NMwsSY",
-  d: "i4dJGxWx8qTEmVREgnn37UFa8_JidkZK9Db6MzvlfUQ",
-};
-const signingKey = createPrivateKey({ key: TEST_KEY, format: "jwk" });
-
 /** A fixed, test-only Agent Card key for home B. Its public half: `x`. */
 export const CARD_KEY = {
   kty: "OKP",
@@ -92,15 +96,14 @@ export const CARD_KEY = {
 };
 const cardKey = createPrivateKey({ key: CARD_KEY, format: "jwk" });
 
+/** The suite's policy without its `admission`: what limits it gets is the host's choice. */
+const noAdmission = () => ({ ...testPolicy(() => undefined), admission: undefined });
+
 /** Boards whose receipts the host signs (spec section 14, receipt signer). */
-export const SignedBoard = boardObject<Env>({
-  wasm,
-  policy: () => testPolicy(() => undefined),
-  signer: () => ({
-    keyId: `ed25519:${TEST_KEY.x}`,
-    sign: (message) => new Uint8Array(sign(null, message, signingKey)),
-  }),
-});
+export const SignedBoard = boardObject<Env>({ wasm, policy: noAdmission, signer: hostSigner });
+
+/** The same policy, with the host's own limits turned off. */
+export const UnlimitedBoard = boardObject<Env>({ wasm, policy: noAdmission, admission: false });
 
 /** Every limit that can be off. */
 const OFF: Partial<Limits> = {
@@ -110,6 +113,7 @@ const OFF: Partial<Limits> = {
   createsPerHour: null,
   waitingDeliveries: null,
   storedBytes: null,
+  storedBytesPerSender: null,
   leaseMsMax: null,
   cascades: null,
   readsPerAgent: null,
@@ -140,7 +144,7 @@ function testBoard() {
             get batch() {
               return p()?.batch ?? 64;
             },
-            wait: () => p()?.wait() ?? 0,
+            wait: () => p()?.wait() ?? base.admission.pacer(b).wait(),
             took: () => p()?.took(),
           };
         },
@@ -150,6 +154,25 @@ function testBoard() {
     },
   });
   return class extends Base {
+    readonly #instance = crypto.randomUUID();
+
+    async storage(): Promise<{ tables: string[]; instance: string }> {
+      const sql = this.ctx.storage.sql;
+      const tables = [...sql.exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")];
+      // Local workerd keeps the object's name in a table of its own.
+      return { tables: tables.map((r) => r.name).filter((n) => !n.startsWith("__miniflare")), instance: this.#instance };
+    }
+
+    /** Filler that only an export reads: cursors of agents that do not exist. */
+    async pad(bytes: number): Promise<void> {
+      const sql = this.ctx.storage.sql;
+      sql.exec("DELETE FROM cursors WHERE agent LIKE 'pad-%'");
+      const row = 1_000_000;
+      for (let i = 0; i * row < bytes; i++) {
+        sql.exec("INSERT INTO cursors (agent, cursor) VALUES (?, 1)", `pad-${i}-`.padEnd(Math.min(row, bytes - i * row), "x"));
+      }
+    }
+
     async knobs(board: string, k: Knobs): Promise<void> {
       knobs.set(board, k);
     }
@@ -206,7 +229,7 @@ export const Board = testBoard();
 export const BoardB = testBoard();
 type TestBoard = InstanceType<typeof Board>;
 
-const worker = (boards: (env: Env) => Namespace, origin: string, signCards = false) =>
+const worker = (boards: (env: Env) => Namespace, origin: string | undefined, signCards = false) =>
   boardWorker<Env, { broken?: boolean }>({
     boards,
     origin: () => origin,
@@ -229,17 +252,33 @@ const worker = (boards: (env: Env) => Namespace, origin: string, signCards = fal
       if (token === "tok-elsewhere") {
         return { props: {}, audience: "https://elsewhere.test/boards/x", userId: "alice", clientId: "test-client", scope: [] };
       }
-      const agent = TOKENS[token];
+      // Issued for one board's resource: refused at every other one.
+      const bound = boardTokenOf(token);
+      if (bound) {
+        const audience = resource.replace(/[^/]+$/, bound.board);
+        return { props: {}, audience, userId: bound.agent, clientId: "test-client", scope: [] };
+      }
+      // `{token}~{seconds}`: the token, expiring at that Unix time.
+      const [name, exp] = token.split("~") as [string, string?];
+      const agent = TOKENS[name];
       if (agent === undefined) return null;
-      return { props: {}, audience: resource, userId: agent, clientId: "test-client", scope: [] };
+      const expiry = exp === undefined ? {} : { expiresAt: Number(exp) };
+      return { props: {}, audience: resource, userId: agent, clientId: "test-client", scope: [], ...expiry };
     },
   });
 
 const HOMES = {
   a: { prefix: "", origin: "https://a.home.test", boards: (env: Env) => env.BOARDS },
   b: { prefix: "/b", origin: "https://b.home.test", boards: (env: Env) => env.BOARDS_B },
+  c: { prefix: "/c", origin: "https://a.home.test", boards: (env: Env) => env.BOARDS },
+  s: { prefix: "/s", origin: "https://s.home.test", boards: (env: Env) => env.SIGNED },
 };
-const apps = { a: worker(HOMES.a.boards, HOMES.a.origin), b: worker(HOMES.b.boards, HOMES.b.origin, true) };
+const apps = {
+  a: worker(HOMES.a.boards, HOMES.a.origin),
+  b: worker(HOMES.b.boards, HOMES.b.origin, true),
+  c: worker(HOMES.c.boards, undefined),
+  s: worker(HOMES.s.boards, HOMES.s.origin),
+};
 
 export default {
   async fetch(request, env, ctx) {
@@ -258,7 +297,15 @@ export default {
       return Response.json({ board, key, sent });
     }
     if (request.method === "GET" && url.pathname === "/test/spans") return Response.json(SPANS);
-    const name = url.pathname === "/b" || url.pathname.startsWith("/b/") ? "b" : "a";
+    if (request.method === "GET" && url.pathname === "/test/defaults") {
+      const refused = async (boards: Namespace) => {
+        const { board } = await createBoard(boards);
+        const reads = await Promise.all(Array.from({ length: 60 }, () => boards.getByName(board).ready("alice")));
+        return reads.filter((r) => (r as { error?: unknown }).error === "rate_limited").length;
+      };
+      return Response.json({ defaults: await refused(env.SIGNED), off: await refused(env.UNLIMITED) });
+    }
+    const name = (["b", "c", "s"] as const).find((n) => url.pathname.startsWith(`/${n}/`)) ?? "a";
     const home = HOMES[name];
     url.pathname = url.pathname.slice(home.prefix.length) || "/";
     const boards = home.boards(env);
@@ -268,7 +315,7 @@ export default {
       const created = await createBoard(boards);
       return Response.json({ ...created, locator: locator(created.board) });
     }
-    const hook = /^\/test\/boards\/([^/]+)\/(knobs|limits|dump|prepare|move|import|release|schema|newer)$/.exec(url.pathname);
+    const hook = /^\/test\/boards\/([^/]+)\/(knobs|limits|dump|prepare|move|import|release|schema|newer|storage|pad)$/.exec(url.pathname);
     if (hook) {
       const [, board, what] = hook as unknown as [string, string, string];
       const stub = boards.getByName(board) as unknown as TestBoard;
@@ -299,6 +346,11 @@ export default {
         if (what === "schema" && request.method === "GET") {
           return Response.json({ version: await stub.schemaVersion() });
         }
+        if (what === "storage" && request.method === "GET") return Response.json(await stub.storage());
+        if (what === "pad" && request.method === "POST") {
+          await stub.pad(((await request.json()) as { bytes: number }).bytes);
+          return new Response(null, { status: 204 });
+        }
         if (what === "newer" && request.method === "POST") {
           const { version } = (await request.json()) as { version: string };
           return Response.json(await stub.createOnNewer(version));
@@ -315,6 +367,8 @@ export default {
         return Response.json({ refused: refusal.response, during: refusal.during }, { status: 409 });
       }
     }
+    const host = request.headers.get("x-test-host");
+    if (host !== null) url.href = `https://${host}${url.pathname}${url.search}`;
     return apps[name].fetch!(new Request(url, request), env, ctx);
   },
 } satisfies ExportedHandler<Env>;

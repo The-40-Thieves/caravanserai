@@ -9,8 +9,9 @@
 // temp directory, removed on exit, and the wasm module is the release build
 // in this repository's target directory. It starts a BoardHost whose boards
 // live at `home` (an `iroh:` locator), creates one board, seeds it, serves
-// the loopback federation endpoint, and prints one JSON line:
-// { "url", "secret", "board", "key" }. It runs until its stdin closes.
+// the loopback federation endpoint and, for bob with the token "bob-token",
+// the MCP server an HTTPS home has, and prints one JSON line:
+// { "url", "mcp", "secret", "board", "key" }. It runs until its stdin closes.
 //
 // Seeded on the board, all sent by alice:
 // - three messages to bob of about 200,000 bytes each, more than one
@@ -23,6 +24,7 @@ import { join } from "node:path";
 import type { Policy } from "../../../../packages/core/src/bun";
 import { federationSecret, serveFederation } from "../../../../packages/core/src/federation-endpoint";
 import { BoardHost } from "../../../../packages/core/src/host";
+import { mcpHandler } from "../../../../packages/core/src/mcp";
 
 interface Args {
   home: string;
@@ -76,13 +78,21 @@ sent(
 
 const secretFile = join(dir, "federation.secret");
 const server = serveFederation({ host, secret: federationSecret(secretFile) });
-process.stdout.write(`${JSON.stringify({ url: `http://127.0.0.1:${server.port}`, secret: secretFile, board, key })}\n`);
+const mcp = Bun.serve({
+  hostname: "127.0.0.1",
+  port: 0,
+  fetch: mcpHandler({ host, authenticate: (token) => (token === "bob-token" ? "bob" : undefined) }),
+});
+process.stdout.write(
+  `${JSON.stringify({ url: `http://127.0.0.1:${server.port}`, mcp: `http://127.0.0.1:${mcp.port}/mcp`, secret: secretFile, board, key })}\n`,
+);
 
 // Until the test closes stdin (or exits, which closes it).
 for await (const _ of process.stdin) {
   // Nothing is read; the loop ends at end of input.
 }
 await server.stop(true);
+await mcp.stop(true);
 await host.close();
 rmSync(dir, { recursive: true, force: true });
 process.exit(0);

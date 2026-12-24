@@ -380,9 +380,9 @@ describe.skipIf(!present)("Bun host", () => {
     expect(second.boards()).toEqual([fine]);
     expect([...second.unavailable().keys()]).toEqual([broken]);
     expect(errors).toEqual([new Error(`board ${broken} has no signing key`)]);
-    expect(await second.inbox(broken, "bob")).toEqual({
-      host_error: `board ${broken} is unavailable: board ${broken} has no signing key`,
-    });
+    // The reason stays with the operator: a call's answer does not carry it.
+    expect(second.unavailable().get(broken)).toBe(`board ${broken} has no signing key`);
+    expect(await second.inbox(broken, "bob")).toEqual({ host_error: `board ${broken} is unavailable` });
     await expect(second.create(broken)).rejects.toThrow(/already exists/);
     // The healthy board works.
     expect(await second.send("alice", env(fine, "m1", "message", { recipient: "bob" }, {}))).toHaveProperty("ok.seq", 1);
@@ -395,7 +395,7 @@ describe.skipIf(!present)("Bun host", () => {
     await stop(host);
     const db = new Database(join(dir, `${board}.sqlite`), { readonly: true });
     try {
-      expect(db.query("SELECT v FROM meta WHERE k = 'schema_version'").values()).toEqual([["2"]]);
+      expect(db.query("SELECT v FROM meta WHERE k = 'schema_version'").values()).toEqual([["3"]]);
     } finally {
       db.close();
     }
@@ -428,7 +428,7 @@ describe.skipIf(!present)("Bun host", () => {
     expect(receipts().slice(0, 1)).toEqual(before);
     const check = new Database(path, { readonly: true });
     try {
-      expect(check.query("SELECT v FROM meta WHERE k = 'schema_version'").values()).toEqual([["2"]]);
+      expect(check.query("SELECT v FROM meta WHERE k = 'schema_version'").values()).toEqual([["3"]]);
     } finally {
       check.close();
     }
@@ -458,9 +458,9 @@ describe.skipIf(!present)("Bun host", () => {
     const errors: unknown[] = [];
     const second = await start(dir, fakeTime(), errors);
     const why = second.unavailable().get(board);
-    expect(why).toContain("store schema version 7 is newer than this build's 2");
+    expect(why).toContain("store schema version 7 is newer than this build's 3");
     expect(second.boards()).toEqual([fine]);
-    expect(await second.inbox(board, "bob")).toMatchObject({ host_error: expect.stringContaining("schema version 7") });
+    expect(await second.inbox(board, "bob")).toEqual({ host_error: `board ${board} is unavailable` });
     await stop(second);
     const after = new Database(path, { readonly: true });
     try {

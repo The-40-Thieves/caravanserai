@@ -24,31 +24,30 @@ export function isAgentId(value: unknown): value is string {
   return typeof value === "string" && AGENT_ID.test(value);
 }
 
-/**
- * The token check (section 14): the agent id for a bearer token, or
- * undefined to refuse. `resource` is the board resource the token was
- * presented to, when the host knows it. Rejects only for failures the token
- * is not to blame for.
- */
-export type TokenCheck = (token: string, resource?: string) => Promise<string | undefined>;
-
-/** What a check verified, for adapters that pass expiry on. */
-interface Verified {
+/** What a token check verified. */
+export interface Verified {
+  /** The agent id the token speaks for. */
   agent: string;
-  /** Absolute expiry, seconds since the Unix epoch. */
+  /** Absolute expiry, seconds since the Unix epoch. A wake stream closes then. */
   expiresAt?: number;
+  /** The only boards the token was accepted for. Absent: every board. */
+  boards?: readonly string[];
 }
 
-type DetailedCheck = (token: string, resource?: string) => Promise<Verified | undefined>;
+/**
+ * The token check (section 14): what it verified for a bearer token, or
+ * undefined to refuse. `resource` is the board resource the token was
+ * presented to, when the host knows it. Rejects only for failures the token
+ * is not to blame for. A check that wraps another passes its result on
+ * whole: one that answers with the agent id alone says the token never
+ * expires and is good for every board.
+ */
+export type TokenCheck = (token: string, resource?: string) => Promise<string | Verified | undefined>;
 
-/** The detailed form behind each check built here, for resourceValidator. */
-const DETAILED = new WeakMap<TokenCheck, DetailedCheck>();
 /** Whether each check built here accepts a token only for the boards it names. */
 const RESTRICTED = new WeakMap<TokenCheck, boolean>();
 
-function tokenCheck(detailed: DetailedCheck, restricted: boolean): TokenCheck {
-  const check: TokenCheck = async (token, resource) => (await detailed(token, resource))?.agent;
-  DETAILED.set(check, detailed);
+function tokenCheck(check: TokenCheck, restricted: boolean): TokenCheck {
   RESTRICTED.set(check, restricted);
   return check;
 }
@@ -78,6 +77,16 @@ function resourceBoard(resource: string): string | undefined {
     return undefined;
   }
   return RESOURCE_PATH.exec(url.pathname)?.[1];
+}
+
+/**
+ * The boards a token without a resource was accepted for: those named by
+ * the configured audiences its `aud` holds. Undefined, for no restriction,
+ * when one of those audiences is not a board resource.
+ */
+function audienceBoards(configured: string | string[], aud: unknown): string[] | undefined {
+  const matched = [configured].flat().filter((a) => [aud].flat().includes(a)).map(resourceBoard);
+  return matched.some((board) => board === undefined) ? undefined : (matched as string[]);
 }
 
 function hex(bytes: Uint8Array): string {
@@ -176,7 +185,8 @@ export interface JwtTokensOptions {
   /**
    * Expected `aud` when the host gives no resource. With a resource, the
    * token's `aud` must include the resource instead (RFC 8707). With
-   * neither, every token is refused.
+   * neither, every token is refused. A token accepted for a fallback
+   * audience that is a board resource acts on that board only.
    */
   audience?: string | string[];
   /** Accepted `alg` values. Default: asymmetric algorithms. `none` and HS* are refused. */
@@ -280,8 +290,25 @@ export function jwtTokens(options: JwtTokensOptions): TokenCheck {
     }
     const agent = payload[agentClaim];
     if (!isAgentId(agent)) return undefined;
-    return typeof payload.exp === "number" ? { agent, expiresAt: payload.exp } : { agent };
+    const boards = resource === undefined ? audienceBoards(audience, payload.aud) : undefined;
+    return { agent, ...(typeof payload.exp === "number" && { expiresAt: payload.exp }), ...(boards && { boards }) };
   }, restricted);
+}
+
+/**
+ * What any check verified, in full, or undefined for a token to refuse: an
+ * agent outside the grammar, or boards that leave out the one `resource`
+ * names.
+ */
+async function ask(check: TokenCheck, token: string, resource: string | undefined): Promise<Verified | undefined> {
+  const result = await check(token, resource);
+  const verified = typeof result === "string" ? { agent: result } : result;
+  if (!verified || !isAgentId(verified.agent)) return undefined;
+  if (resource !== undefined && verified.boards) {
+    const board = resourceBoard(resource);
+    if (board === undefined || !verified.boards.includes(board)) return undefined;
+  }
+  return verified;
 }
 
 /** The validator result the Worker's resource server expects (OAuthResourceTokenValidation). */
@@ -296,17 +323,13 @@ export interface ResourceValidation {
  * A check as an OAuthResourceTokenValidator<Record<string, never>> for the
  * Worker host (`validateToken: () => resourceValidator(check)`). The agent
  * id is the `userId`, which the Worker's default identify reads. Null for a
- * refused token (401); a thrown error fails closed (503). Passes `expiresAt`
- * on for checks built by jwtTokens.
+ * refused token (401); a thrown error fails closed (503). Passes on the
+ * `expiresAt` the check gave.
  */
 export function resourceValidator(check: TokenCheck): (resource: string, token: string) => Promise<ResourceValidation | null> {
-  const detailed: DetailedCheck = DETAILED.get(check) ?? (async (token, resource) => {
-    const agent = await check(token, resource);
-    return agent === undefined ? undefined : { agent };
-  });
   return async (resource, token) => {
-    const verified = await detailed(token, resource);
-    if (verified === undefined || !isAgentId(verified.agent)) return null;
+    const verified = await ask(check, token, resource);
+    if (verified === undefined) return null;
     const result: ResourceValidation = { props: {}, audience: resource, userId: verified.agent };
     if (verified.expiresAt !== undefined) result.expiresAt = verified.expiresAt;
     return result;
@@ -314,15 +337,28 @@ export function resourceValidator(check: TokenCheck): (resource: string, token: 
 }
 
 /**
- * A check as the `authenticate` option of the Bun MCP handler
- * (packages/core/src/mcp.ts), which knows no resource. Pass `resource` when
- * the endpoint serves one board, so board restrictions and RFC 8707
- * audiences can apply; without it a board-restricted static token is
- * refused and a JWT needs a configured `audience`.
+ * A check as the `authenticate` option of the Bun host's handlers
+ * (packages/core/src/{mcp,a2a,wake}.ts), which give it no resource. It
+ * passes on what the check verified: the agent, the token's expiry, and the
+ * boards the token was accepted for.
+ *
+ * Pass `resource`, a board resource, when the endpoint serves one board: the
+ * token is checked against it, and the handler then refuses a call that
+ * names any other board with `wrong_board`. Told another board (the A2A and
+ * wake handlers know theirs), it refuses the token. Without `resource`, a
+ * board-restricted static token is refused and a JWT needs a configured
+ * `audience`. Throws on a `resource` that is not a board resource, since the
+ * board to hold the token to would be unknown.
  */
-export function authenticate(check: TokenCheck, resource?: string): (token: string) => Promise<string | undefined> {
-  return async (token) => {
-    const agent = await check(token, resource);
-    return isAgentId(agent) ? agent : undefined;
+export function authenticate(check: TokenCheck, resource?: string): (token: string, board?: string) => Promise<Verified | undefined> {
+  const pinned = resource === undefined ? undefined : resourceBoard(resource);
+  if (resource !== undefined && pinned === undefined) {
+    throw new TypeError("authenticate: resource must be a board resource, https://{host}/boards/{board}");
+  }
+  return async (token, board) => {
+    if (pinned !== undefined && board !== undefined && board !== pinned) return undefined;
+    const verified = await ask(check, token, resource);
+    if (verified === undefined) return undefined;
+    return pinned === undefined ? verified : { ...verified, boards: [pinned] };
   };
 }

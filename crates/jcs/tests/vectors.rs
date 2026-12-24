@@ -1,6 +1,8 @@
 //! Runs the shared vectors in spec/vectors (THE-1932).
 
-use caravanserai_jcs::{canonicalize, check_plain, format_number, parse, parse_plain};
+use caravanserai_jcs::{
+    Bounded, canonicalize, check_plain, format_number, parse, parse_bounded, parse_plain,
+};
 use serde_json::Value as J;
 use sha2::{Digest, Sha256};
 
@@ -39,6 +41,10 @@ fn canonical() {
             v["plain"].as_bool().unwrap(),
             "{id}: plain"
         );
+        // A bounded parse takes the text at exactly its canonical length.
+        let text = s(v, "input").as_bytes();
+        assert_eq!(parse_bounded(text, out.len()), Ok(value), "{id}: bounded");
+        assert!(parse_bounded(text, out.len() - 1).is_err(), "{id}: short");
     }
 }
 
@@ -73,6 +79,12 @@ fn plain() {
             None => s(v, "input").as_bytes().to_vec(),
         };
         let got = parse_plain(&bytes);
+        // Without reaching its bound, a bounded parse answers as `parse` does.
+        assert_eq!(
+            parse_bounded(&bytes, usize::MAX),
+            parse(&bytes).map_err(Bounded::NotPlain),
+            "{id}: bounded"
+        );
         match v.get("refuse") {
             Some(reason) => match got {
                 Err(e) => assert_eq!(e.as_str(), reason.as_str().unwrap(), "{id}"),

@@ -3,13 +3,15 @@
 //
 //   import wasm from "./caravanserai_core_wasm.wasm";
 //   export const Board = boardObject({ wasm, policy });
-//   export default boardWorker({ boards: (env) => env.BOARDS, ... });
+//   export default boardWorker({ boards: (env) => env.BOARDS, origin: "https://...", ... });
 
 import { ulid } from "@caravanserai/core/ulid";
 import type { BoardRpc } from "./object";
 
 export { CHANNEL, CLOSE, Hub, parseCursor, type Cursor, type HubSocket } from "@caravanserai/core/hub";
-export { AGENT_HEADER, boardObject, closedSocket, movedRefusal, parseRefusal, type BoardObjectOptions, type BoardRpc } from "./object";
+export { MAX_EXPORT_BYTES } from "./export-size";
+export type { OriginOption } from "./origin";
+export { AGENT_HEADER, EXPIRES_HEADER, boardObject, closedSocket, movedRefusal, parseRefusal, type BoardObjectOptions, type BoardRpc } from "./object";
 export { boardTasks, boardTools } from "./tools";
 export { boardWorker, toolServer, type BoardWorkerOptions } from "./worker";
 

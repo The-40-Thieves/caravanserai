@@ -18,37 +18,12 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use super::group::ProcessGroup;
-#[cfg(unix)]
-use super::group::signal_group;
-#[cfg(windows)]
-use super::group::taskkill;
-use super::{Adapter, Run, Wake, log_lines};
+use super::{Adapter, Run, Wake, log_lines, set_env};
 use crate::BoxFut;
 use crate::config::CommandWake;
 
 /// How often a run with no `timeout_s` is logged as still going.
 const STILL_RUNNING: Duration = Duration::from_secs(600);
-
-/// Kill a timed-out program and the processes it started: its process
-/// group on Unix, its process tree on Windows (waiting for `taskkill`,
-/// which finds the tree through the program, before killing the program).
-async fn kill_tree(child: &mut tokio::process::Child) {
-    if let Some(pid) = child.id() {
-        #[cfg(unix)]
-        let ended = signal_group(pid, nix::sys::signal::Signal::SIGKILL);
-        #[cfg(windows)]
-        let ended = Command::from(taskkill(pid))
-            .status()
-            .await
-            .map(drop)
-            .map_err(|e| e.to_string());
-        #[cfg(any(unix, windows))]
-        if let Err(e) = ended {
-            tracing::warn!(pid, error = %e, "cannot kill the wake command's processes");
-        }
-    }
-    let _ = child.kill().await;
-}
 
 /// Aborts a task when dropped: the stdin writer, which ends with its run.
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
@@ -87,13 +62,8 @@ impl Adapter for CommandAdapter {
         Box::pin(async move {
             let cfg = &self.cfg;
             let mut cmd = Command::new(&cfg.program);
-            cmd.args(&cfg.args)
-                .envs(cfg.env.iter().map(|(k, v)| (k, v)))
-                .envs(wake.env());
-            // Last, so no configured variable can put a token back.
-            for name in &self.scrub {
-                cmd.env_remove(name);
-            }
+            cmd.args(&cfg.args);
+            set_env(&mut cmd, &cfg.env, wake, &self.scrub);
             // Its own process group, so a timeout can end what it started.
             #[cfg(unix)]
             cmd.process_group(0);
@@ -159,10 +129,15 @@ impl Adapter for CommandAdapter {
                         Ok(status) => status,
                         Err(_) => {
                             tracing::warn!(%agent, card = card.as_deref().unwrap_or("none"), %program, timeout = ?t, "the wake command ran too long; killing it and what it started");
-                            kill_tree(&mut group.child).await;
-                            group.disarm();
                             // Close the run's log as every other outcome does.
-                            tracing::warn!(%agent, card = card.as_deref().unwrap_or("none"), %program, timeout = ?t, "the wake command was killed after its timeout");
+                            match group.kill().await {
+                                Ok(()) => {
+                                    tracing::warn!(%agent, card = card.as_deref().unwrap_or("none"), %program, timeout = ?t, "the wake command was killed after its timeout");
+                                }
+                                Err(e) => {
+                                    tracing::error!(%agent, card = card.as_deref().unwrap_or("none"), %program, timeout = ?t, error = %e, "the wake command ran past its timeout, and it or something it started may still be running");
+                                }
+                            }
                             return;
                         }
                     },

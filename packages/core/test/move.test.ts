@@ -3,15 +3,19 @@
 // releaseKey(), with the seed sealed to the new home's prepareImport() key (F-11), and a moved board's refusals across a restart. Needs the
 // release wasm build (see smoke.test.ts).
 
+import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
+import { generateKeyPairSync, sign } from "node:crypto";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Policy } from "../src/bun";
+import { Admission } from "../src/admission";
+import { BunBoard, type Policy } from "../src/bun";
 import { homeHandler } from "../src/home";
-import { BoardHost, BoardRefused, type HostOptions } from "../src/host";
+import { BoardHost, BoardRefused, type HostOptions, type MoveOptions } from "../src/host";
+import type { Signer } from "../src/index";
 import { mcpHandler } from "../src/mcp";
-import { createSealKey, SealError } from "../src/seal";
+import { createSealKey, SealError, withMaxExport } from "../src/seal";
 
 const WASM = new URL("../../../target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm", import.meta.url);
 const present = existsSync(WASM);
@@ -63,6 +67,13 @@ const record = (text: string) => JSON.parse(text) as { home: string; since: numb
 
 // A new home's key for moves whose seed nobody opens.
 const SINK = (await createSealKey()).publicKey;
+
+/** A board key the host holds itself, in place of a seed. */
+function nodeSigner(): Signer {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const { x } = publicKey.export({ format: "jwk" }) as { x: string };
+  return { keyId: `ed25519:${x}`, sign: (m) => new Uint8Array(sign(null, m, privateKey)) };
+}
 
 describe.skipIf(!present)("Bun host: moving boards", () => {
   test("a moved board refuses send, inbox, ack and ready with moved, also after a restart without its key", async () => {
@@ -206,6 +217,25 @@ describe.skipIf(!present)("Bun host: moving boards", () => {
     expect(next.ok.seq).toBe(3);
   });
 
+  test("an export changed on its way is refused whole, and the untouched one imports", async () => {
+    const a = await start(tempDir(), { locator: at("a") });
+    const b = await start(tempDir(), { locator: at("b") });
+    const { board, key } = await a.create();
+    await a.send("alice", message(board, "m1"));
+    const moved = await a.move(board, at("b")(board), await b.prepareImport(board));
+
+    // One more reader for alice's message, which no receipt speaks of.
+    const altered = JSON.parse(moved.export) as { tables: { deliveries: unknown[][] } };
+    altered.tables.deliveries.push(["carol", 1, 1]);
+    const out = b.import(board, JSON.stringify(altered), at("b")(board), moved.sealedSeed);
+    await expect(out).rejects.toMatchObject({ response: { error: "bad_request", message: expect.stringContaining("signature") } });
+    expect(b.boards()).not.toContain(board);
+
+    // Only the content is signed: formatting it differently changes nothing.
+    const spaced = JSON.stringify(JSON.parse(moved.export), null, 2);
+    expect(await b.import(board, spaced, at("b")(board), moved.sealedSeed)).toMatchObject({ board, key });
+  });
+
   test("home() before and after a move, on both homes", async () => {
     const a = await start(tempDir(), { locator: at("a") });
     const b = await start(tempDir(), { locator: at("b") });
@@ -256,6 +286,208 @@ describe.skipIf(!present)("Bun host: moving boards", () => {
     expect(same(third)).toEqual(same(first));
     // The export still imports, with the latest seal: nothing was written by the repeats.
     await b.import(board, first.export, at("b")(board), third.sealedSeed);
+  });
+
+  test("a move whose export fails after the commit is finished by repeating it", async () => {
+    const dir = tempDir();
+    const a = await start(dir, { locator: at("a") });
+    const { board } = await a.create();
+    await a.send("alice", message(board, "m1"));
+    const b = await start(tempDir(), { locator: at("b") });
+    const to = await b.prepareImport(board);
+    const exportBoard = BunBoard.prototype.exportBoard;
+    BunBoard.prototype.exportBoard = () => {
+      throw new Error("out of memory");
+    };
+    try {
+      await expect(a.move(board, at("b")(board), to)).rejects.toThrow(/out of memory/);
+    } finally {
+      BunBoard.prototype.exportBoard = exportBoard;
+    }
+    // The move stands: the board takes no writes here.
+    expect(await a.send("alice", message(board, "m2"))).toMatchObject({ error: "moved" });
+    const { export: text, sealedSeed } = await a.move(board, at("b")(board), to);
+    await b.import(board, text, at("b")(board), sealedSeed);
+    expect(await b.send("alice", message(board, "m1"))).toHaveProperty("duplicate");
+  });
+
+  test("a move whose old store will not close is finished by repeating it", async () => {
+    const errors: unknown[] = [];
+    const a = await start(tempDir(), { locator: at("a"), onError: (e) => errors.push(e) });
+    const { board } = await a.create();
+    const b = await start(tempDir(), { locator: at("b") });
+    const to = await b.prepareImport(board);
+    const close = Database.prototype.close;
+    let failures = 1;
+    Database.prototype.close = function (...args) {
+      close.apply(this, args);
+      if (failures-- > 0) throw new Error("close failed");
+    };
+    try {
+      await a.move(board, at("b")(board), to).catch((e) => errors.push(e));
+    } finally {
+      Database.prototype.close = close;
+    }
+    expect(errors.map(String)).toEqual(["Error: close failed"]);
+    expect(a.moved(board)).toBe(at("b")(board));
+    expect(await a.send("alice", message(board, "m2"))).toMatchObject({ error: "moved" });
+    const { export: text, sealedSeed } = await a.move(board, at("b")(board), to);
+    await b.import(board, text, at("b")(board), sealedSeed);
+    expect(await b.send("alice", message(board, "m1"))).toHaveProperty("ok");
+  });
+
+  test("a live board whose key is gone is not moved, as nothing could seal it for the new home", async () => {
+    const dir = tempDir();
+    const a = await start(dir, { locator: at("a") });
+    const { board } = await a.create();
+    rmSync(join(dir, `${board}.key`));
+    await expect(a.move(board, at("b")(board), SINK)).rejects.toThrow(/no signing key/);
+    expect(a.moved(board)).toBeUndefined();
+    expect(await a.send("alice", message(board, "m1"))).toHaveProperty("ok");
+  });
+
+  test("a board whose export is over the new home's limit does not move, and takes writes as before", async () => {
+    const a = await start(tempDir(), { locator: at("a") });
+    const { board } = await a.create();
+    const big = (id: string) => ({ ...message(board, id), payload: { text: "x".repeat(20_000) } });
+    for (const id of ["m1", "m2", "m3"]) expect(await a.send("alice", big(id))).toHaveProperty("ok");
+    const to = at("b")(board);
+    // The limit in the call, in the new home's key, or the smaller of both.
+    for (const [key, options] of [
+      [SINK, { maxExportBytes: 50_000 }],
+      [withMaxExport(SINK, 50_000), {}],
+      [withMaxExport(SINK, 50_000), { maxExportBytes: 1_000_000 }],
+      [withMaxExport(SINK, 1_000_000), { maxExportBytes: 50_000 }],
+    ] as const) {
+      const refused = await a.move(board, to, key, options).catch((e: unknown) => e);
+      expect(refused).toBeInstanceOf(BoardRefused);
+      expect((refused as BoardRefused).response).toMatchObject({ error: "export_too_large", details: { limit: 50_000 } });
+      expect(a.moved(board)).toBeUndefined();
+    }
+    for (const bad of [0, -1, 1.5, Number.NaN]) await expect(a.move(board, to, SINK, { maxExportBytes: bad })).rejects.toThrow(RangeError);
+    expect(await a.send("alice", message(board, "m4"))).toMatchObject({ ok: { seq: 4 } });
+    expect(record(await a.home(board))).toMatchObject({ home: at("a")(board) });
+
+    expect((await a.move(board, to, withMaxExport(SINK, 100_000))).export.length).toBeLessThan(100_000);
+    // Moved, it is exported again whatever its size.
+    expect((await a.move(board, to, SINK, { maxExportBytes: 1 })).export.length).toBeGreaterThan(60_000);
+  });
+
+  test("with a host signer, a move that does not say what its new home takes is refused before anything commits", async () => {
+    const dir = tempDir();
+    const signer = nodeSigner();
+    const a = await start(dir, { locator: at("a"), signer: () => signer });
+    const { board } = await a.create();
+    const to = at("b")(board);
+    expect(await a.send("alice", { ...message(board, "m1"), payload: { text: "x".repeat(60_000) } })).toHaveProperty("ok");
+    for (const args of [[], [undefined, {}], [undefined, { maxExportBytes: undefined }], ["ed25519:not-an-import-key"]] as [string?, MoveOptions?][]) {
+      const refused = await a.move(board, to, ...args).catch((e: unknown) => e);
+      expect(refused).toBeInstanceOf(TypeError);
+      expect((refused as TypeError).message).toMatch(/maxExportBytes/);
+      expect(a.moved(board)).toBeUndefined();
+    }
+    // A limit it was given, in the call or in the new home's key, is held to.
+    for (const args of [[undefined, { maxExportBytes: 50_000 }], [withMaxExport(SINK, 50_000)], [withMaxExport(SINK, 50_000), { maxExportBytes: null }]] as [string?, MoveOptions?][]) {
+      const refused = await a.move(board, to, ...args).catch((e: unknown) => e);
+      expect(refused).toBeInstanceOf(BoardRefused);
+      expect((refused as BoardRefused).response).toMatchObject({ error: "export_too_large", details: { limit: 50_000 } });
+    }
+    expect(await a.send("alice", message(board, "m2"))).toMatchObject({ ok: { seq: 2 } });
+    expect(record(await a.home(board))).toMatchObject({ home: at("a")(board) });
+
+    // No limit, said so.
+    const moved = await a.move(board, to, undefined, { maxExportBytes: null });
+    expect(moved.export.length).toBeGreaterThan(60_000);
+    expect(moved.sealedSeed).toBeUndefined();
+    // Repeated, also after a restart, it needs no limit.
+    expect(await a.move(board, to)).toEqual(moved);
+    await expect(a.move(board, at("c")(board))).rejects.toThrow(/moved elsewhere/);
+    await stop(a);
+    const again = await start(dir, { locator: at("a"), signer: () => signer });
+    expect(await again.move(board, to)).toEqual(moved);
+    const b = await start(tempDir(), { locator: at("b"), signer: () => signer });
+    await b.import(board, moved.export, to);
+    expect(await b.send("alice", message(board, "m3"))).toHaveProperty("ok");
+  });
+
+  test("with a host signer, a number or an import key is enough to move", async () => {
+    const signer = nodeSigner();
+    const a = await start(tempDir(), { signer: () => signer });
+    for (const args of [[undefined, { maxExportBytes: 50_000 }], [SINK], [withMaxExport(SINK, 50_000)]] as [string?, MoveOptions?][]) {
+      const { board } = await a.create();
+      expect(await a.move(board, at("b")(board), ...args)).toHaveProperty("export");
+      expect(a.moved(board)).toBe(at("b")(board));
+    }
+  });
+
+  test("with a host signer, a move without a limit that waited for the real one is answered as a repeat", async () => {
+    const signer = nodeSigner();
+    const a = await start(tempDir(), { signer: () => signer });
+    const { board } = await a.create();
+    const to = at("b")(board);
+    // All three wait in the board's queue. The first says no limit before
+    // the board has moved, the last after.
+    const [early, moved, late] = await Promise.allSettled([a.move(board, to), a.move(board, to, undefined, { maxExportBytes: null }), a.move(board, to)]);
+    expect(early).toMatchObject({ status: "rejected", reason: expect.any(TypeError) });
+    expect(moved).toMatchObject({ status: "fulfilled", value: { export: expect.any(String) } });
+    expect(late).toEqual(moved);
+  });
+
+  test("a move that seals a seed may say that its new home has no limit, and the limit in the key still counts", async () => {
+    const a = await start(tempDir(), { locator: at("a") });
+    const { board } = await a.create();
+    expect(await a.send("alice", { ...message(board, "m1"), payload: { text: "x".repeat(60_000) } })).toHaveProperty("ok");
+    const to = at("b")(board);
+    await expect(a.move(board, to, withMaxExport(SINK, 50_000), { maxExportBytes: null })).rejects.toThrow(/export_too_large/);
+    await expect(a.move(board, to, undefined, { maxExportBytes: null })).rejects.toThrow(/prepareImport/);
+    expect(await a.move(board, to, SINK, { maxExportBytes: null })).toHaveProperty("sealedSeed");
+  });
+
+  test("the export's size is taken with the queued cascades in it", async () => {
+    const admission = new Admission({ cascades: { perSecond: 0.001, burst: 1 }, cascadeBatch: 1 });
+    const dir = tempDir();
+    const a = await start(dir, { policy: () => ({ ...policy, edge: () => true, admission }) });
+    const { board } = await a.create();
+    const card = (id: string, kind: string, c: Record<string, unknown>, payload: Record<string, unknown>) =>
+      a.send("alice", { v: 1, board, message_id: id, recipient: "@board", kind, card: c, payload });
+    await card("r", "card.create", { id: "root" }, { title: "root" });
+    for (const d of ["d1", "d2", "d3"]) await card(d, "card.create", { id: d }, { title: d, prerequisites: [{ card: "root", on_failure: "cancel" }] });
+    await card("claim", "card.claim", { id: "root", generation: 1 }, {});
+    expect(await card("fail", "card.transition", { id: "root", generation: 2, lease_epoch: 1 }, { to: "failed" })).toHaveProperty("cascades_pending", true);
+    const cascades = () => {
+      const db = new Database(join(dir, `${board}.sqlite`), { readonly: true });
+      try {
+        return db.query("SELECT COUNT(*) FROM messages WHERE kind = 'card.cascade'").values()[0]![0];
+      } finally {
+        db.close();
+      }
+    };
+    expect(cascades()).toBe(1);
+    await expect(a.move(board, at("b")(board), SINK, { maxExportBytes: 5_000 })).rejects.toThrow(/export_too_large/);
+    expect(cascades()).toBe(3);
+  });
+
+  test("a board its new home cannot take is brought back through a third home", async () => {
+    // It moved to a home that never imported it: only that locator is left
+    // to repeat the move to.
+    const a = await start(tempDir(), { locator: at("a") });
+    const { board } = await a.create();
+    expect(await a.send("alice", message(board, "m1"))).toHaveProperty("ok");
+    const stuck = at("do")(board);
+    await a.move(board, stuck, SINK);
+    await expect(a.move(board, at("c")(board), SINK)).rejects.toThrow(/moved elsewhere/);
+
+    const between = await start(tempDir(), { locator: at("do") });
+    const moved = await a.move(board, stuck, await between.prepareImport(board));
+    await between.import(board, moved.export, stuck, moved.sealedSeed);
+    await a.releaseKey(board);
+    const c = await start(tempDir(), { locator: at("c") });
+    const on = await between.move(board, at("c")(board), await c.prepareImport(board));
+    await c.import(board, on.export, at("c")(board), on.sealedSeed);
+    await between.releaseKey(board);
+    expect(await c.send("alice", message(board, "m1"))).toHaveProperty("duplicate");
+    expect(await c.send("alice", message(board, "m2"))).toHaveProperty("ok");
+    expect(record(await c.home(board))).toMatchObject({ home: at("c")(board) });
   });
 
   test("a move to the board's own locator is refused before any home record", async () => {
@@ -360,6 +592,17 @@ describe.skipIf(!present)("Bun host: moving boards", () => {
     expect(await unknown.json()).toMatchObject({ error: "wrong_board" });
     expect((await get(`/boards/${board}/home`, "POST"))!.status).toBe(405);
     expect(await get("/mcp")).toBeUndefined();
+
+    // A record that cannot be made: a fixed message, and the reason to onError.
+    const errors: unknown[] = [];
+    const failing = homeHandler(
+      { home: async () => Promise.reject(new Error("no such table: meta in /srv/x.sqlite")) },
+      { onError: (e, b) => errors.push([String(e), b]) },
+    );
+    const down = (await failing(new Request(`http://x/boards/${board}/home`)))!;
+    expect(down.status).toBe(503);
+    expect(await down.json()).toEqual({ error: "unavailable", message: "home record unavailable" });
+    expect(errors).toEqual([[expect.stringContaining("no such table"), board]]);
 
     // A moved board's record names its new home.
     await a.move(board, at("b")(board), SINK);

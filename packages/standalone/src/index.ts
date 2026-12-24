@@ -19,28 +19,28 @@
 //   const tokens = staticTokens(JSON.parse(readFileSync("tokens.json", "utf8")));
 //   // `tokens` lets the policy warn about subject "*" rows (F-05).
 //   const host = await BoardHost.start({ dir, wasm, policy: () => standalonePolicy(config, { tokens }) });
-//   const check = authenticate(tokens);
-//   const mcp = mcpHandler({ host, authenticate: check });  // @caravanserai/core/mcp
-//   const home = homeHandler(host);                         // @caravanserai/core/home
-//   // The wake stream knows its board, so a token restricted with `boards`
-//   // is checked against that board's resource (`origin` is this server's).
-//   const wake = wakeHandler({                                // @caravanserai/core/wake
-//     host,
-//     authenticate: (token, board) => authenticate(tokens, `${origin}/boards/${board}`)(token),
-//   });
+//   // Every path names its board, so a token is checked against that
+//   // board's resource (`origin` is this server's).
+//   const check = (token, board) => authenticate(tokens, `${origin}/boards/${board}`)(token);
+//   const home = homeHandler(host);                        // @caravanserai/core/home
+//   const wake = wakeHandler({ host, authenticate: check }); // @caravanserai/core/wake
 //   Bun.serve({
+//     maxRequestBodySize: 2 * MAX_BODY_BYTES,              // @caravanserai/core/mcp
 //     websocket: wake.websocket,
 //     async fetch(req, server) {
 //       const r = await wake.fetch(req, server); // the partyline wake stream
 //       if (r !== undefined) return r ?? undefined; // null: upgraded
-//       return (await home(req)) ?? mcp(req);
+//       const h = await home(req);
+//       if (h !== undefined) return h;
+//       const board = /^\/boards\/([0-9A-HJKMNP-TV-Z]{26})\/mcp$/.exec(new URL(req.url).pathname)?.[1];
+//       if (board) return mcpHandler({ host, board, authenticate: check })(req); // @caravanserai/core/mcp
+//       return new Response("Not Found", { status: 404 });
 //     },
 //   });
 //
-//   The Bun MCP handler does not know which board a request is for, so a
-//   token restricted with `boards` is refused unless the endpoint serves
-//   one board and says so: authenticate(tokens, boardResourceUrl). The wake
-//   stream above already checks against its board's resource.
+//   A handler with no `board` serves every board of the host. It takes
+//   authenticate(tokens), which refuses a token restricted with `boards`,
+//   since it cannot say which board a request is for.
 //
 // Durable Object host:
 //

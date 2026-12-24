@@ -234,7 +234,8 @@ pub enum Permission {
 /// because the URL's path or query may carry a secret.
 #[derive(Clone, PartialEq)]
 pub struct A2aWake {
-    /// The agent's A2A JSON-RPC endpoint.
+    /// The agent's A2A JSON-RPC endpoint. On `http://` loopback nothing
+    /// proves who listens there, so whoever holds the port gets the token.
     pub url: String,
     /// A bearer token for the endpoint.
     pub token: Option<TokenSource>,
@@ -255,7 +256,8 @@ impl std::fmt::Debug for A2aWake {
 /// because the URL's path or query may carry a secret.
 #[derive(Clone, PartialEq)]
 pub struct WebhookWake {
-    /// The URL each wake is posted to.
+    /// The URL each wake is posted to. On `http://` loopback nothing proves
+    /// who listens there, so whoever holds the port gets the token.
     pub url: String,
     /// A bearer token for the URL.
     pub token: Option<TokenSource>,
@@ -272,8 +274,7 @@ impl std::fmt::Debug for WebhookWake {
     }
 }
 
-/// The environment variables the daemon sets itself on every wake. A
-/// config `env` table may not name them.
+/// The environment variables the daemon sets itself on every wake.
 pub const WAKE_ENV: [&str; 5] = [
     "CARAVANSERAI_BOARD",
     "CARAVANSERAI_AGENT",
@@ -281,6 +282,19 @@ pub const WAKE_ENV: [&str; 5] = [
     "CARAVANSERAI_EPOCH",
     "CARAVANSERAI_DSEQ",
 ];
+
+/// The prefix kept for the daemon's own variables: a config `env` table may
+/// not name one under it.
+pub const ENV_PREFIX: &str = "CARAVANSERAI_";
+
+/// `name` as the system compares variable names: Windows ignores case.
+fn env_key(name: &str) -> String {
+    if cfg!(windows) {
+        name.to_uppercase()
+    } else {
+        name.to_owned()
+    }
+}
 
 /// Where an agent's token comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -495,8 +509,10 @@ fn parse_wake(raw: RawWake, base: &Path, at: &str) -> Result<WakeConfig, String>
     let env = |env: Option<std::collections::BTreeMap<String, String>>| -> Result<Vec<(String, String)>, String> {
         let env = env.unwrap_or_default();
         for name in env.keys() {
-            if WAKE_ENV.contains(&name.as_str()) {
-                return Err(format!("{at}.env: {name} is set by the daemon"));
+            if env_key(name).starts_with(ENV_PREFIX) {
+                return Err(format!(
+                    "{at}.env: {name} is set by the daemon: names starting with {ENV_PREFIX} are kept for it"
+                ));
             }
             if !is_env_name(name) {
                 return Err(format!("{at}.env: {name:?} is not a variable name"));
@@ -609,7 +625,7 @@ fn token_env_name(name: &str) -> Result<(), String> {
     if !is_env_name(name) {
         return Err(format!("{name:?} is not a variable name"));
     }
-    if WAKE_ENV.contains(&name) {
+    if WAKE_ENV.contains(&env_key(name).as_str()) {
         return Err(format!("{name} is set by the daemon for each wake"));
     }
     Ok(())
@@ -649,6 +665,10 @@ impl Config {
     pub fn load(path: &Path) -> Result<Loaded, String> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| format!("cannot read config {}: {e}", path.display()))?;
+        // Absolute, so a program named by a relative path is the same one
+        // whatever directory the process that runs it starts in.
+        let path = std::path::absolute(path)
+            .map_err(|e| format!("cannot find config {}: {e}", path.display()))?;
         let base = path.parent().unwrap_or(Path::new("."));
         Config::parse(&text, base)
     }

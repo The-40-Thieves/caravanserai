@@ -9,6 +9,7 @@ import envelope from "../../../spec/schemas/envelope.schema.json";
 import error from "../../../spec/schemas/error.schema.json";
 import receipt from "../../../spec/schemas/receipt.schema.json";
 import tools from "../../../spec/schemas/tools.schema.json";
+import { refuseBoardless } from "./board";
 import { type Telemetry, traceTool } from "./telemetry";
 
 type Json = Record<string, unknown>;
@@ -25,11 +26,51 @@ export interface ToolHost {
    * refuses calls to a moved board before the token check (section 10).
    */
   moved?(board: string): string | undefined | Promise<string | undefined>;
+  /** Whether any board has moved away. Optional: without it, `moved` is asked for each board a call names. */
+  anyMoved?(): boolean;
   /**
    * Where tool calls are counted and traced (telemetry.ts). Optional: spans
    * go to the global OpenTelemetry tracer, and nothing is counted, without it.
    */
   readonly telemetry?: Telemetry;
+}
+
+/**
+ * The board an envelope names, or the refusal for one that names none. Every
+ * caller that routes or checks an envelope by its board uses this, so all of
+ * them read the same board from the same text.
+ */
+export function envelopeBoard(envelope: unknown): string | Json {
+  let board: unknown;
+  if (typeof envelope === "string") {
+    try {
+      board = (JSON.parse(envelope) as Json | null)?.board;
+    } catch {
+      return { error: "not_plain_json", message: "envelope is not plain JSON", details: { reason: "syntax" }, status: 400 };
+    }
+  } else if (envelope !== null && typeof envelope === "object" && !Array.isArray(envelope)) {
+    board = (envelope as Json).board;
+  }
+  return typeof board === "string" ? board : refuseBoardless(envelope);
+}
+
+/**
+ * `host` for a caller who may use only `boards`: a call that names another
+ * is refused with `wrong_board` and never reaches it.
+ */
+export function onlyBoards(host: ToolHost, boards: readonly string[]): ToolHost {
+  const on = async (board: string | Json, call: () => Promise<Json>): Promise<Json> => {
+    if (typeof board !== "string") return board;
+    if (boards.includes(board)) return call();
+    return { error: "wrong_board", message: `board ${board} is not served at this resource`, status: 400 };
+  };
+  return {
+    send: (agent, envelope) => on(envelopeBoard(envelope), () => host.send(agent, envelope)),
+    inbox: (board, agent, limit) => on(board, () => host.inbox(board, agent, limit)),
+    ack: (board, agent, epoch, through) => on(board, () => host.ack(board, agent, epoch, through)),
+    ready: (board, agent, limit) => on(board, () => host.ready(board, agent, limit)),
+    ...(host.telemetry && { telemetry: host.telemetry }),
+  };
 }
 
 /** An MCP tool result: the output or the error object as structuredContent. */

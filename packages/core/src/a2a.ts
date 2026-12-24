@@ -17,6 +17,9 @@
 // carry neither.
 
 import { canonicalize, type Value } from "@caravanserai/jcs";
+import { MAX_BODY_BYTES, readBody, type TokenResult, tooLarge, type Verified, verified } from "./request";
+
+export type { TokenResult, Verified } from "./request";
 
 type Json = Record<string, unknown>;
 
@@ -153,7 +156,7 @@ export function agentCard(board: string, url: string, options: AgentCardOptions 
 
 /**
  * Signs Agent Cards. This is not the board key: the board key signs
- * receipts and home records only (spec section 8.3), so a deployment that
+ * receipts, home records and move exports only (spec section 8.3), so a deployment that
  * signs its cards gives them a key of their own.
  */
 export interface CardSigner {
@@ -324,6 +327,9 @@ class RpcError extends Error {
     message: string,
     readonly reason?: string,
     readonly metadata?: Record<string, string>,
+    /** More google.rpc details, after the ErrorInfo. */
+    readonly details: Json[] = [],
+    readonly domain = "a2a-protocol.org",
   ) {
     super(message);
   }
@@ -340,9 +346,10 @@ function errorBody(id: Id, e: RpcError): Json {
       {
         "@type": "type.googleapis.com/google.rpc.ErrorInfo",
         reason: e.reason,
-        domain: "a2a-protocol.org",
+        domain: e.domain,
         ...(e.metadata && { metadata: e.metadata }),
       },
+      ...e.details,
     ];
   }
   return { id, error };
@@ -395,8 +402,21 @@ function cardsOf(res: Json): { cards: CardRecord[]; total: number; more: boolean
   }
   if (res.error === "moved") throw new Moved((res.details as { home?: string } | undefined)?.home ?? "");
   if (res.error === "wrong_board") throw new NotHosted();
+  if (res.error === "rate_limited") throw rateLimitError(res.details as { retry_after_ms?: number; limit?: string } | undefined);
   if (res.error === "bad_request") throw new RpcError(RPC.invalidParams, String(res.message ?? "invalid parameters"));
   throw new HostError(typeof res.host_error === "string" ? res.host_error : `unexpected board response: ${JSON.stringify(res)}`);
+}
+
+/**
+ * A refused read as A2A reports one: section 3.3.2 files "rate limit
+ * exceeded" under system errors, -32603 in JSON-RPC, with the wait as a
+ * google.rpc.RetryInfo.
+ */
+function rateLimitError(details: { retry_after_ms?: number; limit?: string } = {}): RpcError {
+  const wait = details.retry_after_ms ?? 1_000;
+  const metadata = { retryAfterMs: String(wait), ...(details.limit !== undefined && { limit: details.limit }) };
+  const retry = { "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: `${wait / 1000}s` };
+  return new RpcError(RPC.internal, "rate limit exceeded; retry later", "RATE_LIMITED", metadata, [retry], "caravanserai");
 }
 
 class Moved extends Error {
@@ -484,7 +504,8 @@ export interface A2aCallOptions {
  * agent. The caller has already refused a moved board and checked the
  * token. JSON-RPC errors are HTTP 200; only a board that moves while the
  * call runs is answered with HTTP 409 `moved`, as the MCP endpoint does,
- * and a board the host does not have with HTTP 404 `wrong_board`.
+ * and a board the host does not have with HTTP 404 `wrong_board`. A body
+ * over MAX_BODY_BYTES is HTTP 413.
  */
 export async function a2aCall(
   host: TaskHost,
@@ -501,7 +522,9 @@ export async function a2aCall(
   }
   let body: unknown;
   try {
-    body = JSON.parse(await req.text());
+    const text = await readBody(req, MAX_BODY_BYTES);
+    if (text === undefined) return tooLarge(MAX_BODY_BYTES);
+    body = JSON.parse(text);
   } catch {
     return rpcResponse(errorBody(null, new RpcError(RPC.parse, "invalid JSON payload")));
   }
@@ -582,18 +605,20 @@ export interface A2aHost extends TaskHost {
 export interface A2aOptions {
   host: A2aHost;
   /**
-   * The token check (section 14): the agent id for a bearer token, or
-   * undefined to refuse; throw when the check itself fails (503). The check
-   * the MCP endpoint uses fits; this one is also told the board.
+   * The token check (section 14): the agent id for a bearer token, or what
+   * the check verified, or undefined to refuse; throw when the check itself
+   * fails (503). The check the MCP endpoint uses fits; this one is also told
+   * the board.
    */
-  authenticate: (token: string, board: string) => string | undefined | Promise<string | undefined>;
+  authenticate: (token: string, board: string) => TokenResult | Promise<TokenResult>;
   /**
    * The board's home locator, `https://{host}/boards/{board}` (section
    * 12.2): its Agent Card names `{locator}/a2a` as the endpoint. Pass the
-   * BoardHost's `locator` option. Default: the request's origin.
+   * BoardHost's `locator` option. Default: the request's origin, which the
+   * caller's Host header sets, so `cardSigner` needs this option.
    */
   locator?: (board: string) => string;
-  /** Signs each board's Agent Card. Default: cards are unsigned. */
+  /** Signs each board's Agent Card, naming the board's `locator`. Default: cards are unsigned. */
   cardSigner?: (board: string) => CardSigner | undefined;
   /** Agent Card name, description and provider for a board. */
   card?: (board: string) => AgentCardOptions;
@@ -601,8 +626,6 @@ export interface A2aOptions {
   onError?: (error: unknown, during: "token check" | "call" | "card") => void;
 }
 
-/** The spec's agent_id grammar (section 2). `@board` and other board names never match. */
-const AGENT_ID = /^[A-Za-z0-9._:/+-][A-Za-z0-9._:@/+-]{0,255}$/;
 // Anchored at both ends: a home locator has no path before /boards/ (section 12.1).
 const PATH = /^\/boards\/([0-9A-HJKMNP-TV-Z]{26})(\/a2a|\/\.well-known\/agent-card\.json)$/;
 
@@ -620,10 +643,14 @@ function unauthenticated(message: string): Response {
  * Order, as the MCP endpoint: a moved board is answered with 409 `moved`
  * first; a board this host does not have gets 404 `wrong_board`; then the
  * Agent Card is served without a token, and the JSON-RPC endpoint checks it
- * (401, or 503 when the check fails without deciding).
+ * (401, or 503 when the check fails without deciding). Throws, before it
+ * serves anything, on a `cardSigner` without a `locator`.
  */
 export function a2aHandler(options: A2aOptions): (req: Request) => Promise<Response | undefined> {
   const { host } = options;
+  if (options.cardSigner && !options.locator) {
+    throw new Error("cardSigner needs the locator option: a signed Agent Card must not name an address taken from the request");
+  }
   const report = (e: unknown, during: "token check" | "call" | "card") => {
     try {
       (options.onError ?? ((err, what) => console.error(`A2A ${what} failed`, err)))(e, during);
@@ -655,15 +682,15 @@ export function a2aHandler(options: A2aOptions): (req: Request) => Promise<Respo
 
     const match = /^Bearer[ \t]+(\S+)[ \t]*$/i.exec(req.headers.get("authorization") ?? "");
     if (!match) return unauthenticated("a bearer token is required");
-    let agent: string | undefined;
+    let who: Verified | undefined;
     try {
-      agent = await options.authenticate(match[1]!, board);
+      who = verified(await options.authenticate(match[1]!, board), board);
     } catch (e) {
       // A check that failed says nothing about the token: 503, not 401.
       report(e, "token check");
       return Response.json({ error: "unavailable", message: "token check failed" }, { status: 503 });
     }
-    if (agent === undefined || !AGENT_ID.test(agent)) return unauthenticated("token refused");
-    return a2aCall(host, board, agent, req, { onError: (e) => report(e, "call") });
+    if (who === undefined) return unauthenticated("token refused");
+    return a2aCall(host, board, who.agent, req, { onError: (e) => report(e, "call") });
   };
 }

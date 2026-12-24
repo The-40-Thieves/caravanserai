@@ -5,8 +5,8 @@
 
 use caravanserai_core::jcs::{self, Value};
 use caravanserai_core::{
-    Admission, Approval, Board, Committed, Ed25519Signer, Error, Host, HostError, Limited, Refusal,
-    Sent, Signer, Sql, WakeEvent,
+    Admission, Approval, Board, Cascade, Committed, Ed25519Signer, Error, Host, HostError, Limited,
+    Refusal, Sent, Signer, Sql, WakeEvent,
 };
 use rusqlite::types::ValueRef;
 use std::collections::{HashMap, HashSet};
@@ -25,6 +25,8 @@ pub struct TestHost {
     pub limit_name: Option<String>,
     pub approvals: HashMap<String, Approval>,
     pub sql_calls: usize,
+    /// Text bytes returned by every SQL call.
+    pub sql_bytes: usize,
     /// Peer policy: `(machine key_id, agent_id)` pairs allowed.
     pub peers: HashSet<(String, String)>,
     /// Every peer policy call, with the SQL call count when it was made.
@@ -42,6 +44,7 @@ impl TestHost {
             limit_name: None,
             approvals: HashMap::new(),
             sql_calls: 0,
+            sql_bytes: 0,
             peers: HashSet::new(),
             peer_calls: Vec::new(),
         }
@@ -93,7 +96,10 @@ impl Host for TestHost {
                     match row.get_ref(i).map_err(|e| HostError(e.to_string()))? {
                         ValueRef::Null => Sql::Null,
                         ValueRef::Integer(n) => Sql::Int(n),
-                        ValueRef::Text(t) => Sql::Text(String::from_utf8_lossy(t).into_owned()),
+                        ValueRef::Text(t) => {
+                            self.sql_bytes += t.len();
+                            Sql::Text(String::from_utf8_lossy(t).into_owned())
+                        }
                         other => {
                             return Err(HostError(format!("unexpected column type {other:?}")));
                         }
@@ -288,8 +294,9 @@ impl Fixture {
         loop {
             let board = &self.board;
             match tx(&mut self.host, |h| board.cascade_next(h)).unwrap() {
-                Some(c) => self.record(c),
-                None => break,
+                Cascade::Committed(c) => self.record(c),
+                Cascade::Dropped => {}
+                Cascade::Empty => break,
             }
         }
     }

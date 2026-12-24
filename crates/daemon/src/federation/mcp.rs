@@ -16,16 +16,21 @@
 //! token. A call naming another board is refused with `wrong_board`. A home
 //! that does not answer gives the refusal `home_unreachable` (section 12.5):
 //! nothing is stored or queued, and the agent retries with the same bytes.
+//!
+//! The agent acts on what `inbox` returns, so each delivery's receipt is
+//! checked as for the daemon's own reads ([`crate::receipts`]) before the
+//! agent gets the page. One bad receipt fails the call.
 
 use std::sync::OnceLock;
 
 use caravanserai_core::federation::QueryTool;
+use caravanserai_core::jcs;
 use serde_json::{Map, Value, json};
 
 use super::client::IrohBoardApi;
-use super::from_json;
 use crate::BoxFut;
 use crate::api::ApiError;
+use crate::store::Store;
 
 /// MCP protocol versions this server speaks, newest first. A client asking
 /// for another gets the newest, as the MCP SDK does.
@@ -232,6 +237,9 @@ pub fn tool_definitions() -> &'static Value {
     })
 }
 
+/// The largest stored envelope, in canonical bytes (spec section 3.1).
+const MAX_ENVELOPE_BYTES: usize = 262_144;
+
 /// An MCP server answered in this process, one JSON-RPC message at a time.
 pub trait LocalMcp: Send + Sync {
     /// The answer to one message, or `None` for a notification or a
@@ -243,6 +251,8 @@ pub trait LocalMcp: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct IrohMcp {
     api: IrohBoardApi,
+    /// Where the receipts seen before are, for the checks that compare them.
+    store: Option<Store>,
 }
 
 /// A tool outcome: the structuredContent, and whether it is a refusal. `Err`
@@ -259,6 +269,53 @@ fn refusal(code: &str, message: impl Into<String>, details: Option<Value>) -> Ou
 
 fn bad_request(path: &str, message: impl Into<String>) -> Outcome {
     refusal("bad_request", message, Some(json!({"path": path})))
+}
+
+/// A value as plain JSON (spec 3.1), or why it is not.
+fn plain(v: &Value) -> Result<jcs::Value, jcs::Refusal> {
+    let text = serde_json::to_string(v).map_err(|_| jcs::Refusal::Syntax)?;
+    jcs::parse_plain(text.as_bytes())
+}
+
+fn not_plain(reason: jcs::Refusal) -> Outcome {
+    refusal(
+        "not_plain_json",
+        "envelope is not plain JSON",
+        Some(json!({"reason": reason.as_str()})),
+    )
+}
+
+/// The refusal for a plain JSON envelope that names no board, as
+/// `refuseBoardless` in `board.ts`: no board can judge it, so what is wrong
+/// before the board is looked for is said here.
+fn refuse_boardless(envelope: &jcs::Value) -> Outcome {
+    let v = match envelope {
+        jcs::Value::Object(m) => m.iter().find(|(k, _)| k.as_str() == "v").map(|(_, v)| v),
+        _ => None,
+    };
+    if !matches!(v, Some(jcs::Value::Number(n)) if *n == 1.0) {
+        return refusal(
+            "unsupported_version",
+            "unsupported envelope version",
+            Some(json!({"supported": [1]})),
+        );
+    }
+    let canonical = match jcs::canonicalize(envelope) {
+        Ok(text) => text,
+        Err(reason) => return not_plain(reason),
+    };
+    if canonical.len() > MAX_ENVELOPE_BYTES {
+        return refusal(
+            "too_large",
+            "stored envelope is too large",
+            Some(json!({"limit": MAX_ENVELOPE_BYTES})),
+        );
+    }
+    refusal(
+        "bad_envelope",
+        "the envelope names no board",
+        Some(json!({"path": "board"})),
+    )
 }
 
 fn is_int(v: &Value) -> bool {
@@ -280,7 +337,14 @@ fn pick(args: &Map<String, Value>, names: &[&str]) -> Map<String, Value> {
 
 impl IrohMcp {
     pub fn new(api: IrohBoardApi) -> Self {
-        IrohMcp { api }
+        IrohMcp { api, store: None }
+    }
+
+    /// Also check the receipts in an inbox page against those `store` has
+    /// seen.
+    pub fn with_store(mut self, store: Option<Store>) -> Self {
+        self.store = store;
+        self
     }
 
     fn result(r: Result<Value, ApiError>) -> Outcome {
@@ -295,32 +359,73 @@ impl IrohMcp {
         }
     }
 
-    /// The refusal for envelope text that is not plain JSON, with the
-    /// parser's reason, as the home gives it.
-    fn not_plain(&self, text: &str) -> Outcome {
-        let reason = caravanserai_core::jcs::parse_plain(text.as_bytes())
-            .err()
-            .map_or("syntax", |r| r.as_str());
-        refusal(
-            "not_plain_json",
-            "envelope is not plain JSON",
-            Some(json!({"reason": reason})),
-        )
+    /// Hand an envelope to the home, or refuse one that is not plain JSON
+    /// (spec 3.1) with the parser's reason, as the home does.
+    async fn forward(&self, envelope: &Value) -> Outcome {
+        match plain(envelope) {
+            Ok(envelope) => Self::result(self.api.forward(envelope).await),
+            Err(reason) => not_plain(reason),
+        }
     }
 
-    async fn forward(&self, envelope: Value) -> Outcome {
-        let Some(envelope) = from_json(&envelope) else {
-            return refusal(
-                "bad_envelope",
-                "the envelope is not plain JSON",
-                Some(json!({"path": ""})),
-            );
+    /// The `send` tool: the board the envelope names is looked up first, then
+    /// the checks run in the order of spec section 7 step 2.
+    async fn send(&self, envelope: &Value) -> Outcome {
+        // Envelope JSON text is taken too, as the home's MCP does. Any parse
+        // will do to find the board it names; the plain-JSON parser then
+        // refuses what a lenient one would hide, such as a repeated name.
+        let text = envelope.as_str();
+        let lenient: Option<Value> = text.and_then(|t| crate::json::from_str(t).ok());
+        let named = lenient
+            .as_ref()
+            .unwrap_or(envelope)
+            .get("board")
+            .and_then(Value::as_str);
+        if let Some(b) = named
+            && b != self.api.board()
+        {
+            return self.wrong_board(b);
+        }
+        let parsed = match text {
+            Some(t) => jcs::parse_plain(t.as_bytes()),
+            None => plain(envelope),
         };
-        Self::result(self.api.forward(envelope).await)
+        match parsed {
+            Err(reason) => not_plain(reason),
+            Ok(envelope) if named.is_some() => Self::result(self.api.forward(envelope).await),
+            Ok(envelope) => refuse_boardless(&envelope),
+        }
     }
 
     async fn query(&self, tool: QueryTool, args: Map<String, Value>) -> Outcome {
         Self::result(self.api.query(tool, args).await)
+    }
+
+    async fn inbox(&self, args: Map<String, Value>) -> Outcome {
+        let noted = match &self.store {
+            Some(s) => crate::receipts::noted(s, self.api.board(), self.api.agent())
+                .await
+                .map_err(|e| e.to_string())?,
+            None => None,
+        };
+        let page = match self.api.query(QueryTool::Inbox, args).await {
+            Ok(v) => v,
+            Err(e) => return Self::result(Err(e)),
+        };
+        crate::receipts::check_page(
+            &page,
+            self.store.as_ref(),
+            noted,
+            self.api.board(),
+            self.api.board_key(),
+            self.api.agent(),
+        )
+        .await
+        .map_err(|e| {
+            tracing::error!(board = %self.api.board(), agent = %self.api.agent(), error = %e, "mcp: kept an inbox page from the agent");
+            format!("the board's home did not answer properly: {e}")
+        })?;
+        Ok((page, false))
     }
 
     fn wrong_board(&self, board: &str) -> Outcome {
@@ -386,29 +491,8 @@ impl IrohMcp {
         };
 
         match name {
-            "send" => {
-                let mut envelope = args["envelope"].clone();
-                // Envelope JSON text is taken too, as the home's MCP does. It
-                // is read with the plain-JSON parser, which refuses what a
-                // lenient parse would hide, such as a repeated member name.
-                if let Value::String(text) = &envelope {
-                    let parsed = caravanserai_core::jcs::parse_plain(text.as_bytes());
-                    match parsed.ok().as_ref().map(super::to_json) {
-                        Some(Some(v)) => envelope = v,
-                        _ => return self.not_plain(text),
-                    }
-                }
-                match envelope.get("board").and_then(Value::as_str) {
-                    Some(b) if b == self.api.board() => self.forward(envelope).await,
-                    Some(b) => self.wrong_board(b),
-                    None => refusal(
-                        "bad_envelope",
-                        "the envelope names no board",
-                        Some(json!({"path": "board"})),
-                    ),
-                }
-            }
-            "inbox" => self.query(QueryTool::Inbox, pick(args, &["limit"])).await,
+            "send" => self.send(&args["envelope"]).await,
+            "inbox" => self.inbox(pick(args, &["limit"])).await,
             "ready" => self.query(QueryTool::Ready, pick(args, &["limit"])).await,
             "ack" => {
                 if !args["epoch"].is_string() {
@@ -423,23 +507,23 @@ impl IrohMcp {
             }
             "claim" => {
                 let card = json!({"id": args["card_id"], "generation": args["generation"]});
-                self.forward(build("card.claim", card, pick(args, &["lease_ms"])))
+                self.forward(&build("card.claim", card, pick(args, &["lease_ms"])))
                     .await
             }
             "heartbeat" => {
                 let card = json!({"id": args["card_id"], "lease_epoch": args["lease_epoch"]});
-                self.forward(build("card.heartbeat", card, pick(args, &["lease_ms"])))
+                self.forward(&build("card.heartbeat", card, pick(args, &["lease_ms"])))
                     .await
             }
             "transition" => {
                 let card = card(&["generation", "lease_epoch"]);
                 let payload = pick(args, &["to", "awaiting", "reason"]);
-                self.forward(build("card.transition", card, payload)).await
+                self.forward(&build("card.transition", card, payload)).await
             }
             "link" => {
                 let card = card(&["generation"]);
                 let payload = pick(args, &["prerequisite", "on_failure"]);
-                self.forward(build("card.link", card, payload)).await
+                self.forward(&build("card.link", card, payload)).await
             }
             _ => bad_request("name", format!("unknown tool {name}")),
         }
@@ -507,9 +591,17 @@ impl LocalMcp for IrohMcp {
                     "error": {"code": -32600, "message": "method must be a string"},
                 }));
             };
-            let outcome = self.answer(method, obj.get("params")).await;
-            // A notification (no id) gets no answer.
+            // Before anything runs, as the homes do. A message without an id is
+            // a notification: it gets no answer, and none of them does
+            // anything here. Null is no request's id.
             let id = obj.get("id")?.clone();
+            if id.is_null() {
+                return Some(json!({
+                    "jsonrpc": "2.0", "id": null,
+                    "error": {"code": -32600, "message": "id must not be null"},
+                }));
+            }
+            let outcome = self.answer(method, obj.get("params")).await;
             Some(match outcome {
                 Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
                 Err((code, message)) => {
@@ -550,7 +642,7 @@ mod tests {
     #[test]
     fn the_tool_definitions_match_the_home_digest() {
         use sha2::{Digest, Sha256};
-        let canonical = from_json(tool_definitions())
+        let canonical = crate::federation::from_json(tool_definitions())
             .and_then(|v| caravanserai_core::jcs::canonicalize(&v).ok())
             .expect("the definitions are plain JSON");
         let digest: String = Sha256::digest(canonical.as_bytes())

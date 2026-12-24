@@ -33,7 +33,12 @@ rmcp = { version = "3.14", default-features = false, features = [
 rusqlite = { version = "0.37", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
+# float_roundtrip: without it serde_json can read a decimal one unit off, and a
+# receipt over the exact value then fails its check (tests/receipts.rs).
+serde_json = { version = "1", features = ["raw_value", "float_roundtrip"] }
+sha2 = "0.10"
+# Only for the names in rmcp's client trait (src/api/http.rs).
+sse-stream = "0.2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net", "process", "io-util"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
@@ -42,9 +47,8 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["e
 ulid = "1"
 
 [dev-dependencies]
-sha2 = "0.10"
 ed25519-dalek = { version = "3", default-features = false, features = ["fast"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }
 
 [target."cfg(unix)".dependencies]
-nix = { version = "0.32.0", default-features = false, features = ["signal"] }
+nix = { version = "0.32.0", default-features = false, features = ["signal", "user"] }

@@ -2,12 +2,13 @@
 //! `cards`, the card view behind the outward A2A projection (section 13).
 
 use crate::envelope::{BOARD, STATES, is_agent_id};
-use crate::json::{n, obj, parse_stored, s};
+use crate::json::{canonical, n, obj, parse_stored, s};
 use crate::schema::meta;
-use crate::{Board, Host, Refusal, Result, Signer, Sql};
+use crate::{Board, Host, HostError, Refusal, Result, Signer, Sql};
 use caravanserai_jcs::Value;
 
-/// `inbox` stops once the items' canonical envelopes total this many bytes.
+/// `inbox` stops once the items' canonical envelopes total this many bytes,
+/// `ready` and `cards` once the cards' titles do.
 pub const INBOX_BYTES: usize = 1_048_576;
 
 /// The bytes one inbox item's wire form adds to its envelope and receipt.
@@ -229,6 +230,47 @@ pub fn limit(v: Option<i64>) -> Result<i64> {
     }
 }
 
+/// How many of the first rows fit when `over` tells, row by row, whether the
+/// page has passed its cap with that row in it. The first row always fits.
+fn fitting<'a>(
+    rows: impl IntoIterator<Item = &'a Vec<Sql>>,
+    mut over: impl FnMut(&'a Vec<Sql>) -> bool,
+) -> usize {
+    rows.into_iter()
+        .enumerate()
+        .take_while(|(i, r)| !over(r) || *i == 0)
+        .count()
+}
+
+/// The byte length a query selected, 0 when it is not an integer.
+fn length(v: &Sql) -> usize {
+    v.int().unwrap_or_default().max(0) as usize
+}
+
+/// A text column as a JSON string.
+fn sql_text(v: &Sql) -> Value {
+    Value::String(v.text().unwrap_or_default().to_owned())
+}
+
+/// The titles of `ids`, in the same order.
+fn titles(host: &mut dyn Host, ids: Vec<Value>) -> Result<Vec<String>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let count = ids.len();
+    let rows = host.sql(
+        "SELECT c.title FROM json_each(?) j JOIN cards c ON c.id = j.value ORDER BY j.key",
+        &[canonical(&Value::Array(ids)).into()],
+    )?;
+    if rows.len() != count {
+        return Err(HostError("a listed card has no row".to_owned()).into());
+    }
+    Ok(rows
+        .iter()
+        .map(|r| r[0].text().unwrap_or_default().to_owned())
+        .collect())
+}
+
 fn cursor(host: &mut dyn Host, agent: &str) -> Result<i64> {
     let rows = host.sql(
         "SELECT cursor FROM cursors WHERE agent = ?",
@@ -261,31 +303,43 @@ impl<S: Signer> Board<S> {
         let limit = limit(limit_)?;
         let epoch = meta(host, "epoch")?.unwrap_or_default();
         let cursor = cursor(host, agent)?;
-        let rows = host.sql(
-            "SELECT d.dseq, m.envelope, r.body FROM deliveries d \
+        // Sizes first, so only the rows that fit ever leave the store: a
+        // full page of large envelopes is many times the cap.
+        let sizes = host.sql(
+            "SELECT length(CAST(m.envelope AS BLOB)), length(CAST(r.body AS BLOB)) \
+             FROM deliveries d \
              JOIN messages m ON m.seq = d.seq JOIN receipts r ON r.seq = d.seq \
              WHERE d.recipient = ? AND d.dseq > ? ORDER BY d.dseq LIMIT ?",
             &[agent.into(), cursor.into(), limit.into()],
         )?;
-        let mut items = Vec::new();
         let (mut bytes, mut wire) = (0, 0);
-        for r in rows {
-            let envelope = r[1].text().unwrap_or_default().to_owned();
-            let receipt = r[2].text().unwrap_or_default().to_owned();
-            bytes += envelope.len();
+        let fit = fitting(&sizes, |r| {
+            let (envelope, receipt) = (length(&r[0]), length(&r[1]));
+            bytes += envelope;
             // `{"dseq":N,"envelope":E,"receipt":R},` is at most this much
             // more than E and R: dseq has at most 16 digits.
-            wire += envelope.len() + receipt.len() + ITEM_OVERHEAD;
-            let over = bytes > INBOX_BYTES || budget.is_some_and(|b| wire > b);
-            if over && !items.is_empty() {
-                break;
-            }
-            items.push(InboxItem {
+            wire += envelope + receipt + ITEM_OVERHEAD;
+            bytes > INBOX_BYTES || budget.is_some_and(|b| wire > b)
+        });
+        let rows = if fit == 0 {
+            Vec::new()
+        } else {
+            host.sql(
+                "SELECT d.dseq, m.envelope, r.body FROM deliveries d \
+                 JOIN messages m ON m.seq = d.seq JOIN receipts r ON r.seq = d.seq \
+                 WHERE d.recipient = ? AND d.dseq > ? ORDER BY d.dseq LIMIT ?",
+                &[agent.into(), cursor.into(), (fit as i64).into()],
+            )?
+        };
+        let text = |v: &Sql| v.text().unwrap_or_default().to_owned();
+        let items = rows
+            .iter()
+            .map(|r| InboxItem {
                 dseq: r[0].int().unwrap_or_default(),
-                envelope,
-                receipt,
-            });
-        }
+                envelope: text(&r[1]),
+                receipt: text(&r[2]),
+            })
+            .collect();
         Ok(Inbox {
             epoch,
             cursor,
@@ -349,7 +403,8 @@ impl<S: Signer> Board<S> {
     /// The cards `agent` may see (see [`VISIBLE`]), most recently updated
     /// first (then by card ID as UTF-8 bytes), one page at a time. A lease
     /// that passed without a `card.expire` does not count as an update. Read-only: a passed lease is shown as
-    /// released but not expired.
+    /// released but not expired. A page ends early, with `more` set, once its
+    /// titles pass [`INBOX_BYTES`]; it always holds at least one card.
     pub fn cards(&self, host: &mut dyn Host, agent: &str, query: CardQuery<'_>) -> Result<Cards> {
         self.not_moved(host)?;
         check_agent(agent)?;
@@ -392,23 +447,30 @@ impl<S: Signer> Board<S> {
         params.push((limit + 1).into());
         let mut rows = host.sql(
             &format!(
-                "{VISIBLE}SELECT v.id, v.shown_state, v.shown_generation, v.title, v.owner, v.party, \
+                "{VISIBLE}SELECT v.id, v.shown_state, v.shown_generation, length(CAST(v.title AS BLOB)), v.owner, v.party, \
                  v.lease_epoch, v.reviewer, v.shown_holder, v.shown_awaiting, v.updated FROM v {MATCHING} \
                  AND (? IS NULL OR v.updated < ? OR (v.updated = ? AND v.id > ?)) \
                  ORDER BY v.updated DESC, v.id LIMIT ?"
             ),
             &params,
         )?;
-        let more = rows.len() as i64 > limit;
-        rows.truncate(limit as usize);
+        let mut bytes = 0;
+        let fit = fitting(rows.iter().take(limit as usize), |r| {
+            bytes += length(&r[3]);
+            bytes > INBOX_BYTES
+        });
+        let more = rows.len() > fit;
+        rows.truncate(fit);
+        let titles = titles(host, rows.iter().map(|r| sql_text(&r[0])).collect())?;
         let text = |v: &Sql| v.text().map(str::to_owned);
         let cards = rows
             .iter()
-            .map(|r| CardView {
+            .zip(titles)
+            .map(|(r, title)| CardView {
                 id: text(&r[0]).unwrap_or_default(),
                 state: text(&r[1]).unwrap_or_default(),
                 generation: r[2].int().unwrap_or_default(),
-                title: text(&r[3]).unwrap_or_default(),
+                title,
                 owner: text(&r[4]).unwrap_or_default(),
                 updated: r[10].int().unwrap_or_default(),
                 party: (r[5].int() == Some(1)).then(|| PartyView {
@@ -423,7 +485,8 @@ impl<S: Signer> Board<S> {
     }
 
     /// Ready cards the agent may claim and does not review, by card ID as
-    /// UTF-8 bytes. Passed leases count as released.
+    /// UTF-8 bytes. Passed leases count as released. The list ends early once
+    /// its titles pass [`INBOX_BYTES`]; it always holds at least one card.
     pub fn ready(
         &self,
         host: &mut dyn Host,
@@ -437,10 +500,10 @@ impl<S: Signer> Board<S> {
             return Ok(Vec::new());
         }
         let now = host.now();
-        let rows = host.sql(
+        let mut rows = host.sql(
             "SELECT c.id, \
                     CASE WHEN c.holder IS NULL THEN c.generation ELSE c.generation + 1 END, \
-                    c.title, c.owner FROM cards c \
+                    length(CAST(c.title AS BLOB)), c.owner FROM cards c \
              WHERE ((c.state = 'submitted' AND c.holder IS NULL) \
                     OR (c.holder IS NOT NULL AND c.lease_expires_at <= ?)) \
                AND (c.reviewer IS NULL OR c.reviewer != ?) \
@@ -449,12 +512,19 @@ impl<S: Signer> Board<S> {
              ORDER BY c.id LIMIT ?",
             &[now.into(), agent.into(), limit.into()],
         )?;
+        let mut bytes = 0;
+        rows.truncate(fitting(&rows, |r| {
+            bytes += length(&r[2]);
+            bytes > INBOX_BYTES
+        }));
+        let titles = titles(host, rows.iter().map(|r| sql_text(&r[0])).collect())?;
         Ok(rows
             .into_iter()
-            .map(|r| ReadyCard {
+            .zip(titles)
+            .map(|(r, title)| ReadyCard {
                 id: r[0].text().unwrap_or_default().to_owned(),
                 generation: r[1].int().unwrap_or_default(),
-                title: r[2].text().unwrap_or_default().to_owned(),
+                title,
                 owner: r[3].text().unwrap_or_default().to_owned(),
             })
             .collect())

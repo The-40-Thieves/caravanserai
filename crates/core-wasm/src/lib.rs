@@ -21,8 +21,9 @@
 use caravanserai_core::federation::QueryTool;
 use caravanserai_core::jcs::{self, Value};
 use caravanserai_core::{
-    Admission, Approval, Board, CardQuery, Committed, Ed25519Signer, Error, Host, HostError,
-    HostSigner, Limited, Refusal, Sent, Signer, Sql, b64url, b64url_decode, ready_value,
+    Admission, Approval, Board, CardQuery, Cascade, Committed, Ed25519Signer, Error, Host,
+    HostError, HostSigner, Limited, Refusal, Sent, Signer, Sql, b64url, b64url_decode,
+    parse_envelope, ready_value,
 };
 use std::cell::RefCell;
 
@@ -134,6 +135,14 @@ impl<F: FnMut(&str) -> String> JsonHost<F> {
         }
         result
     }
+
+    /// An admission answer that cannot be read: record it, so the call ends
+    /// in `host_error`, and refuse.
+    fn malformed(&mut self, what: &str) -> Result<(), Limited> {
+        self.failed
+            .get_or_insert_with(|| format!("host sent a malformed {what}"));
+        Err(Limited::from(1_000))
+    }
 }
 
 impl<F: FnMut(&str) -> String> Host for JsonHost<F> {
@@ -211,6 +220,7 @@ impl<F: FnMut(&str) -> String> Host for JsonHost<F> {
             ("lease_ms", opt(a.lease_ms)),
             ("waiting", opt(a.waiting)),
             ("stored_bytes", num(a.stored_bytes)),
+            ("sender_stored_bytes", num(a.sender_stored_bytes)),
             ("renewed_at", opt(a.renewed_at)),
             ("held_lease_ms", opt(a.held_lease_ms)),
             ("finishing", Value::Bool(a.finishing)),
@@ -218,31 +228,32 @@ impl<F: FnMut(&str) -> String> Host for JsonHost<F> {
         let v = self
             .ask(o(vec![("admit", request)]))
             .map_err(|_| Limited::from(1_000))?;
-        // `{}` admits; `{"retry_after_ms": n}` limits, with an optional
-        // `limit` naming which. A retry_after_ms that is present but not a
-        // non-negative integer, or a limit that is not a short string, is a
-        // broken reply: the call fails (host_error) rather than letting the
-        // request through.
-        let malformed = |host: &mut Self, what: &str| {
-            host.failed
-                .get_or_insert_with(|| format!("host sent a malformed {what}"));
-            Err(Limited::from(1_000))
+        // Exactly `{"admit": true}` admits; `{"retry_after_ms": n}` limits,
+        // with an optional `limit` naming which. Anything else (a refusal
+        // whose delay went missing, say) is a broken reply: the call fails
+        // (host_error) rather than letting the write through.
+        let name = |v: &Value| match v {
+            Value::String(name) if !name.is_empty() && name.len() <= 64 => Some(name.clone()),
+            _ => None,
         };
-        match field(&v, "retry_after_ms") {
-            None => Ok(()),
-            Some(_) => match field_int(&v, "retry_after_ms") {
-                Some(ms) if ms >= 0 => match field(&v, "limit") {
-                    None => Err(Limited::from(ms as u64)),
-                    Some(Value::String(name)) if !name.is_empty() && name.len() <= 64 => {
-                        Err(Limited {
-                            retry_after_ms: ms as u64,
-                            limit: Some(name.clone()),
-                        })
-                    }
-                    Some(_) => malformed(self, "limit"),
-                },
-                _ => malformed(self, "retry_after_ms"),
-            },
+        let known = |names: &[&str]| match &v {
+            Value::Object(m) => m.iter().all(|(k, _)| names.contains(&k.as_str())),
+            _ => false,
+        };
+        match (field(&v, "admit"), field(&v, "retry_after_ms")) {
+            (Some(Value::Bool(true)), None) if known(&["admit"]) => Ok(()),
+            (None, Some(_)) if known(&["retry_after_ms", "limit"]) => {
+                match (field_int(&v, "retry_after_ms"), field(&v, "limit")) {
+                    (Some(ms), None) if ms >= 0 => Err(Limited::from(ms as u64)),
+                    (Some(ms), Some(limit)) if ms >= 0 && name(limit).is_some() => Err(Limited {
+                        retry_after_ms: ms as u64,
+                        limit: name(limit),
+                    }),
+                    (Some(ms), _) if ms >= 0 => self.malformed("limit"),
+                    _ => self.malformed("retry_after_ms"),
+                }
+            }
+            _ => self.malformed("admission answer"),
         }
     }
 
@@ -404,14 +415,9 @@ pub fn dispatch(host: &mut dyn Host, request: &str) -> String {
                     },
                     _ => None,
                 };
-                let parsed = match jcs::parse(text.as_bytes()) {
+                let parsed = match parse_envelope(text) {
                     Ok(v) => v,
-                    Err(e) => {
-                        return to_text(&refused(
-                            &Refusal::new("not_plain_json", "envelope is not plain JSON")
-                                .detail("reason", e.as_str()),
-                        ));
-                    }
+                    Err(r) => return to_text(&refused(&r)),
                 };
                 let envelope = &parsed;
                 let sent = match machine {
@@ -438,9 +444,11 @@ pub fn dispatch(host: &mut dyn Host, request: &str) -> String {
             "expire" => board
                 .expire(host, field_str(&req, "card").unwrap_or_default())
                 .map(|c| c.map_or(Value::Null, |c| committed(c, &id))),
-            "cascade_next" => board
-                .cascade_next(host)
-                .map(|c| c.map_or(Value::Null, |c| committed(c, &id))),
+            "cascade_next" => board.cascade_next(host).map(|c| match c {
+                Cascade::Committed(c) => committed(c, &id),
+                Cascade::Dropped => o(vec![("dropped", Value::Bool(true))]),
+                Cascade::Empty => Value::Null,
+            }),
             "cascades_queued" => board.cascades_queued(host).map(Value::Bool),
             "next_expiry" => board.next_expiry(host).map(|t| {
                 t.map_or(Value::Null, |(at, card)| {
@@ -684,6 +692,77 @@ mod tests {
         assert!(h.failed.is_none());
         drop(h);
         assert_eq!(seen, [format!(r#"{{"sign":"{}"}}"#, b64url(b"hello\n"))]);
+    }
+
+    #[test]
+    fn only_an_exact_admission_answer_admits() {
+        let ask = |answer: &str| {
+            let mut h = JsonHost::new(|_: &str| answer.to_owned());
+            let out = Host::admit(&mut h, &Admission::default());
+            (out, h.failed)
+        };
+        assert_eq!(ask(r#"{"admit":true}"#), (Ok(()), None));
+        assert_eq!(
+            ask(r#"{"retry_after_ms":5}"#),
+            (Err(Limited::from(5)), None)
+        );
+        let named = Limited {
+            retry_after_ms: 5,
+            limit: Some("x".to_owned()),
+        };
+        assert_eq!(
+            ask(r#"{"retry_after_ms":5,"limit":"x"}"#),
+            (Err(named), None)
+        );
+        for bad in [
+            "{}",
+            "null",
+            "[]",
+            "true",
+            r#"{"limit":"x"}"#,
+            r#"{"admit":false}"#,
+            r#"{"admit":1}"#,
+            r#"{"admit":true,"retry_after_ms":5}"#,
+            r#"{"admit":true,"limit":"x"}"#,
+            r#"{"retry_after_ms":null}"#,
+            r#"{"retry_after_ms":-1}"#,
+            r#"{"retry_after_ms":1.5}"#,
+            r#"{"retry_after_ms":"5"}"#,
+            r#"{"retry_after_ms":5,"limit":null}"#,
+            r#"{"retry_after_ms":5,"limit":""}"#,
+            r#"{"retry_after_ms":5,"extra":1}"#,
+        ] {
+            let (out, failed) = ask(bad);
+            assert!(out.is_err(), "{bad}");
+            assert!(failed.is_some(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_oversized_envelope_text_is_refused_as_documented() {
+        let send = |envelope: &str| {
+            open(&format!(r#","seed":"{SEED}""#));
+            let request = o(vec![
+                ("op", st("send")),
+                ("agent", st("alice")),
+                ("envelope", st(envelope)),
+            ]);
+            jcs::parse(no_host().run(&to_text(&request)).as_bytes()).unwrap()
+        };
+        let big = format!("[{}1]", "1,".repeat(200_000));
+        let v = send(&big);
+        assert_eq!(field_str(&v, "error"), Some("too_large"));
+        assert_eq!(field_int(&v, "status"), Some(413));
+        assert_eq!(
+            field(&v, "details").and_then(|d| field_int(d, "limit")),
+            Some(262_144)
+        );
+        let v = send(&format!(r#"{{"a":1,"a":{big}}}"#));
+        assert_eq!(field_str(&v, "error"), Some("not_plain_json"));
+        assert_eq!(
+            field(&v, "details").and_then(|d| field_str(d, "reason")),
+            Some("duplicate_name")
+        );
     }
 
     #[test]

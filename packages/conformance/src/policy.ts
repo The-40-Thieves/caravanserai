@@ -22,6 +22,19 @@ export const TOKENS: Record<string, string> = {
 };
 
 /**
+ * A bearer token for `agent` that is good at one board only. A driver that
+ * offers `BoardHandle.boardToken` can return this one, and have its token
+ * check read it back with `boardTokenOf`.
+ */
+export const boardToken = (agent: AgentName, board: string) => `${token(agent)}.${board}`;
+
+/** The agent and board a `boardToken` names; undefined for any other token. */
+export function boardTokenOf(t: string): { agent: AgentName; board: string } | undefined {
+  const agent = AGENTS.find((a) => t.startsWith(`${token(a)}.`));
+  return agent && { agent, board: t.slice(token(agent).length + 1) };
+}
+
+/**
  * A token whose check fails without deciding (an issuer's keys out of reach):
  * every driver's token check throws on it, and the host must answer 503.
  */
@@ -64,17 +77,29 @@ export interface Knobs {
    * allowed. A `hold` carries the reference `ref:${message_id}`.
    */
   approvals?: Record<string, Decision>;
+  /** Leave queued cascades queued, until the board moves (`BoardHandle.holdCascades`). */
+  hold_cascades?: boolean;
 }
 
 const key = (e: Edge) => e.join("\u0000");
 const BASE = new Set(BASE_EDGES.map(key));
 
-/** The policy shape both hosts take (core `Host` without `sql`). */
+/** How long a held cascade queue asks its host to wait before looking again. */
+const HOLD_MS = 100;
+
+/** The policy shape both hosts take (core `Policy`). */
 export interface TestPolicy {
   now(): number;
   edge(sender: string, recipient: string, action: string): boolean;
   admit(request: { sender: string; kind: string }): number | undefined;
   approve(stored: unknown): { approval: "allow" | "deny" } | { approval: "hold"; ref: string };
+  /** No limit on reads or wake streams; cascades run unless `hold_cascades` is set. */
+  admission: {
+    read(board: string, agent: string): undefined;
+    wake(open: number): undefined;
+    pacer(board: string): { batch: number; wait(): number; took(): void };
+    finish(committed: boolean): void;
+  };
 }
 
 /** A policy that reads the board's current knobs on every call. */
@@ -94,6 +119,12 @@ export function testPolicy(knobs: () => Knobs | undefined): TestPolicy {
       const s = stored as { sender?: string; message_id?: string };
       const decision = knobs()?.approvals?.[`${s.sender} ${s.message_id}`] ?? "allow";
       return decision === "hold" ? { approval: "hold", ref: `ref:${s.message_id}` } : { approval: decision };
+    },
+    admission: {
+      read: () => undefined,
+      wake: () => undefined,
+      pacer: () => ({ batch: 64, wait: () => (knobs()?.hold_cascades ? HOLD_MS : 0), took: () => {} }),
+      finish: () => {},
     },
   };
 }

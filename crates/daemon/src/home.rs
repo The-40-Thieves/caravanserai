@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use caravanserai_core::{HomeChoice, Ticket, choose_home, verify_home_record};
 
+use crate::http::Clients;
 use crate::store::{Store, StoreError};
 use crate::{BoxFut, Endpoint};
 
@@ -31,18 +32,14 @@ pub trait HomeFetcher: Send + Sync {
 /// [`HomeFetcher`] over HTTPS.
 #[derive(Debug, Clone)]
 pub struct HttpFetcher {
-    client: reqwest::Client,
+    clients: Clients,
     endpoint: Endpoint,
 }
 
 impl HttpFetcher {
     pub fn new(endpoint: Endpoint) -> Result<Self, String> {
-        crate::install_crypto();
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .build()
-            .map_err(|e| format!("http client: {e}"))?;
-        Ok(HttpFetcher { client, endpoint })
+        let clients = Clients::new(|b| b.timeout(Duration::from_secs(15)))?;
+        Ok(HttpFetcher { clients, endpoint })
     }
 }
 
@@ -61,7 +58,8 @@ impl HomeFetcher for HttpFetcher {
             }
             let url = format!("{}/home", self.endpoint.url(home));
             let response = self
-                .client
+                .clients
+                .for_url(&url)
                 .get(&url)
                 .header("accept", "application/json")
                 .send()
@@ -154,18 +152,23 @@ pub async fn refresh_home(
             b: b.home,
         }),
         HomeChoice::Home(record) => {
-            if stored.as_ref().map(|s| s.record.as_str()) != Some(record.text.as_str()) {
-                let r = record.clone();
-                store
-                    .call(move |s| s.set_learned_home(&r, crate::now_ms()))
-                    .await?;
-            }
-            if record.home == current {
+            // Another refresh may have stored a record since `stored` was
+            // read, so what the store holds now is what counts.
+            let r = record.clone();
+            let (home, since) = store
+                .call(move |s| s.set_learned_home(&r, crate::now_ms()))
+                .await?;
+            if since == record.since && home != record.home {
+                Ok(Refresh::Fork {
+                    a: home,
+                    b: record.home,
+                })
+            } else if home == current {
                 Ok(Refresh::Same(current))
             } else {
                 Ok(Refresh::Changed {
                     from: current,
-                    to: record.home,
+                    to: home,
                 })
             }
         }

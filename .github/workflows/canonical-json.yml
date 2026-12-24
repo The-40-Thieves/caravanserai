@@ -4,6 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_call: # release-packages.yml runs these jobs on the tagged commit
 
 permissions:
   contents: read
@@ -37,6 +38,8 @@ jobs:
       # CARAVANSERAI_DAEMON_E2E set it fails if missing.
       - run: cargo build --locked -p caravanserai-daemon
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.4 # keep in step with release-packages.yml
       - run: bun install --frozen-lockfile --ignore-scripts
       - run: bun run typecheck
       - run: bun test

@@ -205,6 +205,7 @@ const COUNT_LIMITS = [
   "createsPerHour",
   "waitingDeliveries",
   "storedBytes",
+  "storedBytesPerSender",
   "leaseMsMax",
   "cascadeBatch",
   "wakeConnections",

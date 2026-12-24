@@ -14,7 +14,9 @@ import {
   type HostDriver,
   type Out,
   quiet,
+  type WakeEvent,
 } from "../driver";
+import { need, optionalTest } from "../optional";
 import { verifyChain } from "../verify";
 
 type Obj = Record<string, Value>;
@@ -211,6 +213,37 @@ const failsAt = (check: number) => ({
   check,
   message: expect.any(String),
 });
+
+/**
+ * Write to bob while `watch` reports his wake events, and read the store the
+ * moment each one is seen: its receipt must be there already. Each write
+ * waits for the event of the one before, so none can stand in for another.
+ */
+async function storedWhenSeen(
+  b: BoardHandle,
+  watch: (seen: (e: WakeEvent) => void) => Promise<{ close(): void }>,
+): Promise<void> {
+  const alice = await b.agent("alice");
+  const seen: { event: WakeEvent; store: Promise<Dump> }[] = [];
+  const watching = await watch((event) => seen.push({ event, store: b.dump() }));
+  try {
+    const writes = [
+      msg(b, "m1", "bob", "message", { text: "hi" }),
+      msg(b, "a1", "bob", "assign", { task: "x" }),
+      create(b, "c1", "K", { owner: "bob" }),
+    ];
+    for (const [i, envelope] of writes.entries()) {
+      const sent = alice.call("send", envelope);
+      await eventually(() => expect(seen).toHaveLength(i + 1));
+      const { event, store } = seen[i]!;
+      const receipt = (await store).receipts[event.seq - 1];
+      expect(receipt).toBe(canonicalize(ok(await sent) as Value));
+    }
+  } finally {
+    watching.close();
+    await alice.close();
+  }
+}
 
 export default function (driver: () => HostDriver): void {
   test("14: a varied history verifies end to end, and each tool's receipt is the one stored at its seq", async () => {
@@ -714,6 +747,29 @@ export default function (driver: () => HostDriver): void {
       await alice.close();
       await bob.close();
     }
+  });
+
+  test("16: the receipt a wake event names is stored by the time the event arrives", async () => {
+    const b = await driver().board();
+    await storedWhenSeen(b, async (seen) => {
+      const wake = await b.wake("bob");
+      let next = 0;
+      const poll = setInterval(() => {
+        while (next < wake.events.length) seen(wake.events[next++]!);
+      }, 1);
+      return {
+        close() {
+          clearInterval(poll);
+          wake.close();
+        },
+      };
+    });
+  });
+
+  optionalTest("16: a write is committed before its wake event is published", async () => {
+    const b = await driver().board();
+    const onWake = need(b, "onWake");
+    await storedWhenSeen(b, (seen) => onWake("bob", seen));
   });
 
   test("16: a refused write emits no wake event", async () => {

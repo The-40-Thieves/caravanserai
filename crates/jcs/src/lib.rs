@@ -7,6 +7,8 @@
 //! * [`check_plain`] adds the integer range rule (and re-checks depth,
 //!   duplicates and finiteness for values built in code).
 //! * [`parse_plain`] is both, which is what a host runs on raw input.
+//! * [`parse_bounded`] is [`parse`] for input with a size limit: it stops once
+//!   the canonical form has to exceed the limit.
 //! * [`canonicalize`] produces the RFC 8785 (JCS) serialization.
 //!
 //! No dependencies. Conformance is checked against the shared vectors in
@@ -89,21 +91,37 @@ pub fn parse(bytes: &[u8]) -> Result<Value, Refusal> {
     parse_within(bytes, MAX_DEPTH)
 }
 
+/// Why [`parse_bounded`] gave no value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bounded {
+    /// Not plain JSON, found before the limit was reached.
+    NotPlain(Refusal),
+    /// The value's canonical form has to be longer than the limit.
+    TooLarge,
+}
+
+/// [`parse`], giving up as soon as the canonical form of what was read has to
+/// exceed `max_canonical` bytes. A value holds many times its text in memory,
+/// so a limit checked only after parsing does not bound the memory used.
+///
+/// Whitespace and escapes that canonicalization drops do not count, so any
+/// text whose canonical form fits is parsed. A fault before the point where
+/// the limit is passed is reported as that fault, the integer range rule
+/// included; [`check_plain`] still applies to a returned value.
+pub fn parse_bounded(bytes: &[u8], max_canonical: usize) -> Result<Value, Bounded> {
+    let text = std::str::from_utf8(bytes).map_err(|_| Bounded::NotPlain(Refusal::InvalidUtf8))?;
+    let mut p = Parser::new(text, MAX_DEPTH);
+    p.left = Some(max_canonical);
+    p.document().map_err(|e| match (p.over, p.out_of_range) {
+        (true, false) => Bounded::TooLarge,
+        (true, true) => Bounded::NotPlain(Refusal::IntegerOutOfRange),
+        (false, _) => Bounded::NotPlain(e),
+    })
+}
+
 fn parse_within(bytes: &[u8], max: usize) -> Result<Value, Refusal> {
     let text = std::str::from_utf8(bytes).map_err(|_| Refusal::InvalidUtf8)?;
-    let mut p = Parser {
-        s: text.as_bytes(),
-        text,
-        i: 0,
-        max,
-    };
-    p.ws();
-    let v = p.value(1)?;
-    p.ws();
-    if p.i != p.s.len() {
-        return Err(Refusal::Syntax);
-    }
-    Ok(v)
+    Parser::new(text, max).document()
 }
 
 struct Parser<'a> {
@@ -112,9 +130,53 @@ struct Parser<'a> {
     i: usize,
     /// Deepest allowed nesting.
     max: usize,
+    /// Canonical bytes the rest of the value may still take, when bounded.
+    left: Option<usize>,
+    /// The value passed its bound: the error that ended the parse is not a
+    /// fault of the input.
+    over: bool,
+    /// A bounded parse read an integer outside the safe range.
+    out_of_range: bool,
 }
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
+    fn new(text: &'a str, max: usize) -> Self {
+        Parser {
+            s: text.as_bytes(),
+            text,
+            i: 0,
+            max,
+            left: None,
+            over: false,
+            out_of_range: false,
+        }
+    }
+
+    fn document(&mut self) -> Result<Value, Refusal> {
+        self.ws();
+        let v = self.value(1)?;
+        self.ws();
+        if self.i != self.s.len() {
+            return Err(Refusal::Syntax);
+        }
+        Ok(v)
+    }
+
+    /// Count `n` canonical bytes of what was just read. Past the bound the
+    /// parse ends; `over` tells [`parse_bounded`] why.
+    fn spend(&mut self, n: usize) -> Result<(), Refusal> {
+        if let Some(left) = &mut self.left {
+            match left.checked_sub(n) {
+                Some(rest) => *left = rest,
+                None => {
+                    self.over = true;
+                    return Err(Refusal::Syntax);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn peek(&self) -> Option<u8> {
         self.s.get(self.i).copied()
     }
@@ -137,6 +199,7 @@ impl Parser<'_> {
     fn lit(&mut self, word: &[u8], v: Value) -> Result<Value, Refusal> {
         if self.s[self.i..].starts_with(word) {
             self.i += word.len();
+            self.spend(word.len())?;
             Ok(v)
         } else {
             Err(Refusal::Syntax)
@@ -162,6 +225,7 @@ impl Parser<'_> {
             return Err(Refusal::TooDeep);
         }
         self.i += 1;
+        self.spend(2)?; // both brackets
         let mut items = Vec::new();
         self.ws();
         if self.peek() == Some(b']') {
@@ -173,7 +237,10 @@ impl Parser<'_> {
             items.push(self.value(depth + 1)?);
             self.ws();
             match self.peek() {
-                Some(b',') => self.i += 1,
+                Some(b',') => {
+                    self.i += 1;
+                    self.spend(1)?;
+                }
                 Some(b']') => {
                     self.i += 1;
                     return Ok(Value::Array(items));
@@ -188,6 +255,7 @@ impl Parser<'_> {
             return Err(Refusal::TooDeep);
         }
         self.i += 1;
+        self.spend(2)?; // both braces
         let mut members = Vec::new();
         let mut names = HashSet::new();
         self.ws();
@@ -206,12 +274,16 @@ impl Parser<'_> {
             }
             self.ws();
             self.eat(b':')?;
+            self.spend(1)?;
             self.ws();
             let v = self.value(depth + 1)?;
             members.push((name, v));
             self.ws();
             match self.peek() {
-                Some(b',') => self.i += 1,
+                Some(b',') => {
+                    self.i += 1;
+                    self.spend(1)?;
+                }
                 Some(b'}') => {
                     self.i += 1;
                     return Ok(Value::Object(members));
@@ -233,6 +305,7 @@ impl Parser<'_> {
 
     fn string(&mut self) -> Result<String, Refusal> {
         self.i += 1; // opening quote
+        self.spend(2)?; // both quotes
         let mut out = String::new();
         loop {
             let start = self.i;
@@ -242,6 +315,7 @@ impl Parser<'_> {
                 }
                 self.i += 1;
             }
+            self.spend(self.i - start)?;
             out.push_str(&self.text[start..self.i]);
             match self.peek().ok_or(Refusal::Syntax)? {
                 b'"' => {
@@ -252,15 +326,15 @@ impl Parser<'_> {
                     self.i += 1;
                     let e = self.peek().ok_or(Refusal::Syntax)?;
                     self.i += 1;
-                    match e {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{8}'),
-                        b'f' => out.push('\u{c}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
+                    let c = match e {
+                        b'"' => '"',
+                        b'\\' => '\\',
+                        b'/' => '/',
+                        b'b' => '\u{8}',
+                        b'f' => '\u{c}',
+                        b'n' => '\n',
+                        b'r' => '\r',
+                        b't' => '\t',
                         b'u' => {
                             let u = self.hex4()?;
                             let c = match u {
@@ -278,10 +352,12 @@ impl Parser<'_> {
                                 0xDC00..=0xDFFF => return Err(Refusal::LoneSurrogate),
                                 _ => u,
                             };
-                            out.push(char::from_u32(c).ok_or(Refusal::LoneSurrogate)?);
+                            char::from_u32(c).ok_or(Refusal::LoneSurrogate)?
                         }
                         _ => return Err(Refusal::Syntax),
-                    }
+                    };
+                    self.spend(escaped_len(c))?;
+                    out.push(c);
                 }
                 _ => return Err(Refusal::Syntax), // raw control character
             }
@@ -334,6 +410,18 @@ impl Parser<'_> {
             .map_err(|_| Refusal::Syntax)?;
         if !x.is_finite() {
             return Err(Refusal::NotFinite);
+        }
+        if self.left.is_some() {
+            let whole = x.fract() == 0.0;
+            self.out_of_range |= whole && x.abs() > MAX_SAFE_INTEGER;
+            // A safe integer is written as its digits; only others need the
+            // full number form to be measured.
+            let len = if whole && x.abs() <= MAX_SAFE_INTEGER {
+                (x as i64).to_string().len()
+            } else {
+                format_number(x).map_or(1, |s| s.len())
+            };
+            self.spend(len)?;
         }
         Ok(Value::Number(x))
     }
@@ -448,6 +536,15 @@ fn write_string(s: &str, out: &mut String) {
         }
     }
     out.push('"');
+}
+
+/// The bytes `write_string` writes for `c`.
+fn escaped_len(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\u{8}' | '\t' | '\n' | '\u{c}' | '\r' => 2,
+        c if (c as u32) < 0x20 => 6,
+        c => c.len_utf8(),
+    }
 }
 
 /// ECMAScript `Number.prototype.toString` for a finite double, which is the
@@ -619,6 +716,68 @@ mod tests {
             assert_eq!(format_number(x).as_deref(), Some(s), "{x}");
         }
         assert_eq!(format_number(f64::NAN), None);
+    }
+
+    /// The bound is the canonical length exactly: one byte less stops the
+    /// parse, whatever whitespace and escapes the text spends on top.
+    #[test]
+    fn a_bounded_parse_counts_canonical_bytes() {
+        for text in [
+            "null",
+            " [ ] ",
+            r#" { "b" : [ 1 , 2.50 , -0 , 1e21 , 1.5e-9, 9007199254740991 ] , "a" : { } } "#,
+            r#"["\u0061\/\"\\\b\f\n\r\t\u0001\u001f\u007f", "é中😀", "\ud83d\ude00\uffff"]"#,
+            r#"[true,false,null,[[[]]],{"":""}]"#,
+            "[0.1,123456789.125,-1,100,5e-324,1e300]",
+        ] {
+            let value = parse(text.as_bytes()).unwrap();
+            let len = canonicalize(&value).unwrap().len();
+            assert_eq!(parse_bounded(text.as_bytes(), len), Ok(value), "{text}");
+            let short = parse_bounded(text.as_bytes(), len - 1);
+            let want = if text.contains("1e21") || text.contains("1e300") {
+                Bounded::NotPlain(Refusal::IntegerOutOfRange)
+            } else {
+                Bounded::TooLarge
+            };
+            assert_eq!(short, Err(want), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_bounded_parse_reports_a_fault_before_the_limit_and_stops_at_it() {
+        let filler = "1,".repeat(1_000);
+        for (text, want) in [
+            // Before the limit: the fault.
+            (r#"{"a":1,"a":[1"#.to_owned(), Refusal::DuplicateName),
+            (format!(r#"["\ud800",{filler}"#), Refusal::LoneSurrogate),
+            (format!("[1e300,{filler}1]"), Refusal::IntegerOutOfRange),
+            (format!("[01,{filler}1]"), Refusal::Syntax),
+        ] {
+            assert_eq!(
+                parse_bounded(text.as_bytes(), 100),
+                Err(Bounded::NotPlain(want)),
+                "{text}"
+            );
+        }
+        // After it: nothing past the limit is read.
+        for tail in ["]", "", r#"{"a":1,"a":1}]"#, "\u{1}"] {
+            let text = format!("[{filler}{tail}");
+            assert_eq!(
+                parse_bounded(text.as_bytes(), 100),
+                Err(Bounded::TooLarge),
+                "{tail}"
+            );
+        }
+    }
+
+    #[test]
+    fn noncharacters_are_valid_strings() {
+        let text = r#"{"\ufdd0":"\ufffe\uffff\ud83f\udfff"}"#;
+        let v = parse_plain(text.as_bytes()).unwrap();
+        assert_eq!(
+            canonicalize(&v).unwrap(),
+            "{\"\u{fdd0}\":\"\u{fffe}\u{ffff}\u{1ffff}\"}"
+        );
     }
 
     #[test]

@@ -3,18 +3,20 @@
 // route on the same server. It mirrors the Durable Object host's coverage in
 // packages/worker/test/worker.test.ts. Needs the release wasm build.
 
+import { Database } from "bun:sqlite";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { createSealKey } from "../src/seal";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Admission } from "../src/admission";
 import type { Policy } from "../src/bun";
 import { homeHandler } from "../src/home";
 import { BoardHost } from "../src/host";
 import { mcpHandler } from "../src/mcp";
-import { wakeHandler } from "../src/wake";
+import { type TokenResult, type WakeData, wakeHandler } from "../src/wake";
 
 const WASM = new URL("../../../target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm", import.meta.url);
 const present = existsSync(WASM);
@@ -83,11 +85,11 @@ function tempDir(): string {
 }
 
 /** A host and one Bun.serve with the wake stream, the home route and MCP on it. */
-async function serve(dir = tempDir(), authenticate = (t: string): string | undefined => TOKENS[t]) {
+async function serve(dir = tempDir(), authenticate: (t: string) => TokenResult | Promise<TokenResult> = (t) => TOKENS[t], more: Partial<Policy> = {}) {
   const host = await BoardHost.start({
     dir,
     wasm: readFileSync(WASM),
-    policy: () => policy,
+    policy: () => ({ ...policy, ...more }),
     onError: () => {},
     locator: (b) => `https://a.test/boards/${b}`,
   });
@@ -286,6 +288,75 @@ describe.skipIf(!present)("Bun host: partyline wake stream", () => {
     await elsewhere.close();
   });
 
+  test("a stream closes with 4401 when its token expires, and one without an expiry stays open", async () => {
+    let expiresAt = Date.now() / 1000 + 0.6;
+    const check = (t: string) => (t === "short" ? { agent: "bob", expiresAt } : TOKENS[t]);
+    const { host, wakeUrl } = await serve(undefined, check, { admission: new Admission({ wakeConnections: 2 }) });
+    const { board } = await host.create();
+    const short = partyline(wakeUrl(board, "bob", "v=1&token=short"));
+    const long = partyline(wakeUrl(board, "bob", "v=1&token=tok-bob"));
+    await Promise.all([short, long].map((s) => s.until(() => s.frames.length === 1, "Hello")));
+    expect(await host.send("alice", message(board, "m1"))).toHaveProperty("ok");
+    await Promise.all([short, long].map((s) => s.until(() => s.frames.length === 2, "the event")));
+
+    expect(await short.closedWith()).toEqual({ code: 4401, reason: "token expired" });
+    expect(Date.now() / 1000).toBeGreaterThanOrEqual(expiresAt);
+    expect(await host.send("alice", message(board, "m2"))).toHaveProperty("ok");
+    await long.until(() => long.frames.length === 3, "the second event");
+    expect(short.frames).toHaveLength(2);
+
+    // A token that has expired by the time the stream opens gets nothing.
+    expiresAt = Date.now() / 1000 - 1;
+    const late = partyline(wakeUrl(board, "bob", "v=1&token=short"));
+    expect(await late.closedWith()).toEqual({ code: 4401, reason: "token expired" });
+    expect(late.frames).toEqual([]);
+    // Neither holds one of the agent's streams any more.
+    const next = partyline(wakeUrl(board, "bob", "v=1&token=tok-bob"));
+    await next.until(() => next.frames.length === 1, "Hello");
+    await Promise.all([long.close(), next.close()]);
+  });
+
+  /** An accepted stream on a socket whose client never answers a close, so the handler hears of none. */
+  async function silent(host: BoardHost, board: string, expiresAt: number) {
+    const wake = wakeHandler({ host, authenticate: () => ({ agent: "bob", expiresAt }), onError: () => {} });
+    let data: WakeData | undefined;
+    const req = new Request(`http://127.0.0.1/boards/${board}/partyline/wake/bob?v=1`, { headers: { Authorization: "Bearer t", upgrade: "websocket" } });
+    expect(await wake.fetch(req, { upgrade: (_, o) => ((data = o.data), true) })).toBeNull();
+    const closes: number[] = [];
+    const ws = { data: data!, send: () => 1, close: (code: number) => void closes.push(code) } as never;
+    cleanup.push(() => wake.websocket.close!(ws, 1000, ""));
+    await wake.websocket.open!(ws);
+    return { closes };
+  }
+
+  test("a token that expires past the timer's range arms one timer within it", async () => {
+    const { host } = await serve();
+    const { board } = await host.create();
+    const timer = spyOn(globalThis, "setTimeout");
+    try {
+      const { closes } = await silent(host, board, Date.now() / 1_000 + 40 * 24 * 60 * 60);
+      // A delay past 2^31 - 1 fires after 1 ms, again and again.
+      await Bun.sleep(100);
+      const delays = timer.mock.calls.map(([, ms]) => ms ?? 0).filter((ms) => ms > 1_000_000_000);
+      expect(delays).toEqual([2 ** 31 - 1]);
+      expect(closes).toEqual([]);
+    } finally {
+      timer.mockRestore();
+    }
+  });
+
+  test("a stream closed at its token's expiry frees its place at once, whatever the client does", async () => {
+    const { host } = await serve(undefined, undefined, { admission: new Admission({ wakeConnections: 1 }) });
+    const { board } = await host.create();
+    const socket = { send() {}, close() {} };
+    const { closes } = await silent(host, board, Date.now() / 1_000 + 0.3);
+    expect(await host.openWake(board, "bob", socket, undefined)).toMatchObject({ error: "rate_limited" });
+    const end = Date.now() + 10_000;
+    while (closes.length === 0 && Date.now() < end) await Bun.sleep(10);
+    expect(closes).toEqual([4401]);
+    expect(await host.openWake(board, "bob", socket, undefined)).toBeUndefined();
+  });
+
   test("the wake path is matched from the start, so a longer path passes through", async () => {
     const { host } = await serve();
     const { board } = await host.create();
@@ -323,6 +394,25 @@ describe.skipIf(!present)("Bun host: partyline wake stream", () => {
     const ws = partyline(`ws://127.0.0.1:${server.port}/boards/${board}/partyline/wake/bob?v=1&token=tok-bob`);
     expect(await ws.closedWith()).toMatchObject({ code: 1011 });
     expect(errors.map(([, during]) => during)).toEqual(["open"]);
+  });
+
+  test("openWake answers a store failure with a fixed text, and reports the failure itself", async () => {
+    const dir = tempDir();
+    const errors: [string, string][] = [];
+    const host = await BoardHost.start({
+      dir,
+      wasm: readFileSync(WASM),
+      policy: () => policy,
+      onError: (e, { during }) => errors.push([(e as Error).message, during]),
+      locator: (b) => `https://a.test/boards/${b}`,
+    });
+    cleanup.push(() => host.close());
+    const { board } = await host.create();
+    const db = new Database(join(dir, `${board}.sqlite`));
+    db.run("DROP TABLE _pl_channels");
+    db.close();
+    expect(await host.openWake(board, "bob", { send() {}, close() {} }, undefined)).toEqual({ host_error: `board ${board} wake stream failed` });
+    expect(errors).toEqual([[expect.stringContaining("_pl_channels"), "wake"]]);
   });
 
   test("a delivery that throws does not cost the listeners their event", async () => {

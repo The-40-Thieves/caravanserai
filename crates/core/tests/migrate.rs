@@ -192,6 +192,43 @@ fn migration_2_counts_the_stored_bytes_of_a_version_1_store() {
 }
 
 #[test]
+fn migration_3_counts_what_each_sender_stored_in_a_version_2_store() {
+    let mut f = chain();
+    // A lapsed lease, so the board has a write of its own.
+    f.host.now += 3_600_000;
+    assert!(f.expire("T1"));
+    // A version 2 store: a total for the board, none per sender.
+    f.host.sql("DROP TABLE sender_usage", &[]).unwrap();
+    f.host
+        .sql("UPDATE meta SET v = '2' WHERE k = ?", &[VERSION_KEY.into()])
+        .unwrap();
+
+    init(&mut f, MIGRATIONS).unwrap();
+    assert_eq!(version(&mut f), Some(SCHEMA_VERSION.to_string()));
+    let counted = rows(
+        &mut f,
+        "SELECT sender, SUM(length(CAST(envelope AS BLOB))) FROM messages \
+         WHERE sender != '@board' GROUP BY sender",
+    );
+    assert_eq!(counted.len(), 2);
+    assert_eq!(
+        rows(
+            &mut f,
+            "SELECT sender, stored_bytes FROM sender_usage ORDER BY sender"
+        ),
+        counted
+    );
+    // The board's own total is still the sum of every envelope.
+    assert_eq!(
+        rows(&mut f, "SELECT v FROM board_usage WHERE k = 'stored_bytes'"),
+        rows(
+            &mut f,
+            "SELECT SUM(length(CAST(envelope AS BLOB))) FROM messages"
+        )
+    );
+}
+
+#[test]
 fn a_store_missing_a_baseline_table_gets_it_back() {
     let mut f = chain();
     f.host

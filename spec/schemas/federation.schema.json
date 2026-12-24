@@ -174,7 +174,14 @@
                     "const": "inbox"
                   },
                   "args": {
-                    "$ref": "tools.schema.json#/$defs/inbox_input"
+                    "$comment": "inbox_input without board: the frame names it",
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "limit": {
+                        "$ref": "tools.schema.json#/$defs/inbox_input/properties/limit"
+                      }
+                    }
                   }
                 }
               },
@@ -194,7 +201,21 @@
                     "const": "ack"
                   },
                   "args": {
-                    "$ref": "tools.schema.json#/$defs/ack_input"
+                    "$comment": "ack_input without board: the frame names it",
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "epoch",
+                      "through"
+                    ],
+                    "properties": {
+                      "epoch": {
+                        "$ref": "tools.schema.json#/$defs/ack_input/properties/epoch"
+                      },
+                      "through": {
+                        "$ref": "tools.schema.json#/$defs/ack_input/properties/through"
+                      }
+                    }
                   }
                 }
               },
@@ -214,7 +235,14 @@
                     "const": "ready"
                   },
                   "args": {
-                    "$ref": "tools.schema.json#/$defs/ready_input"
+                    "$comment": "ready_input without board: the frame names it",
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "limit": {
+                        "$ref": "tools.schema.json#/$defs/ready_input/properties/limit"
+                      }
+                    }
                   }
                 }
               },

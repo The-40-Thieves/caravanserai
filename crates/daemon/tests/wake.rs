@@ -2,16 +2,18 @@
 
 mod common;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use caravanserai_core::Ticket;
-use caravanserai_daemon::Endpoint;
-use caravanserai_daemon::api::{ApiError, Refusal};
+use caravanserai_daemon::api::{ApiError, BoardApi, InboxItem, Refusal};
 use caravanserai_daemon::config::{AgentConfig, BoardConfig, TokenSource};
-use caravanserai_daemon::daemon::{BoardEnd, Daemon};
+use caravanserai_daemon::daemon::{ApiFactory, BoardEnd, Daemon};
 use caravanserai_daemon::store::Store;
+use caravanserai_daemon::sync::{DispatchError, Dispatcher, Recipient};
+use caravanserai_daemon::{BoxFut, Endpoint};
 use common::{
     B, EPOCH, FakeBoard, FakeFactory, FakeFetcher, Recorder, board_key, home_record, item,
 };
@@ -124,6 +126,19 @@ async fn next(rx: &mut mpsc::UnboundedReceiver<Conn>) -> Conn {
         .unwrap()
 }
 
+/// Greet each connection and keep it open. For a board that stops by itself:
+/// it may do so before its wake stream opens, or while it opens.
+fn keep_open(mut conns: mpsc::UnboundedReceiver<Conn>) {
+    tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Some(mut conn) = conns.recv().await {
+            let hello = r#"{"t":"hello","v":1,"mode":"log","head":"7.0"}"#;
+            let _ = conn.ws.send(Message::text(hello)).await;
+            open.push(conn);
+        }
+    });
+}
+
 /// Wait until `f` holds, for at most 10 s.
 async fn eventually(what: &str, f: impl Fn() -> bool) {
     for _ in 0..500 {
@@ -162,6 +177,17 @@ fn start_with(ticket_home: String, key: &str, follow_up: Duration) -> Rig {
 
 /// A rig on `board`, set up before the daemon starts reading it.
 fn start_on(ticket_home: String, key: &str, follow_up: Duration, board: Arc<FakeBoard>) -> Rig {
+    start_to(ticket_home, key, follow_up, board, None)
+}
+
+/// A rig that hands deliveries to `dispatcher`, or records them.
+fn start_to(
+    ticket_home: String,
+    key: &str,
+    follow_up: Duration,
+    board: Arc<FakeBoard>,
+    dispatcher: Option<Arc<dyn Dispatcher>>,
+) -> Rig {
     let dir = common::temp_dir("wake");
     let token = dir.join("token");
     std::fs::write(&token, "secret-token\n").unwrap();
@@ -173,7 +199,7 @@ fn start_on(ticket_home: String, key: &str, follow_up: Duration, board: Arc<Fake
         store: store.clone(),
         fetcher: fetcher.clone(),
         apis: factory.clone(),
-        dispatcher: recorder.clone(),
+        dispatcher: dispatcher.unwrap_or_else(|| recorder.clone()),
         // A home locator is always https; the test server is plain.
         endpoint: Endpoint::new(|home| home.replacen("https://", "http://", 1)),
         partyline: ClientConfig {
@@ -183,6 +209,7 @@ fn start_on(ticket_home: String, key: &str, follow_up: Duration, board: Arc<Fake
         },
         restart_delay: Duration::from_millis(50),
         follow_up,
+        remind_every: Duration::from_secs(3600),
         federation: Default::default(),
     };
     let config = BoardConfig {
@@ -307,6 +334,35 @@ async fn events_sync_resume_and_follow_a_move() {
     assert_eq!(rig.stop().await, BoardEnd::Shutdown);
 }
 
+/// Another command on this machine (a claim, a pre-push check) can follow a
+/// move first and store the new home. The refresh then finds nothing new, but
+/// the home it names is not the one being served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_another_process_stored_first_is_followed() {
+    let (k, key) = board_key(7);
+    // Whether the new home's record can be fetched or not.
+    for reachable in [true, false] {
+        let (port1, mut first) = server().await;
+        let (port2, mut second) = server().await;
+        let (home1, home2) = (home(port1), home(port2));
+        let rig = start(home1.clone(), &key);
+        let conn = next(&mut first).await;
+
+        let text = home_record(&k, &key, &home2, 5);
+        let record = caravanserai_core::verify_home_record(&text, &key, B).unwrap();
+        rig.store.set_learned_home(&record, 1000).unwrap();
+        if reachable {
+            rig.fetcher.serve(&home2, Ok(text));
+        }
+        conn.close(4403).await;
+
+        let conn = next(&mut second).await;
+        assert_eq!(conn.param("cursor"), None);
+        assert_eq!(rig.fetcher.fetched(), [home2], "reachable: {reachable}");
+        assert_eq!(rig.stop().await, BoardEnd::Shutdown);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_token_is_read_again_and_a_reset_is_stored() {
     let (_, key) = board_key(7);
@@ -401,7 +457,7 @@ async fn the_inbox_is_read_again_once_the_stream_opens() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_forged_receipt_stops_the_board() {
     let (_, key) = board_key(7);
-    let (port, mut conns) = server().await;
+    let (port, conns) = server().await;
     let mut forged = item(1, "assign", Some("THE-1"));
     forged.receipt = common::sign_receipt(
         &board_key(8).0,
@@ -409,7 +465,7 @@ async fn a_forged_receipt_stops_the_board() {
     );
     let board = FakeBoard::with_page(EPOCH, vec![forged]);
     let rig = start_on(home(port), &key, Duration::from_millis(100), board);
-    let _conn = next(&mut conns).await;
+    keep_open(conns);
     // No shutdown: the board stops by itself, naming the check.
     let end = tokio::time::timeout(Duration::from_secs(10), rig.run)
         .await
@@ -537,55 +593,291 @@ async fn a_fork_found_after_a_move_ends_the_board() {
     assert_eq!(rig.store.learned_home(B).unwrap().unwrap().home, home2);
 }
 
+const B2: &str = "01JF3Q2Z8X5V7W9Y0A1B2C3D4F";
+
+/// One fake board per board ID. A board with none here panics when it is
+/// first called, standing in for any bug in the daemon.
+struct Boards(HashMap<&'static str, Arc<FakeBoard>>);
+
+impl ApiFactory for Boards {
+    fn api(&self, _home: &str, board: &str, _agent: &AgentConfig) -> Arc<dyn BoardApi> {
+        self.0.get(board).expect("a bug in the daemon").clone()
+    }
+}
+
+/// A daemon serving two boards: a healthy one, `B`, and `B2`.
+struct Pair {
+    healthy: Arc<FakeBoard>,
+    recorder: Arc<Recorder>,
+    fetcher: Arc<FakeFetcher>,
+    /// Each board's wake sockets.
+    conns: [mpsc::UnboundedReceiver<Conn>; 2],
+    homes: [String; 2],
+    shutdown: watch::Sender<bool>,
+    run: tokio::task::JoinHandle<Vec<(String, BoardEnd)>>,
+}
+
+impl Pair {
+    async fn start(second: Option<Arc<FakeBoard>>, remind_every: Duration) -> Pair {
+        Pair::start_at(second, remind_every, None).await
+    }
+
+    /// The same, where `B2`'s ticket names `ticket_home` if given.
+    async fn start_at(
+        second: Option<Arc<FakeBoard>>,
+        remind_every: Duration,
+        ticket_home: Option<String>,
+    ) -> Pair {
+        let (_, key) = board_key(7);
+        let (port1, first) = server().await;
+        let (port2, other) = server().await;
+        let homes = [
+            home(port1),
+            ticket_home.unwrap_or_else(|| format!("https://127.0.0.1:{port2}/boards/{B2}")),
+        ];
+        let dir = common::temp_dir("wake-two");
+        let token = dir.join("token");
+        std::fs::write(&token, "secret-token\n").unwrap();
+        let healthy = FakeBoard::with_page(EPOCH, vec![]);
+        let mut boards = HashMap::from([(B, healthy.clone())]);
+        boards.extend(second.map(|b| (B2, b)));
+        let recorder = Arc::new(Recorder::default());
+        let fetcher = Arc::new(FakeFetcher::default());
+        let daemon = Daemon {
+            store: Store::open(&dir.join("daemon.sqlite")).unwrap(),
+            fetcher: fetcher.clone(),
+            apis: Arc::new(Boards(boards)),
+            dispatcher: recorder.clone(),
+            endpoint: Endpoint::new(|home| home.replacen("https://", "http://", 1)),
+            partyline: ClientConfig::default(),
+            restart_delay: Duration::from_millis(50),
+            follow_up: Duration::from_secs(3600),
+            remind_every,
+            federation: Default::default(),
+        };
+        let configs = [(B, &homes[0]), (B2, &homes[1])].map(|(id, home)| BoardConfig {
+            ticket: Ticket {
+                board: id.into(),
+                key: key.clone(),
+                home: home.clone(),
+            },
+            agents: vec![AgentConfig {
+                id: AGENT.into(),
+                token: TokenSource::File(token.clone()),
+                wake: Default::default(),
+            }],
+            dial: None,
+        });
+        let (shutdown, rx) = watch::channel(false);
+        let run = tokio::spawn(async move { daemon.run(configs.to_vec(), rx).await });
+        Pair {
+            healthy,
+            recorder,
+            fetcher,
+            conns: [first, other],
+            homes,
+            shutdown,
+            run,
+        }
+    }
+
+    /// Check that `B` still hands on a delivery that arrives only now, then
+    /// shut down and return how `B2` ended.
+    async fn outlived(mut self) -> BoardEnd {
+        let mut conn = next(&mut self.conns[0]).await;
+        conn.hello("7.0").await;
+        self.healthy
+            .set_page(EPOCH, vec![item(1, "assign", Some("THE-1"))]);
+        conn.event(1, 1).await;
+        eventually("the healthy board's delivery", || {
+            self.recorder.dseqs() == [1]
+        })
+        .await;
+        assert!(!self.run.is_finished());
+        self.shutdown.send(true).unwrap();
+        self.ended().await
+    }
+
+    /// Wait for the daemon to end; `B` was shut down. How `B2` ended.
+    async fn ended(self) -> BoardEnd {
+        let ends = tokio::time::timeout(Duration::from_secs(10), self.run)
+            .await
+            .expect("the daemon kept running")
+            .unwrap();
+        let mut ends: HashMap<_, _> = ends.into_iter().collect();
+        assert_eq!(ends.remove(B), Some(BoardEnd::Shutdown));
+        ends.remove(B2).unwrap()
+    }
+}
+
+const HOUR: Duration = Duration::from_secs(3600);
+
+/// `B2`'s inbox: a delivery of the other board, receipt and all.
+fn bad_page() -> Arc<FakeBoard> {
+    FakeBoard::with_page(EPOCH, vec![item(1, "assign", None)])
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn one_board_that_stops_stops_the_daemon() {
-    const B2: &str = "01JF3Q2Z8X5V7W9Y0A1B2C3D4F";
+async fn a_board_whose_receipts_fail_a_check_stops_alone() {
+    let bad = bad_page();
+    let pair = Pair::start(Some(bad.clone()), HOUR).await;
+    eventually("the bad read", || bad.inbox_calls() == 1).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    match pair.outlived().await {
+        BoardEnd::BadReceipt(why) => assert!(why.contains("signature"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_board_its_home_closes_for_good_stops_alone() {
+    let empty = FakeBoard::with_page(EPOCH, vec![]);
+    let mut pair = Pair::start(Some(empty), HOUR).await;
+    next(&mut pair.conns[1]).await.close(4400).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    match pair.outlived().await {
+        BoardEnd::Closed(why) => assert!(why.contains("4400"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_board_with_two_homes_stops_alone() {
+    let (k, key) = board_key(7);
+    let record = |host: &str| {
+        let home = format!("https://{host}/boards/{B2}");
+        common::home_record_of(&k, &key, B2, &home, 5)
+    };
+    let empty = FakeBoard::with_page(EPOCH, vec![]);
+    let mut pair = Pair::start(Some(empty), HOUR).await;
+    // The board moves to where a second server stands in for its new home,
+    // which names a third one with the same since.
+    let (port, mut moved) = server().await;
+    let to = format!("127.0.0.1:{port}");
+    pair.fetcher.serve(&pair.homes[1], Ok(record(&to)));
+    pair.fetcher.serve(
+        &format!("https://{to}/boards/{B2}"),
+        Ok(record("c.example")),
+    );
+    next(&mut pair.conns[1]).await.close(4403).await;
+    next(&mut moved).await.close(4403).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(pair.outlived().await, BoardEnd::Fork);
+}
+
+/// The locator of a machine. The rigs here have no iroh endpoint to reach it
+/// with, and cannot start one.
+fn iroh_home() -> String {
+    let machine = caravanserai_core::federation::MachineKey::from_seed(&[9; 32]);
+    format!("iroh:{}", machine.key_id())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_board_that_moves_where_the_machine_cannot_reach_stops_alone() {
+    let (k, key) = board_key(7);
+    let empty = FakeBoard::with_page(EPOCH, vec![]);
+    let mut pair = Pair::start(Some(empty), HOUR).await;
+    let moved = common::home_record_of(&k, &key, B2, &iroh_home(), 5);
+    pair.fetcher.serve(&pair.homes[1], Ok(moved));
+    next(&mut pair.conns[1]).await.close(4403).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(pair.outlived().await, BoardEnd::OutOfReach(iroh_home()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ticket_that_names_a_home_the_machine_cannot_reach_stops_every_board() {
+    // The operator wrote it, so the daemon does not run on without it.
+    let empty = FakeBoard::with_page(EPOCH, vec![]);
+    let pair = Pair::start_at(Some(empty), HOUR, Some(iroh_home())).await;
+    assert_eq!(pair.ended().await, BoardEnd::Unsupported(iroh_home()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failure_in_the_daemon_stops_every_board() {
+    // Nothing is told to shut down: the second board's end does it.
+    let pair = Pair::start(None, HOUR).await;
+    assert_eq!(pair.ended().await, BoardEnd::Stopped);
+}
+
+/// A dispatcher that panics, standing in for any bug in a sync.
+struct Panics;
+
+impl Dispatcher for Panics {
+    fn deliver<'a>(
+        &'a self,
+        _: Recipient<'a>,
+        _: &'a [InboxItem],
+    ) -> BoxFut<'a, Result<(), DispatchError>> {
+        Box::pin(async { panic!("a bug in the dispatcher") })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_whose_reader_dies_stops_its_board() {
     let (_, key) = board_key(7);
-    let (port1, mut first) = server().await;
-    let (port2, mut second) = server().await;
-    let dir = common::temp_dir("wake-two");
-    let token = dir.join("token");
-    std::fs::write(&token, "secret-token\n").unwrap();
-    let board = FakeBoard::with_page(EPOCH, vec![]);
-    let daemon = Daemon {
-        store: Store::open(&dir.join("daemon.sqlite")).unwrap(),
-        fetcher: Arc::new(FakeFetcher::default()),
-        apis: FakeFactory::new(board),
-        dispatcher: Arc::new(Recorder::default()),
-        endpoint: Endpoint::new(|home| home.replacen("https://", "http://", 1)),
-        partyline: ClientConfig::default(),
-        restart_delay: Duration::from_millis(50),
-        follow_up: Duration::from_secs(3600),
-        federation: Default::default(),
+    let (port, conns) = server().await;
+    let board = FakeBoard::with_page(EPOCH, vec![item(1, "assign", Some("THE-1"))]);
+    let rig = start_to(home(port), &key, HOUR, board, Some(Arc::new(Panics)));
+    // The wake stream itself is fine, and stays open.
+    keep_open(conns);
+    let end = tokio::time::timeout(Duration::from_secs(10), rig.run)
+        .await
+        .expect("the board should stop when its only reader dies")
+        .unwrap();
+    assert_eq!(end, BoardEnd::Stopped);
+}
+
+/// Collects log lines.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_board_that_stopped_alone_is_logged_again_and_again() {
+    let log = Log::default();
+    let writer = log.clone();
+    let _logging = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    let pair = Pair::start(Some(bad_page()), Duration::from_millis(100)).await;
+    let reminders = || {
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        text.lines()
+            .filter(|l| l.contains("ERROR") && l.contains("still stopped"))
+            .filter(|l| l.contains(B2) && l.contains("signature") && !l.contains(B))
+            .count()
     };
-    let config = |id: &str, port: u16| BoardConfig {
-        ticket: Ticket {
-            board: id.into(),
-            key: key.clone(),
-            home: format!("https://127.0.0.1:{port}/boards/{id}"),
-        },
-        agents: vec![AgentConfig {
-            id: AGENT.into(),
-            token: TokenSource::File(token.clone()),
-            wake: Default::default(),
-        }],
-        dial: None,
-    };
-    let (_shutdown, rx) = watch::channel(false);
-    let boards = vec![config(B, port1), config(B2, port2)];
-    let run = tokio::spawn(async move { daemon.run(boards, rx).await });
-    let _healthy = next(&mut first).await;
-    // The second board's only subscription is refused for good (4400).
-    next(&mut second).await.close(4400).await;
-    let mut ends = tokio::time::timeout(Duration::from_secs(10), run)
+    eventually("three reminders", || reminders() >= 3).await;
+    assert!(matches!(pair.outlived().await, BoardEnd::BadReceipt(_)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_daemon_ends_when_no_board_is_left() {
+    let mut pair = Pair::start(Some(bad_page()), HOUR).await;
+    next(&mut pair.conns[0]).await.close(4400).await;
+    let mut ends = tokio::time::timeout(Duration::from_secs(10), pair.run)
         .await
         .expect("the daemon kept running")
         .unwrap();
     ends.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut want = vec![
-        (B.to_owned(), BoardEnd::Shutdown),
-        (B2.to_owned(), BoardEnd::Stopped),
-    ];
-    want.sort_by(|a, b| a.0.cmp(&b.0));
-    assert_eq!(ends, want);
+    assert!(
+        matches!(
+            &ends[..],
+            [(b, BoardEnd::Closed(_)), (b2, BoardEnd::BadReceipt(_))] if b == B && b2 == B2
+        ),
+        "{ends:?}"
+    );
 }

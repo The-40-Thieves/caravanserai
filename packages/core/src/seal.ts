@@ -11,11 +11,15 @@
 // (Bun and Workers) run this same code.
 //
 // Formats, all base64url without padding:
-//   public key   x25519:<32 bytes>
+//   public key   x25519:<32 bytes>[;max-export=<bytes>]
 //   secret       x25519-secret:<x, 32 bytes>.<d, 32 bytes>   (stays at the new home)
 //   sealed seed  sealed-seed.v1.<ephemeral public key>.<12-byte nonce>.<48-byte ciphertext>
+//
+// A home that can take only so large an export says so in the public key it
+// hands out, as `max-export`, in decimal: the old home reads it before the
+// move commits. It says nothing about the seal.
 
-const PUBLIC = /^x25519:([A-Za-z0-9_-]{43})$/;
+const PUBLIC = /^x25519:([A-Za-z0-9_-]{43})(?:;max-export=([1-9][0-9]{0,14}))?$/;
 const SECRET = /^x25519-secret:([A-Za-z0-9_-]{43})\.([A-Za-z0-9_-]{43})$/;
 const SEALED = /^sealed-seed\.v1\.([A-Za-z0-9_-]{43})\.([A-Za-z0-9_-]{16})\.([A-Za-z0-9_-]{64})$/;
 
@@ -114,6 +118,17 @@ export function sealKeyOf(secret: string): string {
   const m = SECRET.exec(secret);
   if (!m) throw new SealError("not an x25519-secret");
   return `x25519:${m[1]}`;
+}
+
+/** `key`, saying that its home takes an export of at most `bytes` (see exportSize). */
+export function withMaxExport(key: string, bytes: number): string {
+  return `${key};max-export=${bytes}`;
+}
+
+/** The largest export the home that made the key `to` takes, when the key says. */
+export function maxExportOf(to: string | undefined): number | undefined {
+  const max = PUBLIC.exec(to ?? "")?.[2];
+  return max === undefined ? undefined : Number(max);
 }
 
 /** Seal a 32-byte seed to `to` (an `x25519:` key) for `board` at the home `locator`. */

@@ -208,6 +208,34 @@ describe("JSON-RPC", () => {
     expect(gone.status).toBe(404);
   });
 
+  test("a read over the limit is A2A's system error, with how long to wait", async () => {
+    const reported: unknown[] = [];
+    const limited = fakeHost(() => ({ error: "rate_limited", message: "m", details: { retry_after_ms: 50, limit: "reads_per_agent" }, status: 429 }));
+    for (const request of [rpc("GetTask", { id: "T1" }), rpc("ListTasks")]) {
+      const r = await call(limited.host, request, undefined, (e) => void reported.push(e));
+      expect(r.status).toBe(200);
+      expect(r.body).toEqual({
+        jsonrpc: "2.0",
+        id: 1,
+        error: {
+          code: -32603,
+          message: "rate limit exceeded; retry later",
+          data: [
+            {
+              "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+              reason: "RATE_LIMITED",
+              domain: "caravanserai",
+              metadata: { retryAfterMs: "50", limit: "reads_per_agent" },
+            },
+            { "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "0.05s" },
+          ],
+        },
+      });
+    }
+    // It is an answer, not a failure of the host.
+    expect(reported).toEqual([]);
+  });
+
   test("a card the host returns in a state that is no card state is an internal error, never a task", async () => {
     const { host } = fakeHost(() => page([card({ state: "auth-required" })]));
     expect((await call(host, rpc("ListTasks"))).body.error.code).toBe(-32603);
@@ -285,6 +313,14 @@ describe.skipIf(!present)("a2aHandler on a BoardHost", () => {
     const head = (await handle(new Request(`http://localhost/boards/${board}/.well-known/agent-card.json`, { method: "HEAD" })))!;
     expect(head.status).toBe(200);
     expect(await head.text()).toBe("");
+  });
+
+  test("a card signer needs the locator option; unsigned cards do not", async () => {
+    const authenticate = () => undefined;
+    const cardSigner = () => cryptoKeySigner("card-1", pair.privateKey);
+    expect(() => a2aHandler({ host, authenticate, cardSigner })).toThrow(/locator/);
+    const unsigned = (await a2aHandler({ host, authenticate })(new Request(`http://localhost/boards/${board}/.well-known/agent-card.json`)))!;
+    expect(await unsigned.json()).not.toHaveProperty("signatures");
   });
 
   test("the token check: 401 without or with a refused token, 503 when it fails, then the task", async () => {

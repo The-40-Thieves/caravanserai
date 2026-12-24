@@ -19,10 +19,11 @@ const PATH = /\/boards\/([^/]+)\/home$/;
  * composes with other handlers: `(await home(req)) ?? mcp(req)`.
  *
  * 200 with the record as application/json; 404 `wrong_board` for a board
- * this host does not have; 405 for other methods; 503 when the host fails
- * to produce a record.
+ * this host does not have; 405 for other methods; 503 with a fixed message
+ * when the host fails to produce a record. Why it failed goes to `onError`
+ * only (default: console.error): anyone may call this route.
  */
-export function homeHandler(host: HomeHost): (req: Request) => Promise<Response | undefined> {
+export function homeHandler(host: HomeHost, options: { onError?: (error: unknown, board: string) => void } = {}): (req: Request) => Promise<Response | undefined> {
   return async (req) => {
     const m = PATH.exec(new URL(req.url).pathname);
     if (!m) return undefined;
@@ -38,10 +39,17 @@ export function homeHandler(host: HomeHost): (req: Request) => Promise<Response 
     try {
       record = await host.home(board);
     } catch (e) {
-      const [status, body] =
-        e instanceof UnknownBoard
-          ? [404, { error: "wrong_board", message: `board ${board} is not hosted here` }]
-          : [503, { error: "unavailable", message: e instanceof Error ? e.message : String(e) }];
+      const unknown = e instanceof UnknownBoard;
+      if (!unknown) {
+        try {
+          (options.onError ?? ((err, b) => console.error(`board ${b}: home record failed`, err)))(e, board);
+        } catch {
+          // A broken reporter must not turn the 503 into a failed request.
+        }
+      }
+      const [status, body] = unknown
+        ? [404, { error: "wrong_board", message: `board ${board} is not hosted here` }]
+        : [503, { error: "unavailable", message: "home record unavailable" }];
       return head ? new Response(null, { status }) : Response.json(body, { status });
     }
     const headers = { "content-type": "application/json" };

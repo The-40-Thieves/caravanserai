@@ -4,7 +4,8 @@
 
 import { expect, test } from "bun:test";
 import { parse } from "@caravanserai/jcs";
-import type { Agent, BoardHandle, Call, HostDriver, Out } from "../driver";
+import { type BoardHandle, type Call, type HostDriver, type Out, quiet } from "../driver";
+import { need, optionalTest } from "../optional";
 import { chooseHome, verifyChain, verifyHomeRecord } from "../verify";
 
 function ok(c: Call): Out {
@@ -143,6 +144,34 @@ export default function (driver: () => HostDriver): void {
     } finally {
       await alice.close();
       await bob.close();
+    }
+  });
+
+  optionalTest("20: cascades still queued when the board moves are written before the move", async () => {
+    const b = await driver().board();
+    const hold = need(b, "holdCascades");
+    const alice = await b.agent("alice");
+    const deps = ["D1", "D2", "D3"];
+    try {
+      ok(await alice.call("send", create(b, "P")));
+      for (const id of deps) ok(await alice.call("send", create(b, id, { prerequisites: [{ card: "P", on_failure: "cancel" }] })));
+      await hold();
+      const cancel = ok(await alice.call("transition", { board: b.board, message_id: "cancel-P", card_id: "P", generation: 1, to: "canceled" }));
+      // Time for the host's own passes: the queue is still waiting.
+      await quiet();
+      const before = await parsed(b);
+      expect(before.e.map((x) => x.kind)).not.toContain("card.cascade");
+      expect(before.r).toHaveLength(cancel.seq);
+
+      const moved = await b.move();
+      const { r, e, receipts, envelopes } = await parsed(moved);
+      expect(await verifyChain(receipts, b.key, envelopes)).toEqual({ ok: true });
+      expect(r.slice(0, cancel.seq)).toEqual(before.r);
+      const last = e.slice(cancel.seq);
+      expect(last.map((x) => x.kind)).toEqual([...deps.map(() => "card.cascade"), "board.move"]);
+      expect(last.slice(0, -1).map((x) => x.card.id).sort()).toEqual(deps);
+    } finally {
+      await alice.close();
     }
   });
 

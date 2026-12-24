@@ -18,6 +18,7 @@ function request(over: Partial<AdmitRequest> = {}): AdmitRequest {
     lease_ms: null,
     waiting: 0,
     stored_bytes: 0,
+    sender_stored_bytes: 0,
     renewed_at: null,
     held_lease_ms: null,
     finishing: false,
@@ -34,6 +35,7 @@ function only(limits: Partial<Limits>, clock: { t: number }): Admission {
     createsPerHour: null,
     waitingDeliveries: null,
     storedBytes: null,
+    storedBytesPerSender: null,
     leaseMsMax: null,
     cascades: null,
     readsPerAgent: null,
@@ -58,6 +60,7 @@ describe("Admission", () => {
       createsPerHour: 1_000,
       waitingDeliveries: 10_000,
       storedBytes: 1024 ** 3,
+      storedBytesPerSender: 1024 ** 3 / 4,
       leaseMsMax: null,
       cascades: { perSecond: 100, burst: 100 },
       cascadeBatch: 10,
@@ -146,11 +149,51 @@ describe("Admission", () => {
     expect(a.admit(request({ kind: "card.transition", recipient: "@board", card: "T", waiting: null }))).toBeUndefined();
   });
 
-  test("a full board refuses all but finishing writes", () => {
-    const a = only({ storedBytes: 1_000 }, { t: 0 });
-    expect(a.admit(request({ stored_bytes: 800, bytes: 200 }))).toBeUndefined();
-    expect(a.admit(request({ stored_bytes: 801, bytes: 200 }))).toEqual({ retry_after_ms: 60_000, limit: "stored_bytes" });
-    expect(a.admit(request({ stored_bytes: 5_000, finishing: true }))).toBeUndefined();
+  test("a full board refuses all but small finishing writes", () => {
+    const cap = 100_000;
+    const a = only({ storedBytes: cap }, { t: 0 });
+    const refused = { retry_after_ms: 60_000, limit: "stored_bytes" };
+    expect(a.admit(request({ stored_bytes: cap - 200 }))).toBeUndefined();
+    expect(a.admit(request({ stored_bytes: cap - 199 }))).toEqual(refused);
+    const finishing = { stored_bytes: cap, finishing: true };
+    for (const kind of ["card.heartbeat", "card.transition", "result"]) {
+      expect(a.admit(request({ ...finishing, kind, bytes: 4_096 }))).toBeUndefined();
+      // A larger one is held to the cap like any write.
+      expect(a.admit(request({ ...finishing, kind, bytes: 4_097 }))).toEqual(refused);
+      expect(a.admit(request({ ...finishing, kind, stored_bytes: cap - 4_097, bytes: 4_097 }))).toBeUndefined();
+    }
+  });
+
+  test("past a tenth over the cap, only small terminal transitions are taken", () => {
+    const a = only({ storedBytes: 100_000 }, { t: 0 });
+    const refused = { retry_after_ms: 60_000, limit: "stored_bytes" };
+    for (const kind of ["card.heartbeat", "result"]) {
+      expect(a.admit(request({ kind, finishing: true, stored_bytes: 109_800 }))).toBeUndefined();
+      expect(a.admit(request({ kind, finishing: true, stored_bytes: 109_801 }))).toEqual(refused);
+    }
+    const end = { kind: "card.transition", stored_bytes: 5_000_000 };
+    expect(a.admit(request({ ...end, finishing: true, bytes: 4_096 }))).toBeUndefined();
+    expect(a.admit(request({ ...end, finishing: true, bytes: 4_097 }))).toEqual(refused);
+    // One to a state that is not terminal finishes nothing.
+    expect(a.admit(request(end))).toEqual(refused);
+  });
+
+  test("a sender past its share of the stored bytes is refused, and only that sender", () => {
+    const a = only({ storedBytes: 1_000_000, storedBytesPerSender: 100_000 }, { t: 0 });
+    const refused = { retry_after_ms: 60_000, limit: "stored_bytes_per_sender" };
+    const alice = { stored_bytes: 500_000, sender_stored_bytes: 99_800 };
+    expect(a.admit(request(alice))).toBeUndefined();
+    expect(a.admit(request({ ...alice, bytes: 201 }))).toEqual(refused);
+    expect(a.admit(request({ ...alice, bytes: 201, sender: "carol", sender_stored_bytes: 0 }))).toBeUndefined();
+    // Small finishing writes pass the share as they pass the board's cap.
+    const full = { ...alice, sender_stored_bytes: 100_000 };
+    expect(a.admit(request({ ...full, kind: "result", finishing: true, bytes: 4_096 }))).toBeUndefined();
+    expect(a.admit(request({ ...full, kind: "result", finishing: true, bytes: 4_097 }))).toEqual(refused);
+    const over = { ...alice, sender_stored_bytes: 110_000, finishing: true };
+    expect(a.admit(request({ ...over, kind: "card.heartbeat" }))).toEqual(refused);
+    expect(a.admit(request({ ...over, kind: "card.transition" }))).toBeUndefined();
+    // Off, one sender may use the whole board.
+    expect(only({ storedBytes: 1_000_000 }, { t: 0 }).admit(request({ sender_stored_bytes: 900_000 }))).toBeUndefined();
   });
 
   test("a lease longer than the cap is refused", () => {
@@ -201,6 +244,7 @@ describe("Admission", () => {
     expect(() => new Admission({ writesPerSender: { perSecond: 0, burst: 1 } })).toThrow("writesPerSender.perSecond");
     expect(() => new Admission({ cascades: { perSecond: 1, burst: 0 } })).toThrow("cascades.burst");
     expect(() => new Admission({ storedBytes: -1 })).toThrow("storedBytes");
+    expect(() => new Admission({ storedBytesPerSender: 0 })).toThrow("storedBytesPerSender");
     expect(() => new Admission({ cascadeBatch: 0 })).toThrow("cascadeBatch");
   });
 });
