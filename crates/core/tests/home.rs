@@ -5,11 +5,11 @@ mod common;
 
 use caravanserai_core::jcs::{self, Value};
 use caravanserai_core::{
-    Board, Ed25519Signer, Error, HOME_DOMAIN, Host, Refusal, Sent, Signer, b64url_decode,
-    verify_chain,
+    Board, EXPORT_DOMAIN, Ed25519Signer, Error, HOME_DOMAIN, Host, RECEIPT_DOMAIN, Refusal, Sent,
+    Signer, b64url, b64url_decode, hash, verify_chain,
 };
 use common::*;
-use ed25519_dalek::{Signature, VerifyingKey};
+use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 
 const A: &str = "alice";
 const B: &str = "bob";
@@ -61,6 +61,24 @@ fn import(
     locator: &str,
 ) -> Result<String, Error> {
     tx(host, |h| board.import(h, dump, locator))
+}
+
+/// Sign an altered export again with the key of `seed`, so the checks behind
+/// the signature are reached.
+fn resign(dump: &mut Value, seed: u8) {
+    let Value::Object(m) = dump else { panic!() };
+    m.retain(|(k, _)| k != "sig");
+    let mut statement = m.clone();
+    let tables = statement.iter_mut().find(|(k, _)| k == "tables").unwrap();
+    tables.1 = Value::String(hash(&tables.1));
+    let mut message = EXPORT_DOMAIN.to_vec();
+    message.extend_from_slice(
+        jcs::canonicalize(&Value::Object(statement))
+            .unwrap()
+            .as_bytes(),
+    );
+    let sig = SigningKey::from_bytes(&[seed; 32]).sign(&message);
+    m.push(("sig".into(), Value::String(b64url(&sig.to_bytes()))));
 }
 
 /// Verify a home record against a board key (section 12.3).
@@ -401,9 +419,11 @@ fn import_refuses_what_it_cannot_verify() {
     let canonical = jcs::canonicalize(&dump).unwrap();
     let tampered = canonical.replace(r#"\"text\":\"hi\""#, r#"\"text\":\"ho\""#);
     assert_ne!(tampered, canonical);
+    let mut tampered = parse(&tampered);
+    resign(&mut tampered, 7);
     let (mut host, board) = new_home(7);
     refused_because(
-        import(&mut host, &board, &parse(&tampered), NEW).unwrap_err(),
+        import(&mut host, &board, &tampered, NEW).unwrap_err(),
         "hash does not match its envelope",
     );
 
@@ -416,6 +436,7 @@ fn import_refuses_what_it_cannot_verify() {
     {
         cells[2] = Value::String("not-m1".into());
     }
+    resign(&mut dump2, 7);
     let (mut host, board) = new_home(7);
     refused_because(
         import(&mut host, &board, &dump2, NEW).unwrap_err(),
@@ -431,6 +452,7 @@ fn import_refuses_what_it_cannot_verify() {
     {
         *v = Value::String(OTHER.into());
     }
+    resign(&mut dump3, 7);
     let mut host = TestHost::new();
     let other = Board::new(OTHER, Ed25519Signer::from_seed(&[7; 32])).unwrap();
     tx(&mut host, |h| other.init(h, &[9; 16])).unwrap();
@@ -495,10 +517,11 @@ fn an_export_without_a_move_at_its_end_is_refused() {
             }
         }
     }
+    resign(&mut dump, 7);
     let (mut host, board) = new_home(7);
-    assert_eq!(
-        refusal_code(import(&mut host, &board, &dump, NEW).unwrap_err()),
-        "bad_request"
+    refused_because(
+        import(&mut host, &board, &dump, NEW).unwrap_err(),
+        "not a board.move naming this home",
     );
 }
 
@@ -520,4 +543,294 @@ fn a_reader_follows_the_records_to_the_new_home() {
         HomeChoice::Home(r) => assert_eq!(r.home, NEW),
         other => panic!("{other:?}"),
     }
+}
+
+/// The rows of one exported table.
+fn rows<'a>(dump: &'a mut Value, table: &str) -> &'a mut Vec<Value> {
+    let Value::Object(m) = dump else { panic!() };
+    let Some((_, Value::Object(tables))) = m.iter_mut().find(|(k, _)| k == "tables") else {
+        panic!()
+    };
+    match tables.iter_mut().find(|(k, _)| k == table) {
+        Some((_, Value::Array(rows))) => rows,
+        _ => panic!("no {table}"),
+    }
+}
+
+fn set(dump: &mut Value, name: &str, value: Value) {
+    let Value::Object(m) = dump else { panic!() };
+    m.iter_mut().find(|(k, _)| k == name).unwrap().1 = value;
+}
+
+fn s(v: &str) -> Value {
+    Value::String(v.to_owned())
+}
+
+fn i(v: i64) -> Value {
+    Value::Number(v as f64)
+}
+
+/// A moved board with a card, two messages, and a cursor.
+fn moved_with_state() -> (Fixture, Value) {
+    let mut f = messaging();
+    f.host.allow(A, "@board", "card.create");
+    f.send(A, &msg("m1")).receipt();
+    f.send(A, &msg("m2")).receipt();
+    f.send(
+        A,
+        &card_env("c", "card.create", r#"{"id":"T"}"#, r#"{"title":"t"}"#),
+    )
+    .receipt();
+    let board = &f.board;
+    let epoch = board.inbox(&mut f.host, B, None).unwrap().epoch;
+    tx(&mut f.host, |h| board.ack(h, B, &epoch, 1)).unwrap();
+    do_move(&mut f, NEW).unwrap();
+    let dump = export(&mut f);
+    (f, dump)
+}
+
+#[test]
+fn an_export_changed_after_the_old_home_made_it_is_refused() {
+    let (_, dump) = moved_with_state();
+    type Change = fn(&mut Value);
+    let changes: [(&str, Change); 7] = [
+        ("a delivery added for another agent", |d| {
+            rows(d, "deliveries").push(Value::Array(vec![s("carol"), i(1), i(1)]));
+        }),
+        ("a delivery dropped", |d| {
+            rows(d, "deliveries").pop();
+        }),
+        ("a cursor moved", |d| {
+            rows(d, "cursors")[0] = Value::Array(vec![s(B), i(2)]);
+        }),
+        ("a card's owner changed", |d| {
+            let Value::Array(card) = &mut rows(d, "cards")[0] else {
+                panic!()
+            };
+            card[3] = s("carol");
+        }),
+        ("a prerequisite added", |d| {
+            rows(d, "card_edges").push(Value::Array(vec![s("T"), s("T"), s("cancel")]));
+        }),
+        ("another delivery epoch", |d| {
+            set(d, "epoch", s("01JF3Q2Z8X5V7W9Y0A1B2C3D4F"));
+        }),
+        ("a member added", |d| {
+            let Value::Object(m) = d else { panic!() };
+            m.push(("extra".into(), Value::Null));
+        }),
+    ];
+    for (what, change) in changes {
+        let mut altered = dump.clone();
+        change(&mut altered);
+        let (mut host, board) = new_home(7);
+        let out = import(&mut host, &board, &altered, NEW);
+        assert!(out.is_err(), "{what} was imported");
+        refused_because(out.unwrap_err(), "signature");
+        for table in ["messages", "deliveries", "cards"] {
+            assert_eq!(
+                host.sql(&format!("SELECT COUNT(*) FROM {table}"), &[])
+                    .unwrap()[0][0]
+                    .int(),
+                Some(0),
+                "{what}: {table}"
+            );
+        }
+    }
+    // Untouched, it imports.
+    let (mut host, board) = new_home(7);
+    import(&mut host, &board, &dump, NEW).unwrap();
+}
+
+#[test]
+fn an_export_is_signed_for_one_board_and_one_home() {
+    let (mut f, dump) = moved_with_state();
+    // Exporting again gives the same bytes: nothing can change after a move.
+    assert_eq!(export(&mut f), dump);
+
+    type Change = fn(&mut Value);
+    let changes: [(&str, Change); 4] = [
+        ("no signature", |d| {
+            let Value::Object(m) = d else { panic!() };
+            m.retain(|(k, _)| k != "sig");
+        }),
+        ("a signature that is not one", |d| set(d, "sig", s("AAAA"))),
+        ("another home", |d| set(d, "home", s(OLD))),
+        ("signed by another key", |d| resign(d, 8)),
+    ];
+    for (what, change) in changes {
+        let mut altered = dump.clone();
+        change(&mut altered);
+        let (mut host, board) = new_home(7);
+        let out = import(&mut host, &board, &altered, NEW);
+        assert!(out.is_err(), "{what} was imported");
+        refused_because(out.unwrap_err(), "signature");
+    }
+
+    // A signature for another home is not enough: the move decides.
+    let mut altered = dump.clone();
+    set(&mut altered, "home", s(OLD));
+    resign(&mut altered, 7);
+    let (mut host, board) = new_home(7);
+    refused_because(
+        import(&mut host, &board, &altered, NEW).unwrap_err(),
+        "naming this home",
+    );
+}
+
+/// The text in one cell of an exported table.
+fn cell(dump: &mut Value, table: &str, row: usize, col: usize) -> String {
+    let Value::Array(cells) = &rows(dump, table)[row] else {
+        panic!()
+    };
+    text(&cells[col]).to_owned()
+}
+
+fn set_cell(dump: &mut Value, table: &str, row: usize, col: usize, value: Value) {
+    let Value::Array(cells) = &mut rows(dump, table)[row] else {
+        panic!()
+    };
+    cells[col] = value;
+}
+
+/// The altered export, signed again, is refused because of `why`, and
+/// nothing of it is stored.
+fn refuses_resigned(mut dump: Value, why: &str) {
+    resign(&mut dump, 7);
+    let (mut host, board) = new_home(7);
+    let out = import(&mut host, &board, &dump, NEW);
+    assert!(out.is_err(), "imported in spite of: {why}");
+    refused_because(out.unwrap_err(), why);
+    assert_eq!(
+        host.sql("SELECT COUNT(*) FROM messages", &[]).unwrap()[0][0].int(),
+        Some(0),
+        "{why}"
+    );
+}
+
+#[test]
+fn import_refuses_a_broken_chain_and_a_bad_cell() {
+    let (_, dump) = moved_with_state();
+
+    // Receipt 2 with another signature.
+    let mut d = dump.clone();
+    let mut body = cell(&mut d, "receipts", 1, 2);
+    let at = body.find(r#""sig":""#).unwrap() + 7;
+    let other = if &body[at..=at] == "A" { "B" } else { "A" };
+    body.replace_range(at..=at, other);
+    set_cell(&mut d, "receipts", 1, 2, s(&body));
+    refuses_resigned(d, "check 6");
+
+    // Receipt 3 linked to receipt 1.
+    let mut d = dump.clone();
+    let first = cell(&mut d, "receipts", 0, 1);
+    let second = cell(&mut d, "receipts", 1, 1);
+    let body = cell(&mut d, "receipts", 2, 2).replace(&second, &first);
+    set_cell(&mut d, "receipts", 2, 2, s(&body));
+    refuses_resigned(d, "check 5");
+
+    // A receipt whose stored hash is another one.
+    let mut d = dump.clone();
+    let zero = format!("sha256:{}", "0".repeat(64));
+    set_cell(&mut d, "receipts", 1, 1, s(&zero));
+    refuses_resigned(d, "stored receipt hash");
+
+    // Cells that are not what a store holds.
+    let mut d = dump.clone();
+    set_cell(&mut d, "deliveries", 0, 1, Value::Number(1.5));
+    refuses_resigned(d, "not an integer");
+    let mut d = dump.clone();
+    set_cell(&mut d, "deliveries", 0, 0, Value::Bool(true));
+    refuses_resigned(d, "not text, integer or null");
+}
+
+#[test]
+fn import_refuses_a_move_the_board_did_not_send() {
+    let (_, mut dump) = moved_with_state();
+    let last = rows(&mut dump, "messages").len() - 1;
+    // The last write as an agent's own: its envelope, columns and receipt
+    // agree, and the receipt is signed by the board key.
+    let mut envelope = parse(&cell(&mut dump, "messages", last, 8));
+    set(&mut envelope, "sender", s(A));
+    let mut receipt = parse(&cell(&mut dump, "receipts", last, 2));
+    let Value::Object(members) = &mut receipt else {
+        panic!()
+    };
+    members.retain(|(k, _)| k != "sig");
+    set(&mut receipt, "sender", s(A));
+    set(&mut receipt, "envelope", s(&hash(&envelope)));
+    let receipt_hash = hash(&receipt);
+    let mut message = RECEIPT_DOMAIN.to_vec();
+    message.extend_from_slice(jcs::canonicalize(&receipt).unwrap().as_bytes());
+    let sig = SigningKey::from_bytes(&[7; 32]).sign(&message);
+    let Value::Object(members) = &mut receipt else {
+        panic!()
+    };
+    members.push(("sig".into(), s(&b64url(&sig.to_bytes()))));
+
+    let envelope_text = jcs::canonicalize(&envelope).unwrap();
+    set_cell(&mut dump, "messages", last, 1, s(A));
+    set_cell(&mut dump, "messages", last, 7, s(&hash(&envelope)));
+    set_cell(&mut dump, "messages", last, 8, s(&envelope_text));
+    let receipt_text = jcs::canonicalize(&receipt).unwrap();
+    set_cell(&mut dump, "receipts", last, 1, s(&receipt_hash));
+    set_cell(&mut dump, "receipts", last, 2, s(&receipt_text));
+    refuses_resigned(dump, "not a board.move naming this home");
+}
+
+#[test]
+fn an_imported_delivery_names_a_message() {
+    let (_, dump) = moved_with_state();
+    for seq in [i(0), i(99), Value::Null] {
+        let mut altered = dump.clone();
+        rows(&mut altered, "deliveries").push(Value::Array(vec![s("carol"), i(1), seq]));
+        resign(&mut altered, 7);
+        let (mut host, board) = new_home(7);
+        refused_because(
+            import(&mut host, &board, &altered, NEW).unwrap_err(),
+            "a delivery names a message that is not there",
+        );
+    }
+}
+
+#[test]
+fn an_import_counts_what_each_sender_stored() {
+    let (mut f, dump) = moved_with_state();
+    let usage = |host: &mut TestHost| {
+        host.sql(
+            "SELECT sender, stored_bytes FROM sender_usage ORDER BY sender",
+            &[],
+        )
+        .unwrap()
+    };
+    let before = usage(&mut f.host);
+    // Alice sent everything; the move is the board's own write.
+    assert_eq!(before.len(), 1);
+    let (mut host, board) = new_home(7);
+    import(&mut host, &board, &dump, NEW).unwrap();
+    assert_eq!(usage(&mut host), before);
+
+    tx(&mut host, |h| board.send(h, A, &parse(&msg("m9")))).unwrap();
+    let sent = host.admitted.last().unwrap();
+    assert_eq!(Some(sent.sender_stored_bytes), before[0][1].int());
+}
+
+#[test]
+fn a_board_can_move_and_be_exported_again() {
+    const THIRD: &str = "https://third.example/boards/01JF3Q2Z8X5V7W9Y0A1B2C3D4E";
+    let (_, dump) = moved_with_state();
+    let (mut host, board) = new_home(7);
+    import(&mut host, &board, &dump, NEW).unwrap();
+    let m = parse(&msg("m9"));
+    tx(&mut host, |h| board.send(h, A, &m)).unwrap();
+    tx(&mut host, |h| board.move_to(h, THIRD, None)).unwrap();
+    let again = tx(&mut host, |h| board.export(h)).unwrap();
+
+    // The second home takes only its own export, not the first one.
+    let (mut third, board) = new_home(7);
+    refused_because(
+        import(&mut third, &board, &dump, THIRD).unwrap_err(),
+        "naming this home",
+    );
+    import(&mut third, &board, &again, THIRD).unwrap();
 }

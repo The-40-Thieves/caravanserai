@@ -19,18 +19,24 @@ export interface BoardRpc {
   sweep(): Promise<Json>;
   /** The new home's locator once the board has moved, else null. Never loads the key. */
   moved(): Promise<string | null>;
-  /** The newest home record, canonical JSON; null for a board not hosted here. */
-  home(locator: string): Promise<string | null>;
+  /**
+   * The newest home record, canonical JSON; null for a board not hosted
+   * here. The first one is signed for `locator`; with none given, only a
+   * record already signed is returned.
+   */
+  home(locator?: string): Promise<string | null>;
   /**
    * On the new home, before the move: the key a board moving here is
-   * sealed to, `x25519:<base64url>` (F-11). Repeated, the same key.
+   * sealed to (F-11), with the largest export this home takes:
+   * `x25519:<base64url>;max-export=<bytes>`. Repeated, the same key.
    */
   prepareImport(): Promise<string>;
   /**
    * Move the board to `locator` (`from`: this home's own locator); the
    * export and record for the new home, and the seed sealed to `to` (the
    * new home's prepareImport() key) if the board has one. A board with a
-   * seed refuses to move without `to`. Repeated for the same locator
+   * seed refuses to move without `to`, and one whose export is too large to
+   * hand over, or larger than `to` says, refuses to move at all. Repeated for the same locator
    * before `releaseKey`, it exports again.
    */
   move(locator: string, from?: string, to?: string): Promise<{ export: string; record: string; sealedSeed?: string }>;

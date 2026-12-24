@@ -27,7 +27,7 @@ A backend hosts a board only if it can do everything the two existing hosts do. 
 
 ### A single writer with synchronous transactions
 
-- Every write to a board runs to completion before the next starts. A write that starts while another is in progress is refused with `reentrant_write`.
+- Every write to a board runs to completion before the next starts. A write that starts while another is in progress is refused with `reentrant_write`, and the one in progress is not disturbed. That covers a policy, a signer or a `beforeCommit` that calls back into the same board.
 - Each write is one transaction: it commits whole or not at all.
 - The core calls the store **synchronously** from inside wasm. Both hosts give it a SQLite store with two synchronous calls: run one SQL statement and return its rows, and run a function in one transaction. A store that can only answer asynchronously cannot run the core as it is built today.
 
@@ -37,11 +37,11 @@ Both hosts run the same core (`crates/core`, compiled to `caravanserai_core_wasm
 
 ### Policy inside the transaction
 
-Edge-kind policy, admission, the approval gate and peer policy run inside the write transaction and must not perform I/O that can yield. The token check runs before the transaction, and must fail closed with HTTP 503 when it cannot decide.
+Edge-kind policy, admission, the approval gate and peer policy run inside the write transaction and must not perform I/O that can yield. An admission policy answers `undefined` to admit, or a refusal with a whole number of milliseconds in `retry_after_ms`; any other answer, a promise included, fails the write with a host error. The token check runs before the transaction, and must fail closed with HTTP 503 when it cannot decide.
 
 ### A synchronous receipt signer
 
-Receipts are signed inside the commit transaction with the board key. The spec says it plainly: a host that cannot sign synchronously cannot be a home.
+Receipts are signed inside the commit transaction with the board key, and so is a move's export. The spec says it plainly: a host that cannot sign synchronously cannot be a home.
 
 ### Timers
 
@@ -59,8 +59,8 @@ A moved board must refuse every request except `/home` with `moved` before the t
 
 ### Moves
 
-The operator calls of [section 12.4](https://github.com/The-40-Thieves/caravanserai/blob/main/spec/v1.md#124-moving-a-board): export a board after `board.move`, import one after verifying its whole chain, and delete the old copy of the key.
+The operator calls of [section 12.4](https://github.com/The-40-Thieves/caravanserai/blob/main/spec/v1.md#124-moving-a-board): export a board after `board.move`, signed by the board key, import one after verifying that signature and its whole chain, and delete the old copy of the key.
 
 ### Conformance
 
-A backend is a host only once `@caravanserai/conformance` passes against it. Each existing host has a test file that builds a `HostDriver` and calls `runConformance`; a new backend would do the same.
+A backend is a host only once `@caravanserai/conformance` passes against it. Each existing host has a test file that builds a `HostDriver` and calls `runConformance`; a new backend would do the same. Some cases need an optional hook of the driver, such as a token restricted to one board (the optional members of `BoardHandle` in [`driver.ts`](https://github.com/The-40-Thieves/caravanserai/blob/main/packages/conformance/src/driver.ts)). A driver without the hook sees those cases reported as skipped, so check that none are.

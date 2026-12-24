@@ -6,25 +6,49 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
-import { callTool, HostFailure, TOOL_DEFINITIONS, type ToolHost } from "./tools";
+import { MAX_BODY_BYTES, readBody, type TokenResult, tooLarge, type Verified, verified } from "./request";
+import { callTool, envelopeBoard, onlyBoards, TOOL_DEFINITIONS, type ToolHost } from "./tools";
 
-/** The spec's agent_id grammar (section 2). `@board` and other board names never match. */
-const AGENT_ID = /^[A-Za-z0-9._:/+-][A-Za-z0-9._:@/+-]{0,255}$/;
+export { MAX_BODY_BYTES, type TokenResult, type Verified } from "./request";
 
-export interface McpOptions {
+/**
+ * The most bytes read of a request without a bearer token, which can only be
+ * told that a board moved or that it needs a token. Room for a `send` of the
+ * largest envelope (section 3.1).
+ */
+const MAX_TOKENLESS_BODY_BYTES = 512 * 1024;
+
+export type McpOptions = {
   host: ToolHost;
   /**
-   * The token check (section 14): the agent id for a bearer token, or
-   * undefined to refuse; throw when the check itself fails. Standalone
-   * defaults: `authenticate` in @caravanserai/standalone/tokens.
+   * Called when `authenticate` throws ("token check", the request gets a
+   * 503) or the host fails a tool call ("call", the client gets an internal
+   * error with a fixed message). Default: console.error.
    */
-  authenticate: (token: string) => string | undefined | Promise<string | undefined>;
-  /** Called when `authenticate` throws (the request gets a 503). Default: console.error. */
-  onError?: (error: unknown) => void;
+  onError?: (error: unknown, during: "token check" | "call") => void;
   /** Server name and version reported in the MCP handshake. */
   name?: string;
   version?: string;
-}
+} & (
+  | {
+      /** The one board this handler serves: a call naming another is refused with `wrong_board`. */
+      board: string;
+      /** The token check, as below, told the board. A token accepted only for other boards is refused. */
+      authenticate: (token: string, board: string) => TokenResult | Promise<TokenResult>;
+    }
+  | {
+      board?: undefined;
+      /**
+       * The token check (section 14): the agent id for a bearer token, or
+       * what the check verified, or undefined to refuse; throw when the
+       * check itself fails. A token accepted for some boards only acts on
+       * those: a call naming another is refused with `wrong_board`.
+       * Standalone defaults: `authenticate` in
+       * @caravanserai/standalone/tokens.
+       */
+      authenticate: (token: string) => TokenResult | Promise<TokenResult>;
+    }
+);
 
 const DEFAULT_INFO = { name: "caravanserai", version: "1" } as const;
 
@@ -38,8 +62,15 @@ function unauthenticated(message: string): Response {
 /**
  * The MCP server for one authenticated agent. The tools are registered as raw
  * handlers so their JSON Schemas are the spec's own, not converted from zod.
+ * `onError` gets every host failure; the client gets a fixed message, as the
+ * failure's text can carry internals (paths, SQL).
  */
-export function toolServer(host: ToolHost, agent: string, info: { name: string; version: string } = DEFAULT_INFO): McpServer {
+export function toolServer(
+  host: ToolHost,
+  agent: string,
+  info: { name: string; version: string } = DEFAULT_INFO,
+  onError: (error: unknown) => void = (e) => console.error("MCP tool call failed", e),
+): McpServer {
   const mcp = new McpServer(info, { capabilities: { tools: {} } });
   const server = mcp.server;
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [...TOOL_DEFINITIONS] }));
@@ -51,85 +82,125 @@ export function toolServer(host: ToolHost, agent: string, info: { name: string; 
     } catch (e) {
       // A host failure is not a refusal of the call: report it as an
       // internal error so a client retries rather than treating it as final.
-      if (e instanceof HostFailure) throw new Error(`board host failed: ${e.message}`);
-      throw e;
+      onError(e);
+      throw new Error("the board is unavailable");
     }
   });
   return mcp;
 }
 
 /**
- * The boards a request's tool calls name. The board is not in the URL (one
- * endpoint serves every board), so it is read from the JSON-RPC body: each
- * `tools/call` (a single message or any member of a batch) names it in
- * `arguments.board`, or for `send` in `arguments.envelope.board`. Other
- * messages (initialize, tools/list) name none.
+ * The boards a request's tool calls name. One endpoint can serve every
+ * board, so the board is read from the JSON-RPC body: each `tools/call` (a
+ * single message or any member of a batch) names it in `arguments.board`, or
+ * for `send` in `arguments.envelope.board`. Other messages (initialize,
+ * tools/list) name none.
  */
-async function namedBoards(req: Request): Promise<string[]> {
-  let body: unknown;
-  try {
-    body = await req.clone().json();
-  } catch {
-    return [];
-  }
+function namedBoards(body: unknown): string[] {
   const boards: string[] = [];
   for (const m of Array.isArray(body) ? body : [body]) {
     if (m === null || typeof m !== "object" || (m as { method?: unknown }).method !== "tools/call") continue;
     const params = (m as { params?: { name?: unknown; arguments?: unknown } }).params;
     const args = params?.arguments as Record<string, unknown> | undefined;
     if (args === null || typeof args !== "object") continue;
-    if (typeof args.board === "string") boards.push(args.board);
-    else if (params?.name === "send") {
-      let envelope = args.envelope;
-      if (typeof envelope === "string") {
-        try {
-          envelope = JSON.parse(envelope);
-        } catch {
-          continue;
-        }
-      }
-      const board = (envelope as { board?: unknown } | null)?.board;
-      if (typeof board === "string") boards.push(board);
-    }
+    const board = typeof args.board === "string" ? args.board : params?.name === "send" ? envelopeBoard(args.envelope) : undefined;
+    if (typeof board === "string") boards.push(board);
   }
   return boards;
 }
 
-/** A fetch handler serving the MCP endpoint. Mount it at your MCP path. */
-export function mcpHandler(options: McpOptions): (req: Request) => Promise<Response> {
-  const info = { name: options.name ?? DEFAULT_INFO.name, version: options.version ?? DEFAULT_INFO.version };
-  return async (req) => {
-    // Section 10 step 1: a call to a moved board is answered with `moved`
-    // before the token check, so any caller learns where the board went.
-    if (options.host.moved && req.method === "POST") {
-      for (const board of await namedBoards(req)) {
-        const home = await options.host.moved(board);
-        if (home !== undefined) {
-          return Response.json({ error: "moved", message: `board ${board} has moved`, details: { home } }, { status: 409 });
-        }
+/** A JSON string that is a board id, in the body itself or in an envelope given as text. */
+const BOARD_STRING = /"([0-9A-HJKMNP-TV-Z]{26})\\?"/g;
+
+/** A request body, parsed at most once, and only when asked for. */
+class Body {
+  #parsed: { value: unknown } | undefined;
+
+  constructor(readonly text: string) {}
+
+  /** The parsed body; null, which is no JSON-RPC message, for text that is not JSON. */
+  get value(): unknown {
+    if (!this.#parsed) {
+      try {
+        this.#parsed = { value: JSON.parse(this.text) };
+      } catch {
+        this.#parsed = { value: null };
       }
     }
-    const header = req.headers.get("authorization") ?? "";
-    const match = /^Bearer[ \t]+(\S+)[ \t]*$/i.exec(header);
-    if (!match) return unauthenticated("a bearer token is required");
-    let agent: string | undefined;
+    return this.#parsed.value;
+  }
+}
+
+/**
+ * The first board the request's calls name that has moved, and where to.
+ * The body is parsed only on a host with moved boards, and then only if one
+ * of their ids is somewhere in its text or the text holds a \u escape, which
+ * could spell one: a caller nobody has checked yet costs one scan of it, or
+ * at most one parse.
+ */
+async function movedBoard(host: ToolHost, body: Body): Promise<[board: string, home: string] | undefined> {
+  if (!host.moved || host.anyMoved?.() === false) return undefined;
+  if (!body.text.includes("\\u")) {
+    let named = false;
+    for (const id of new Set([...body.text.matchAll(BOARD_STRING)].map((m) => m[1]!))) named ||= (await host.moved(id)) !== undefined;
+    if (!named) return undefined;
+  }
+  for (const board of new Set(namedBoards(body.value))) {
+    const home = await host.moved(board);
+    if (home !== undefined) return [board, home];
+  }
+  return undefined;
+}
+
+/** A fetch handler serving the MCP endpoint. Mount it at your MCP path. */
+export function mcpHandler(options: McpOptions): (req: Request) => Promise<Response> {
+  const { host, board } = options;
+  const info = { name: options.name ?? DEFAULT_INFO.name, version: options.version ?? DEFAULT_INFO.version };
+  const report = (e: unknown, during: "token check" | "call") => {
     try {
-      agent = await options.authenticate(match[1]!);
+      (options.onError ?? ((err, what) => console.error(`MCP ${what} failed`, err)))(e, during);
+    } catch {
+      // A broken reporter must not turn the answer into a failed request.
+    }
+  };
+  return async (req) => {
+    const token = /^Bearer[ \t]+(\S+)[ \t]*$/i.exec(req.headers.get("authorization") ?? "")?.[1];
+    let body: Body | undefined;
+    if (req.method === "POST") {
+      const limit = token === undefined ? MAX_TOKENLESS_BODY_BYTES : MAX_BODY_BYTES;
+      // A body that breaks off is no JSON-RPC message; the transport says so.
+      const text = await readBody(req, limit).catch(() => "");
+      if (text === undefined) return tooLarge(limit);
+      body = new Body(text);
+    }
+    // Section 10 step 1: a call to a moved board is answered with `moved`
+    // before the token check, so any caller learns where the board went.
+    let moved: [board: string, home: string] | undefined;
+    if (board !== undefined) {
+      const home = await host.moved?.(board);
+      if (home !== undefined) moved = [board, home];
+    } else if (body) {
+      moved = await movedBoard(host, body);
+    }
+    if (moved) {
+      return Response.json({ error: "moved", message: `board ${moved[0]} has moved`, details: { home: moved[1] } }, { status: 409 });
+    }
+    if (token === undefined) return unauthenticated("a bearer token is required");
+    let who: Verified | undefined;
+    try {
+      who = verified(await (options.board === undefined ? options.authenticate(token) : options.authenticate(token, options.board)), board);
     } catch (e) {
       // A check that failed (an unreachable JWKS, say) says nothing about
       // the token: fail closed with 503, not a 401 that would send the
       // client off to get a new token.
-      try {
-        (options.onError ?? ((err) => console.error("token check failed", err)))(e);
-      } catch {
-        // A broken reporter must not turn the 503 into a failed request.
-      }
+      report(e, "token check");
       // Section 14: the body of this 503 is host-defined.
       return Response.json({ error: "unavailable", message: "token check failed" }, { status: 503 });
     }
-    if (agent === undefined || !AGENT_ID.test(agent)) return unauthenticated("token refused");
+    if (who === undefined) return unauthenticated("token refused");
 
-    const server = toolServer(options.host, agent, info);
+    const boards = board !== undefined ? [board] : who.boards;
+    const server = toolServer(boards ? onlyBoards(host, boards) : host, who.agent, info, (e) => report(e, "call"));
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       // Answer with plain JSON: no call streams progress.
@@ -137,7 +208,7 @@ export function mcpHandler(options: McpOptions): (req: Request) => Promise<Respo
     });
     await server.connect(transport);
     try {
-      return await transport.handleRequest(req);
+      return await transport.handleRequest(req, body && { parsedBody: body.value });
     } finally {
       // Stateless: this pair served its one request.
       void server.close();

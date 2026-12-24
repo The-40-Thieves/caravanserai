@@ -121,15 +121,21 @@ pub struct Envelope {
     pub card_id: Option<String>,
     pub generation: Option<i64>,
     pub lease_epoch: Option<i64>,
-    pub payload: Value,
 }
 
 impl Envelope {
+    /// A member of the payload, read from `stored` so the payload is held once.
+    pub fn payload_get(&self, name: &str) -> Option<&Value> {
+        get(&self.stored, "payload").and_then(|p| get(p, name))
+    }
     pub fn payload_str(&self, name: &str) -> Option<&str> {
-        crate::json::get_str(&self.payload, name)
+        match self.payload_get(name) {
+            Some(Value::String(s)) => Some(s),
+            _ => None,
+        }
     }
     pub fn payload_int(&self, name: &str) -> Option<i64> {
-        get(&self.payload, name).and_then(as_int)
+        self.payload_get(name).and_then(as_int)
     }
 }
 
@@ -164,9 +170,7 @@ fn is_party(s: &str) -> bool {
 /// subject, or `@board` for board-generated envelopes).
 pub fn validate(board: &str, agent: &str, envelope: &Value) -> Result<Envelope, Refusal> {
     // 2a. plain JSON
-    jcs::check_plain(envelope).map_err(|r| {
-        Refusal::new("not_plain_json", "envelope is not plain JSON").detail("reason", r.as_str())
-    })?;
+    jcs::check_plain(envelope).map_err(not_plain)?;
 
     // 2b. version, checked before anything else in the envelope
     if get(envelope, "v").and_then(as_int) != Some(crate::VERSION) {
@@ -182,25 +186,25 @@ pub fn validate(board: &str, agent: &str, envelope: &Value) -> Result<Envelope, 
     };
 
     // 2c. size of the stored envelope
-    let mut stored_members = members.clone();
+    let mut stored_members = Vec::with_capacity(members.len() + 1);
+    stored_members.extend_from_slice(members);
     if !members.iter().any(|(k, _)| k == "sender") {
         stored_members.push(("sender".to_owned(), Value::String(agent.to_owned())));
     }
     let stored = Value::Object(stored_members);
     let canonical = canonical(&stored);
     if canonical.len() > MAX_ENVELOPE_BYTES {
-        return Err(Refusal::new("too_large", "stored envelope is too large")
-            .detail("limit", MAX_ENVELOPE_BYTES as i64));
+        return Err(too_large());
     }
 
     // 2d. shape
-    let env = shape(&stored, agent == BOARD)?;
+    let shape = shape(&stored, agent == BOARD)?;
 
     // 2e. board, 2f. sender
     if get_s(&stored, "board") != board {
         return Err(Refusal::new("wrong_board", "envelope is for another board"));
     }
-    if env.sender != agent {
+    if shape.sender != agent {
         return Err(Refusal::new(
             "sender_mismatch",
             "sender is not the authenticated agent",
@@ -211,8 +215,38 @@ pub fn validate(board: &str, agent: &str, envelope: &Value) -> Result<Envelope, 
     Ok(Envelope {
         canonical,
         hash,
-        ..env
+        sender: shape.sender,
+        message_id: shape.message_id,
+        recipient: shape.recipient,
+        kind: shape.kind,
+        reply_to: shape.reply_to,
+        card_id: shape.card_id,
+        generation: shape.generation,
+        lease_epoch: shape.lease_epoch,
+        stored,
     })
+}
+
+/// The `too_large` refusal for an envelope over [`MAX_ENVELOPE_BYTES`].
+fn too_large() -> Refusal {
+    Refusal::new("too_large", "stored envelope is too large")
+        .detail("limit", MAX_ENVELOPE_BYTES as i64)
+}
+
+/// Read an envelope's raw JSON text for [`crate::Board::send`] or
+/// [`crate::Board::forward`]. Parsing stops, as `too_large`, as soon as the
+/// canonical form has to exceed [`MAX_ENVELOPE_BYTES`], so a text far over
+/// the limit is never held as a value. Filling in `sender` only adds bytes,
+/// so nothing that would fit is refused here.
+pub fn parse_envelope(text: &str) -> Result<Value, Refusal> {
+    jcs::parse_bounded(text.as_bytes(), MAX_ENVELOPE_BYTES).map_err(|e| match e {
+        jcs::Bounded::TooLarge => too_large(),
+        jcs::Bounded::NotPlain(r) => not_plain(r),
+    })
+}
+
+fn not_plain(r: jcs::Refusal) -> Refusal {
+    Refusal::new("not_plain_json", "envelope is not plain JSON").detail("reason", r.as_str())
 }
 
 fn get_s<'a>(v: &'a Value, name: &str) -> &'a str {
@@ -288,7 +322,19 @@ fn integer(v: &Value, path: &str, name: &str, min: i64, max: i64) -> Result<Opti
 
 const MAX: i64 = 9_007_199_254_740_991;
 
-fn shape(stored: &Value, board_generated: bool) -> Result<Envelope, Refusal> {
+/// The members of a shape-checked envelope that [`Envelope`] keeps on their own.
+struct Shape {
+    sender: String,
+    message_id: String,
+    recipient: String,
+    kind: Kind,
+    reply_to: Option<String>,
+    card_id: Option<String>,
+    generation: Option<i64>,
+    lease_epoch: Option<i64>,
+}
+
+fn shape(stored: &Value, board_generated: bool) -> Result<Shape, Refusal> {
     only(
         stored,
         "",
@@ -396,10 +442,7 @@ fn shape(stored: &Value, board_generated: bool) -> Result<Envelope, Refusal> {
 
     payload_shape(kind, payload)?;
 
-    Ok(Envelope {
-        stored: stored.clone(),
-        canonical: String::new(),
-        hash: String::new(),
+    Ok(Shape {
         sender: sender.to_owned(),
         message_id: message_id.to_owned(),
         recipient: recipient.to_owned(),
@@ -408,7 +451,6 @@ fn shape(stored: &Value, board_generated: bool) -> Result<Envelope, Refusal> {
         card_id,
         generation,
         lease_epoch,
-        payload: payload.clone(),
     })
 }
 
@@ -464,7 +506,11 @@ fn payload_shape(kind: Kind, p: &Value) -> Result<(), Refusal> {
                         }
                         only(item, &path, &["card", "on_failure"])?;
                         required(string(item, &path, "card", is_id)?, &format!("{path}/card"))?;
-                        string(item, &path, "on_failure", |s| s == "block" || s == "cancel")?;
+                        // Only card.link has a default for this.
+                        required(
+                            string(item, &path, "on_failure", |s| s == "block" || s == "cancel")?,
+                            &format!("{path}/on_failure"),
+                        )?;
                     }
                     Ok(())
                 }

@@ -14,8 +14,10 @@ export interface Host {
   now(): number;
   edge(sender: string, recipient: string, action: string): boolean;
   /**
-   * Admission (section 7 step 5): undefined to admit; a retry delay in ms,
-   * or one with the name of the limit, to refuse with `rate_limited`.
+   * Admission (section 7 step 5): undefined to admit; a retry delay in whole
+   * ms, or one with the name of the limit (1 to 64 bytes), to refuse with
+   * `rate_limited`. Anything else, a promise or `null` included, admits
+   * nothing: the write fails with a host error.
    */
   admit(request: AdmitRequest): number | Limited | undefined;
   approve(stored: unknown): { approval: "allow" | "deny" } | { approval: "hold"; ref: string };
@@ -24,7 +26,9 @@ export interface Host {
    * Ed25519 signature by the board key over exactly these bytes (the section
    * 8.3 domain prefix and the canonical receipt body). Only called for boards
    * opened with `key`; the core verifies the signature before it stores the
-   * receipt, and a failure rolls the write back.
+   * receipt, and a failure rolls the write back. Home records (section 12.3)
+   * and move exports (section 12.4) are signed the same way, each under its
+   * own domain prefix.
    */
   sign?(message: Uint8Array): Uint8Array;
   /**
@@ -67,6 +71,23 @@ function fromB64url(text: string): Uint8Array {
   return Uint8Array.from(bin, (c) => c.charCodeAt(0));
 }
 
+/**
+ * The wire form of an admission answer. Checked before it is serialized,
+ * because JSON drops `undefined` and turns NaN into null: a refusal that
+ * lost its delay must not read as an admission.
+ */
+function admitAnswer(out: unknown): Json {
+  if (out === undefined) return { admit: true };
+  const refusal: Partial<Limited> | undefined =
+    typeof out === "number" ? { retry_after_ms: out } : out !== null && typeof out === "object" ? out : undefined;
+  if (!refusal || !("retry_after_ms" in refusal)) throw new Error("host sent a malformed admission answer");
+  const { retry_after_ms, limit } = refusal;
+  if (!Number.isSafeInteger(retry_after_ms) || (retry_after_ms as number) < 0) throw new Error("host sent a malformed retry_after_ms");
+  if (limit === undefined) return { retry_after_ms };
+  if (typeof limit !== "string") throw new Error("host sent a malformed limit");
+  return { retry_after_ms, limit };
+}
+
 function hostAnswer(host: Host, req: Json): Json {
   if ("sql" in req) return { rows: host.sql(req.sql as string, req.params as SqlValue[]) };
   if ("now" in req) return { now: host.now() };
@@ -78,11 +99,7 @@ function hostAnswer(host: Host, req: Json): Json {
     const [m, a] = req.peer as [string, string];
     return { allow: host.peer?.(m, a) === true };
   }
-  if ("admit" in req) {
-    const out = host.admit(req.admit as AdmitRequest);
-    if (out === undefined) return {};
-    return typeof out === "number" ? { retry_after_ms: out } : { retry_after_ms: out.retry_after_ms, limit: out.limit };
-  }
+  if ("admit" in req) return admitAnswer(host.admit(req.admit as AdmitRequest));
   if ("approve" in req) return host.approve(req.approve);
   if ("sign" in req) {
     if (!host.sign) return { error: "host has no receipt signer" };
@@ -91,12 +108,28 @@ function hostAnswer(host: Host, req: Json): Json {
   return { error: "unknown host request" };
 }
 
-/** One instance of the core. Not reentrant: one call at a time. */
+/** The core's own answer to a write inside another one (spec/v1.md section 7). */
+export function reentrantWrite(): Json {
+  return { error: "reentrant_write", message: "another write on this board is in progress", status: 500 };
+}
+
+/**
+ * One instance of the core, for one board. Not reentrant: one call at a time,
+ * and a call made while another runs (from a host callback) is refused with
+ * `reentrant_write`, leaving the running one as it was.
+ */
 export class Core {
-  #exports!: Exports;
+  readonly #module: WebAssembly.Module;
+  /** The live instance; undefined after a call threw, until the next call. */
+  #exports: Exports | undefined;
+  /** The last `open` that succeeded, to open a replacement instance with. */
+  #opened: string | undefined;
   #host: Host | undefined;
 
-  private constructor() {}
+  private constructor(module: WebAssembly.Module) {
+    this.#module = module;
+    this.#exports = this.#instantiate();
+  }
 
   /**
    * Compile (if given bytes) and instantiate. Bytes need run-time
@@ -117,50 +150,78 @@ export class Core {
    * many boards compiles the core a single time.
    */
   static fromModule(module: WebAssembly.Module): Core {
-    const core = new Core();
-    const imports = { env: { host: (ptr: number, len: number) => core.#onHost(ptr, len) } };
-    core.#exports = new WebAssembly.Instance(module, imports).exports as unknown as Exports;
-    return core;
+    return new Core(module);
   }
 
-  /** Send one request; `host` serves every callback made while it runs. */
+  #instantiate(): Exports {
+    // An instance only ever calls back while it runs a call, so its own
+    // exports are the ones to answer through.
+    const exports: Exports = new WebAssembly.Instance(this.#module, {
+      env: { host: (ptr: number, len: number) => this.#onHost(exports, ptr, len) },
+    }).exports as unknown as Exports;
+    return exports;
+  }
+
+  /**
+   * Send one request; `host` serves every callback made while it runs.
+   *
+   * A call that throws (a trap in the core, or memory it could not get) is a
+   * bug, and it skipped the core's own cleanup: the instance still counts a
+   * write as running. The throw reaches the caller, so its transaction rolls
+   * back, and the next call gets a new instance with the same board open.
+   * The board's state is in its store, so nothing is lost with the old one.
+   */
   call(host: Host, request: Json): Json {
+    if (this.#host) return reentrantWrite();
+    const text = JSON.stringify(request);
     this.#host = host;
     try {
-      const out = this.#exports.call(...this.#write(JSON.stringify(request)));
-      return JSON.parse(this.#take(out)) as Json;
+      if (!this.#exports) {
+        const fresh = this.#instantiate();
+        if (this.#opened !== undefined) this.#ask(fresh, this.#opened);
+        this.#exports = fresh;
+      }
+      const answer = this.#ask(this.#exports, text);
+      if (request.op === "open" && "ok" in answer) this.#opened = text;
+      return answer;
+    } catch (e) {
+      this.#exports = undefined;
+      throw e;
     } finally {
       this.#host = undefined;
     }
   }
 
-  #write(text: string): [number, number] {
+  #ask(exports: Exports, text: string): Json {
+    const packed = exports.call(...this.#write(exports, text));
+    const ptr = Number(packed >> 32n);
+    const len = Number(packed & 0xffffffffn);
+    const out = decoder.decode(new Uint8Array(exports.memory.buffer, ptr, len).slice());
+    exports.dealloc(ptr, len);
+    return JSON.parse(out) as Json;
+  }
+
+  #write(exports: Exports, text: string): [number, number] {
     const bytes = encoder.encode(text);
-    const ptr = this.#exports.alloc(bytes.length);
+    const ptr = exports.alloc(bytes.length);
     // alloc may grow memory, so take the buffer after it.
-    new Uint8Array(this.#exports.memory.buffer, ptr, bytes.length).set(bytes);
+    new Uint8Array(exports.memory.buffer, ptr, bytes.length).set(bytes);
     return [ptr, bytes.length];
   }
 
-  #take(packed: bigint): string {
-    const ptr = Number(packed >> 32n);
-    const len = Number(packed & 0xffffffffn);
-    const text = decoder.decode(new Uint8Array(this.#exports.memory.buffer, ptr, len).slice());
-    this.#exports.dealloc(ptr, len);
-    return text;
-  }
-
-  #onHost(ptr: number, len: number): bigint {
+  #onHost(exports: Exports, ptr: number, len: number): bigint {
     // The core owns the request buffer and frees it; we own the response until it takes it.
-    const req = decoder.decode(new Uint8Array(this.#exports.memory.buffer, ptr, len).slice());
-    let answer: Json;
+    const req = decoder.decode(new Uint8Array(exports.memory.buffer, ptr, len).slice());
+    let answer: string;
     try {
       if (!this.#host) throw new Error("host called outside a call");
-      answer = hostAnswer(this.#host, JSON.parse(req) as Json);
+      // Serialized inside the try: an answer JSON cannot hold (a bigint, a
+      // cycle) is a failed host call like any other.
+      answer = JSON.stringify(hostAnswer(this.#host, JSON.parse(req) as Json));
     } catch (e) {
-      answer = { error: e instanceof Error ? e.message : String(e) };
+      answer = JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
     }
-    const [p, l] = this.#write(JSON.stringify(answer));
+    const [p, l] = this.#write(exports, answer);
     return (BigInt(p) << 32n) | BigInt(l);
   }
 }

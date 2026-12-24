@@ -5,6 +5,9 @@
     "": {
       "name": "caravanserai",
       "devDependencies": {
+        "@caravanserai/core": "workspace:*",
+        "@caravanserai/standalone": "workspace:*",
+        "@caravanserai/worker": "workspace:*",
         "@types/bun": "1.4.5",
         "typescript": "5.9.3",
         "yaml": "2.9.1",

@@ -17,9 +17,10 @@
 //! names an agent with [`Board::query`]. Both ask peer policy
 //! ([`Host::peer`]) first.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::envelope::{is_agent_id, is_board_id, is_key_id};
+use crate::envelope::{is_agent_id, is_board_id, is_id, is_key_id};
+use crate::error::CODES;
 use crate::json::{as_int, canonical, get, get_str, obj, s};
 use crate::receipt::{RECEIPT_DOMAIN, b64url, b64url_decode};
 use crate::write::WakeEvent;
@@ -327,12 +328,13 @@ fn shape(msg: impl Into<String>) -> Dropped {
 }
 
 /// A refusal as carried in a `result` or `answer`: `error`, `message`, and
-/// an optional `details` object.
+/// an optional `details` object. `error` is a section 10 code: a new one
+/// needs a new `v` (section 15), so no version 1 frame carries another.
 fn is_error(v: &Value) -> bool {
     let Some(names) = names(v) else { return false };
     let known = names == ["error", "message"] || names == ["details", "error", "message"];
     known
-        && get_str(v, "error").is_some()
+        && get_str(v, "error").is_some_and(|code| CODES.iter().any(|(c, _)| *c == code))
         && get_str(v, "message").is_some()
         && get(v, "details").is_none_or(|d| matches!(d, Value::Object(_)))
 }
@@ -391,8 +393,15 @@ fn check_body(kind: FrameType, body: &Value) -> std::result::Result<(), Dropped>
             if !get_str(body, "agent").is_some_and(is_agent_id) {
                 return Err(shape("agent is not an agent_id"));
             }
-            if !matches!(get(body, "args"), Some(Value::Object(_))) {
+            let Some(Value::Object(args)) = get(body, "args") else {
                 return Err(shape("args is not an object"));
+            };
+            // No tool takes a nested argument. The home answers the rest.
+            if args
+                .iter()
+                .any(|(_, v)| matches!(v, Value::Object(_) | Value::Array(_)))
+            {
+                return Err(shape("args is nested"));
             }
             Ok(())
         }
@@ -507,6 +516,27 @@ fn verifying_key(key_id: &str) -> Option<VerifyingKey> {
 /// rate never reaches it.
 pub const MAX_SEEN_PER_PEER: usize = 120_400;
 
+/// The most ids [`Seen`] keeps for all the machines the receiver does not
+/// know, together: 20 frames per second for all of [`SEEN_MS`], a burst of
+/// 40, and 32 frames that were still being read when the window began.
+pub const MAX_SEEN_UNKNOWN: usize = 12_072;
+
+/// How far behind the newest time it was given [`Seen`] may be asked before
+/// it takes the clock to have been set back. Threads that read the clock and
+/// then wait for the table differ by less.
+const CLOCK_STEP_MS: i64 = 1_000;
+
+/// Whose room an id takes in [`Seen`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Room {
+    /// The peer's own.
+    Peer,
+    /// The one part all unknown machines share.
+    Unknown,
+    /// None: a reply to this machine's own request.
+    Reply,
+}
+
 /// Check 6: the `(from, id)` pairs a receiver has accepted in the last
 /// [`SEEN_MS`]. A frame whose id is older than that already fails check 5.
 ///
@@ -514,15 +544,31 @@ pub const MAX_SEEN_PER_PEER: usize = 120_400;
 /// frames are dropped until old ids leave the window. No id leaves early:
 /// its frame could then be replayed.
 ///
+/// Machines the receiver does not know share [`MAX_SEEN_UNKNOWN`] ids, so
+/// many new keys take no more memory than one: see [`Seen::insert_unknown`].
 /// Replies to this machine's own requests are remembered too, but do not
-/// count towards the cap: see [`Seen::insert_reply`].
+/// count towards a cap: see [`Seen::insert_reply`].
+///
+/// The times are the same clock's as check 5's. When it is set back, check 5
+/// takes the ids from before again once the clock gets there, so they stay
+/// until it has passed them. They no longer count towards a cap: else a full
+/// table would refuse every new id until then.
 #[derive(Debug, Default)]
 pub struct Seen {
     set: HashSet<(String, String)>,
-    /// `(at, counted, from, id)`, oldest first.
-    order: VecDeque<(i64, bool, String, String)>,
-    /// Counted ids held per peer. A peer with none has no entry.
+    /// `(epoch, room, from, id)` by the time it came and a number, so what
+    /// leaves the window first is first, whatever the clock did.
+    order: BTreeMap<(i64, u64), (u64, Room, String, String)>,
+    next: u64,
+    /// Ids held in each peer's own room. A peer with none has no entry.
     held: HashMap<String, usize>,
+    /// Ids held for unknown machines.
+    unknown: usize,
+    /// How often the clock was set back. `held` and `unknown` count only the
+    /// ids that came since the last time.
+    epoch: u64,
+    /// The newest time in this epoch.
+    latest: i64,
 }
 
 impl Seen {
@@ -537,7 +583,7 @@ impl Seen {
         if self.held.get(from).is_some_and(|n| *n >= MAX_SEEN_PER_PEER) {
             return false;
         }
-        if !self.record(from, id, now, true) {
+        if !self.record(from, id, now, Room::Peer) {
             return false;
         }
         *self.held.entry(from.to_owned()).or_default() += 1;
@@ -550,15 +596,31 @@ impl Seen {
     /// table is full can still answer.
     pub fn insert_reply(&mut self, from: &str, id: &str, now: i64) -> bool {
         self.expire(now);
-        self.record(from, id, now, false)
+        self.record(from, id, now, Room::Reply)
     }
 
-    fn record(&mut self, from: &str, id: &str, now: i64, counted: bool) -> bool {
+    /// [`Seen::insert`] for a machine the receiver does not know. `false`
+    /// also when such machines together hold [`MAX_SEEN_UNKNOWN`] ids.
+    pub fn insert_unknown(&mut self, from: &str, id: &str, now: i64) -> bool {
+        self.expire(now);
+        let full = self.unknown >= MAX_SEEN_UNKNOWN
+            || self.held.get(from).is_some_and(|n| *n >= MAX_SEEN_PER_PEER);
+        if full || !self.record(from, id, now, Room::Unknown) {
+            return false;
+        }
+        self.unknown += 1;
+        true
+    }
+
+    fn record(&mut self, from: &str, id: &str, now: i64, room: Room) -> bool {
         if !self.set.insert((from.to_owned(), id.to_owned())) {
             return false;
         }
-        self.order
-            .push_back((now, counted, from.to_owned(), id.to_owned()));
+        self.order.insert(
+            (now, self.next),
+            (self.epoch, room, from.to_owned(), id.to_owned()),
+        );
+        self.next += 1;
         true
     }
 
@@ -566,25 +628,37 @@ impl Seen {
     /// frames arrive; a receiver also calls it on a timer, so a flood's ids
     /// do not stay in memory once the frames stop.
     pub fn expire(&mut self, now: i64) {
-        while let Some((at, ..)) = self.order.front() {
+        if now + CLOCK_STEP_MS < self.latest {
+            self.epoch += 1;
+            self.held.clear();
+            self.unknown = 0;
+            self.latest = now;
+        }
+        self.latest = self.latest.max(now);
+        while let Some(first) = self.order.first_entry() {
             // Kept through exactly SEEN_MS: an id dated FRAME_SKEW_MS ahead
             // still passes check 5 at that moment.
-            if now - *at <= SEEN_MS {
+            if now - first.key().0 <= SEEN_MS {
                 break;
             }
-            if let Some((_, counted, f, i)) = self.order.pop_front() {
-                if let Some(n) = self.held.get_mut(&f).filter(|_| counted) {
-                    *n -= 1;
-                    if *n == 0 {
-                        self.held.remove(&f);
+            let (epoch, room, f, i) = first.remove();
+            match room {
+                _ if epoch != self.epoch => {}
+                Room::Peer => {
+                    if let Some(n) = self.held.get_mut(&f) {
+                        *n -= 1;
+                        if *n == 0 {
+                            self.held.remove(&f);
+                        }
                     }
                 }
-                self.set.remove(&(f, i));
+                Room::Unknown => self.unknown -= 1,
+                Room::Reply => {}
             }
+            self.set.remove(&(f, i));
         }
         if self.set.capacity() > 4 * self.set.len().max(64) {
             self.set.shrink_to_fit();
-            self.order.shrink_to_fit();
             self.held.shrink_to_fit();
         }
     }
@@ -629,26 +703,84 @@ pub fn verify_receipt(
         .map_err(|_| "bad signature".to_owned())
 }
 
-/// The signature half of check 8, for a `result` or `answer` the transport
-/// has already matched to a request it sent to `frame.from`: a receipt
-/// must verify against the board key, and so must a home record answered
-/// to a `home` query (`home_query`). An error reply needs no signature.
+/// Exactly these members, in name order.
+fn has_members(v: &Value, members: &[&str]) -> bool {
+    names(v).as_deref() == Some(members)
+}
+
+fn at_least(v: &Value, name: &str, least: i64) -> bool {
+    get(v, name).and_then(as_int).is_some_and(|i| i >= least)
+}
+
+/// Whether `result` is what `tool` returns (section 11). An inbox item's
+/// envelope and receipt are only checked to be objects here: whoever reads
+/// them runs the receipt checks (section 8.5).
+fn is_output(tool: QueryTool, result: &Value) -> bool {
+    let epoch = || get_str(result, "epoch").is_some_and(is_board_id);
+    let every = |name: &str, ok: fn(&Value) -> bool| match get(result, name) {
+        Some(Value::Array(items)) => items.iter().all(ok),
+        _ => false,
+    };
+    match tool {
+        QueryTool::Inbox => {
+            has_members(result, &["cursor", "epoch", "items"])
+                && epoch()
+                && at_least(result, "cursor", 0)
+                && every("items", |i| {
+                    let object = |name| matches!(get(i, name), Some(Value::Object(_)));
+                    has_members(i, &["dseq", "envelope", "receipt"])
+                        && at_least(i, "dseq", 1)
+                        && object("envelope")
+                        && object("receipt")
+                })
+        }
+        QueryTool::Ack => {
+            has_members(result, &["cursor", "epoch"]) && epoch() && at_least(result, "cursor", 0)
+        }
+        QueryTool::Ready => {
+            has_members(result, &["cards"])
+                && every("cards", |c| {
+                    has_members(c, &["generation", "id", "owner", "title"])
+                        && get_str(c, "id").is_some_and(is_id)
+                        && at_least(c, "generation", 1)
+                        && get_str(c, "title").is_some()
+                        && get_str(c, "owner").is_some_and(is_agent_id)
+                })
+        }
+        QueryTool::Home => false,
+    }
+}
+
+/// The rest of check 8, for a `result` or `answer` the transport has already
+/// matched to a request it sent to `frame.from`. `asked` is the query's
+/// tool, `None` for a forward. A receipt must verify against the board key,
+/// and so must a home record answered to a `home` query. Any other answer
+/// must be what the tool asked returns. An error reply needs no signature.
 pub fn verify_reply(
     frame: &Frame,
     board_key: &str,
-    home_query: bool,
+    asked: Option<QueryTool>,
 ) -> std::result::Result<(), Dropped> {
     let check = |r: std::result::Result<(), String>| r.map_err(|e| Dropped::new(8, e));
-    match (frame.kind, frame.reply()) {
-        (_, Some(Err(_))) => Ok(()),
-        (FrameType::Result, Some(Ok(receipt))) => {
+    match (frame.kind, frame.reply(), asked) {
+        (_, Some(Err(_)), _) => Ok(()),
+        (FrameType::Result, Some(Ok(receipt)), None) => {
             check(verify_receipt(receipt, board_key, &frame.board))
         }
-        (FrameType::Answer, Some(Ok(record))) if home_query => check(
+        (FrameType::Answer, Some(Ok(record)), Some(QueryTool::Home)) => check(
             crate::verify_home_record(&canonical(record), board_key, &frame.board).map(|_| ()),
         ),
-        (FrameType::Answer, Some(Ok(_))) => Ok(()),
-        _ => Err(Dropped::new(8, "not a reply")),
+        (FrameType::Answer, Some(Ok(result)), Some(tool)) => {
+            if is_output(tool, result) {
+                Ok(())
+            } else {
+                Err(Dropped::new(
+                    8,
+                    format!("result is not what {} returns", tool.as_str()),
+                ))
+            }
+        }
+        _ => Err(Dropped::new(8, "not the reply to this request")),
     }
 }
 

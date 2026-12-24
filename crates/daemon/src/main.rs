@@ -1,7 +1,7 @@
 //! `caravanserai-daemon`: run the machine daemon, claim a card, list
-//! pickups, or guard a git push. Logs go to stderr (`RUST_LOG` sets the
+//! pickups, guard a git push, or forget a board's receipts. Logs go to stderr (`RUST_LOG` sets the
 //! filter); stdout carries only results: dispatched deliveries, a receipt,
-//! or pickups.
+//! pickups, or what was forgotten.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -23,6 +23,7 @@ use caravanserai_daemon::home::{HttpFetcher, Refresh, current_home, refresh_home
 use caravanserai_daemon::install_crypto;
 use caravanserai_daemon::overlap;
 use caravanserai_daemon::pickup::{self, Claim, ClaimError};
+use caravanserai_daemon::receipts::check_own;
 use caravanserai_daemon::store::Store;
 use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
@@ -69,6 +70,12 @@ enum Command {
     PrePush {
         #[arg(long)]
         config: PathBuf,
+        /// The agent pushing: the newest claim of each card must be by it.
+        /// Without this, the CARAVANSERAI_AGENT variable names it (set in
+        /// every process a wake starts), then the git config key
+        /// caravanserai.agent.
+        #[arg(long)]
+        agent: Option<String>,
         /// Refuse pushing a branch that is not tied to a card.
         #[arg(long)]
         require_card: bool,
@@ -76,8 +83,8 @@ enum Command {
         /// board's default, 5 minutes.
         #[arg(long)]
         lease_ms: Option<u64>,
-        /// How long to wait in all when the home rate-limits the check's
-        /// heartbeat (a push soon after a claim or heartbeat).
+        /// How long to wait for each card in all when the home rate-limits
+        /// the check's heartbeat (a push soon after a claim or heartbeat).
         #[arg(long, default_value_t = 60_000)]
         max_wait_ms: u64,
         /// Refuse the push when it changes a file another card this daemon
@@ -99,6 +106,25 @@ enum Command {
         card: Option<String>,
         #[arg(long, required_unless_present = "board")]
         session: Option<String>,
+    },
+    /// Forget the receipts seen on one board, so that this machine serves it
+    /// again after its home was restored from a backup. Stop the daemon
+    /// first.
+    ///
+    /// A restored board uses `seq`s and `dseq`s again, which stops it here
+    /// with a failed `fork`, `prev` or `seq` check. Check with whoever runs
+    /// the home that it was restored: such a failure is also what a stolen
+    /// board key or a home that rewrites its history looks like, and once the
+    /// receipts are forgotten this machine can no longer tell. Deliveries
+    /// still in an agent's inbox are handed to it again.
+    ForgetReceipts {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        board: String,
+        /// Do it. Without this, only say what would be given up.
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -137,11 +163,13 @@ fn main() -> ExitCode {
                     generation,
                     session,
                     lease_ms,
+                    message_id: pickup::message_id(),
                 };
                 claim(&config, c).await
             }
             Command::PrePush {
                 config,
+                agent,
                 require_card,
                 lease_ms,
                 max_wait_ms,
@@ -149,7 +177,15 @@ fn main() -> ExitCode {
                 remote: _,
             } => {
                 let wait = std::time::Duration::from_millis(max_wait_ms);
-                pre_push(&config, require_card, lease_ms, wait, refuse_on_overlap).await
+                pre_push(
+                    &config,
+                    agent,
+                    require_card,
+                    lease_ms,
+                    wait,
+                    refuse_on_overlap,
+                )
+                .await
             }
             Command::Pickups {
                 config,
@@ -157,6 +193,9 @@ fn main() -> ExitCode {
                 card,
                 session,
             } => pickups(&config, board.zip(card), session).await,
+            Command::ForgetReceipts { config, board, yes } => {
+                forget_receipts(&config, &board, yes).await
+            }
         }
     });
     match result {
@@ -307,10 +346,15 @@ async fn stop_signal() {
 
 async fn claim(path: &Path, c: Claim) -> Result<(), String> {
     let (config, store) = load(path)?;
+    // An agent not in the config has no key, and `at_home` refuses it.
+    let key = config
+        .agent(&c.board, &c.agent)
+        .map(|(board, _)| board.ticket.key.clone())
+        .unwrap_or_default();
     let slot = one_shot_endpoint(&config);
     let outcome = at_home(&config, &store, &slot, &c.board, &c.agent, |api| {
-        let (store, c) = (store.clone(), c.clone());
-        async move { pickup::claim(&store, api.as_ref(), &c).await }
+        let (store, c, key) = (store.clone(), c.clone(), key.clone());
+        async move { pickup::claim(&store, api.as_ref(), &c, &key).await }
     })
     .await;
     close_endpoint(&slot).await;
@@ -379,6 +423,11 @@ where
                 followed = true;
                 match refresh_home(store, &fetcher, &ticket).await {
                     Ok(Refresh::Changed { to, .. }) => home = to,
+                    // Another process here, the running daemon say, stored
+                    // the move first.
+                    Ok(Refresh::Same(to) | Refresh::Unverified { home: to, .. }) if to != home => {
+                        home = to;
+                    }
                     Ok(other) => break Err(format!("the board moved, but {other:?}")),
                     Err(e) => break Err(e.to_string()),
                 }
@@ -416,9 +465,11 @@ async fn close_endpoint(slot: &FederationSlot) {
 }
 
 /// The pre-push guard: refuse the push unless every card a pushed branch is
-/// tied to is still held at the lease epoch this daemon claimed it at.
+/// tied to is still held, by the agent pushing, at the lease epoch this
+/// daemon claimed it at.
 async fn pre_push(
     path: &Path,
+    agent: Option<String>,
     require_card: bool,
     lease_ms: Option<u64>,
     max_wait: std::time::Duration,
@@ -432,6 +483,8 @@ async fn pre_push(
     if cards.is_empty() {
         return Ok(());
     }
+    let env = std::env::var_os(guard::AGENT_ENV).map(|a| a.to_string_lossy().into_owned());
+    let agent = guard::pusher(agent, env, guard::GitBindings::agent)?;
     let (config, store) = load(path)?;
     let mut refused = Vec::new();
     let mut confirmed = Vec::new();
@@ -439,7 +492,7 @@ async fn pre_push(
     // them has an iroh home.
     let slot = one_shot_endpoint(&config);
     for b in &cards {
-        let pickup = match guard::held_pickup(&store, b) {
+        let pickup = match guard::held_pickup(&store, b, agent.as_deref()) {
             Ok(p) => p,
             Err(e) => {
                 refused.push(e);
@@ -457,10 +510,12 @@ async fn pre_push(
         // Taken before the heartbeat leaves, so the lease it renews is held
         // at least until `held_until` of this instant.
         let sent = std::time::Instant::now();
+        // One allowance for this card, whichever home answers.
+        let left = &std::cell::Cell::new(max_wait);
         let outcome = at_home(&config, &store, &slot, &b.board, &pickup.agent, |api| {
             let (key, pickup) = (key.clone(), pickup.clone());
             async move {
-                guard::confirm(api.as_ref(), &key, &pickup, lease_ms, max_wait)
+                guard::confirm(api.as_ref(), &key, &pickup, lease_ms, left)
                     .await
                     .map_err(ClaimError::Api)
             }
@@ -468,6 +523,19 @@ async fn pre_push(
         .await;
         match outcome {
             Ok(Ok(receipt)) => {
+                // The receipt joins the ones seen before, and one that
+                // contradicts them says nothing about who holds the lease.
+                let joined = check_own(&store, &receipt.text, &b.board, &key).await;
+                if let Err(e) = joined
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r.map_err(|bad| bad.to_string()))
+                {
+                    refused.push(format!(
+                        "cannot trust the lease check for card {} on board {} ({e})",
+                        b.card, b.board
+                    ));
+                    continue;
+                }
                 store.events().record(
                     &caravanserai_daemon::events::Event::sent(
                         &b.board,
@@ -585,5 +653,34 @@ async fn pickups(
     for p in list {
         println!("{}", serde_json::to_string(&p).map_err(|e| e.to_string())?);
     }
+    Ok(())
+}
+
+/// Forget one board's receipts, when there are any, nothing else has the
+/// store open and the operator said yes to what it costs.
+async fn forget_receipts(path: &Path, board: &str, yes: bool) -> Result<(), String> {
+    let (_, store) = load(path)?;
+    let known = store.receipts_known(board).map_err(|e| e.to_string())?;
+    if known == 0 {
+        return Err(format!(
+            "no receipts of board {board} are remembered here, so there is nothing to forget"
+        ));
+    }
+    // A daemon that serves the board would go on by what it read before.
+    if store.is_open_elsewhere().map_err(|e| e.to_string())? {
+        return Err("another process has the state file open; stop the daemon first".into());
+    }
+    eprintln!(
+        "caravanserai-daemon: without the receipts it has seen of board {board} ({known}), this \
+         machine cannot tell whether the board's key signed two histories up to now. Do this only \
+         if whoever runs the board's home confirms that it was restored from a backup. Deliveries \
+         still in an agent's inbox are handed to it again, and the pre-push guard refuses each \
+         card of the board until it is claimed again."
+    );
+    if !yes {
+        return Err("nothing was forgotten; give --yes to forget them".into());
+    }
+    let n = store.forget_receipts(board).map_err(|e| e.to_string())?;
+    println!("forgot the receipts seen of board {board}: {n}");
     Ok(())
 }

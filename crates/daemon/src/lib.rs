@@ -15,6 +15,8 @@
 //! * [`config`]: the TOML config and token sources.
 //! * [`store`]: the daemon's own SQLite file.
 //! * [`home`]: finding a board's current home (sections 12.2 to 12.4).
+//! * [`http`]: HTTP clients that never send a loopback call to a proxy.
+//! * [`json`]: reading JSON another party wrote, exactly as it was written.
 //! * [`api`]: board calls over MCP, behind the [`api::BoardApi`] trait.
 //! * [`wake`]: the partyline channel and a transport that sends a bearer token.
 //! * [`sync`]: reading the inbox and dispatching new deliveries.
@@ -40,6 +42,8 @@ pub mod events;
 pub mod federation;
 pub mod guard;
 pub mod home;
+pub mod http;
+pub mod json;
 pub mod overlap;
 pub mod pickup;
 pub mod receipts;

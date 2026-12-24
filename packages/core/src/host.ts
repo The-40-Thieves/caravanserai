@@ -8,6 +8,9 @@
 //                    (absent when a `signer` holds the board key instead)
 //   <board>.import   the X25519 key a board moving here is sealed to, mode
 //                    0600, from prepareImport() until its import() succeeds
+//   <board>.importing  there from the start of an import() until it is done
+//                    or undone: a board next to it is never served, see
+//                    #recoverImport
 //   host.lock        held under an exclusive SQLite lock by the owning host
 //
 // Transports sit on top of this: the MCP tool surface (mcp.ts, THE-1923)
@@ -32,11 +35,13 @@ import type { CardQuery } from "./a2a";
 import { type HostLimits, rateLimited } from "./admission";
 import { checkKey, movedTo, type Store, storedHomeRecord } from "./board";
 import { BunBoard, type Committed, type Policy } from "./bun";
+import { exportSize } from "./export-size";
 import { CLOSE, type Cursor, Hub, type HubSocket } from "./hub";
-import { Core, type Signer } from "./index";
+import { Core, type Signer, type SqlValue } from "./index";
 import { Metrics } from "./metrics";
-import { createSealKey, isSealKey, openSeed, sealKeyOf, sealSeed } from "./seal";
+import { createSealKey, isSealKey, maxExportOf, openSeed, sealKeyOf, sealSeed } from "./seal";
 import type { Telemetry } from "./telemetry";
+import { envelopeBoard } from "./tools";
 import { ULID, ulid } from "./ulid";
 
 export { ulid } from "./ulid";
@@ -92,8 +97,9 @@ export interface HostOptions {
   /** Called for every failure the host handles on its own (expiry, cascades, wake listeners). */
   onError?: (error: unknown, context: { board: string; during: string }) => void;
   /**
-   * Called with an operator warning: today, a moved board whose seed is
-   * still here (F-11). Default: `console.warn`. Never given the seed.
+   * Called with an operator warning: a moved board whose seed is still here
+   * (F-11), or a seed that an import() cut short by a crash left here.
+   * Default: `console.warn`. Never given the seed.
    */
   warn?: (message: string, context: { board: string }) => void;
   timers?: Timers;
@@ -114,6 +120,19 @@ export interface HostOptions {
    * the global one, a no-op until the deployment registers a provider.
    */
   tracer?: Tracer;
+}
+
+export interface MoveOptions {
+  /**
+   * The largest export the new home can take, in bytes (see exportSize in
+   * @caravanserai/core/export-size): a board whose export would be larger
+   * does not move. `null` says that the new home has no limit. A Durable
+   * Object home puts its own limit in the key from its prepareImport(); the
+   * smaller of the two counts, and `null` does not lift the key's. Needed
+   * when move() is given no such key, as when the new home is a Bun host
+   * with a signer.
+   */
+  maxExportBytes?: number | null;
 }
 
 /** What move() hands the operator for the board's new home. */
@@ -148,12 +167,31 @@ export class BoardRefused extends Error {
   }
 }
 
-/** Storage for board signing seeds. */
+/**
+ * Thrown by KeyStore.load() for a key that is there but not whole, as a crash
+ * during KeyStore.create() can leave it. An import cut short removes such a
+ * key; a load() that fails in any other way says nothing about the key, and
+ * loses none.
+ */
+export class PartialKey extends Error {}
+
+/**
+ * Storage for board signing seeds. A store belongs to one host: never give
+ * two hosts the same one, the old and the new home of a board included. A
+ * host deletes from it (releaseKey(), and an import() or create() that did
+ * not finish), and a seed deleted under another host is lost once that host
+ * restarts.
+ */
 export interface KeyStore {
   /** Store a new seed; refuse if the board already has one. */
   create(board: string, seed: Uint8Array): void;
-  /** The board's seed, or undefined if it has none. */
+  /** The board's seed, or undefined if it has none. Throws PartialKey for one that is not whole. */
   load(board: string): Uint8Array | undefined;
+  /**
+   * Delete the board's seed: after releaseKey(), when create() or import()
+   * did not finish in this process, or when one that crashed left only part
+   * of it.
+   */
   remove(board: string): void;
 }
 
@@ -213,21 +251,6 @@ function movedRefusal(board: string, home: string): Json {
   return refusal("moved", `board ${board} has moved`, 409, { home });
 }
 
-/** The board an envelope names, or the refusal for one that names none. */
-function envelopeBoard(envelope: unknown): string | Json {
-  let board: unknown;
-  if (typeof envelope === "string") {
-    try {
-      board = (JSON.parse(envelope) as Json)?.board;
-    } catch {
-      return refusal("not_plain_json", "envelope is not plain JSON", 400, { reason: "syntax" });
-    }
-  } else if (envelope !== null && typeof envelope === "object" && !Array.isArray(envelope)) {
-    board = (envelope as Json).board;
-  }
-  return typeof board === "string" ? board : refusal("bad_envelope", "envelope needs a board", 400, { path: "board" });
-}
-
 function goneRecord(board: string, gone: Gone): string {
   if (gone.record === undefined) throw new Error(`board ${board} has moved to ${gone.home} but keeps no home record`);
   return gone.record;
@@ -237,30 +260,52 @@ function hex(bytes: Uint8Array): string {
   return Buffer.from(bytes).toString("hex");
 }
 
+/** Flush a directory, so files made or removed in it stay so after a power loss. Best effort: not every system can. */
+function syncDir(dir: string): void {
+  let fd: number | undefined;
+  try {
+    fd = openSync(dir, "r");
+    fsyncSync(fd);
+  } catch {
+    // Windows, and some network file systems, cannot flush a directory.
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/**
+ * Write a new file, mode 0600, and flush it and its directory. Refuses an
+ * existing file. A write that fails leaves no file.
+ */
+function writeNew(dir: string, name: string, text: string): void {
+  const path = join(dir, name);
+  const fd = openSync(path, "wx", 0o600);
+  try {
+    writeFileSync(fd, text);
+    fsyncSync(fd);
+  } catch (e) {
+    closeSync(fd);
+    rmSync(path, { force: true });
+    throw e;
+  }
+  closeSync(fd);
+  syncDir(dir);
+}
+
 /** The default key store: one `<board>.key` file per board, mode 0600. */
 export function fileKeys(dir: string): KeyStore {
   const path = (board: string) => join(dir, `${board}.key`);
   return {
     create(board, seed) {
-      // "wx" refuses an existing file: a board's key is never replaced, or
-      // its earlier receipts would stop verifying.
-      const fd = openSync(path(board), "wx", 0o600);
-      try {
-        writeFileSync(fd, `${hex(seed)}\n`);
-        fsyncSync(fd);
-      } catch (e) {
-        // This call created the file: remove the partial key so the board
-        // can be created again, instead of leaving a key no store matches.
-        closeSync(fd);
-        rmSync(path(board), { force: true });
-        throw e;
-      }
-      closeSync(fd);
+      // Refuses an existing file: a board's key is never replaced, or its
+      // earlier receipts would stop verifying. A key only partly written is
+      // removed, so the board can be created again.
+      writeNew(dir, `${board}.key`, `${hex(seed)}\n`);
     },
     load(board) {
       if (!existsSync(path(board))) return undefined;
       const text = readFileSync(path(board), "utf8").trim();
-      if (!/^[0-9a-f]{64}$/.test(text)) throw new Error(`key file for board ${board} is malformed`);
+      if (!/^[0-9a-f]{64}$/.test(text)) throw new PartialKey(`key file for board ${board} is malformed`);
       return Buffer.from(text, "hex");
     },
     remove(board) {
@@ -322,6 +367,8 @@ export class BoardHost {
   readonly #sockets = new Map<string, Map<string, Set<WakeSocket>>>();
   /** Frames a write stored in its transaction, delivered once it commits. */
   readonly #staged = new WeakMap<Committed, [string, string][]>();
+  /** Boards whose key an import() in this process wrote and has not finished with. */
+  readonly #importedKeys = new Set<string>();
   /** Boards in `dir` that failed to open at start-up, with the reason. */
   readonly #failed = new Map<string, string>();
   readonly #telemetry: Telemetry & { metrics: Metrics };
@@ -361,8 +408,9 @@ export class BoardHost {
   }
 
   /**
-   * Start a host over `dir`: lock it, then open every board in it, so leases
-   * on idle boards still expire and cascades a crash left queued still run.
+   * Start a host over `dir`: lock it, settle every import a crash cut short
+   * (see #recoverImport), then open every board in it, so leases on idle
+   * boards still expire and cascades a crash left queued still run.
    * A board that fails to open is reported through `onError`, listed by
    * `unavailable()`, and refused with a host error; the others still start.
    */
@@ -373,9 +421,22 @@ export class BoardHost {
     const host = new BoardHost(options, module, lock(options.dir));
     try {
       for (const name of readdirSync(options.dir)) {
+        const board = /^([0-9A-HJKMNP-TV-Z]{26})\.importing$/.exec(name)?.[1];
+        if (board === undefined) continue;
+        try {
+          host.#recoverImport(board);
+        } catch (e) {
+          // Whether the import committed is unknown, or what it left is
+          // still here: the board is not served, and the next start tries again.
+          host.#failed.set(board, e instanceof Error ? e.message : String(e));
+          host.#onError(e, { board, during: "import" });
+        }
+      }
+      for (const name of readdirSync(options.dir)) {
         const m = /^([0-9A-HJKMNP-TV-Z]{26})\.sqlite$/.exec(name);
         if (!m) continue;
         const board = m[1]!;
+        if (host.#failed.has(board)) continue;
         try {
           // A moved board is read from its store alone: its key may be gone.
           const gone = host.#readGone(board);
@@ -468,15 +529,31 @@ export class BoardHost {
    *
    * `to` is the new home's key from its prepareImport(): the board's seed
    * is sealed to it (F-11). A host that keeps seeds refuses to move without
-   * one, before anything is committed. With a host signer it is not needed.
+   * one, before anything is committed. With a host signer it is not needed,
+   * but the move must then say what the new home can take: a move with
+   * neither `to` nor `maxExportBytes` (a number, or null for no limit) is
+   * refused with a TypeError before anything is committed.
+   *
+   * A moved board takes no more writes, so one whose export is larger than
+   * the new home can take (`maxExportBytes`, or the limit `to` names) is
+   * refused with `export_too_large`, after its queued cascades have run and
+   * before board.move commits.
    *
    * Repeating the move to the same locator (after an export that failed, or
    * a crash) commits nothing: the board has already moved, and while its key
-   * is still here the export is made again from the store. A move to another
+   * is still here the export is made again from the store, whatever its
+   * size, so a repeat needs no `maxExportBytes`. A move to another
    * locator is refused with `moved`; after releaseKey() there is no key to
    * reopen the store with, so a repeat throws.
    */
-  async move(board: string, locator: string, to?: string): Promise<Moved> {
+  async move(board: string, locator: string, to?: string, options: MoveOptions = {}): Promise<Moved> {
+    const { maxExportBytes } = options;
+    if (maxExportBytes !== undefined && maxExportBytes !== null && !(Number.isSafeInteger(maxExportBytes) && maxExportBytes > 0)) {
+      throw new RangeError("maxExportBytes must be a whole number of bytes, at least 1, or null for no limit");
+    }
+    // Undefined: nothing says what the new home can take.
+    const said = maxExportBytes !== undefined || isSealKey(to);
+    const maxExport = said ? Math.min(maxExportBytes ?? Infinity, maxExportOf(to) ?? Infinity) : undefined;
     try {
       let sealedSeed: string | undefined;
       if (!this.#signer) {
@@ -487,8 +564,12 @@ export class BoardHost {
         // cannot be sealed to (the zero point, say) leaves the board here.
         const seed = this.#keys.load(board);
         if (seed) sealedSeed = await sealSeed(seed, to, board, locator);
+        else if (this.#boards.has(board)) {
+          // Moved without its seed, the board could never be exported.
+          throw new Error(`board ${board} has no signing key here to seal for its new home; it did not move`);
+        }
       }
-      const moved = await this.#move(board, locator);
+      const moved = await this.#move(board, locator, maxExport);
       if (this.#signer) return moved;
       if (sealedSeed === undefined) throw new Error(`board ${board} has moved but its seed is gone; it cannot be sealed`);
       return { ...moved, sealedSeed };
@@ -499,7 +580,7 @@ export class BoardHost {
     }
   }
 
-  async #move(board: string, locator: string): Promise<Moved> {
+  async #move(board: string, locator: string, maxExport: number | undefined): Promise<Moved> {
     this.#live();
     const gone = this.#gone.get(board);
     if (gone) return this.#reexport(board, locator, gone);
@@ -512,10 +593,15 @@ export class BoardHost {
       if (this.#closed) throw new Error("host is closed");
       // Moved while this call waited: answer as a repeat, outside the queue.
       if (open.moved) return open.moved;
+      if (maxExport === undefined) {
+        throw new TypeError(
+          `board ${board} did not move: say what its new home can take. Pass that home's prepareImport() key, or maxExportBytes: its limit in bytes, or null if it has none`,
+        );
+      }
       // This home's own locator lets the core refuse a move to where the
       // board already is, even before any home record was signed.
       const from = this.#locator?.(board);
-      const res = open.board.move(locator, from);
+      const res = (maxExport < Infinity && this.#overExport(open, maxExport)) || open.board.move(locator, from);
       const ok = res.ok as { record?: unknown } | undefined;
       if (!ok || typeof ok.record !== "string") {
         // Nothing moved: carry on as before, timers included.
@@ -529,15 +615,32 @@ export class BoardHost {
         // again by repeating the move (see #reexport).
         return this.#exported(board, open.board.exportBoard(), gone);
       } finally {
+        // The board is gone first: whatever fails after, repeating the move
+        // exports it again.
         open.moved = gone;
-        this.#disarm(open);
-        open.db.close();
         this.#boards.delete(board);
         this.#gone.set(board, gone);
+        this.#disarm(open);
         this.#closeSockets(board, CLOSE.forbidden, "board moved");
+        open.db.close();
       }
     });
     return "export" in moved ? moved : await this.#reexport(board, locator, moved);
+  }
+
+  /**
+   * Run the queued cascades, which the export includes, then refuse a board
+   * whose export would be over `max` bytes. Also the error of a cascade that
+   * fails; undefined when the board can move.
+   */
+  #overExport({ id, board, db }: Open, max: number): Json | undefined {
+    const drained = board.drain();
+    if (drained.error) return drained.error;
+    const rows = function* (sql: string) {
+      for (const row of db.query(sql).iterate()) yield Object.values(row as Record<string, SqlValue>);
+    };
+    if (exportSize(rows, max) <= max) return undefined;
+    return { error: "export_too_large", message: `board ${id} stays here: its export is over ${max} bytes, the most its new home takes`, details: { limit: max } };
   }
 
   /**
@@ -571,6 +674,11 @@ export class BoardHost {
     return this.#gone.get(board)?.home;
   }
 
+  /** Whether any board has moved away from this host. */
+  anyMoved(): boolean {
+    return this.#gone.size > 0;
+  }
+
   /**
    * Delete this host's copy of a moved board's key (section 12.4 step 5).
    * Refused for a board that has not moved. With a host signer there is no
@@ -599,18 +707,89 @@ export class BoardHost {
       const existing = this.#importSecret(board);
       if (existing !== undefined) return sealKeyOf(existing);
       const { publicKey, secret } = await createSealKey();
-      const fd = openSync(this.#importPath(board), "wx", 0o600);
-      try {
-        writeFileSync(fd, `${secret}\n`);
-        fsyncSync(fd);
-      } catch (e) {
-        closeSync(fd);
-        rmSync(this.#importPath(board), { force: true });
-        throw e;
-      }
-      closeSync(fd);
+      writeNew(this.#dir, `${board}.import`, `${secret}\n`);
       return publicKey;
     });
+  }
+
+  /** The file that marks an import() of `board` as begun, and neither finished nor undone. */
+  #markerPath(board: string): string {
+    return join(this.#dir, `${board}.importing`);
+  }
+
+  /**
+   * Settle an import a crash cut short: finish it if its store committed,
+   * else remove its store, so it can be repeated (see #discardImport for its
+   * key). The import commits in one transaction, and every moved board has
+   * receipts.
+   */
+  #recoverImport(board: string): void {
+    const committed =
+      existsSync(this.#path(board)) &&
+      this.#withStore(
+        board,
+        ({ sql }) =>
+          sql("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'receipts'", []).length > 0 &&
+          sql("SELECT 1 FROM receipts LIMIT 1", []).length > 0,
+      );
+    if (committed) this.#finishImport(board);
+    else if (this.#discardImport(board)) this.#warnImport(board);
+  }
+
+  /** Warn while the seed of an import() that a crash cut short is still here: nothing else shows it. */
+  #warnImport(board: string): void {
+    // As in #warnSeed: a `warn` that throws must not stop the start.
+    try {
+      this.#warn(
+        `an import of board ${board} was cut short, and this host still holds the board's seed. Repeat import("${board}"). If another home already serves the board, delete the seed from this host's key store (${board}.key by default), and ${board}.import.`,
+        { board },
+      );
+    } catch (e) {
+      this.#report(e, { board, during: "warn" });
+    }
+  }
+
+  /**
+   * After an import has committed: the key it was sealed to is spent, and
+   * the marker goes last. A file that cannot be removed is reported, not
+   * thrown: the board is in, and the next start finishes this.
+   */
+  #finishImport(board: string): void {
+    try {
+      rmSync(this.#importPath(board), { force: true });
+      rmSync(this.#markerPath(board), { force: true });
+    } catch (e) {
+      this.#report(e, { board, during: "import" });
+    }
+  }
+
+  /**
+   * Remove the store of an import that did not commit, and its key if an
+   * import() in this process wrote it, then the marker. After a crash
+   * nothing says who wrote a key that is whole, so it stays, and the marker
+   * with it: the repeated import takes that key if it is the board's.
+   * Returns whether a key stayed.
+   */
+  #discardImport(board: string): boolean {
+    for (const suffix of ["", "-wal", "-shm"]) rmSync(this.#path(board) + suffix, { force: true });
+    let kept = false;
+    if (!this.#signer) {
+      let partial = false;
+      try {
+        kept = this.#keys.load(board) !== undefined;
+      } catch (e) {
+        if (!(e instanceof PartialKey)) throw e;
+        partial = true;
+      }
+      if (partial || (kept && this.#importedKeys.has(board))) {
+        this.#keys.remove(board);
+        kept = false;
+      }
+      this.#importedKeys.delete(board);
+    }
+    syncDir(this.#dir);
+    if (!kept) rmSync(this.#markerPath(board), { force: true });
+    return kept;
   }
 
   #importPath(board: string): string {
@@ -635,43 +814,66 @@ export class BoardHost {
    * opens only for this board and `locator`. With a host signer it is not
    * given (the signer must hold the same board key). A refused import
    * throws and leaves nothing behind but the import key, so it can be
-   * repeated. After it the import key is deleted, and the board serves as
-   * any other: retried envelopes get their original receipts and new writes
-   * continue the chain.
+   * repeated; one that a crash cuts short is cleaned up, or finished if it
+   * had committed, at the next start. A board that already has a key here is
+   * refused, unless a crash cut an import of it short here and the key is
+   * the one just opened. After it the import key is deleted, and the board
+   * serves as any other: retried envelopes get their original receipts and
+   * new writes continue the chain.
    */
   import(board: string, exportText: string, locator: string, sealedSeed?: string): Promise<{ board: string; key: string; record: string }> {
     return this.#registry.run(async () => {
       this.#live();
       if (!ULID.test(board)) throw new Error(`board id ${JSON.stringify(board)} is not a ULID`);
       this.#fresh(board);
+      // Still marked after #fresh: a crash cut an import short, and left a key.
+      const again = existsSync(this.#markerPath(board));
+      let seed: Uint8Array | undefined;
+      let held: Uint8Array | undefined;
       if (this.#signer) {
         if (sealedSeed) throw new Error("this host signs with its own signer; it does not take a board seed");
       } else {
         if (sealedSeed === undefined) throw new Error(`board ${board} needs its sealed seed, from the old home's move(), to be imported here`);
         const secret = this.#importSecret(board);
         if (secret === undefined) throw new Error(`board ${board} has no import key here: call prepareImport("${board}") before the old home's move()`);
-        this.#keys.create(board, await openSeed(sealedSeed, secret, board, locator));
+        const taken = () => new Error(`board ${board} already has a key here; it is not replaced`);
+        held = this.#keys.load(board);
+        if (held && !again) throw taken();
+        seed = await openSeed(sealedSeed, secret, board, locator);
+        if (held && hex(held) !== hex(seed)) throw taken();
       }
+      // From here until the marker is gone, a crash leaves a store and a key
+      // that the next start does not serve.
+      if (!again) writeNew(this.#dir, `${board}.importing`, "");
       let open: (Open & { key: string }) | undefined;
+      let record: unknown;
       try {
+        if (seed && !held) {
+          this.#keys.create(board, seed);
+          this.#importedKeys.add(board);
+        }
         // A fresh store, initialized and holding the board key in _cv_host,
         // exactly as create() leaves it; the import then fills it.
         open = this.#load(board, true);
         const res = open.board.importBoard(exportText, locator);
-        const record = (res.ok as { record?: unknown } | undefined)?.record;
+        record = (res.ok as { record?: unknown } | undefined)?.record;
         if (typeof record !== "string") throw new BoardRefused(`board ${board} import refused`, res);
         checkKey(board, open.key, open.board.lastReceipt());
-        this.#boards.set(board, Promise.resolve(open));
-        this.#rearm(open);
-        // The board has its key now: the key it was sealed to is spent.
-        rmSync(this.#importPath(board), { force: true });
-        return { board, key: open.key, record };
       } catch (e) {
         open?.db.close();
-        for (const suffix of ["", "-wal", "-shm"]) rmSync(this.#path(board) + suffix, { force: true });
-        if (!this.#signer) this.#keys.remove(board);
+        try {
+          this.#discardImport(board);
+        } catch (left) {
+          // The marker stays, so what is left is never served.
+          this.#report(left, { board, during: "import" });
+        }
         throw e;
       }
+      this.#importedKeys.delete(board);
+      this.#boards.set(board, Promise.resolve(open));
+      this.#rearm(open);
+      this.#finishImport(board);
+      return { board, key: open.key, record };
     });
   }
 
@@ -706,7 +908,7 @@ export class BoardHost {
     } catch (e) {
       this.closeWake(board, agent, socket);
       this.#report(e, { board, during: "wake" });
-      return { host_error: `board ${board} wake stream failed: ${e instanceof Error ? e.message : String(e)}` };
+      return { host_error: `board ${board} wake stream failed` };
     }
     return undefined;
   }
@@ -753,8 +955,8 @@ export class BoardHost {
   /**
    * Serve a federated `query` frame: `inbox`, `ack` or `ready` for `agent`
    * on `board`, asked by machine `machine`, with the tool's own arguments.
-   * Peer policy runs first; the reads count against the agent's read limit
-   * as the MCP tools do. A `home` query names no agent: answer it with
+   * Peer policy runs first; each counts against the agent's read limit as
+   * the MCP tools do. A `home` query names no agent: answer it with
    * home().
    */
   query(board: string, machine: string, agent: string, tool: string, args: Json = {}): Promise<Json> {
@@ -763,8 +965,8 @@ export class BoardHost {
       // a denied machine cannot throttle another agent's reads. The core
       // asks peer policy again and gives the refusal (or the host error of a
       // policy that throws).
-      const read = tool !== "ack" && this.#peerAllows(o, machine, agent);
-      return (read ? this.#limitRead(o, agent) : undefined) ?? o.board.query(machine, agent, tool, args);
+      const allowed = this.#peerAllows(o, machine, agent);
+      return (allowed ? this.#limitRead(o, agent) : undefined) ?? o.board.query(machine, agent, tool, args);
     });
   }
 
@@ -781,8 +983,9 @@ export class BoardHost {
     return this.#with(board, (o) => this.#limitRead(o, agent) ?? o.board.read(limit === undefined ? { op: "inbox", agent } : { op: "inbox", agent, limit }));
   }
 
+  /** Counts against the read limit: one ack covers a whole inbox page, so an agent needs no more of them than `inbox` calls. */
   ack(board: string, agent: string, epoch: string, through: number): Promise<Json> {
-    return this.#with(board, (o) => o.board.write({ op: "ack", agent, epoch, through }));
+    return this.#with(board, (o) => this.#limitRead(o, agent) ?? o.board.write({ op: "ack", agent, epoch, through }));
   }
 
   ready(board: string, agent: string, limit?: number): Promise<Json> {
@@ -791,10 +994,11 @@ export class BoardHost {
 
   /**
    * The cards an agent may see, for the A2A projection (a2a.ts): its own
-   * cards as a party, and its `ready` list. Read-only.
+   * cards as a party, and its `ready` list. Read-only, and counted against
+   * the agent's read limit.
    */
   cards(board: string, agent: string, query: CardQuery = {}): Promise<Json> {
-    return this.#with(board, (o) => o.board.read({ op: "cards", agent, ...query }));
+    return this.#with(board, (o) => this.#limitRead(o, agent) ?? o.board.read({ op: "cards", agent, ...query }));
   }
 
   /**
@@ -846,6 +1050,10 @@ export class BoardHost {
 
   /** Refuse an id this host already has, in any state. */
   #fresh(board: string): void {
+    // An import that failed or was cut short here, and is not all cleaned
+    // up: do that first, or the next start would clean up a board made under
+    // this id.
+    if (!this.has(board) && existsSync(this.#markerPath(board))) this.#discardImport(board);
     if (this.#boards.has(board) || this.#gone.has(board) || this.#failed.has(board) || existsSync(this.#path(board))) {
       throw new Error(`board ${board} already exists`);
     }
@@ -856,14 +1064,20 @@ export class BoardHost {
    * plain SQL (no core, no key): a moved board's key may have been deleted.
    */
   #readGone(board: string): Gone | undefined {
-    const db = new Database(this.#path(board), { readwrite: true });
-    try {
-      const store: Store = {
-        sql: (statement, params) => db.query(statement).values(...params) as ReturnType<Store["sql"]>,
-        transaction: (fn) => db.transaction(fn)(),
-      };
+    return this.#withStore(board, (store) => {
       const home = movedTo(store);
       return home === undefined ? undefined : { home, record: storedHomeRecord(store) };
+    });
+  }
+
+  /** Read a board's store in `dir` with plain SQL, without opening the board. */
+  #withStore<T>(board: string, read: (store: Store) => T): T {
+    const db = new Database(this.#path(board), { readwrite: true });
+    try {
+      return read({
+        sql: (statement, params) => db.query(statement).values(...params) as ReturnType<Store["sql"]>,
+        transaction: (fn) => db.transaction(fn)(),
+      });
     } finally {
       db.close();
     }
@@ -928,8 +1142,9 @@ export class BoardHost {
     // (The MCP endpoint answers it before the token check; see mcp.ts.)
     const gone = this.#gone.get(board);
     if (gone) return movedRefusal(board, gone.home);
-    const failed = this.#failed.get(board);
-    if (failed !== undefined) return { host_error: `board ${board} is unavailable: ${failed}` };
+    // Why it failed went to onError, and is in unavailable(): this answer
+    // can reach a client or another machine.
+    if (this.#failed.has(board)) return { host_error: `board ${board} is unavailable` };
     if (!ULID.test(board) || !this.#boards.has(board)) {
       return refusal("wrong_board", `board ${board} is not hosted here`, 400);
     }

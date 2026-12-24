@@ -35,6 +35,7 @@ function request(over: Partial<AdmitRequest> = {}): AdmitRequest {
     lease_ms: null,
     waiting: 0,
     stored_bytes: 0,
+    sender_stored_bytes: 0,
     renewed_at: null,
     held_lease_ms: null,
     finishing: false,
@@ -409,12 +410,15 @@ describe("standalonePolicy", () => {
       [{ writesPerSender: { perSecond: 1 } }, "limits.writesPerSender.burst: missing"],
       [{ readsPerAgent: { perSecond: 1, burst: 0.5 } }, "limits.readsPerAgent.burst: must be at least 1"],
       [{ storedBytes: 1.5 }, "limits.storedBytes: must be a positive integer"],
+      [{ storedBytesPerSender: 0 }, "limits.storedBytesPerSender: must be a positive integer"],
       [{ cascadeBatch: null }, "limits.cascadeBatch: must be a positive integer"],
       [{ leaseMs: 1 }, "limits.leaseMs: unknown member"],
       [[], "limits: must be an object"],
     ];
     for (const [limits, message] of bad) expect(() => parseConfig({ edges: [], limits })).toThrow(message);
     expect(parseConfig({ edges: [], limits: { writesPerBoard: null, createsPerHour: 10 } }).limits).toEqual({ writesPerBoard: null, createsPerHour: 10 });
+    expect(parseConfig({ edges: [], limits: { storedBytesPerSender: 5 } }).limits).toEqual({ storedBytesPerSender: 5 });
+    expect(parseConfig({ edges: [], limits: { storedBytesPerSender: null } }).limits).toEqual({ storedBytesPerSender: null });
   });
 
   test("validates a config built in code", () => {

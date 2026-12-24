@@ -1,9 +1,21 @@
 name: release-packages
 
 # Publishes the board packages to npm (THE-2023, design/0004 section 1) when
-# a tag `packages-v<version>` is pushed. Every package must already be at
-# that version in its package.json. Needs the repository secret NPM_TOKEN,
-# a granular token that may publish under @the-40-thieves.
+# a tag `packages-v<version>` is pushed on a commit that is on main. Every
+# package must already be at that version in its package.json.
+#
+# `test` and `build` run repository code, so they get a read-only token and
+# no secret. `publish` runs none: it takes the tarballs `build` made and
+# checked, compares them with the sums `build` recorded, and publishes them.
+#
+# Settings this needs, in the GitHub environment `npm`:
+# - the environment secret NPM_TOKEN, a granular token that may publish under
+#   @the-40-thieves. Not a repository secret: a workflow on any branch can
+#   read those.
+# - deployments allowed from tags `packages-v*` only, with a required reviewer.
+#
+# If a publish stops half way, use "Re-run failed jobs": the packages already
+# on npm with the same bytes are skipped, and the rest are published.
 
 on:
   push:
@@ -11,35 +23,107 @@ on:
 
 permissions:
   contents: read
-  id-token: write # npm provenance
 
 concurrency:
   group: release-packages
   cancel-in-progress: false
 
 jobs:
-  publish:
+  # What a pull request has to pass, on the tagged commit.
+  test:
+    uses: ./.github/workflows/canonical-json.yml
+
+  build:
     runs-on: ubuntu-latest
-    environment: npm
+    outputs:
+      sums: ${{ steps.sums.outputs.sums }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0 # main's history, for the check below
+          persist-credentials: false
+      - name: The tagged commit is on main
+        run: |
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::the tagged commit $(git rev-parse HEAD) is not on main"
+            exit 1
+          fi
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: 1.100.1 # keep in step with rust-toolchain.toml
           targets: wasm32-unknown-unknown
       - run: cargo build --locked -p caravanserai-core-wasm --target wasm32-unknown-unknown --release
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.4 # keep in step with canonical-json.yml
+          no-cache: true
       - run: bun install --frozen-lockfile --ignore-scripts
-      - run: bun run typecheck
-      - run: bun test
-      - run: bun run pack:check
       - name: Build the packages at the tag's version
-        run: bun scripts/pack.ts dist/npm --version "${GITHUB_REF_NAME#packages-v}"
+        run: bun scripts/pack.ts dist/npm --version "${GITHUB_REF_NAME#packages-v}" --tarballs dist/tgz
+      # Before the check below, so a tarball it changed is not published.
+      - name: Record the tarballs' sums
+        id: sums
+        working-directory: dist/tgz
+        run: |
+          set -euo pipefail
+          sums="$(sha256sum -- *.tgz)"
+          echo "$sums"
+          printf 'sums<<END_OF_SUMS\n%s\nEND_OF_SUMS\n' "$sums" >> "$GITHUB_OUTPUT"
+      - run: bun run pack:check dist/tgz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-tarballs
+          path: dist/tgz/*.tgz
+          if-no-files-found: error
+          overwrite: true # a re-run of every job uploads again
+
+  publish:
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      id-token: write # npm provenance
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-tarballs
+          path: tarballs
+      - name: The tarballs are the ones the build job checked
+        working-directory: tarballs
+        env:
+          SUMS: ${{ needs.build.outputs.sums }}
+        run: |
+          set -euo pipefail
+          diff <(printf '%s\n' "$SUMS") <(sha256sum -- *.tgz)
       - name: Publish, in dependency order
+        working-directory: tarballs
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          REGISTRY: https://registry.npmjs.org
         run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#packages-v}"
           npm config set //registry.npmjs.org/:_authToken '${NODE_AUTH_TOKEN}'
           for pkg in jcs core standalone conformance; do
-            (cd "dist/npm/$pkg" && npm publish --provenance --access public)
+            name="@the-40-thieves/caravanserai-$pkg"
+            file="the-40-thieves-caravanserai-$pkg-$version.tgz"
+            integrity="sha512-$(openssl dgst -sha512 -binary "$file" | openssl base64 -A)"
+            published="$(mktemp)"
+            status="$(curl -sS --retry 3 -o "$published" -w '%{http_code}' "$REGISTRY/@the-40-thieves%2Fcaravanserai-$pkg/$version")"
+            case "$status" in
+              404)
+                npm publish "./$file" --provenance --access public --ignore-scripts --registry "$REGISTRY"
+                ;;
+              200)
+                if [ "$(jq -r .dist.integrity "$published")" != "$integrity" ]; then
+                  echo "::error::$name@$version is already on npm with other bytes"
+                  exit 1
+                fi
+                echo "$name@$version is already on npm with these bytes"
+                ;;
+              *)
+                echo "::error::npm answered $status for $name@$version"
+                exit 1
+                ;;
+            esac
           done

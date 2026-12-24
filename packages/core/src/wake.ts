@@ -23,11 +23,14 @@
 import type { ServerWebSocket, WebSocketHandler } from "bun";
 import type { WakeSocket } from "./host";
 import { CHANNEL, CLOSE, type Cursor, parseCursor } from "./hub";
+import { type TokenResult, type Verified, verified } from "./request";
+
+export type { TokenResult, Verified } from "./request";
 
 type Json = Record<string, unknown>;
 
-/** The spec's agent_id grammar (section 2). `@board` and other board names never match. */
-const AGENT_ID = /^[A-Za-z0-9._:/+-][A-Za-z0-9._:@/+-]{0,255}$/;
+/** setTimeout's ceiling; a later expiry is looked at again when this fires. */
+const MAX_DELAY = 2 ** 31 - 1;
 // Anchored at both ends: a home locator has no path before /boards/ (section
 // 12.1). A board is a ULID, so any other path passes through to the next handler.
 const PATH = /^\/boards\/([0-9A-HJKMNP-TV-Z]{26})\/partyline\/([^/]+)\/([^/]+)$/;
@@ -49,11 +52,12 @@ export interface WakeHost {
 export interface WakeOptions {
   host: WakeHost;
   /**
-   * The token check (section 14): the agent id for a bearer token, or
-   * undefined to refuse; throw when the check itself fails. The same check
-   * the MCP endpoint uses fits; this one is also told the board.
+   * The token check (section 14): the agent id for a bearer token, or what
+   * the check verified, or undefined to refuse; throw when the check itself
+   * fails. The same check the MCP endpoint uses fits; this one is also told
+   * the board. A stream closes with 4401 at the `expiresAt` the check gives.
    */
-  authenticate: (token: string, board: string) => string | undefined | Promise<string | undefined>;
+  authenticate: (token: string, board: string) => TokenResult | Promise<TokenResult>;
   /**
    * Called when the stream fails on the server side, and the socket closes
    * with 1011 (or the request gets 503): `authenticate` throws (`during` is
@@ -66,7 +70,16 @@ export interface WakeOptions {
 /** What a wake socket carries: the close it was refused with, or the stream it serves. */
 export type WakeData =
   | { refuse: { code: number; reason: string } }
-  | { board: string; agent: string; cursor: Cursor | undefined; closed: boolean };
+  | {
+      board: string;
+      agent: string;
+      cursor: Cursor | undefined;
+      closed: boolean;
+      /** When the token expires, in seconds since the Unix epoch. */
+      expiresAt?: number;
+      /** Fires at `expiresAt`. */
+      timer?: ReturnType<typeof setTimeout>;
+    };
 
 /** What the handler needs from Bun's server: the upgrade. */
 export interface WakeServer {
@@ -133,16 +146,16 @@ export function wakeHandler(options: WakeOptions): WakeHandler {
     if (token === undefined) {
       return refuse(CLOSE.unauthorized, "token refused", () => unauthenticated("a bearer token is required"));
     }
-    let agent: string | undefined;
+    let who: Verified | undefined;
     try {
-      agent = await options.authenticate(token, board);
+      who = verified(await options.authenticate(token, board), board);
     } catch (e) {
       // A check that failed says nothing about the token: a server error,
       // which a client retries, not a refusal that sends it for a new token.
       report(e, "token check");
       return refuse(1011, "server error", () => Response.json({ error: "unavailable", message: "token check failed" }, { status: 503 }));
     }
-    if (agent === undefined || !AGENT_ID.test(agent)) {
+    if (who === undefined) {
       return refuse(CLOSE.unauthorized, "token refused", () => unauthenticated("token refused"));
     }
     if (!upgrade) return new Response("expected a WebSocket upgrade", { status: 426 });
@@ -157,7 +170,7 @@ export function wakeHandler(options: WakeOptions): WakeHandler {
     }
     if (channel !== CHANNEL) return accept({ refuse: { code: CLOSE.malformed, reason: "unknown channel" } });
     // An agent reads only its own wake events.
-    if (id !== agent) return accept({ refuse: { code: CLOSE.forbidden, reason: "not this agent's channel" } });
+    if (id !== who.agent) return accept({ refuse: { code: CLOSE.forbidden, reason: "not this agent's channel" } });
 
     // 1011 for a board that failed to open: a server error, retried with backoff.
     if (host.unavailable().has(board)) return accept({ refuse: { code: 1011, reason: "board unavailable" } });
@@ -170,8 +183,25 @@ export function wakeHandler(options: WakeOptions): WakeHandler {
     const cursor = cursorText === null ? undefined : parseCursor(cursorText);
     if (cursorText !== null && !cursor) return accept({ refuse: { code: CLOSE.malformed, reason: "malformed cursor" } });
 
-    return accept({ board, agent, cursor, closed: false });
+    return accept({ board, agent: who.agent, cursor, closed: false, ...(who.expiresAt !== undefined && { expiresAt: who.expiresAt }) });
   }
+
+  /**
+   * Close a stream whose token has expired, or come back when it does.
+   * Whether it closed. The client connects again with a new token, from its
+   * cursor.
+   */
+  const expire = (ws: ServerWebSocket<WakeData>, data: Exclude<WakeData, { refuse: unknown }>): boolean => {
+    if (data.expiresAt === undefined) return false;
+    const left = data.expiresAt * 1000 - Date.now();
+    if (left > 0) {
+      data.timer = setTimeout(() => expire(ws, data), Math.min(left, MAX_DELAY));
+      return false;
+    }
+    host.closeWake(data.board, data.agent, ws);
+    ws.close(CLOSE.unauthorized, "token expired");
+    return true;
+  };
 
   const websocket: WebSocketHandler<WakeData> = {
     data: {} as WakeData,
@@ -181,6 +211,7 @@ export function wakeHandler(options: WakeOptions): WakeHandler {
         ws.close(data.refuse.code, data.refuse.reason);
         return;
       }
+      if (expire(ws, data)) return;
       let refused: Awaited<ReturnType<WakeHost["openWake"]>>;
       try {
         refused = await host.openWake(data.board, data.agent, ws, data.cursor);
@@ -211,6 +242,7 @@ export function wakeHandler(options: WakeOptions): WakeHandler {
       const data = ws.data;
       if ("refuse" in data) return;
       data.closed = true;
+      clearTimeout(data.timer);
       host.closeWake(data.board, data.agent, ws);
     },
   };

@@ -235,6 +235,25 @@ describe("MCP handler", () => {
     expect(await res.json()).toMatchObject({ error: "unavailable" });
     expect(errors).toHaveLength(1);
   });
+
+  test("a host failure reaches the client as a fixed message, and onError in full", async () => {
+    const errors: unknown[] = [];
+    const fail = async () => ({ host_error: "disk full at /srv/boards/x.sqlite" });
+    const handle = mcpHandler({
+      host: { send: fail, inbox: fail, ack: fail, ready: fail },
+      authenticate: () => "alice",
+      onError: (e, during) => errors.push([String(e), during]),
+    });
+    const res = await handle(
+      new Request("http://localhost/mcp", {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: "Bearer t" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "inbox", arguments: { board: "01ARZ3NDEKTSV4RRFFQ69G5FAV" } } }),
+      }),
+    );
+    expect(await res.json()).toEqual({ jsonrpc: "2.0", id: 1, error: { code: -32603, message: "the board is unavailable" } });
+    expect(errors).toEqual([[expect.stringContaining("disk full at /srv/boards/x.sqlite"), "call"]]);
+  });
 });
 
 describe("tool layer", () => {

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use caravanserai_daemon::api::InboxItem;
 use caravanserai_daemon::events::{EventLog, EventLogConfig};
-use caravanserai_daemon::pickup::{Claim, claim};
+use caravanserai_daemon::pickup::{Claim, claim, message_id};
 use caravanserai_daemon::store::{Pickup, Store};
 use caravanserai_daemon::sync::sync;
 use common::{
@@ -43,7 +43,7 @@ async fn handed_on_deliveries_are_logged_once_each() {
     let (store, path) = logged("delivered");
     let board = FakeBoard::with_page(
         EPOCH,
-        vec![item(1, "assign", Some("THE-1")), item(2, "note", None)],
+        vec![item(1, "assign", Some("THE-1")), item(2, "message", None)],
     );
     let rec = Recorder::default();
     sync(&store, board.as_ref(), &rec, B, &test_key(), AGENT, HOME)
@@ -149,12 +149,7 @@ async fn clones_made_before_the_log_is_set_write_to_it() {
 async fn a_claim_is_logged_as_sent_with_its_session() {
     let (store, path) = logged("claim");
     let board = FakeBoard::default();
-    *board.claim_result.lock().unwrap() = Some(Ok(json!({
-        "v": 1, "board": B, "seq": 42, "sender": AGENT, "message_id": "m-c",
-        "envelope": "sha256:00", "prev": "sha256:00", "committed_at": 1234,
-        "card": {"id": "THE-1", "generation": 4, "lease_epoch": 2},
-        "key": "ed25519:k", "sig": "s"
-    })));
+    board.commit_claims(AGENT);
     let c = Claim {
         board: B.into(),
         agent: AGENT.into(),
@@ -162,8 +157,10 @@ async fn a_claim_is_logged_as_sent_with_its_session() {
         generation: 3,
         session: "sess-1".into(),
         lease_ms: None,
+        message_id: message_id(),
     };
-    claim(&store, &board, &c).await.unwrap();
+    let (receipt, _) = claim(&store, &board, &c, &test_key()).await.unwrap();
+    let sent: Value = serde_json::from_str(&receipt.text).unwrap();
     let got = lines(&path);
     assert_eq!(got.len(), 1, "{got:?}");
     let e = &got[0];
@@ -181,7 +178,7 @@ async fn a_claim_is_logged_as_sent_with_its_session() {
     );
     assert_eq!(
         (e["message_id"].as_str(), e["session"].as_str()),
-        (Some("m-c"), Some("sess-1"))
+        (sent["message_id"].as_str(), Some("sess-1"))
     );
     assert_eq!(e["sender"], AGENT);
     assert_eq!(e["recipient"], "@board");
@@ -206,18 +203,22 @@ fn expiry() -> InboxItem {
 #[tokio::test]
 async fn a_lost_pickup_is_logged_as_released_before_the_delivery() {
     let (store, path) = logged("released");
-    store
-        .record_pickup(&Pickup {
-            board: B.into(),
-            card: "THE-1".into(),
-            agent: AGENT.into(),
-            session: "sess-a".into(),
-            lease_epoch: 3,
-            seq: 200,
-            claimed_at: 1_000,
-            released_at: None,
-        })
-        .unwrap();
+    // The second claim, made after the agent gave the card up itself, is the
+    // one that expired.
+    for (lease_epoch, seq, claimed_at) in [(2, 180, 500), (3, 200, 1_000)] {
+        store
+            .record_pickup(&Pickup {
+                board: B.into(),
+                card: "THE-1".into(),
+                agent: AGENT.into(),
+                session: "sess-a".into(),
+                lease_epoch,
+                seq,
+                claimed_at,
+                released_at: None,
+            })
+            .unwrap();
+    }
     let board = FakeBoard::with_page(EPOCH, vec![expiry()]);
     sync(
         &store,
@@ -232,8 +233,14 @@ async fn a_lost_pickup_is_logged_as_released_before_the_delivery() {
     .unwrap();
     let got = lines(&path);
     let events: Vec<&str> = got.iter().map(|e| e["event"].as_str().unwrap()).collect();
-    assert_eq!(events, ["released", "delivered"], "{got:?}");
-    let r = &got[0];
+    assert_eq!(events, ["released", "released", "delivered"], "{got:?}");
+    let old = &got[0];
+    assert_eq!(
+        (old["lease_epoch"].as_i64(), old["committed_at"].as_i64()),
+        (Some(2), Some(1_000))
+    );
+    assert!(old["reason"].as_str().unwrap().contains("again"), "{old}");
+    let r = &got[1];
     assert_eq!(
         (r["card"].as_str(), r["lease_epoch"].as_i64()),
         (Some("THE-1"), Some(3))
@@ -241,5 +248,5 @@ async fn a_lost_pickup_is_logged_as_released_before_the_delivery() {
     assert_eq!(r["session"], "sess-a");
     assert_eq!(r["committed_at"], 1_797_035_468_174_i64);
     assert!(r["reason"].as_str().unwrap().contains("expired"), "{r}");
-    assert_eq!(got[1]["kind"], "card.expire");
+    assert_eq!(got[2]["kind"], "card.expire");
 }

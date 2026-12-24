@@ -1,7 +1,7 @@
 // Sealing a board's seed for a move (spec 12.4 step 3, threat model F-11).
 
 import { describe, expect, test } from "bun:test";
-import { createSealKey, isSealKey, openSeed, SealError, sealKeyOf, sealSeed } from "../src/seal";
+import { createSealKey, isSealKey, maxExportOf, openSeed, SealError, sealKeyOf, sealSeed, withMaxExport } from "../src/seal";
 
 const BOARD = "01JF3Q2Z8X5V7W9Y0A1B2C3D4E";
 const OTHER = "01JF3Q2Z8X5V7W9Y0A1B2C3D4F";
@@ -42,6 +42,18 @@ describe("sealed seeds", () => {
     await expect(openSeed(parts.join("."), secret, BOARD, AT)).rejects.toBeInstanceOf(SealError);
     await expect(openSeed("sealed-seed.v1.x", secret, BOARD, AT)).rejects.toBeInstanceOf(SealError);
     await expect(openSeed(sealed, "x25519-secret:nope", BOARD, AT)).rejects.toBeInstanceOf(SealError);
+  });
+
+  test("a key can say how large an export its home takes, and seals as the plain key does", async () => {
+    const { publicKey, secret } = await createSealKey();
+    const key = withMaxExport(publicKey, 8_388_608);
+    expect(key).toBe(`${publicKey};max-export=8388608`);
+    expect(isSealKey(key)).toBe(true);
+    expect([maxExportOf(key), maxExportOf(publicKey), maxExportOf(undefined)]).toEqual([8_388_608, undefined, undefined]);
+    const s = seed();
+    expect(await openSeed(await sealSeed(s, key, BOARD, AT), secret, BOARD, AT)).toEqual(s);
+    // Not a key at all, rather than one with no limit.
+    for (const bad of ["", "0", "-1", "1.5", "1e9", "8388608;x"]) expect(isSealKey(`${publicKey};max-export=${bad}`)).toBe(false);
   });
 
   test("bad inputs to sealSeed are refused", async () => {

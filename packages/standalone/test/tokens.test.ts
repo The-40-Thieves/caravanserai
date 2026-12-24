@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { exportJWK, generateKeyPair, type JSONWebKeySet, type JWTPayload, SignJWT, UnsecuredJWT } from "jose";
-import { authenticate, boardRestricted, hashToken, isAgentId, jwtTokens, resourceValidator, staticTokens } from "../src/tokens";
+import { authenticate, boardRestricted, hashToken, isAgentId, jwtTokens, resourceValidator, staticTokens, type TokenCheck } from "../src/tokens";
 
 const BOARD_A = "01JABCDEFGHJKMNPQRSTVWXYZ0";
 const BOARD_B = "01JZZZZZZZZZZZZZZZZZZZZZZZ";
@@ -32,8 +32,8 @@ describe("staticTokens", () => {
       { agent: "alice", sha256: await hashToken("tok-alice") },
       { agent: "bob", sha256: await hashToken("tok-bob") },
     ]);
-    expect(await check("tok-alice")).toBe("alice");
-    expect(await check("tok-bob", RES_A)).toBe("bob");
+    expect(await check("tok-alice")).toMatchObject({ agent: "alice" });
+    expect(await check("tok-bob", RES_A)).toMatchObject({ agent: "bob" });
     expect(await check("tok-carol")).toBeUndefined();
     expect(await check("")).toBeUndefined();
     expect(await check(await hashToken("tok-alice"))).toBeUndefined();
@@ -41,7 +41,7 @@ describe("staticTokens", () => {
 
   test("a board restriction needs a listed board resource", async () => {
     const check = staticTokens([{ agent: "alice", sha256: await hashToken("t"), boards: [BOARD_A] }]);
-    expect(await check("t", RES_A)).toBe("alice");
+    expect(await check("t", RES_A)).toMatchObject({ agent: "alice" });
     expect(await check("t", RES_B)).toBeUndefined();
     expect(await check("t")).toBeUndefined();
     expect(await check("t", "not a url")).toBeUndefined();
@@ -93,7 +93,7 @@ describe("jwtTokens", () => {
     const noKid = (key: CryptoKey) =>
       new SignJWT({ iss: ISSUER, sub: "alice", aud: RES_A }).setProtectedHeader({ alg: "ES256" }).setExpirationTime("5m").sign(key);
     const check = jwtTokens({ issuer: ISSUER, jwks: set });
-    expect(await check(await noKid(priv), RES_A)).toBe("alice");
+    expect(await check(await noKid(priv), RES_A)).toMatchObject({ agent: "alice" });
     // No candidate verifies: a bad token, not a failed check.
     expect(await check(await noKid(otherPriv), RES_A)).toBeUndefined();
   });
@@ -103,12 +103,12 @@ describe("jwtTokens", () => {
     const check = jwtTokens({ issuer: ISSUER, jwks, algorithms });
     algorithms.push("HS256");
     algorithms.splice(0, 1);
-    expect(await check(await sign({}), RES_A)).toBe("alice");
+    expect(await check(await sign({}), RES_A)).toMatchObject({ agent: "alice" });
   });
 
   test("a valid token maps to its subject", async () => {
     const check = jwtTokens({ issuer: ISSUER, jwks });
-    expect(await check(await sign({}), RES_A)).toBe("alice");
+    expect(await check(await sign({}), RES_A)).toMatchObject({ agent: "alice" });
   });
 
   test("wrong issuer, expired, missing exp and bad signature are refused", async () => {
@@ -124,12 +124,12 @@ describe("jwtTokens", () => {
 
   test("clockTolerance admits a just-expired token", async () => {
     const check = jwtTokens({ issuer: ISSUER, jwks, clockTolerance: 120 });
-    expect(await check(await sign({}, { exp: Math.floor(Date.now() / 1000) - 60 }), RES_A)).toBe("alice");
+    expect(await check(await sign({}, { exp: Math.floor(Date.now() / 1000) - 60 }), RES_A)).toMatchObject({ agent: "alice" });
   });
 
   test("a resource binds the audience (RFC 8707)", async () => {
     const check = jwtTokens({ issuer: ISSUER, jwks, audience: RES_B });
-    expect(await check(await sign({ aud: [RES_B, RES_A] }), RES_A)).toBe("alice");
+    expect(await check(await sign({ aud: [RES_B, RES_A] }), RES_A)).toMatchObject({ agent: "alice" });
     // The configured audience does not stand in for the resource.
     expect(await check(await sign({ aud: RES_B }), RES_A)).toBeUndefined();
     expect(await check(await sign({ aud: "https://elsewhere.test" }), RES_A)).toBeUndefined();
@@ -140,12 +140,12 @@ describe("jwtTokens", () => {
     const elsewhere = "https://board.test/admin";
     expect(await check(await sign({ aud: elsewhere }), elsewhere)).toBeUndefined();
     expect(await check(await sign({ aud: "not a url" }), "not a url")).toBeUndefined();
-    expect(await check(await sign({}), RES_A)).toBe("alice");
+    expect(await check(await sign({}), RES_A)).toMatchObject({ agent: "alice" });
   });
 
   test("without a resource the configured audience must match", async () => {
     const check = jwtTokens({ issuer: ISSUER, jwks, audience: "caravanserai" });
-    expect(await check(await sign({ aud: "caravanserai" }))).toBe("alice");
+    expect(await check(await sign({ aud: "caravanserai" }))).toMatchObject({ agent: "alice" });
     expect(await check(await sign({ aud: "other" }))).toBeUndefined();
   });
 
@@ -177,7 +177,7 @@ describe("jwtTokens", () => {
 
   test("agentClaim picks the claim", async () => {
     const check = jwtTokens({ issuer: ISSUER, jwks, agentClaim: "agent", warn: () => {} });
-    expect(await check(await sign({ agent: "builder-1" }), RES_A)).toBe("builder-1");
+    expect(await check(await sign({ agent: "builder-1" }), RES_A)).toMatchObject({ agent: "builder-1" });
     expect(await check(await sign({}), RES_A)).toBeUndefined();
     expect(await check(await sign({ agent: 7 }), RES_A)).toBeUndefined();
   });
@@ -236,8 +236,8 @@ describe("jwtTokens with a remote JWKS", () => {
 
   test("keys are fetched once and cached", async () => {
     const check = jwtTokens({ issuer: ISSUER, jwks: new URL("/jwks", server.url) });
-    expect(await check(await sign({}), RES_A)).toBe("alice");
-    expect(await check(await sign({ sub: "bob" }), RES_A)).toBe("bob");
+    expect(await check(await sign({}), RES_A)).toMatchObject({ agent: "alice" });
+    expect(await check(await sign({ sub: "bob" }), RES_A)).toMatchObject({ agent: "bob" });
     expect(fetches).toBe(1);
   });
 
@@ -271,9 +271,31 @@ describe("adapters", () => {
   });
 
   test("resourceValidator and authenticate re-check a foreign check's result", async () => {
-    const bad = async () => "@board";
-    expect(await resourceValidator(bad)(RES_A, "t")).toBeNull();
-    expect(await authenticate(bad)("t")).toBeUndefined();
+    for (const bad of [async () => "@board", async () => ({ agent: "@board" })]) {
+      expect(await resourceValidator(bad)(RES_A, "t")).toBeNull();
+      expect(await authenticate(bad)("t")).toBeUndefined();
+    }
+  });
+
+  test("a check combined from two keeps the expiry and the boards each verified", async () => {
+    const statics = staticTokens([{ agent: "alice", sha256: await hashToken("ta") }]);
+    const either: TokenCheck = async (t, r) => (await statics(t, r)) ?? (await jwtTokens({ issuer: ISSUER, jwks, audience: RES_A })(t, r));
+    const exp = Math.floor(Date.now() / 1000) + 300;
+    const token = await sign({ sub: "bob" }, { exp });
+    expect(await authenticate(either)("ta")).toEqual({ agent: "alice" });
+    expect(await authenticate(either)(token)).toEqual({ agent: "bob", expiresAt: exp, boards: [BOARD_A] });
+    expect(await authenticate(either, RES_A)(token)).toEqual({ agent: "bob", expiresAt: exp, boards: [BOARD_A] });
+    expect(await authenticate(either, RES_B)(token)).toBeUndefined();
+    expect(await resourceValidator(either)(RES_A, token)).toEqual({ props: {}, audience: RES_A, userId: "bob", expiresAt: exp });
+  });
+
+  test("a check that answers with boards is held to them, though it did not look at the resource", async () => {
+    const check: TokenCheck = async () => ({ agent: "bob", boards: [BOARD_A] });
+    expect(await authenticate(check, RES_A)("t")).toEqual({ agent: "bob", boards: [BOARD_A] });
+    expect(await authenticate(check, RES_B)("t")).toBeUndefined();
+    expect(await resourceValidator(check)(RES_A, "t")).toEqual({ props: {}, audience: RES_A, userId: "bob" });
+    expect(await resourceValidator(check)(RES_B, "t")).toBeNull();
+    expect(await resourceValidator(check)("https://board.test/admin", "t")).toBeNull();
   });
 
   test("authenticate: the Bun handler's shape, with an optional fixed resource", async () => {
@@ -282,10 +304,10 @@ describe("adapters", () => {
       { agent: "bob", sha256: await hashToken("tb"), boards: [BOARD_A] },
     ];
     const open = authenticate(staticTokens(entries));
-    expect(await open("ta")).toBe("alice");
+    expect(await open("ta")).toEqual({ agent: "alice" });
     expect(await open("tb")).toBeUndefined();
     expect(await open("nope")).toBeUndefined();
     const pinned = authenticate(staticTokens(entries), RES_A);
-    expect(await pinned("tb")).toBe("bob");
+    expect(await pinned("tb")).toEqual({ agent: "bob", boards: [BOARD_A] });
   });
 });

@@ -8,9 +8,9 @@
 // release wasm build.
 
 import { runConformance } from "@caravanserai/conformance";
-import type { BoardHandle, HostDriver } from "@caravanserai/conformance/driver";
+import { type BoardHandle, type HostDriver, OPTIONAL_HOOKS } from "@caravanserai/conformance/driver";
 import type { Knobs } from "@caravanserai/conformance/policy";
-import { afterAll, beforeAll, describe } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import { type BunHome, bunHandle, bunHome } from "./bun-driver";
 
@@ -49,6 +49,13 @@ describe.skipIf(!present)("conformance: bun host", () => {
 
   afterAll(async () => {
     for (const h of [a, b]) await h?.close();
+  });
+
+  // The suite reports a case whose hook is missing as skipped, for drivers
+  // that cannot offer it. This one can: nothing here may go unchecked.
+  test("the driver has every optional hook, so no case is skipped", async () => {
+    const board = await driver.board();
+    expect(OPTIONAL_HOOKS.filter((hook) => board[hook] === undefined)).toEqual([]);
   });
 
   runConformance(() => driver);

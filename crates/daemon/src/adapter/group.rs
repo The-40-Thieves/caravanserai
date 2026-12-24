@@ -39,18 +39,23 @@ pub(super) fn taskkill(pid: u32) -> std::process::Command {
     cmd
 }
 
-/// How long a dropped run waits for `taskkill` on Windows before it gives up
-/// on the tree and kills the program alone.
+/// How long [`ProcessGroup::kill`] waits for `taskkill` on Windows before it
+/// gives up on the tree and kills the program alone, after which nothing
+/// finds the program's children. Waiting holds up only the run being ended.
 #[cfg(windows)]
-const TASKKILL_WAIT: Duration = Duration::from_secs(2);
+const TASKKILL_WAIT: Duration = Duration::from_secs(10);
 
-/// Run `taskkill /T /F` on the program's tree and wait for it, at most
-/// [`TASKKILL_WAIT`], without a runtime: it is called from Drop. Err when
-/// taskkill cannot start, fails, or does not finish in time.
+/// The same for a dropped run, which holds up the daemon's shutdown.
 #[cfg(windows)]
-fn end_tree_briefly(pid: u32) -> Result<(), String> {
-    let mut taskkill = taskkill(pid).spawn().map_err(|e| e.to_string())?;
-    let deadline = std::time::Instant::now() + TASKKILL_WAIT;
+const TASKKILL_WAIT_ON_DROP: Duration = Duration::from_secs(2);
+
+/// Run `kill`, a [`taskkill`] of a program's tree, and wait for it, at most
+/// `wait`, without a runtime: Drop calls it too. Err when it cannot start,
+/// fails, or does not finish in time.
+#[cfg(windows)]
+fn end_tree_within(wait: Duration, mut kill: std::process::Command) -> Result<(), String> {
+    let mut taskkill = kill.spawn().map_err(|e| e.to_string())?;
+    let deadline = std::time::Instant::now() + wait;
     loop {
         match taskkill.try_wait().map_err(|e| e.to_string())? {
             Some(status) if status.success() => return Ok(()),
@@ -78,6 +83,9 @@ fn wait_off_worker<T>(f: impl FnOnce() -> T) -> T {
         f()
     }
 }
+
+/// How long a killed program gets to end.
+const KILL_WAIT: Duration = Duration::from_secs(10);
 
 /// How long a dropped run's process group gets to end on SIGTERM before it
 /// is sent SIGKILL.
@@ -146,6 +154,57 @@ impl ProcessGroup {
         }
     }
 
+    /// Kill the program and the processes it started now, with no grace: its
+    /// process group on Unix, its process tree on Windows. The program is
+    /// killed directly too, whatever became of the rest. Err when any of it
+    /// may still be running; if that is the program, Drop tries again.
+    pub(crate) async fn kill(&mut self) -> Result<(), String> {
+        #[cfg(windows)]
+        return self.kill_tree(taskkill, TASKKILL_WAIT).await;
+        #[cfg(not(windows))]
+        {
+            #[cfg(unix)]
+            let tree = match self.pid {
+                Some(pid) => signal_group(pid, nix::sys::signal::Signal::SIGKILL),
+                None => Ok(()),
+            };
+            #[cfg(not(unix))]
+            let tree = Ok(());
+            self.kill_program(tree).await
+        }
+    }
+
+    /// [`ProcessGroup::kill`] on Windows, with the command that ends the
+    /// tree of a pid, given up after `wait`. It finds the tree through the
+    /// program, so it runs before the program is killed.
+    #[cfg(windows)]
+    async fn kill_tree(
+        &mut self,
+        taskkill: fn(u32) -> std::process::Command,
+        wait: Duration,
+    ) -> Result<(), String> {
+        let tree = match self.pid {
+            Some(pid) => tokio::task::spawn_blocking(move || end_tree_within(wait, taskkill(pid)))
+                .await
+                .unwrap_or_else(|e| Err(e.to_string())),
+            None => Ok(()),
+        };
+        self.kill_program(tree).await
+    }
+
+    /// Kill the program itself and wait for it, at most [`KILL_WAIT`].
+    /// `tree` is how ending the rest went.
+    async fn kill_program(&mut self, tree: Result<(), String>) -> Result<(), String> {
+        match tokio::time::timeout(KILL_WAIT, self.child.kill()).await {
+            Ok(Ok(())) => {
+                self.disarm();
+                tree
+            }
+            Ok(Err(e)) => Err(format!("cannot kill the program: {e}")),
+            Err(_) => Err("the program did not end after it was killed".to_owned()),
+        }
+    }
+
     /// The program exited, or was killed with its group: nothing to do.
     pub(crate) fn disarm(&mut self) {
         self.pid = None;
@@ -162,7 +221,7 @@ impl Drop for ProcessGroup {
         };
         #[cfg(windows)]
         let ended = {
-            let tree = wait_off_worker(|| end_tree_briefly(pid));
+            let tree = wait_off_worker(|| end_tree_within(TASKKILL_WAIT_ON_DROP, taskkill(pid)));
             // Whatever taskkill managed, the program itself must not outlive
             // the run: a no-op when taskkill already ended it.
             let _ = self.child.start_kill();
@@ -197,5 +256,93 @@ mod tests {
         // program ended would.
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(end_group_briefly(pid, &mut child), Ok(()));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    fn cmd(line: &str) -> std::process::Command {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", line]).stdout(Stdio::null());
+        c
+    }
+
+    /// A program that runs for a minute and starts no other, so that ending
+    /// it alone leaves nothing behind.
+    fn sleeper() -> std::process::Command {
+        let mut c = std::process::Command::new("ping");
+        c.args(["-n", "60", "127.0.0.1"]).stdout(Stdio::null());
+        c
+    }
+
+    /// A program that started another and waits for input, not for the other
+    /// to end. One that ends with the other may be gone when taskkill gets to
+    /// it, which taskkill reports as a failure.
+    fn tree() -> std::process::Command {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/K", "start /b ping -n 60 127.0.0.1"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null());
+        c
+    }
+
+    fn running(program: std::process::Command) -> ProcessGroup {
+        let mut program = tokio::process::Command::from(program);
+        ProcessGroup::new(program.spawn().unwrap())
+    }
+
+    /// Longer than a busy machine takes to start a small program.
+    const LONG: Duration = Duration::from_secs(60);
+
+    #[tokio::test]
+    async fn a_tree_kill_that_fails_is_reported_and_the_program_still_ends() {
+        let mut group = running(sleeper());
+        let e = group.kill_tree(|_| cmd("exit 5"), LONG).await.unwrap_err();
+        assert!(e.contains('5'), "{e}");
+        assert!(
+            group.child.try_wait().unwrap().is_some(),
+            "the program ended"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tree_kill_that_hangs_is_given_up_and_the_program_still_ends() {
+        let mut group = running(sleeper());
+        let kill = group.kill_tree(|_| sleeper(), Duration::from_millis(100));
+        let e = tokio::time::timeout(Duration::from_secs(30), kill)
+            .await
+            .expect("the kill is bounded")
+            .unwrap_err();
+        assert!(e.contains("in time"), "{e}");
+        assert!(
+            group.child.try_wait().unwrap().is_some(),
+            "the program ended"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tree_kill_that_works_is_not_an_error() {
+        let mut group = running(tree());
+        group.kill_tree(taskkill, LONG).await.unwrap();
+        assert!(group.child.try_wait().unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_timeout_kill_waits_for_a_slow_tree_kill() {
+        // Three seconds before it starts, as on a busy machine.
+        fn slow(pid: u32) -> std::process::Command {
+            cmd(&format!(
+                "ping -n 4 127.0.0.1 >NUL & taskkill /T /F /PID {pid}"
+            ))
+        }
+        // The daemon's own wait has room for that. This one is longer, since a
+        // busy machine may be slow to start the programs here too.
+        assert!(TASKKILL_WAIT >= Duration::from_secs(10));
+        let mut group = running(tree());
+        let ended = group.kill_tree(slow, LONG).await;
+        assert_eq!(ended, Ok(()));
+        assert!(group.child.try_wait().unwrap().is_some());
     }
 }

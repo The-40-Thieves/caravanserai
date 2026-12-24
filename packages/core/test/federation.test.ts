@@ -4,14 +4,27 @@
 // smoke.test.ts).
 
 import { afterEach, describe, expect, test } from "bun:test";
+import { createHash, randomBytes } from "node:crypto";
 import { createSealKey } from "../src/seal";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { chmodSync, existsSync, fstatSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Policy } from "../src/bun";
-import { EVENTS_PATH, FEDERATION_PATH, federationHandler, federationSecret, serveFederation } from "../src/federation-endpoint";
+import {
+  EVENTS_PATH,
+  FEDERATION_PATH,
+  federationHandler,
+  federationSecret,
+  lineMac,
+  MAX_NONCES,
+  REQUEST_WINDOW_MS,
+  requestMac,
+  RESPONSE_MAC_HEADER,
+  responseMac,
+  serveFederation,
+} from "../src/federation-endpoint";
 import { Admission, DEFAULT_LIMITS } from "../src/admission";
-import { BoardHost, type HostOptions, ulid } from "../src/host";
+import { BoardHost, BoardRefused, type HostOptions, ulid } from "../src/host";
 
 const WASM = new URL("../../../target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm", import.meta.url);
 const present = existsSync(WASM);
@@ -176,13 +189,33 @@ describe.skipIf(!present)("federation at the Bun host", () => {
   });
 });
 
+const nonce = () => randomBytes(16).toString("hex");
+const sha = (text: string) => createHash("sha256").update(text).digest("hex");
+
+/** The daemon's Authorization header for one request (crates/daemon src/federation/link.rs). */
+function authorization(method: string, path: string, body = "", n = nonce(), time = Date.now()): string {
+  return `Caravanserai ${time}.${n}.${sha(body)}.${requestMac(SECRET, method, path, String(time), n, sha(body))}`;
+}
+
+test("the MACs of the link are the daemon's", () => {
+  // crates/daemon src/federation/link.rs reads the same values.
+  const v = JSON.parse(readFileSync(new URL("./link-macs.json", import.meta.url), "utf8"));
+  expect(v.path).toBe(FEDERATION_PATH);
+  expect(sha(v.body)).toBe(v.bodyHash);
+  expect(requestMac(v.secret, v.method, v.path, String(v.time), v.nonce, v.bodyHash)).toBe(v.requestMac);
+  expect(responseMac(v.secret, v.nonce, v.status, v.answer)).toBe(v.responseMac);
+  expect(lineMac(v.secret, v.nonce, v.line, v.answer)).toBe(v.lineMac);
+});
+
 describe.skipIf(!present)("federation endpoint", () => {
-  const post = (body: unknown, headers: Record<string, string> = {}) =>
-    new Request(`http://127.0.0.1${FEDERATION_PATH}`, {
+  const post = (body: unknown, headers: Record<string, string> = {}) => {
+    const text = typeof body === "string" ? body : JSON.stringify(body);
+    return new Request(`http://127.0.0.1${FEDERATION_PATH}`, {
       method: "POST",
-      headers: { authorization: `Bearer ${SECRET}`, "content-type": "application/json", ...headers },
-      body: typeof body === "string" ? body : JSON.stringify(body),
+      headers: { authorization: authorization("POST", FEDERATION_PATH, text), "content-type": "application/json", ...headers },
+      body: text,
     });
+  };
 
   test("refuses a short secret and a bind that is not loopback", async () => {
     const host = await start();
@@ -211,11 +244,123 @@ describe.skipIf(!present)("federation endpoint", () => {
     expect(JSON.parse(home.ok.record)).toMatchObject({ board, home: at("home")(board) });
     expect(await (await handle(post({ op: "home", board: ulid() }))).json()).toMatchObject({ error: "wrong_board" });
 
-    expect((await handle(post({ op: "forward" }, { authorization: "Bearer wrong" }))).status).toBe(401);
+    expect((await handle(post({ op: "forward" }, { authorization: `Bearer ${SECRET}` }))).status).toBe(401);
     expect((await handle(post({ op: "forward" }, { authorization: "" }))).status).toBe(401);
     expect((await handle(post({ op: "home", board }, { host: "evil.example" }))).status).toBe(403);
     expect((await handle(new Request(`http://127.0.0.1${FEDERATION_PATH}`))).status).toBe(405);
     expect((await handle(new Request("http://127.0.0.1/mcp", { method: "POST" }))).status).toBe(404);
+  });
+
+  test("takes a request once, near its own time, and as it was signed", async () => {
+    const host = await start();
+    const { board } = await host.create();
+    let clock = Date.now();
+    const handle = federationHandler({ host, secret: SECRET }, () => clock);
+    const text = JSON.stringify({ op: "home", board });
+    const send = async (auth: string, body = text) => (await handle(post(body, { authorization: auth }))).status;
+    const at = (time: number) => authorization("POST", FEDERATION_PATH, text, nonce(), time);
+
+    const first = at(clock);
+    expect(await send(first)).toBe(200);
+    expect(await send(first)).toBe(401);
+    // Still remembered at the end of its window, and too old after it.
+    clock += REQUEST_WINDOW_MS;
+    expect(await send(first)).toBe(401);
+    clock += 1;
+    expect(await send(first)).toBe(401);
+    expect(await send(at(clock - REQUEST_WINDOW_MS - 1))).toBe(401);
+    expect(await send(at(clock + REQUEST_WINDOW_MS + 1))).toBe(401);
+    expect(await send(at(clock - REQUEST_WINDOW_MS + 1))).toBe(200);
+    expect(await send(at(clock + REQUEST_WINDOW_MS))).toBe(200);
+
+    // Signed for another path, method or body, or with another secret.
+    expect(await send(authorization("POST", EVENTS_PATH, text, nonce(), clock))).toBe(401);
+    expect(await send(authorization("GET", FEDERATION_PATH, text, nonce(), clock))).toBe(401);
+    expect(await send(at(clock), JSON.stringify({ op: "home", board: ulid() }))).toBe(401);
+    const n = nonce();
+    const forged = requestMac("t".repeat(40), "POST", FEDERATION_PATH, String(clock), n, sha(text));
+    expect(await send(`Caravanserai ${clock}.${n}.${sha(text)}.${forged}`)).toBe(401);
+  });
+
+  test("a host that just started takes nothing dated before it did", async () => {
+    const host = await start();
+    const { board } = await host.create();
+    const clock = Date.now();
+    const text = JSON.stringify({ op: "home", board });
+    const auth = authorization("POST", FEDERATION_PATH, text, nonce(), clock - 1);
+    // An earlier host took it; this one no longer has the nonce.
+    const earlier = federationHandler({ host, secret: SECRET }, () => clock - 1);
+    expect((await earlier(post(text, { authorization: auth }))).status).toBe(200);
+    const handle = federationHandler({ host, secret: SECRET }, () => clock);
+    expect((await handle(post(text, { authorization: auth }))).status).toBe(401);
+  });
+
+  test("remembers a bounded number of requests, and none that do not verify", async () => {
+    const host = await start();
+    let clock = Date.now();
+    const handle = federationHandler({ host, secret: SECRET }, () => clock);
+    // Refused for its size after its header was checked, so no body is read.
+    const status = async (auth: string) => (await handle(post("", { authorization: auth, "content-length": "9999999" }))).status;
+    const sign = () => authorization("POST", FEDERATION_PATH, "", nonce(), clock);
+    for (let i = 0; i < 100; i++) expect(await status(`${sign().slice(0, -4)}0000`)).toBe(401);
+    for (let i = 0; i < MAX_NONCES; i++) {
+      const got = await status(sign());
+      if (got !== 413) throw new Error(`request ${i}: ${got}`);
+    }
+    expect(await status(sign())).toBe(401);
+    clock += REQUEST_WINDOW_MS + 1;
+    expect(await status(sign())).toBe(413);
+  }, 60_000);
+
+  test("forgets requests again after the clock is set back, and none it would still take", async () => {
+    const host = await start();
+    const hour = 3_600_000;
+    const right = Date.now();
+    let clock = right + hour;
+    const handle = federationHandler({ host, secret: SECRET }, () => clock);
+    const status = async (auth: string) => (await handle(post("", { authorization: auth, "content-length": "9999999" }))).status;
+    const sign = () => authorization("POST", FEDERATION_PATH, "", nonce(), clock);
+    // The clock is an hour fast, a full table's worth of requests come, and it is put right.
+    const fast = sign();
+    expect(await status(fast)).toBe(413);
+    for (let i = 1; i < MAX_NONCES; i++) await status(sign());
+    expect(await status(sign())).toBe(401);
+    clock = right;
+    // More requests than the table holds, over longer than they are remembered.
+    for (let i = 0; i < 1.2 * MAX_NONCES; i++) {
+      clock = right + Math.floor(i / 2);
+      const got = await status(sign());
+      if (got !== 413) throw new Error(`request ${i}: ${got}`);
+    }
+    // A second step back, over the first: the same.
+    clock = right - hour;
+    for (let i = 0; i < 1.2 * MAX_NONCES; i++) {
+      clock = right - hour + Math.floor(i / 2);
+      const got = await status(sign());
+      if (got !== 413) throw new Error(`request ${i}, second time: ${got}`);
+    }
+    // When the clock gets there again, the first request is still known.
+    clock = right + hour;
+    expect(await status(fast)).toBe(401);
+    expect(await status(sign())).toBe(413);
+  }, 120_000);
+
+  test("signs every answer to an authenticated request, and no other", async () => {
+    const host = await start();
+    const { board } = await host.create();
+    const handle = federationHandler({ host, secret: SECRET });
+    for (const [body, status] of [
+      [JSON.stringify({ op: "home", board }), 200],
+      ["{oops", 400],
+      ["x".repeat(2 * 393_216 + 4_097), 413],
+    ] as const) {
+      const n = nonce();
+      const res = await handle(post(body, { authorization: authorization("POST", FEDERATION_PATH, body, n) }));
+      expect(res.status).toBe(status);
+      expect(res.headers.get(RESPONSE_MAC_HEADER)).toBe(responseMac(SECRET, n, status, await res.text()));
+    }
+    const refused = await handle(post("{}", { authorization: "nope" }));
+    expect(refused.headers.get(RESPONSE_MAC_HEADER)).toBeNull();
   });
 
   test("checks the request: plain JSON, a known op, the envelope as text", async () => {
@@ -235,15 +380,80 @@ describe.skipIf(!present)("federation endpoint", () => {
     expect(big.status).toBe(413);
   });
 
+  test("a host failure is answered with a fixed message, and its text goes to onError", async () => {
+    const down = () => {
+      throw new Error("policy store down at /srv/policy.db");
+    };
+    const host = await start({ policy: () => ({ ...policy(), peer: down }) });
+    const { board } = await host.create();
+    const seen: [string, string][] = [];
+    const handle = federationHandler({ host, secret: SECRET, onError: (e, during) => seen.push([during, (e as Error).message]) });
+    const requests = {
+      forward: { op: "forward", machine: LAPTOP, agent: "alice", envelope: env(board, "m1") },
+      query: { op: "query", board, machine: LAPTOP, agent: "bob", tool: "inbox" },
+    };
+    for (const [op, request] of Object.entries(requests)) {
+      const res = await handle(post(request));
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ host_error: "the board is unavailable" });
+      expect(seen.splice(0)).toEqual([[op, "policy store down at /srv/policy.db"]]);
+    }
+  });
+
+  test("a host that throws, or refuses with a host error, is answered the same way", async () => {
+    const board = ulid();
+    const text = "disk I/O error at /srv/boards/x.sqlite";
+    const fail = async () => {
+      throw new Error(text);
+    };
+    const refuse = async () => {
+      throw new BoardRefused("home record", { host_error: text });
+    };
+    const requests = [
+      { op: "forward", machine: LAPTOP, agent: "alice", envelope: env(board, "m1") },
+      { op: "query", board, machine: LAPTOP, agent: "bob", tool: "inbox" },
+      { op: "home", board },
+    ];
+    for (const home of [fail, refuse]) {
+      const seen: [string, string][] = [];
+      const onError = (e: unknown, during: string) => {
+        seen.push([during, (e as Error).message]);
+        // A broken reporter changes no answer.
+        throw new Error("reporter down");
+      };
+      const handle = federationHandler({ host: { forward: fail, query: fail, home, subscribe: () => () => {} }, secret: SECRET, onError });
+      for (const request of requests) {
+        const res = await handle(post(request));
+        expect([res.status, await res.json()]).toEqual([200, { host_error: "the board is unavailable" }]);
+      }
+      expect(seen).toEqual(requests.map((r) => [r.op, text]));
+    }
+  });
+
+  test("a committed forward keeps its receipt when a cascade fails, without the failure's text", async () => {
+    const failed = { ok: { receipt: "{}" }, cascade_error: { host_error: "disk I/O error at /srv/boards/x.sqlite" } };
+    const none = async () => ({});
+    const seen: string[] = [];
+    const handle = federationHandler({
+      host: { forward: async () => failed, query: none, home: async () => "", subscribe: () => () => {} },
+      secret: SECRET,
+      onError: (e) => seen.push((e as Error).message),
+    });
+    const res = await handle(post({ op: "forward", machine: LAPTOP, agent: "alice", envelope: env(ulid(), "m1") }));
+    expect(await res.json()).toEqual({ ok: { receipt: "{}" }, cascade_error: { host_error: "the board is unavailable" } });
+    expect(seen).toEqual(["disk I/O error at /srv/boards/x.sqlite"]);
+  });
+
   test("serveFederation listens on loopback and answers over HTTP", async () => {
     const host = await start();
     const { board } = await host.create();
     const server = serveFederation({ host, secret: SECRET });
     try {
+      const body = JSON.stringify({ op: "forward", machine: LAPTOP, agent: "alice", envelope: env(board, "m1") });
       const r = await fetch(`http://127.0.0.1:${server.port}${FEDERATION_PATH}`, {
         method: "POST",
-        headers: { authorization: `Bearer ${SECRET}` },
-        body: JSON.stringify({ op: "forward", machine: LAPTOP, agent: "alice", envelope: env(board, "m1") }),
+        headers: { authorization: authorization("POST", FEDERATION_PATH, body) },
+        body,
       });
       expect(await r.json()).toHaveProperty("ok.seq", 1);
     } finally {
@@ -251,13 +461,14 @@ describe.skipIf(!present)("federation endpoint", () => {
     }
   });
 
-  test("streams the host's wake events as JSON lines, behind the secret", async () => {
+  test("streams the host's wake events as numbered, signed JSON lines", async () => {
     const host = await start();
     const { board } = await host.create();
     const handle = federationHandler({ host, secret: SECRET });
+    const n = nonce();
     const get = (headers: Record<string, string> = {}) =>
-      handle(new Request(`http://127.0.0.1${EVENTS_PATH}`, { headers: { authorization: `Bearer ${SECRET}`, ...headers } }));
-    expect((await get({ authorization: "Bearer wrong" })).status).toBe(401);
+      handle(new Request(`http://127.0.0.1${EVENTS_PATH}`, { headers: { authorization: authorization("GET", EVENTS_PATH, "", n), ...headers } }));
+    expect((await get({ authorization: `Bearer ${SECRET}` })).status).toBe(401);
     expect((await handle(new Request(`http://127.0.0.1${EVENTS_PATH}`, { method: "POST" }))).status).toBe(405);
 
     const res = await get();
@@ -265,10 +476,11 @@ describe.skipIf(!present)("federation endpoint", () => {
     const reader = res.body!.getReader();
     const decoder = new TextDecoder();
     let text = decoder.decode((await reader.read()).value);
-    expect(text).toBe("\n");
+    expect(text).toBe(`${lineMac(SECRET, n, 0, "")} \n`);
     await host.forward(LAPTOP, "alice", env(board, "m1"));
     while (!text.includes("}")) text += decoder.decode((await reader.read()).value);
-    const line = text.split("\n").find((l) => l.length > 0)!;
+    const [mac, line] = [text.split("\n")[1]!.slice(0, 64), text.split("\n")[1]!.slice(65)];
+    expect(mac).toBe(lineMac(SECRET, n, 1, line));
     expect(JSON.parse(line)).toMatchObject({ v: 1, board, recipient: "bob", dseq: 1, seq: 1, kind: "message" });
     await reader.cancel();
   });
@@ -281,5 +493,47 @@ describe.skipIf(!present)("federation endpoint", () => {
     expect(first).toMatch(/^[0-9a-f]{64}$/);
     expect(federationSecret(file)).toBe(first);
     if (process.platform !== "win32") expect(statSync(file).mode & 0o777).toBe(0o600);
+  });
+
+  test.skipIf(process.platform === "win32")("federationSecret makes a file other users can read private, or refuses it", () => {
+    const dir = mkdtempSync(join(tmpdir(), "caravanserai-fed-"));
+    dirs.push(dir);
+    const file = join(dir, "federation.secret");
+    const secret = federationSecret(file);
+    for (const mode of [0o644, 0o640, 0o622]) {
+      chmodSync(file, mode);
+      expect(federationSecret(file)).toBe(secret);
+      expect(statSync(file).mode & 0o777).toBe(0o600);
+    }
+    // One that is private already stays as it is.
+    chmodSync(file, 0o400);
+    expect(federationSecret(file)).toBe(secret);
+    expect(statSync(file).mode & 0o777).toBe(0o400);
+    // Another user's file cannot be made private.
+    if (process.geteuid?.() !== 0) expect(() => federationSecret("/etc/passwd")).toThrow("another user owns it");
+  });
+
+  test.skipIf(process.platform === "win32")("federationSecret makes no file where the file system keeps no modes", () => {
+    const dir = mkdtempSync(join(tmpdir(), "caravanserai-fed-"));
+    dirs.push(dir);
+    const file = join(dir, "federation.secret");
+    // Every file is open to all, and a change of mode does nothing.
+    const sizes: number[] = [];
+    const modes = {
+      stat: (fd: number) => {
+        const { size, uid } = fstatSync(fd);
+        sizes.push(size);
+        return { mode: 0o100777, uid };
+      },
+      chmod: () => {},
+    };
+    // The first start says so, and so does the next.
+    for (let start = 0; start < 2; start++) {
+      expect(() => federationSecret(file, modes)).toThrow("the file system keeps no modes");
+      expect(readdirSync(dir)).toEqual([]);
+    }
+    // No secret was in the file when its mode was looked at.
+    expect(sizes).toEqual([0, 0, 0, 0]);
+    expect(federationSecret(file)).toMatch(/^[0-9a-f]{64}$/);
   });
 });

@@ -5,8 +5,8 @@
 mod common;
 
 use caravanserai_core::federation::{
-    self, Dropped, FrameType, MAX_FRAME_BYTES, MAX_SEEN_PER_PEER, MachineKey, QueryTool, Seen,
-    check_frame, check_time, frame, ulid_ms, verify_reply,
+    self, Dropped, FrameType, MAX_FRAME_BYTES, MAX_SEEN_PER_PEER, MAX_SEEN_UNKNOWN, MachineKey,
+    QueryTool, Seen, check_frame, check_time, frame, ulid_ms, verify_reply,
 };
 use caravanserai_core::jcs::Value;
 use caravanserai_core::{Board, Ed25519Signer, Error, ReadyCard, Refusal, obj, ready_value};
@@ -483,6 +483,16 @@ fn reply_and_query_bodies_are_checked() {
             r#"{"tool":"send","agent":"bob","args":{}}"#,
         ),
         (FrameType::Query, r#"{"tool":"inbox","agent":"bob"}"#),
+        // No tool takes a nested argument.
+        (
+            FrameType::Query,
+            r#"{"tool":"inbox","agent":"bob","args":{"limit":[1]}}"#,
+        ),
+        // A code this version of the protocol does not have.
+        (
+            FrameType::Result,
+            r#"{"re":"01JF3Q2Z8X5V7W9Y0A1B2C3D4E","error":{"error":"teapot","message":"y"}}"#,
+        ),
         (FrameType::Event, r#"{"v":1}"#),
     ] {
         let text = a.sign(frame(
@@ -559,6 +569,28 @@ fn replies_are_remembered_but_take_none_of_the_peers_room() {
 }
 
 #[test]
+fn unknown_machines_share_one_small_part_of_the_table() {
+    let mut seen = Seen::new();
+    // A new machine for every id, the first a second before the rest.
+    assert!(seen.insert_unknown("m0", &ulid(T0, 0), T0));
+    for n in 1..MAX_SEEN_UNKNOWN as u64 {
+        assert!(seen.insert_unknown(&format!("m{n}"), &ulid(T0, n), T0 + 1_000));
+    }
+    let new = ulid(T0, 900_000);
+    assert!(!seen.insert_unknown("another", &new, T0 + 1_000));
+    assert_eq!(seen.len(), MAX_SEEN_UNKNOWN);
+    // Machines this one knows, and replies, have their own room.
+    assert!(seen.insert("known", &new, T0 + 1_000));
+    assert!(seen.insert_reply("another", &new, T0 + 1_000));
+    // No id leaves early, and check 6 holds once the machine is known.
+    assert!(!seen.insert_unknown("m0", &ulid(T0, 0), T0 + 600_000));
+    assert!(!seen.insert("m0", &ulid(T0, 0), T0 + 600_000));
+    // An id leaves the window: there is room for one more.
+    assert!(seen.insert_unknown("m0", &ulid(T0, 1), T0 + 600_001));
+    assert!(!seen.insert_unknown("m0", &ulid(T0, 2), T0 + 600_001));
+}
+
+#[test]
 fn ids_leave_the_table_with_no_new_frame() {
     let mut seen = Seen::new();
     for n in 0..1_000 {
@@ -569,6 +601,63 @@ fn ids_leave_the_table_with_no_new_frame() {
     seen.expire(T0 + 600_001);
     assert!(seen.is_empty());
     assert!(seen.insert("m", &ulid(T0, 1), T0 + 600_001));
+}
+
+#[test]
+fn the_table_drains_again_after_the_clock_is_set_back() {
+    const HOUR: i64 = 3_600_000;
+    let mut seen = Seen::new();
+    // The clock ran an hour fast when this one arrived, and is then put right.
+    let fast = ulid(T0 + HOUR, 1);
+    assert!(seen.insert_unknown("m", &fast, T0 + HOUR));
+    // Two ids a second, a tenth of what unknown machines may send, for longer
+    // than the clock was ahead.
+    let mut n = 1;
+    for now in (T0..T0 + HOUR + 1_200_000).step_by(500) {
+        n += 1;
+        assert!(seen.insert_unknown("m", &ulid(now, n), now), "at {now}");
+        assert!(seen.len() <= 1_202, "{} at {now}", seen.len());
+        // Check 5 takes the first id again when the clock gets there.
+        if check_time(&fast, now).is_ok() {
+            assert!(!seen.insert_unknown("m", &fast, now), "at {now}");
+        }
+    }
+}
+
+#[test]
+fn ids_from_before_the_clock_was_set_back_take_no_room_and_are_kept() {
+    let back = T0 - 3_600_000;
+    let mut seen = Seen::new();
+    for n in 0..MAX_SEEN_UNKNOWN as u64 {
+        assert!(seen.insert_unknown("m", &ulid(T0, n), T0));
+    }
+    for n in 0..MAX_SEEN_PER_PEER as u64 {
+        assert!(seen.insert("known", &ulid(T0, n), T0));
+    }
+    // Two threads may read the clock in one order and get here in the other:
+    // that frees nothing.
+    assert!(!seen.insert_unknown("m", &ulid(T0, 900_000), T0 - 5));
+    assert!(!seen.insert("known", &ulid(T0, 900_000), T0 - 5));
+    // Set back by an hour, both have their full room again, and no more.
+    for n in 0..MAX_SEEN_UNKNOWN as u64 {
+        assert!(seen.insert_unknown("m", &ulid(back, n), back));
+    }
+    assert!(!seen.insert_unknown("m", &ulid(back, 900_000), back));
+    assert!(seen.insert("known", &ulid(back, 1), back));
+    // The new ids leave after 600 seconds, the old ones when the clock is
+    // past them, and only the new ones give room back.
+    let old = MAX_SEEN_UNKNOWN + MAX_SEEN_PER_PEER;
+    seen.expire(back + 600_001);
+    assert_eq!(seen.len(), old);
+    assert!(!seen.insert_unknown("m", &ulid(T0, 1), T0));
+    assert!(!seen.insert("known", &ulid(T0, 1), T0 + 600_000));
+    for n in 0..MAX_SEEN_UNKNOWN as u64 {
+        assert!(seen.insert_unknown("n", &ulid(T0, n), T0 + 600_000));
+    }
+    assert!(!seen.insert_unknown("n", &ulid(T0, 900_000), T0 + 600_000));
+    seen.expire(T0 + 600_001);
+    assert_eq!(seen.len(), MAX_SEEN_UNKNOWN);
+    assert!(!seen.insert_unknown("n", &ulid(T0, 900_000), T0 + 600_001));
 }
 
 #[test]
@@ -618,11 +707,11 @@ fn a_result_receipt_must_verify_against_the_board_key() {
         check_frame(text.as_bytes(), asker.key_id(), T0).unwrap()
     };
     let key = f.key();
-    verify_reply(&result(receipt.clone()), &key, false).unwrap();
+    verify_reply(&result(receipt.clone()), &key, None).unwrap();
     let other = Board::new(BOARD_ID, Ed25519Signer::from_seed(&[8; 32])).unwrap();
     let wrong = caravanserai_core::Signer::key_id(other.signer());
     assert_eq!(
-        verify_reply(&result(receipt.clone()), &wrong, false)
+        verify_reply(&result(receipt.clone()), &wrong, None)
             .unwrap_err()
             .check,
         8
@@ -632,7 +721,7 @@ fn a_result_receipt_must_verify_against_the_board_key() {
     };
     set(&mut m, "seq", Value::Number(99.0));
     assert_eq!(
-        verify_reply(&result(Value::Object(m)), &key, false)
+        verify_reply(&result(Value::Object(m)), &key, None)
             .unwrap_err()
             .check,
         8
@@ -658,10 +747,10 @@ fn a_home_answer_must_carry_a_valid_record() {
         check_frame(text.as_bytes(), asker.key_id(), T0).unwrap()
     };
     let key = f.key();
-    verify_reply(&answer(parse(&record)), &key, true).unwrap();
+    verify_reply(&answer(parse(&record)), &key, Some(QueryTool::Home)).unwrap();
     let forged = record.replace("\"since\":1", "\"since\":2");
     assert_eq!(
-        verify_reply(&answer(parse(&forged)), &key, true)
+        verify_reply(&answer(parse(&forged)), &key, Some(QueryTool::Home))
             .unwrap_err()
             .check,
         8
@@ -677,7 +766,88 @@ fn a_home_answer_must_carry_a_valid_record() {
         federation::answer_body(&ulid(T0, 1), Err(&no)),
     ));
     let err = check_frame(text.as_bytes(), asker.key_id(), T0).unwrap();
-    verify_reply(&err, &key, true).unwrap();
+    verify_reply(&err, &key, Some(QueryTool::Home)).unwrap();
+}
+
+#[test]
+fn an_answer_has_the_shape_of_the_tool_that_was_asked() {
+    let mut f = messaging();
+    let (home, asker) = (machine(1), machine(2));
+    f.host.peer_allow(asker.key_id(), B);
+    f.send(A, &msg("m1")).receipt();
+    let key = f.key();
+    let check = |tool: QueryTool, result: Value| {
+        let text = answer_frame(&home, asker.key_id(), result);
+        let frame = check_frame(text.as_bytes(), asker.key_id(), T0).unwrap();
+        verify_reply(&frame, &key, Some(tool))
+    };
+    // What the board itself answers passes, for its own tool only.
+    let inbox = query(&mut f, asker.key_id(), B, QueryTool::Inbox, "{}").unwrap();
+    assert_eq!(items(&inbox), 1);
+    let epoch = text(get(&inbox, &["epoch"])).to_owned();
+    let ack = query(
+        &mut f,
+        asker.key_id(),
+        B,
+        QueryTool::Ack,
+        &format!(r#"{{"epoch":"{epoch}","through":0}}"#),
+    )
+    .unwrap();
+    let ready = ready_value(&[ReadyCard {
+        id: "T1".into(),
+        generation: 1,
+        title: "t".into(),
+        owner: A.into(),
+    }]);
+    let real = [
+        (QueryTool::Inbox, inbox),
+        (QueryTool::Ack, ack),
+        (QueryTool::Ready, ready),
+    ];
+    for (tool, _) in &real {
+        for (of, result) in &real {
+            let got = check(*tool, result.clone());
+            assert_eq!(got.is_ok(), tool == of, "{tool:?} answered with {of:?}");
+        }
+    }
+    for (tool, result) in [
+        (QueryTool::Inbox, r#"{"epoch":"EP","cursor":0,"items":[]}"#),
+        (
+            QueryTool::Inbox,
+            r#"{"epoch":"EPOCH","cursor":-1,"items":[]}"#,
+        ),
+        (
+            QueryTool::Inbox,
+            r#"{"epoch":"EPOCH","cursor":0,"items":{}}"#,
+        ),
+        (QueryTool::Inbox, r#"{"epoch":"EPOCH","cursor":0}"#),
+        (
+            QueryTool::Inbox,
+            r#"{"epoch":"EPOCH","cursor":0,"items":[{"dseq":0,"envelope":{},"receipt":{}}]}"#,
+        ),
+        (
+            QueryTool::Inbox,
+            r#"{"epoch":"EPOCH","cursor":0,"items":[{"dseq":1,"envelope":{}}]}"#,
+        ),
+        (QueryTool::Ack, r#"{"epoch":"EPOCH","cursor":1.5}"#),
+        (QueryTool::Ack, r#"{"epoch":"EPOCH","cursor":1,"x":1}"#),
+        (QueryTool::Ready, r#"{"cards":[{"id":"T1"}]}"#),
+        (
+            QueryTool::Ready,
+            r#"{"cards":[{"id":"T1","generation":0,"title":"t","owner":"alice"}]}"#,
+        ),
+        (
+            QueryTool::Ready,
+            r#"{"cards":[{"id":"T1","generation":1,"title":"t","owner":"@board"}]}"#,
+        ),
+    ] {
+        let result = result.replace("EPOCH", &epoch);
+        assert_eq!(
+            check(tool, parse(&result)).unwrap_err().check,
+            8,
+            "{result}"
+        );
+    }
 }
 
 #[test]

@@ -11,10 +11,12 @@
 //! --release`). Without them the tests are skipped, unless
 //! CARAVANSERAI_IROH_E2E=1, which makes anything missing fail (CI sets it).
 
+mod common;
+
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use caravanserai_core::federation::{
@@ -75,6 +77,8 @@ fn ready() -> bool {
 struct BunHost {
     child: Child,
     url: String,
+    /// The host's own MCP server, as an HTTPS home's.
+    mcp: String,
     secret: PathBuf,
     board: String,
     key: String,
@@ -119,6 +123,7 @@ fn bun_host(home: &str, peers: &[(&str, &str)]) -> BunHost {
     let s = |k: &str| started[k].as_str().unwrap().to_owned();
     BunHost {
         url: s("url"),
+        mcp: s("mcp"),
         secret: PathBuf::from(s("secret")),
         board: s("board"),
         key: s("key"),
@@ -132,6 +137,7 @@ struct Net {
     client: Arc<Federation>,
     stranger: Arc<Federation>,
     host: BunHost,
+    service: Arc<HomeService>,
     _serve: tokio::task::JoinHandle<()>,
 }
 
@@ -157,7 +163,7 @@ async fn net() -> Net {
         HostClient::new(&host.url, host.secret.clone()).unwrap(),
     )));
     let serve = home.serve(Arc::new(Node {
-        home: service,
+        home: service.clone(),
         events: Arc::new(EventRouter::new()),
     }));
     let t = Duration::from_secs(10);
@@ -166,6 +172,7 @@ async fn net() -> Net {
         client: client.with_timeout(t),
         stranger: stranger.with_timeout(t),
         host,
+        service,
         _serve: serve,
     }
 }
@@ -245,13 +252,53 @@ fn inbox_query(agent: &str, limit: u32) -> jcs::Value {
     )
 }
 
-/// What the receiver sent back: `None` when it dropped the frame (no bytes,
-/// or the stream refused).
+/// What the receiver sent back: `None` when it finished the stream empty,
+/// which is how it drops a frame. A connection, stream or timeout failure
+/// says nothing about the receiver's checks, so it fails the test.
 async fn send_raw(from: &Federation, to: &str, text: &[u8]) -> Option<Value> {
-    match from.exchange_raw(to, text).await {
-        Ok(bytes) if bytes.is_empty() => None,
-        Ok(bytes) => Some(serde_json::from_slice(&bytes).expect("a JSON reply")),
-        Err(_) => None,
+    let bytes = from
+        .exchange_raw(to, text)
+        .await
+        .unwrap_or_else(|e| panic!("the exchange itself failed: {e}"));
+    (!bytes.is_empty()).then(|| serde_json::from_slice(&bytes).expect("a JSON reply"))
+}
+
+/// The daemon's debug log on this thread. A dropped frame gets no reason on
+/// the wire, only in the receiver's log. A tokio test runs every task on the
+/// thread that holds this.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Log {
+    fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter("caravanserai_daemon=debug")
+            .with_writer(move || writer.clone())
+            .finish();
+        (log, tracing::subscriber::set_default(subscriber))
+    }
+
+    /// Send `text` and check that the receiver dropped it, for `reason`.
+    async fn dropped(&self, from: &Federation, to: &str, text: &[u8], reason: &str) {
+        self.0.lock().unwrap().clear();
+        assert_eq!(send_raw(from, to, text).await, None, "{reason}");
+        let log = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            log.contains("dropped a frame") && log.contains(reason),
+            "not dropped for {reason:?}: {log}"
+        );
     }
 }
 
@@ -277,6 +324,7 @@ async fn conformance_18_frames_failing_a_check_are_dropped_end_to_end() {
     if !ready() {
         return;
     }
+    let (log, _guard) = Log::capture();
     let n = net().await;
     let (home, board) = (n.home.key_id().to_owned(), n.host.board.clone());
     let client = MachineKey::from_seed(&CLIENT);
@@ -299,30 +347,34 @@ async fn conformance_18_frames_failing_a_check_are_dropped_end_to_end() {
     assert_eq!(answer["type"], "answer");
 
     // 1. Size, plain JSON and shape.
-    let huge = query_body(
-        "bob",
-        QueryTool::Inbox,
-        from_json(&json!({"limit": 1, "pad": "x".repeat(MAX_FRAME_BYTES)})).unwrap(),
+    let text = "x".repeat(MAX_FRAME_BYTES);
+    let huge = from_json(&json!({
+        "v": 1, "board": board, "message_id": "drop-1", "kind": "message",
+        "recipient": "bob", "payload": {"text": text},
+    }))
+    .unwrap();
+    let big = signed(
+        &client,
+        &home,
+        &board,
+        FrameType::Forward,
+        forward_body("alice", huge),
+        now,
     );
-    let big = signed(&client, &home, &board, FrameType::Query, huge, now);
     assert!(big.len() > MAX_FRAME_BYTES);
-    assert_eq!(
-        send_raw(&n.client, &home, big.as_bytes()).await,
-        None,
-        "check 1: size"
-    );
-    assert_eq!(
-        send_raw(&n.client, &home, b"not json").await,
-        None,
-        "check 1: JSON"
-    );
+    log.dropped(
+        &n.client,
+        &home,
+        big.as_bytes(),
+        "check 1: larger than the federation limit",
+    )
+    .await;
+    log.dropped(&n.client, &home, b"not json", "check 1: not plain JSON")
+        .await;
     let shapeless =
         client.sign(from_json(&json!({"type": "forward", "from": client.key_id()})).unwrap());
-    assert_eq!(
-        send_raw(&n.client, &home, shapeless.as_bytes()).await,
-        None,
-        "check 1: shape"
-    );
+    log.dropped(&n.client, &home, shapeless.as_bytes(), "check 1: members")
+        .await;
 
     // 2. Signed by the stranger but sent on the client's connection.
     let other = signed(
@@ -333,11 +385,8 @@ async fn conformance_18_frames_failing_a_check_are_dropped_end_to_end() {
         forward_body("carol", n.message("drop-2")),
         now,
     );
-    assert_eq!(
-        send_raw(&n.client, &home, other.as_bytes()).await,
-        None,
-        "check 2: from"
-    );
+    log.dropped(&n.client, &home, other.as_bytes(), "check 2")
+        .await;
 
     // 3. Meant for another machine.
     let elsewhere = signed(
@@ -348,11 +397,8 @@ async fn conformance_18_frames_failing_a_check_are_dropped_end_to_end() {
         fwd("drop-3"),
         now,
     );
-    assert_eq!(
-        send_raw(&n.client, &home, elsewhere.as_bytes()).await,
-        None,
-        "check 3: to"
-    );
+    log.dropped(&n.client, &home, elsewhere.as_bytes(), "check 3")
+        .await;
 
     // 4. A signature that does not verify: another frame's.
     let a = signed(
@@ -373,11 +419,8 @@ async fn conformance_18_frames_failing_a_check_are_dropped_end_to_end() {
     );
     let mut forged: Value = serde_json::from_str(&a).unwrap();
     forged["sig"] = serde_json::from_str::<Value>(&b).unwrap()["sig"].clone();
-    assert_eq!(
-        send_raw(&n.client, &home, forged.to_string().as_bytes()).await,
-        None,
-        "check 4: sig"
-    );
+    log.dropped(&n.client, &home, forged.to_string().as_bytes(), "check 4")
+        .await;
 
     // 5. Dated outside the 300 seconds either way.
     for ms in [now - 400_000, now + 400_000] {
@@ -389,19 +432,13 @@ async fn conformance_18_frames_failing_a_check_are_dropped_end_to_end() {
             fwd("drop-5"),
             ms,
         );
-        assert_eq!(
-            send_raw(&n.client, &home, stale.as_bytes()).await,
-            None,
-            "check 5: clock"
-        );
+        log.dropped(&n.client, &home, stale.as_bytes(), "check 5")
+            .await;
     }
 
     // 6. The answered frame again, byte for byte.
-    assert_eq!(
-        send_raw(&n.client, &home, good.as_bytes()).await,
-        None,
-        "check 6: replay"
-    );
+    log.dropped(&n.client, &home, good.as_bytes(), "check 6")
+        .await;
 
     // 7. A forward whose envelope names another board, and a query for a
     // board this home never served.
@@ -414,11 +451,8 @@ async fn conformance_18_frames_failing_a_check_are_dropped_end_to_end() {
         fwd("drop-7"),
         now,
     );
-    assert_eq!(
-        send_raw(&n.client, &home, mismatched.as_bytes()).await,
-        None,
-        "check 7: board"
-    );
+    log.dropped(&n.client, &home, mismatched.as_bytes(), "check 7")
+        .await;
     let unknown = signed(
         &client,
         &home,
@@ -427,11 +461,13 @@ async fn conformance_18_frames_failing_a_check_are_dropped_end_to_end() {
         inbox_query("bob", 1),
         now,
     );
-    assert_eq!(
-        send_raw(&n.client, &home, unknown.as_bytes()).await,
-        None,
-        "check 7: home"
-    );
+    log.dropped(
+        &n.client,
+        &home,
+        unknown.as_bytes(),
+        "for a board this host does not serve",
+    )
+    .await;
 
     // Nothing a dropped frame carried reached the board.
     let ids = drain(&n.api(&n.client, "bob")).await;
@@ -552,4 +588,248 @@ async fn conformance_22_inbox_ack_and_ready_through_query_frames_end_to_end() {
         .unwrap();
     assert!(w.is_ok(), "{w:?}");
     assert_eq!(drain(&bob).await, ["late"]);
+}
+
+#[tokio::test]
+async fn a_hosts_wake_event_reaches_the_machine_reading_for_the_agent() {
+    if !ready() {
+        return;
+    }
+    let n = net().await;
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let pump = tokio::spawn(n.service.clone().pump_events(n.home.clone(), stopped));
+    let router = Arc::new(EventRouter::new());
+    let _client = n.client.serve(Arc::new(Node {
+        home: Arc::new(HomeService::new(None)),
+        events: router.clone(),
+    }));
+    let wake = Arc::new(tokio::sync::Notify::new());
+    router.register(&n.host.board, "bob", n.home.key_id(), wake.clone());
+    // Bob's read makes the client machine his reader.
+    n.api(&n.client, "bob").inbox(Some(1)).await.unwrap();
+
+    // The stream may open only after the first message, so send until one of
+    // their events arrives.
+    let mut woken = false;
+    for i in 0..20 {
+        n.forward(&n.client, "alice", n.message(&format!("e{i}")))
+            .await
+            .unwrap()
+            .unwrap();
+        let next = tokio::time::timeout(Duration::from_millis(500), wake.notified());
+        if next.await.is_ok() {
+            woken = true;
+            break;
+        }
+    }
+    assert!(woken, "no wake event arrived");
+    stop.send(true).unwrap();
+    pump.await.unwrap();
+}
+
+/// The daemon checks the inbox pages a session reads through its MCP proxy.
+/// The answers a real host gives pass every check, byte for byte.
+#[tokio::test]
+async fn a_session_reads_a_real_hosts_inbox_through_the_proxy_unchanged() {
+    use caravanserai_daemon::adapter::proxy::{ClaimLog, McpProxy};
+    use caravanserai_daemon::config::TokenSource;
+    use caravanserai_daemon::store::Store;
+    if !ready() {
+        return;
+    }
+    let host = bun_host(MachineKey::from_seed(&HOME).key_id(), &[]);
+    let token = std::env::temp_dir().join(format!("cvs-token-{}", ulid::Ulid::new()));
+    std::fs::write(&token, "bob-token").unwrap();
+    let store = Store::open_in_memory().unwrap();
+    let proxy = McpProxy::start().await.unwrap();
+    let log = ClaimLog {
+        store: store.clone(),
+        board: host.board.clone(),
+        agent: "bob".into(),
+        board_key: host.key.clone(),
+    };
+    let reg = proxy
+        .register(
+            host.mcp.clone(),
+            TokenSource::File(token.clone()),
+            Some(log),
+        )
+        .unwrap();
+    let call = async |url: &str, auth: &str, body: &Value| {
+        let r = reqwest::Client::new()
+            .post(url)
+            .header("authorization", auth)
+            .header("accept", "application/json, text/event-stream")
+            .json(body)
+            .send()
+            .await
+            .unwrap();
+        (r.status().as_u16(), r.text().await.unwrap())
+    };
+    let tool = |id: i64, name: &str, args: Value| {
+        json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": { "name": name, "arguments": args } })
+    };
+    let inbox = tool(1, "inbox", json!({ "board": host.board }));
+    let direct = call(&host.mcp, "Bearer bob-token", &inbox).await;
+    assert_eq!(direct.0, 200, "{}", direct.1);
+    let answer: Value = serde_json::from_str(&direct.1).unwrap();
+    let page = &answer["result"]["structuredContent"];
+    assert_eq!(page["items"].as_array().map(Vec::len), Some(4), "{answer}");
+    // Read again, as an agent that has not acked does.
+    for _ in 0..2 {
+        assert!(call(&reg.url, &reg.authorization(), &inbox).await == direct);
+    }
+
+    // A refusal, and a claim after which the page is read again.
+    let refused = tool(2, "inbox", json!({ "board": host.board, "limit": 0 }));
+    let got = call(&reg.url, &reg.authorization(), &refused).await;
+    assert_eq!(got, call(&host.mcp, "Bearer bob-token", &refused).await);
+    let claim =
+        json!({ "board": host.board, "message_id": "c-1", "card_id": "T1", "generation": 1 });
+    let claimed = call(&reg.url, &reg.authorization(), &tool(3, "claim", claim)).await;
+    assert_eq!(
+        store.pickups_for_card(&host.board, "T1").unwrap().len(),
+        1,
+        "{claimed:?}"
+    );
+    assert!(!*reg.unrecorded.borrow());
+    assert!(call(&reg.url, &reg.authorization(), &inbox).await == direct);
+    let _ = std::fs::remove_file(token);
+}
+
+/// What an agent writes reaches the others as it wrote it, whatever its
+/// members are called, on every route: forwarded from an agent's own session,
+/// stored by the real host, and read by the daemon and by a session, over
+/// iroh and over HTTP.
+#[tokio::test]
+async fn a_payload_with_the_json_librarys_own_names_reaches_every_reader() {
+    use caravanserai_daemon::adapter::proxy::{ClaimLog, McpProxy};
+    use caravanserai_daemon::api::RmcpBoardApi;
+    use caravanserai_daemon::config::TokenSource;
+    use caravanserai_daemon::federation::mcp::IrohMcp;
+    use caravanserai_daemon::store::Store;
+    use caravanserai_daemon::{Endpoint, json as plain_json};
+    if !ready() {
+        return;
+    }
+    let n = net().await;
+    let (board, key) = (n.host.board.as_str(), n.host.key.as_str());
+    drain(&n.api(&n.client, "bob")).await;
+
+    let mut payloads = Vec::new();
+    for name in [
+        "$serde_json::private::RawValue",
+        "$serde_json::private::Number",
+    ] {
+        for text in ["[1,2]", "not json"] {
+            let odd = format!(r#"{{"{name}":"{text}"}}"#);
+            payloads.push(format!(r#"{{"a":[1,{{"b":{odd}}}],"z":{odd}}}"#));
+            payloads.push(format!(r#"{{"{name}":"{text}","z":1}}"#));
+            payloads.push(odd);
+        }
+    }
+
+    // Alice sends them with her session's `send` tool. As text throughout:
+    // a serde_json value could not say what was sent.
+    let proxy = McpProxy::start().await.unwrap();
+    let alice = proxy
+        .register_local(Arc::new(IrohMcp::new(n.api(&n.client, "alice"))), None)
+        .unwrap();
+    let post = async |url: &str, auth: &str, body: String| {
+        let r = reqwest::Client::new()
+            .post(url)
+            .header("authorization", auth)
+            .header("accept", "application/json, text/event-stream")
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        r.text().await.unwrap()
+    };
+    for (i, payload) in payloads.iter().enumerate() {
+        let sent = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"send","arguments":{{"envelope":{{"v":1,"board":"{board}","message_id":"odd-{i}","kind":"message","recipient":"bob","payload":{payload}}}}}}}}}"#
+        );
+        let answer = post(&alice.url, &alice.authorization(), sent).await;
+        assert!(
+            answer.contains(r#""accepted":true"#) || answer.contains(r#""sig":"#),
+            "{payload}: {answer}"
+        );
+    }
+
+    // Bob's daemon reads them over iroh and over HTTP.
+    let token = std::env::temp_dir().join(format!("cvs-token-{}", ulid::Ulid::new()));
+    std::fs::write(&token, "bob-token").unwrap();
+    let source = TokenSource::File(token.clone());
+    let origin = n.host.mcp.trim_end_matches("/mcp").to_owned();
+    let endpoint = Endpoint::new(move |home| home.replacen("https://b.example", &origin, 1));
+    let locator = format!("https://b.example/boards/{board}");
+    let over_iroh = n.api(&n.client, "bob");
+    let over_http = RmcpBoardApi::new(&endpoint, &locator, board, source.clone());
+    let apis: [(&str, &dyn BoardApi); 2] = [("iroh", &over_iroh), ("http", &over_http)];
+    let store = Store::open_in_memory().unwrap();
+    for (route, api) in apis {
+        let page = api.inbox(Some(200)).await.unwrap();
+        let got: Vec<String> = page
+            .items
+            .iter()
+            .map(|i| i.envelope["payload"].to_string())
+            .collect();
+        assert_eq!(got, payloads, "{route}");
+        // One store for both, as after a move: neither forks the other.
+        let rec = common::Recorder::default();
+        let r =
+            caravanserai_daemon::sync::sync(&store, api, &rec, board, key, "bob", &locator).await;
+        assert!(r.is_ok(), "{route}: {r:?}");
+        assert_eq!(
+            rec.dseqs().len(),
+            if route == "iroh" { payloads.len() } else { 0 }
+        );
+    }
+
+    // And so does his session.
+    let log = || {
+        Some(ClaimLog {
+            store: store.clone(),
+            board: board.into(),
+            agent: "bob".into(),
+            board_key: key.into(),
+        })
+    };
+    let local = IrohMcp::new(n.api(&n.client, "bob")).with_store(Some(store.clone()));
+    let routes = [
+        (
+            "iroh",
+            proxy.register_local(Arc::new(local), log()).unwrap(),
+        ),
+        (
+            "http",
+            proxy
+                .register(n.host.mcp.clone(), source.clone(), log())
+                .unwrap(),
+        ),
+    ];
+    for (route, session) in &routes {
+        let call = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "inbox", "arguments": { "board": board } } });
+        let answer = post(&session.url, &session.authorization(), call.to_string()).await;
+        // Over HTTP the host may answer as an SSE event.
+        let answer = answer
+            .lines()
+            .map(|l| l.trim_start_matches("data: "))
+            .find(|l| l.starts_with('{'))
+            .unwrap();
+        let answer = plain_json::plain(answer.as_bytes()).unwrap();
+        let items = answer["result"]["structuredContent"]["items"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{route}: {answer}"));
+        let got: Vec<String> = items
+            .iter()
+            .map(|i| i["envelope"]["payload"].to_string())
+            .collect();
+        assert_eq!(got, payloads, "{route}");
+    }
+    let _ = std::fs::remove_file(token);
 }

@@ -5,7 +5,7 @@
 // under /b (test/fixture/main.ts).
 
 import { type BoardHandle, mcpAgent, type Wake, type WakeEvent } from "@caravanserai/conformance/driver";
-import { type AgentName, type Knobs, token } from "@caravanserai/conformance/policy";
+import { type AgentName, boardToken, type Knobs, token } from "@caravanserai/conformance/policy";
 import { partyline } from "./wrangler";
 
 /** A board as a home created or imported it. */
@@ -34,7 +34,7 @@ export class FixtureHomes {
 
   /** The locator the fixture's home at `prefix` gives `board`. */
   locator(prefix: string, board: string): string {
-    return `https://${prefix === "/b" ? "b" : "a"}.home.test/boards/${board}`;
+    return `https://${prefix.slice(1) || "a"}.home.test/boards/${board}`;
   }
 
   async json<T>(r: Response, what: string): Promise<T> {
@@ -101,6 +101,20 @@ export class FixtureHomes {
       knobs: async (k: Knobs) => {
         await this.setKnobs(prefix, board, k);
         current = k;
+      },
+      boardToken: async (agent) => boardToken(agent, board),
+      holdCascades: async () => {
+        const held = { ...current, hold_cascades: true };
+        await this.setKnobs(prefix, board, held);
+        current = held;
+      },
+      onWake: async (agent, seen) => {
+        const url = `ws://${this.base.host}${prefix}/boards/${board}/partyline/wake/${encodeURIComponent(agent)}?v=1&token=${token(agent)}`;
+        const socket = partyline(url, (f) => {
+          if (f.t === "event") seen(f.event as WakeEvent);
+        });
+        await socket.until(() => socket.frames.some((f) => f.t === "hello"), "hello");
+        return { close: () => socket.close() };
       },
       dump: async () => this.json<{ receipts: string[]; envelopes: string[] }>(await fetch(this.url(prefix, `/test/boards/${board}/dump`)), "dump"),
       home: async () => {

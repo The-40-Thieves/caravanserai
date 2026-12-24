@@ -64,7 +64,7 @@ Moves your cursor to `through`, the highest `dseq` you handled. `epoch` must be 
 
 ## ready
 
-Lists ready cards you have a `card.claim` edge for and do not review, sorted by card ID. A card is ready when it is `submitted`, has no live holder, and every prerequisite is `completed`.
+Lists ready cards you have a `card.claim` edge for and do not review, sorted by card ID. A card is ready when it is `submitted`, has no live holder, and every prerequisite is `completed`. Returns at most `limit` cards, and stops early once their titles total 1,048,576 bytes, but always returns at least one card when one is ready.
 
 ## claim, heartbeat, transition, link
 

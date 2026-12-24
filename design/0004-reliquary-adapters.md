@@ -17,7 +17,7 @@ The board packages are private today. They export TypeScript source and need a w
 | `@the-40-thieves/caravanserai-standalone` | The token checks and policy builders. |
 | `@the-40-thieves/caravanserai-conformance` | The conformance suite, so Reliquary can run it against its host. |
 
-The scope matches Reliquary's own packages (`@the-40-thieves/reliquary-tc-shared` and so on). `scripts/pack.ts` builds them without touching the workspace: it compiles each package's `src` one file per module, adds `.js` to relative imports, renames `@caravanserai/*` to the published names, and turns the spec schemas core imports into modules inside the package. `scripts/pack-check.ts` (run in CI) installs the packed tarballs into a scratch project, type-checks a consumer under `nodenext` resolution, and runs a board on them. A tag `packages-v<version>` publishes all four at that version with npm provenance (`.github/workflows/release-packages.yml`), from CI only.
+The scope matches Reliquary's own packages (`@the-40-thieves/reliquary-tc-shared` and so on). `scripts/pack.ts` builds them without touching the workspace: it compiles each package's `src` one file per module, adds `.js` to relative imports, renames `@caravanserai/*` to the published names, and turns the spec schemas core imports into modules inside the package. `scripts/pack-check.ts` (run in CI) installs the packed tarballs into a scratch project, type-checks a consumer under `nodenext` resolution, and runs a board on them. A tag `packages-v<version>` publishes all four at that version with npm provenance (`.github/workflows/release-packages.yml`), from CI only: one job builds the tarballs and checks them, and a second, which runs no repository code, publishes those same tarballs.
 
 `BoardHost` needs Bun (`bun:sqlite`, Bun's WebSocket upgrade). Reliquary's production already runs on Bun, so THE-2024 hosts boards only when Reliquary runs on Bun, and refuses a `boards` config under Node with a clear error. A Node SQLite adapter for the host is not planned.
 
@@ -43,7 +43,7 @@ Boards are hosted on the cave, the machine Reliquary already runs on. A Reliquar
 
 ## 3. Token check: OAuth, JWT and personas
 
-`TokenCheck` is `(token, resource?) => Promise<agentId | undefined>`. Reliquary builds it from its own verifier (`createTokenVerifier`), not from `jwtTokens`, so `as` tokens, revocation, `requireJti` and HS-signed tokens behave exactly as they do for `/mcp`.
+`TokenCheck` is `(token, resource?) => Promise<string | Verified | undefined>`: the agent id alone, or `{ agent, expiresAt?, boards? }`, which also closes wake streams when the token expires. Reliquary builds it from its own verifier (`createTokenVerifier`), not from `jwtTokens`, so `as` tokens, revocation, `requireJti` and HS-signed tokens behave exactly as they do for `/mcp`.
 
 The agent id comes from the **persona**, never from a claim the user controls (threat model F-04). A persona gains an optional `agent`:
 

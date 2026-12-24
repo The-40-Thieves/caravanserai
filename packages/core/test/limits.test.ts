@@ -58,10 +58,14 @@ afterEach(async () => {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 
-async function start(limits: Partial<Limits>) {
-  const time = fakeTime();
+function tempDir(): string {
   const dir = mkdtempSync(join(tmpdir(), "caravanserai-limits-"));
   dirs.push(dir);
+  return dir;
+}
+
+async function start(limits: Partial<Limits>, dir = tempDir()) {
+  const time = fakeTime();
   const host = await BoardHost.start({
     dir,
     wasm: readFileSync(WASM),
@@ -69,9 +73,10 @@ async function start(limits: Partial<Limits>) {
       const admission = new Admission(limits, time.now);
       return {
         now: time.now,
-        edge: (s, r, a) => (r === "@board" ? KINDS.includes(a) : a === "message"),
+        edge: (s, r, a) => (r === "@board" ? KINDS.includes(a) : a === "message" || (a === "assign" && s === "alice")),
         admit: (request) => admission.admit(request),
         approve: () => ({ approval: "allow" }),
+        peer: (machine) => machine === "laptop",
         admission,
       };
     },
@@ -143,6 +148,97 @@ describe.skipIf(!present)("admission limits on the Bun host", () => {
     expect(await host.send("dave", message("m3"))).toHaveProperty("ok");
   });
 
+  test("a full board takes the result that closes an assign, but no progress or message on it", async () => {
+    const { host, board } = await start({ storedBytes: 2_000 });
+    const agents = (id: string, kind: string, extra: Json) => ({ v: 1, board, message_id: id, kind, payload: {}, ...extra });
+    expect(await host.send("alice", agents("a1", "assign", { recipient: "bob", payload: { task: "x".repeat(1_800) } }))).toHaveProperty("ok");
+    const reply = { recipient: "alice", reply_to: "a1" };
+    for (const kind of ["progress", "message"]) {
+      expect(await host.send("bob", agents(`r-${kind}`, kind, reply))).toMatchObject({ error: "rate_limited", details: { limit: "stored_bytes" } });
+    }
+    expect(await host.send("bob", agents("r1", "result", { ...reply, payload: { status: "completed" } }))).toHaveProperty("ok");
+  });
+
+  test("one sender cannot fill the board for the others, also after a restart and a move", async () => {
+    const limits = { storedBytes: 10_000, storedBytesPerSender: 2_000 };
+    const { host, board, dir } = await start(limits);
+    const message = (id: string) => ({ v: 1, board, message_id: id, kind: "message", recipient: "bob", payload: { text: "x".repeat(300) } });
+    const full = { error: "rate_limited", details: { limit: "stored_bytes_per_sender" }, status: 429 };
+    let sent = 0;
+    while ("ok" in ((await host.send("alice", message(`a${sent}`))) as Json)) sent++;
+    expect(sent).toBeGreaterThan(1);
+    expect(await host.send("alice", message("more"))).toMatchObject(full);
+    expect(await host.send("carol", message("c1"))).toHaveProperty("ok");
+
+    await host.close();
+    hosts.splice(hosts.indexOf(host), 1);
+    const again = (await start(limits, dir)).host;
+    expect(await again.send("alice", message("more"))).toMatchObject(full);
+    expect(await again.send("carol", message("c2"))).toHaveProperty("ok");
+
+    // The new home counts each sender's share from the messages it takes over.
+    const next = (await start(limits)).host;
+    const to = `https://b.test/boards/${board}`;
+    const moved = await again.move(board, to, await next.prepareImport(board));
+    await next.import(board, moved.export, to, moved.sealedSeed);
+    expect(await next.send("alice", message("more"))).toMatchObject(full);
+    expect(await next.send("carol", message("c3"))).toHaveProperty("ok");
+  });
+
+  test("results and heartbeats on a full board stay within a tenth of the cap", async () => {
+    const cap = 100_000;
+    const { host, board, time, dir } = await start({ storedBytes: cap, writesPerSender: null, writesPerBoard: null });
+    const stored = () => {
+      const db = new Database(join(dir, `${board}.sqlite`), { readonly: true });
+      try {
+        return (db.query("SELECT SUM(length(CAST(envelope AS BLOB))) FROM messages").values()[0] as number[])[0]!;
+      } finally {
+        db.close();
+      }
+    };
+    const full = { error: "rate_limited", details: { limit: "stored_bytes" } };
+    const claim = { id: "T1", generation: 1 };
+    expect(await host.send("alice", cardEnv(board, "c0", "card.create", { id: "T1" }, { title: "t" }))).toHaveProperty("ok");
+    expect(await host.send("bob", cardEnv(board, "c1", "card.claim", claim, { lease_ms: 60_000 }))).toHaveProperty("ok");
+    let assigns = 0;
+    for (;;) {
+      const e = { v: 1, board, message_id: `a${assigns}`, kind: "assign", recipient: "bob", payload: {} };
+      if ("error" in ((await host.send("alice", e)) as Json)) break;
+      assigns++;
+    }
+    const result = (i: number, summary: string) => ({
+      v: 1,
+      board,
+      message_id: `r${i}`,
+      kind: "result",
+      recipient: "alice",
+      reply_to: `a${i}`,
+      payload: { status: "completed", summary },
+    });
+    // Large results wait for room; the short form closes the assign.
+    expect(await host.send("bob", result(0, "x".repeat(200_000)))).toMatchObject(full);
+    let closed = 0;
+    for (; closed < assigns; closed++) {
+      if ("error" in ((await host.send("bob", result(closed, "x".repeat(1_000)))) as Json)) break;
+    }
+    expect(closed).toBeGreaterThan(0);
+    expect(closed).toBeLessThan(assigns);
+    let beats = 0;
+    for (; beats < 1_000; beats++) {
+      await time.advance(6_000);
+      const hb = cardEnv(board, `h${beats}`, "card.heartbeat", { id: "T1", lease_epoch: 1 }, { lease_ms: 60_000 });
+      if ("error" in ((await host.send("bob", hb)) as Json)) break;
+    }
+    expect(beats).toBeLessThan(1_000);
+    expect(stored()).toBeGreaterThan(cap);
+    expect(stored()).toBeLessThanOrEqual(cap * 1.1);
+    // The card can still end, in short form.
+    const end = (id: string, reason: string) =>
+      cardEnv(board, id, "card.transition", { id: "T1", generation: 2, lease_epoch: 1 }, { to: "completed", reason });
+    expect(await host.send("bob", end("t0", "x".repeat(5_000)))).toMatchObject(full);
+    expect(await host.send("bob", end("t1", "x".repeat(3_000)))).toHaveProperty("ok");
+  });
+
   test("a recipient with too many unacknowledged deliveries gets no more messages", async () => {
     const { host, board } = await start({ waitingDeliveries: 2 });
     const message = (id: string) => ({ v: 1, board, message_id: id, kind: "message", recipient: "bob", payload: {} });
@@ -167,6 +263,23 @@ describe.skipIf(!present)("admission limits on the Bun host", () => {
     expect(await host.ready(board, "alice")).toHaveProperty("ok");
     await time.advance(100);
     expect(await host.ready(board, "bob")).toHaveProperty("ok");
+  });
+
+  test("ack and card reads count against the same limit", async () => {
+    const { host, board, time } = await start({ readsPerAgent: { perSecond: 10, burst: 2 } });
+    const refused = { error: "rate_limited", details: { retry_after_ms: 100, limit: "reads_per_agent" }, status: 429 };
+    const inbox = (await host.inbox(board, "bob")) as { ok: { epoch: string } };
+    const ack = () => host.ack(board, "bob", inbox.ok.epoch, 0);
+    expect(await ack()).toHaveProperty("ok");
+    expect(await ack()).toMatchObject(refused);
+    expect(await host.cards(board, "bob", {})).toMatchObject(refused);
+    // An ack a machine passes on for the agent counts too, but only from one peer policy allows.
+    expect(await host.query(board, "laptop", "bob", "ack", { epoch: inbox.ok.epoch, through: 0 })).toMatchObject(refused);
+    expect(await host.query(board, "stranger", "bob", "ack", { epoch: inbox.ok.epoch, through: 0 })).toMatchObject({ error: "unauthenticated" });
+    expect(await host.cards(board, "alice", {})).toHaveProperty("ok");
+    await time.advance(100);
+    expect(await host.cards(board, "bob", {})).toHaveProperty("ok");
+    expect(await ack()).toMatchObject(refused);
   });
 
   test("an agent may hold only so many wake streams", async () => {
@@ -202,8 +315,11 @@ describe.skipIf(!present)("admission limits on the Bun host", () => {
         db.close();
       }
     };
-    // The send wrote two; the settle pass the host runs after it took the
-    // burst's last token.
+    // The send wrote the batch of two: the settle pass the host runs right
+    // after it writes no more, and comes back once other work had a turn.
+    expect(cascaded()).toEqual(["d1", "d2"]);
+    await time.advance(0);
+    // It takes the burst's last token.
     expect(cascaded()).toEqual(["d1", "d2", "d3"]);
     // A client write runs while the pacer waits, and writes no cascade.
     expect(await send("alice", cardEnv(board, "x", "card.create", { id: "x" }, { title: "x" }))).toHaveProperty("ok");

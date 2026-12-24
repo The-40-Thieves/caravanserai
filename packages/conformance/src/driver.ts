@@ -81,7 +81,40 @@ export interface BoardHandle {
    * This handle keeps pointing at the old home.
    */
   move(): Promise<BoardHandle>;
+
+  // Optional hooks. A case that needs one is reported as skipped, not
+  // passed, against a driver without it (optional.ts).
+
+  /**
+   * A bearer token for `agent` that this host's token check accepts for this
+   * board and no other: a static token with `boards`, or one whose audience
+   * is the board's resource. `boardToken` in policy.ts makes one that names
+   * its board.
+   */
+  boardToken?(agent: AgentName): Promise<string>;
+  /**
+   * Call `seen` with each of the agent's wake events as the host publishes
+   * it, before anything else the driver does with the event. A driver in the
+   * host's process calls it from the host's own publish; one behind a socket
+   * calls it from the socket's message handler. Resolves once subscribed.
+   */
+  onWake?(agent: AgentName, seen: (event: WakeEvent) => void): Promise<{ close(): void }>;
+  /**
+   * From the next write on, leave this board's cascades queued until it
+   * moves. With `testPolicy` as the host's policy, its `admission` included,
+   * set the `hold_cascades` knob.
+   */
+  holdCascades?(): Promise<void>;
 }
+
+/** The optional hooks: the members of BoardHandle a driver may leave out. */
+export type OptionalHook = { [K in keyof BoardHandle]-?: undefined extends BoardHandle[K] ? K : never }[keyof BoardHandle];
+
+/**
+ * Their names, for a host whose own run must skip nothing: check that each
+ * board handle has them all. (`satisfies`: a hook missing here is a type error.)
+ */
+export const OPTIONAL_HOOKS = Object.keys({ boardToken: true, onWake: true, holdCascades: true } satisfies Record<OptionalHook, true>) as OptionalHook[];
 
 export interface HostDriver {
   /** "bun" or "durable-object", for test names. */

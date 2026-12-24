@@ -5,8 +5,8 @@
 // home. Needs the release wasm build and Node.
 
 import { runConformance } from "@caravanserai/conformance";
-import type { BoardHandle, HostDriver } from "@caravanserai/conformance/driver";
-import { afterAll, beforeAll, describe } from "bun:test";
+import { type BoardHandle, type HostDriver, OPTIONAL_HOOKS } from "@caravanserai/conformance/driver";
+import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import type { ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { FixtureHomes, type MoveFrom } from "./do-driver";
@@ -14,6 +14,11 @@ import { freePort, startWrangler, WASM } from "./wrangler";
 
 const present = existsSync(WASM);
 if (!present && process.env.CI) throw new Error(`wasm module missing at ${WASM.pathname}`);
+
+// Bun kills every child process when a test runs out of time, so a case that
+// did would take the shared `wrangler dev` with it and fail each case after
+// it: allow for a slow machine. This sets the limit for this file only.
+setDefaultTimeout(30_000);
 
 describe.skipIf(!present)("conformance: durable object host", () => {
   let wrangler: { child: ChildProcess; log: () => string } | undefined;
@@ -48,6 +53,13 @@ describe.skipIf(!present)("conformance: durable object host", () => {
 
   afterAll(() => {
     wrangler?.child.kill();
+  });
+
+  // The suite reports a case whose hook is missing as skipped, for drivers
+  // that cannot offer it. This one can: nothing here may go unchecked.
+  test("the driver has every optional hook, so no case is skipped", async () => {
+    const board = await driver.board();
+    expect(OPTIONAL_HOOKS.filter((hook) => board[hook] === undefined)).toEqual([]);
   });
 
   runConformance(() => driver);

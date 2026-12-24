@@ -2,6 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/The-40-Thieves/caravanserai/spec/schemas/common.schema.json",
   "title": "caravanserai v1 shared definitions",
+  "description": "Everywhere in these schemas a string may hold any Unicode character, noncharacters included (section 3.1). A plain object with no listed properties (the payload of an agent kind, the body of a card.create) is free-form JSON, where null is allowed (section 3.4).",
   "$defs": {
     "agent_id": {
       "type": "string",

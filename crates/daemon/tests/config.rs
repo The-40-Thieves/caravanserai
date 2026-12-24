@@ -493,6 +493,63 @@ fn a_webhook_token_env_is_kept_from_started_processes() {
 }
 
 #[test]
+fn a_config_named_without_its_directory_still_resolves_against_it() {
+    let dir = common::temp_dir("bare-config");
+    if !common::in_child(
+        "a_config_named_without_its_directory_still_resolves_against_it",
+        |cmd| {
+            cmd.current_dir(&dir);
+        },
+    ) {
+        let _ = std::fs::remove_dir_all(dir);
+        return;
+    }
+    let text = format!(
+        "state = \"d.sqlite\"\n[agent_graph]\nbin = \"tools/graph\"\n\
+         [[boards]]\nticket = \"{}\"\n[[boards.agents]]\nid = \"a@b\"\ntoken_env = \"T\"\n\
+         [boards.agents.wake]\nadapter = \"command\"\ncommand = \"tools/wake\"\ncwd = \"work\"\n",
+        ticket(&https())
+    );
+    std::fs::write("daemon.toml", text).unwrap();
+    let c = Config::load(Path::new("daemon.toml")).unwrap().config;
+    let WakeConfig::Command(wake) = &c.boards[0].agents[0].wake else {
+        panic!("not a command");
+    };
+    // A child with its own working directory finds the same program.
+    let here = std::env::current_dir().unwrap();
+    assert_eq!(Path::new(&wake.program), here.join("tools/wake"));
+    assert_eq!(wake.cwd.as_deref(), Some(here.join("work").as_path()));
+    assert_eq!(Path::new(&c.agent_graph.bin), here.join("tools/graph"));
+    assert_eq!(c.state, here.join("d.sqlite"));
+}
+
+#[test]
+fn variable_names_the_daemon_keeps_for_wakes_are_refused() {
+    let env = |name: &str| {
+        with_wake(&format!(
+            "adapter = \"command\"\ncommand = \"x\"\nenv = {{ {name} = \"y\" }}"
+        ))
+    };
+    for name in ["CARAVANSERAI_CARD", "CARAVANSERAI_ANYTHING"] {
+        let e = env(name).unwrap_err();
+        assert!(e.contains(name), "{e}");
+    }
+    env("CARAVANSERAIS").unwrap();
+    // Windows reads variable names in any case; elsewhere this is another
+    // variable.
+    assert_eq!(env("Caravanserai_Card").is_err(), cfg!(windows));
+    // A token variable is left out of every wake, so it may not be one of
+    // the wake's own.
+    let token = |name: &str| {
+        with_wake(&format!(
+            "adapter = \"a2a\"\nurl = \"https://h\"\ntoken_env = \"{name}\""
+        ))
+    };
+    assert_eq!(token("caravanserai_card").is_err(), cfg!(windows));
+    token("CARAVANSERAI_HOOK_TOKEN").unwrap();
+}
+
+#[test]
 fn bad_wake_tables_are_refused() {
     let cases = [
         ("adapter = \"telepathy\"", "is not an adapter"),

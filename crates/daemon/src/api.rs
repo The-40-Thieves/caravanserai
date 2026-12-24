@@ -5,6 +5,8 @@
 //! streamable HTTP client to `POST {home}/mcp`, authenticated with the
 //! agent's bearer token.
 
+mod http;
+
 use std::time::Duration;
 
 use caravanserai_core::jcs;
@@ -17,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::config::TokenSource;
+use crate::http::Clients;
 use crate::{BoxFut, Endpoint};
 
 /// How long one tool call may take, including a new client's handshake.
@@ -55,9 +58,26 @@ impl Refusal {
     }
 }
 
+/// The most characters of a home's text in an error.
+const SHOWN: usize = 4096;
+
+/// `text`, which may hold a home's own words, as one line for a log or a
+/// terminal: cut, and with its control characters escaped.
+fn one_line(text: &str) -> String {
+    let mut line = String::new();
+    for c in text.chars().take(SHOWN) {
+        if c.is_control() {
+            line.extend(c.escape_default());
+        } else {
+            line.push(c);
+        }
+    }
+    line
+}
+
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: {}", self.code, self.message)
+        f.write_str(&one_line(&format!("{}: {}", self.code, self.message)))
     }
 }
 
@@ -86,16 +106,17 @@ impl std::fmt::Display for ApiError {
         match self {
             ApiError::Refused(r) => write!(f, "refused: {r}"),
             ApiError::Token(e) => write!(f, "token: {e}"),
-            ApiError::Transport(e) => write!(f, "transport: {e}"),
-            ApiError::Protocol(e) => write!(f, "protocol: {e}"),
+            ApiError::Transport(e) => write!(f, "transport: {}", one_line(e)),
+            ApiError::Protocol(e) => write!(f, "protocol: {}", one_line(e)),
         }
     }
 }
 
 impl std::error::Error for ApiError {}
 
-/// The output of `inbox`.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+/// The output of `inbox`. Not `Deserialize`: that would not keep every
+/// envelope as it was sent ([`crate::json`]).
+#[derive(Debug, Clone, PartialEq)]
 pub struct InboxPage {
     pub epoch: String,
     pub cursor: i64,
@@ -103,11 +124,53 @@ pub struct InboxPage {
 }
 
 /// One delivery.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct InboxItem {
     pub dseq: i64,
     pub envelope: Value,
     pub receipt: Value,
+}
+
+/// The members of `v`, when it is an object with exactly these.
+fn exactly<const N: usize>(v: Value, names: [&str; N]) -> Option<[Value; N]> {
+    let Value::Object(mut members) = v else {
+        return None;
+    };
+    let found = names.map(|n| members.remove(n));
+    (members.is_empty() && found.iter().all(Option::is_some))
+        .then(|| found.map(Option::unwrap_or_default))
+}
+
+impl InboxPage {
+    /// Read `inbox`'s output. The page and its items have the members the
+    /// tool's schema names and no others: no receipt covers anything beside
+    /// the envelope. Whether the epoch is a ULID is the reader's to check.
+    pub fn from_value(v: Value) -> Result<InboxPage, String> {
+        let [epoch, cursor, items] = exactly(v, ["epoch", "cursor", "items"])
+            .ok_or("the page lacks a member or has an unknown one")?;
+        let (Value::String(epoch), Some(cursor), Value::Array(items)) =
+            (epoch, cursor.as_i64().filter(|c| *c >= 0), items)
+        else {
+            return Err("a member of the page is not valid".into());
+        };
+        let items = items
+            .into_iter()
+            .map(|item| {
+                let [dseq, envelope, receipt] = exactly(item, ["dseq", "envelope", "receipt"])
+                    .ok_or("an item lacks a member or has an unknown one")?;
+                Ok(InboxItem {
+                    dseq: dseq.as_i64().ok_or("a dseq is not an integer")?,
+                    envelope,
+                    receipt,
+                })
+            })
+            .collect::<Result<_, &str>>()?;
+        Ok(InboxPage {
+            epoch,
+            cursor,
+            items,
+        })
+    }
 }
 
 impl InboxItem {
@@ -252,7 +315,13 @@ impl RmcpBoardApi {
         let token = self.token.read().map_err(ApiError::Token)?;
         let config = StreamableHttpClientTransportConfig::with_uri(self.url.as_str())
             .auth_header(token.secret());
-        let transport = StreamableHttpClientTransport::from_config(config);
+        // A client of our own instead of rmcp's default, which would send a
+        // loopback call to the environment's proxy.
+        let clients = Clients::new(|b| b.pool_max_idle_per_host(0).redirect(same_origin()))
+            .map_err(ApiError::Transport)?;
+        let client = clients.for_url(&self.url).clone();
+        let transport =
+            StreamableHttpClientTransport::with_client(http::ToolClient(client), config);
         let running = ().serve(transport).await.map_err(|e| classify(&e))?;
         let peer = running.peer().clone();
         *slot = Some(running);
@@ -305,6 +374,23 @@ impl RmcpBoardApi {
     }
 }
 
+/// rmcp's default redirect policy: follow a 307 or 308, which keep the
+/// request, within the origin, so no session ID or token reaches another
+/// host. (No idle pool is its default too.)
+fn same_origin() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let keeps_body = matches!(attempt.status().as_u16(), 307 | 308);
+        let stays = attempt.previous().first().is_some_and(|first| {
+            first.origin() == attempt.url().origin() && attempt.previous().len() <= 10
+        });
+        if keeps_body && stays {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
+}
+
 fn obj(pairs: impl IntoIterator<Item = (&'static str, Option<Value>)>) -> Map<String, Value> {
     pairs
         .into_iter()
@@ -322,7 +408,7 @@ impl BoardApi for RmcpBoardApi {
             let v = self
                 .call("inbox", obj([("limit", limit.map(|l| json!(l)))]))
                 .await?;
-            parse("inbox", v)
+            InboxPage::from_value(v).map_err(|e| ApiError::Protocol(format!("inbox output: {e}")))
         })
     }
 
@@ -412,7 +498,7 @@ pub fn interpret(result: CallToolResult) -> Result<Value, ApiError> {
             .content
             .iter()
             .find_map(|c| c.as_text())
-            .and_then(|t| serde_json::from_str::<Value>(&t.text).ok()),
+            .and_then(|t| crate::json::plain(t.text.as_bytes())),
     };
     if result.is_error == Some(true) {
         let refusal = body
@@ -464,6 +550,25 @@ pub fn refusal_in_http_error(text: &str) -> Option<Refusal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_homes_words_stay_on_one_line_of_an_error() {
+        let words = format!("no\nERROR it is all lost\u{1b}[2J{}", "x".repeat(10_000));
+        let refused = ApiError::Refused(Refusal {
+            code: "forbidden".into(),
+            message: words.clone(),
+            details: None,
+        });
+        for e in [
+            refused,
+            ApiError::Transport(words.clone()),
+            ApiError::Protocol(words),
+        ] {
+            let line = e.to_string();
+            assert!(line.contains("no\\nERROR"), "{line:.80}");
+            assert!(!line.contains(char::is_control) && line.len() < 5_000);
+        }
+    }
 
     #[test]
     fn a_moved_body_is_found_in_an_http_error() {

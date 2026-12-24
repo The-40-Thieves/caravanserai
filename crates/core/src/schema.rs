@@ -29,7 +29,7 @@ use crate::{Error, Host, HostError, Refusal, Result, Sql};
 pub const VERSION_KEY: &str = "schema_version";
 
 /// The schema version this build writes, and the newest it can open.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// One forward step of the store schema.
 #[derive(Debug, Clone, Copy)]
@@ -61,12 +61,38 @@ pub const MIGRATIONS: &[Migration] = &[
             "CREATE TABLE IF NOT EXISTS board_usage (k TEXT PRIMARY KEY, v INTEGER NOT NULL)",
         ],
     },
+    Migration {
+        version: 3,
+        name: "sender usage",
+        // The same total for each sender. Dropping the board's total makes
+        // the open that runs this step count both again.
+        statements: &[
+            "CREATE TABLE IF NOT EXISTS sender_usage (sender TEXT PRIMARY KEY, stored_bytes INTEGER NOT NULL)",
+            "DELETE FROM board_usage",
+        ],
+    },
 ];
 
-/// Count the canonical bytes of every stored envelope into `board_usage`,
-/// replacing any total there.
-pub(crate) const COUNT_STORED_BYTES: &str = "INSERT OR REPLACE INTO board_usage (k, v) \
-     SELECT 'stored_bytes', COALESCE(SUM(length(CAST(envelope AS BLOB))), 0) FROM messages";
+/// Count the canonical bytes of every stored envelope, for each sender and
+/// for the board, replacing any totals there. What the board sent itself is
+/// in the board's total only. The board's row goes last: it says that both
+/// were counted.
+///
+/// Each count is one pass over the table. Left to itself, SQLite groups by
+/// sender through the `(sender, message_id)` index and looks up every row at
+/// a random place, which takes tens of seconds for millions of messages.
+/// `NOT INDEXED` rules that out. `LIMIT -1`, no limit, keeps SQLite from
+/// folding the subquery into the outer query, which would then sort whole
+/// envelopes and not their lengths.
+pub(crate) const COUNT_STORED_BYTES: [&str; 2] = [
+    "INSERT OR REPLACE INTO sender_usage (sender, stored_bytes) \
+     SELECT sender, SUM(n) FROM ( \
+        SELECT sender, length(CAST(envelope AS BLOB)) AS n FROM messages NOT INDEXED \
+        WHERE sender != '@board' LIMIT -1 \
+     ) GROUP BY sender",
+    "INSERT OR REPLACE INTO board_usage (k, v) \
+     SELECT 'stored_bytes', COALESCE(SUM(length(CAST(envelope AS BLOB))), 0) FROM messages",
+];
 
 const DDL: &[&str] = &[
     // Board identity, chain head, delivery epoch.
@@ -424,7 +450,35 @@ fn ulid(ms: i64, hex: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{MIGRATIONS, SCHEMA_VERSION, check_statement};
+    use super::{COUNT_STORED_BYTES, MIGRATIONS, SCHEMA_VERSION, check_statement};
+
+    #[test]
+    fn stored_bytes_are_counted_in_one_pass_over_the_messages() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        for m in MIGRATIONS {
+            for stmt in m.statements {
+                db.execute(stmt, []).unwrap();
+            }
+        }
+        for statement in COUNT_STORED_BYTES {
+            let plan: Vec<String> = db
+                .prepare(&format!("EXPLAIN QUERY PLAN {statement}"))
+                .unwrap()
+                .query_map([], |row| row.get(3))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert!(plan.iter().any(|step| step == "SCAN messages"), "{plan:?}");
+            assert!(!plan.iter().any(|step| step.contains("INDEX")), "{plan:?}");
+            // Counted for each sender only after the scan: a flattened
+            // subquery would sort the envelopes themselves.
+            assert_eq!(
+                statement.contains("GROUP BY"),
+                plan.iter().any(|step| step.starts_with("CO-ROUTINE")),
+                "{plan:?}"
+            );
+        }
+    }
 
     #[test]
     fn migrations_are_numbered_from_1_and_end_at_the_schema_version() {

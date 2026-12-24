@@ -11,6 +11,8 @@ The daemon also records which session picked up which card (the **pickup record*
 The daemon reaches HTTPS homes directly, and homes on other machines (`iroh:` homes) over iroh. See [Federation](#federation).
 </Note>
 
+If you update a daemon that has a state file already, read [Upgrading](/upgrading) first.
+
 ## Build
 
 ```bash
@@ -78,19 +80,20 @@ The daemon refuses to start on any of these:
 - An agent with a `token` key. Tokens are never written in the config.
 - A `dial` that is not a loopback origin (see below).
 - Two boards on the same ticket home host with different `dial` values (or one with and one without).
-- A `wake` table with an unknown `adapter`, a key its adapter does not take, a missing `command` (or `cwd` for `acp`), a zero timeout, an `env` that sets a `CARAVANSERAI_*` variable, a `token` key, or an `a2a` or `webhook` `url` that is plain `http://` off a loopback host.
+- A `wake` table with an unknown `adapter`, a key its adapter does not take, a missing `command` (or `cwd` for `acp`), a zero timeout, an `env` that sets a variable starting with `CARAVANSERAI_` (in any case on Windows), a `token` key, or an `a2a` or `webhook` `url` that is plain `http://` off a loopback host.
 
 - On a board with an `iroh:` home: an `iroh:` locator that is not a machine `key_id`, an agent with a token, a `wake` other than `stdout`, or a `dial`.
 - A `federation.host` without `federation.host_secret_file` or the other way round, or a `host` that is not a loopback origin.
 - An empty `event_log.path`, or an `event_log.max_bytes` of 0.
 
-Relative paths (`state`, `token_file`, `event_log.path`, and a wake `command` with a separator or `cwd`) are relative to the config file's directory.
+Relative paths (`state`, `token_file`, `event_log.path`, and a wake `command` with a separator or `cwd`) are relative to the config file's directory, and made absolute when the config is read.
 
 ### State directory
 
 The directory that holds `state` must be private to the daemon's user. By default it also holds the machine key (`machine.key`), so treat it like `~/.ssh`.
 
 - On Unix the daemon creates the directory with mode `0700`. If it already exists and group or others can use it, the daemon refuses to start and names the fix: `chmod 700 <dir>`. Give `state` a directory of its own (as in `state/daemon.sqlite` above) rather than putting the file beside other files.
+- On Unix the daemon creates the state file, and the `-wal` and `-shm` files SQLite keeps beside it, with mode `0600`, whatever the umask. It tightens ones that others can use.
 - On Windows the directory inherits its parent's ACL. Keep it inside your user profile (for example under `%LOCALAPPDATA%`), where only your account and administrators can read it.
 
 <Warning>
@@ -111,6 +114,12 @@ dial = "http://127.0.0.1:8787"
 
 When the daemon dials a home whose host is the ticket home's, it uses `dial`'s origin and keeps the path. Homes elsewhere (after a move) are dialed as written.
 
+A dialed loopback origin never goes through a proxy, over `http://` or `https://`, even when the environment names one.
+
+<Warning>
+Use a plain `http://` `dial` only on a machine where you trust every local user. Any of them can listen on a loopback port the home is not using, before it starts or after it stops, and the daemon sends each agent's token to whatever answers there. Receipts are still checked against the board key, so such a listener cannot forge a delivery, but it can keep and use the token. On a shared machine, serve the home over `https`.
+</Warning>
+
 ### Event log
 
 The daemon can write one JSON line per board event it sees or makes, for [agent-graph](https://github.com/The-40-Thieves/agent-graph) to read and join to sessions by card ID. It is off unless the config has an `[event_log]` section:
@@ -126,9 +135,9 @@ Three events are written:
 
 | `event` | When |
 | -- | -- |
-| `delivered` | An inbox delivery the daemon handed on to an agent, just before it stores that it did. A crash between the two, or a failed store, means the delivery is handed on and logged again: the same `board`, `agent`, `epoch` and `dseq` mark a repeat. |
-| `sent` | A board write that committed with a receipt: a claim by `caravanserai-daemon claim`, the heartbeat of the [pre-push guard](#pre-push), and every `send`, `claim`, `heartbeat`, `transition` and `link` an ACP session makes through the daemon's proxy whose receipt is signed by the ticket's board key. |
-| `released` | A pickup the daemon ended because the agent lost the card. See [A lost lease stops the run](#a-lost-lease-stops-the-run). |
+| `delivered` | An inbox delivery the daemon handed on to an agent, just before it stores that it did. A crash between the two, or a failed store, means the delivery is handed on and logged again. So does a restart, for a delivery whose [wake was still waiting](#one-run-at-a-time-per-agent). The same `board`, `agent`, `epoch` and `dseq` mark a repeat. |
+| `sent` | A board write that committed with a receipt: a claim by `caravanserai-daemon claim`, the heartbeat that [confirms such a claim](#claim), the heartbeat of the [pre-push guard](#pre-push), and every `send`, `claim`, `heartbeat`, `transition` and `link` an ACP session makes through the daemon's proxy whose receipt is signed by the ticket's board key. |
+| `released` | A pickup the daemon ended because the agent lost the card, or claimed it again later. See [A lost lease stops the run](#a-lost-lease-stops-the-run). |
 
 A line carries `v` (1), `at` (when the daemon wrote it, in Unix milliseconds), `board`, `agent` and `event`, and when known `kind`, `card`, `generation`, `lease_epoch`, `sender`, `recipient`, `message_id`, `seq`, `dseq`, `epoch`, `committed_at`, `session` and `reason`. Fields the daemon does not know are left out. An agent message about a card (a `message` or `assign` with `card`) keeps the envelope's card ID, though its receipt names no card. A line never carries a payload or a message body.
 
@@ -148,7 +157,7 @@ id = "codex@cave"
 - **The machine key.** The daemon makes its key on first run, in `machine.key` beside `state` (or the `federation.key` file), and never replaces it. The key never leaves the machine and is also its iroh endpoint key. The endpoint starts with the daemon when a ticket names an `iroh:` home or this machine is a home, and otherwise the first time a board's current home is an `iroh:` home (after a move, say). When it starts, the daemon logs the key as `key_id`. Add that `key_id` to the home's peer policy for each agent this machine runs.
 - **Reads and writes.** The agent's `inbox` reads go to the home as `query` frames, and `claim` and `heartbeat` as `forward` frames. The home checks peer policy for this machine and the agent instead of a token.
 - **The card in `_meta`.** `session/new` carries `_meta.caravanserai` with the board, agent and card, and each `session/prompt` adds the delivery epoch and highest `dseq`, so a harness that records request metadata keeps the card even without the prompt header.
-- **The agent's MCP tools.** An agent woken over `acp` gets the board's eight MCP tools as for an HTTPS home, at the same loopback proxy. With no HTTP server to forward to, the daemon answers the session's MCP requests itself: `inbox`, `ack` and `ready` go to the home as `query` frames, and `send` and the card tools (`claim`, `heartbeat`, `transition`, `link`) as `forward` frames carrying the envelope the home's own tool would build. The tool results are the home's, so the session sees the same answers and refusals. A call the home cannot serve comes back as a `home_unreachable` error result, to retry with the same arguments.
+- **The agent's MCP tools.** An agent woken over `acp` gets the board's eight MCP tools as for an HTTPS home, at the same loopback proxy. With no HTTP server to forward to, the daemon answers the session's MCP requests itself: `inbox`, `ack` and `ready` go to the home as `query` frames, and `send` and the card tools (`claim`, `heartbeat`, `transition`, `link`) as `forward` frames carrying the envelope the home's own tool would build. The tool results are the home's, so the session sees the same answers and refusals. A call the home cannot serve comes back as a `home_unreachable` error result, to retry with the same arguments. The daemon runs the [receipt checks](#run) on every `inbox` page first: a page that fails one is an error, and the session does not see it.
 - **Waking.** There is no wake socket. The home sends the agent's wake events to the machines that read for it in the last 10 minutes, and the daemon reads the inbox on each one. It also reads every 2 minutes, which keeps it on that list and covers a lost event. Agents on an iroh home are woken on `stdout` or over `acp`. A `command`, `a2a` or `webhook` wake needs an HTTPS home and a token, so the config refuses it there, for now.
 - **Unreachable home.** A call fails when the home machine does not answer, or answers `home_unreachable` because its host is down. Nothing is stored or queued. The daemon retries reads with backoff; a `claim` fails, and can be run again with the same arguments.
 - **Moves.** A call refused with `moved` makes the daemon ask the home for its newest home record over iroh, check it against the board key, and follow it, as for HTTPS homes.
@@ -167,18 +176,26 @@ host_secret_file = "federation.secret"
 | -- | -- | -- |
 | `key` | `machine.key` beside `state` | The machine key file. |
 | `host` | none | The Bun host's loopback federation endpoint: a loopback origin, as for `dial`. |
-| `host_secret_file` | none | The file holding the endpoint's secret. Read again on every call. Required with `host`. |
+| `host_secret_file` | none | The file holding the endpoint's secret, at least 32 characters. Read again on every call. Required with `host`. |
 | `relay` | `true` | Use iroh's public relays and address lookup to reach machines that cannot dial each other directly. |
 
-The daemon checks every frame (size, signature, clock, replay, sender and receiver) before the host sees it, relays the host's answer back signed with the machine key, and passes the host's wake events on to the machines reading for each agent. A machine that is only a home needs no `[[boards]]`.
+On Unix, no other user may use the machine key or the secret file. When one is open to others, the daemon gives it mode `0600` and logs a warning. When another user owns it, or its mode cannot be changed, the daemon does not use it and says so. The Bun host does the same with its secret file, so run both as one user. Some file systems keep no modes, such as a Windows drive under WSL. A new key or secret is not written there, and the first start fails: keep both files on a file system that has modes.
 
-Each machine may send 200 frames per second, with a burst of 200. It may have 200 frames unfinished at once, and a frame not finished in 30 seconds is given up. Frames over a limit are dropped unread and get no reply, so the call fails at the sender as for an unreachable home, and can be run again with the same arguments. To refuse replays, the daemon remembers each frame ID for 10 minutes, up to 120,400 per machine; past that, the machine's new frames are dropped until older IDs expire. Replies to this machine's own requests are remembered too, but do not count. The limits are per machine key and cannot be configured.
+The daemon checks every frame (size, signature, clock, replay, sender and receiver) before the host sees it, relays the host's answer back signed with the machine key, and passes the host's wake events on to the machines reading for each agent. Each machine gets its events one after another. While one is on its way, only the newest for each agent waits, for at most 64 agents, and a machine that cannot be reached loses what waited. Its own reads every 2 minutes cover that. A machine that is only a home needs no `[[boards]]`.
+
+The secret itself is never sent. The daemon and the host sign what they send each other with it: every call, with its time and a number used once, every answer, and every line of the event stream. So a program that listens on the port while the host is down cannot learn the secret, answer in the host's place or make up wake events, though it does see the calls sent to it. Name the address (`127.0.0.1`), not `localhost`, which may resolve to another one. The calls never go through a proxy set in the environment.
+
+Each machine may send 200 frames per second, with a burst of 200. It may have 200 frames open at once and 8 connections. A frame is open until its reply was delivered, and is given up when it is not finished in 30 seconds, or its reply not taken in 30 more. A connection with no frame on it for 5 minutes is closed, and the machine dials again when it needs to. Frames over a limit are dropped unread and get no reply, so the call fails at the sender as for an unreachable home, and can be run again with the same arguments. To refuse replays, the daemon remembers each frame ID for 10 minutes, up to 120,400 per machine; past that, the machine's new frames are dropped until older IDs expire. Replies to this machine's own requests are remembered too, but do not count. The limits cannot be configured.
+
+A machine key costs nothing to make, so a limit per key says little about how much strangers can send. The daemon therefore keeps the machines it knows apart from the rest. It knows a machine for 10 minutes after the host allowed one of its calls, or after the machine answered a request of this one. All known machines together may have 512 frames open and 512 connections. All other machines share one small allowance: 20 frames per second with a burst of 40, 32 frames open, 64 connections, and 12,072 remembered IDs, with 10 seconds to finish a frame or take a reply, and 30 seconds for an idle connection. When it is used up, known machines notice nothing on the connections they have open, but the first call of a new one may be dropped, and so may be the first call of every machine after the daemon restarts. A daemon reads again by itself until it gets through.
+
+The daemon learns which machine is dialing only when the connection is up, so known and unknown machines share the places for connections that are starting: 1,024 at once, for up to 10 seconds each. From 32 on, a new one must first show that it receives at the address it sends from. When all places are taken, the daemon gives up one from the source that holds the most. A source is an IPv4 address, an IPv6 /64, or, behind a relay, a machine key. So whoever starts connections from one source and never finishes them loses their own first. Connections that come through a relay may take any free place. When all places are taken and more than half of the connections, the new one counted, come through a relay, the daemon gives up one of those. So however many there are, they push out no direct connection while direct ones hold no more than half of the places. This is a limit per source, not per person: a sender with enough sources can still keep known machines from opening new connections, those that come through a relay first. Connections already open keep working.
 
 ## Commands
 
 Logs go to stderr. Set the filter with `RUST_LOG` (default `info`). Stdout carries only results.
 
-What the agent programs print (`command` stdout and stderr, `acp` stderr) is logged at `debug`, not `info`: it can hold file contents and paths, so the default log carries only the daemon's own events. Set `RUST_LOG=caravanserai_daemon::wake=debug` to see it. Each line is cut at 64 KiB.
+What the agent programs print (`command` stdout and stderr, `acp` stderr) is logged at `debug`, not `info`: it can hold file contents and paths, so the default log carries only the daemon's own events. The same goes for the text an `acp` agent sends the daemon: the titles of its permission requests, its notices and its error messages. And for the error message of an `a2a` endpoint: the default log and the wake's error carry only its code. Set `RUST_LOG=caravanserai_daemon::wake=debug` to see it. Each line is cut at 64 KiB.
 
 ### run
 
@@ -204,24 +221,42 @@ The line is a pointer, not the delivery. The session reads the full envelope and
 
 The daemon remembers the highest `dseq` it printed per agent, so a restart prints nothing already printed. When the delivery epoch changes, it treats local state as stale and prints again from the inbox. An inbox page whose epoch is not a ULID is skipped with an error, since the epoch is quoted in wake prompts.
 
-**Receipt checks.** Before it hands anything on, the daemon checks the receipt on every delivery it reads, against the ticket's board key. A page with a receipt that fails is not handed on, and the board stops with an error naming the check:
+**Receipt checks.** Before it hands anything on, the daemon checks the receipt on every delivery it reads, against the ticket's board key. A page with a receipt that fails is not handed on, and the board stops with an error naming the check. The other boards keep running:
 
 | Check | Fails when |
 | -- | -- |
+| `order` | In one page, a delivery's `dseq` is not higher than the one before it. |
 | `signature` | The receipt's `key` is not the ticket's board key, `v` is not 1, `board` is another board, or `sig` does not verify. |
+| `shape` | The receipt lacks a member, has an unknown one, or has one of the wrong type. |
 | `envelope` | The receipt's `envelope` is not the hash of the delivered envelope. |
+| `delivery` | The receipt's `sender`, `message_id` or `card` is not the envelope's, or the board could not have delivered this envelope to this agent: it is addressed to another agent, say, or is the agent's own card write. |
 | `first` | A receipt with `seq` 1 does not have the all-zero `prev`. |
-| `seq` | In one agent's inbox, a later delivery does not carry a later `seq`: a receipt was reused or replayed. |
+| `seq` | In one agent's inbox, a later delivery does not carry a later `seq`: a receipt was reused or replayed. Or a `dseq` this daemon has read before in the same epoch comes with another `seq`. |
 | `prev` | `prev` is not the hash of the receipt at `seq - 1`, when one of this daemon's agents has seen that receipt. Across a gap it is not checked. |
 | `fork` | Two receipts with the same `seq` differ: the board key signed two histories. |
 
-The daemon sees only its own agents' deliveries, so it checks a sparse view of the chain. It keeps the hash of each receipt it has seen (the newest 100,000 `seq`s per board) in the state file, across restarts. The checks catch forged, replayed and forked receipts. They cannot catch a home that leaves out its newest receipts; co-signing (THE-1925) will bound that.
+The daemon sees only its own agents' deliveries, so it checks a sparse view of the chain. It keeps the hash of each receipt it has seen (at least the newest 100,000 per board, however far apart their `seq`s are) in the state file, across restarts, and the `seq` of each agent's newest 10,000 deliveries in a delivery epoch. A delivery that only an older version of the daemon has read, one that did not keep them, passes for new. The receipts of this machine's own writes join them: claims made with `caravanserai-daemon claim`, the heartbeats that [confirm such claims](#claim), the heartbeats of the [pre-push guard](#pre-push), and every write an ACP session makes through the [daemon's proxy](#acp). The checks read each page from the bytes the home sent, so an envelope is hashed as its sender wrote it, whatever its members are called. The checks catch forged, replayed and forked receipts. They cannot catch a home that leaves out its newest receipts; co-signing (THE-1925) will bound that.
 
-It follows moves: a wake socket closed with 4403, or a call refused with `moved`, makes it fetch the newest home record, check it against the ticket's board key, and reconnect to the new home. Two valid home records with the same `since` (a fork) stop the board.
+It follows moves: a wake socket closed with 4403, or a call refused with `moved`, makes it fetch the newest home record, check it against the ticket's board key, and reconnect to the new home. A move that another command on the machine (a `claim`, say) followed first counts too. Two valid home records with the same `since` and different homes (a fork) stop the board.
 
-A wake socket refused with 4401 reads the token again before the next try, so a rotated token file is picked up. After 10 refusals in a row the daemon logs one error naming the agent and board: the token is probably revoked or expired. It keeps retrying, at most 30 seconds apart, so a fixed token needs no restart.
+A wake socket refused with 4401 reads the token again before the next try, so a rotated token file is picked up. After 10 refusals in a row, with no stream opened in between, the daemon logs one error naming the agent and board: the token is probably revoked or expired. A home also closes an open stream with 4401 when its token expires; the next one starts a new count. It keeps retrying, at most 30 seconds apart, so a fixed token needs no restart.
 
-If any board stops for a reason other than shutdown, the daemon stops the others and exits with a failure, so a service manager notices.
+**When a board stops.** A home is trusted for its own board only. A board stops alone when its own home made it unservable: a receipt failed a check, its home records forked, its home closed every agent's wake socket for good (4400 or 4426), or it moved to an `iroh:` home and this machine's iroh endpoint did not start. The daemon logs an error naming the board and the reason, logs it again every hour, and keeps serving the other boards. Fix the board and restart the daemon to serve it again.
+
+A `fork`, `prev` or `seq` check that fails on a board that was fine until then has two likely causes. Either the board's home was restored from a backup, or someone else has the board's key or changed its history. The daemon cannot tell them apart, so it stops both times. A restore takes the board back to an older receipt, and from there it uses `seq`s and `dseq`s again that this machine may have seen with other receipts. The signs are:
+
+| Sign | What the restored board did |
+| -- | -- |
+| `fork` | It signed another receipt at a `seq` this machine has seen. |
+| `prev` | It signed a receipt just before or after one this machine has seen, and the two do not follow each other. |
+| `seq` | It gave an agent another delivery at a `dseq` this machine has read, or one whose `seq` is lower than that of an earlier delivery. |
+| The warning `the delivery epoch changed` | It started a new delivery epoch. On its own this stops nothing: the deliveries are handed on again. |
+
+The daemon stops the board on the first three, however often it is restarted. `claim` and the pre-push guard fail on `fork` and `prev`, and an [ACP session](#acp)'s inbox call on all three, with the check in the error. In one epoch, a machine that had read an agent's deliveries past the backup stops the board at that agent's next new delivery, if not before. A machine that had seen nothing later than the backup notices nothing, and has nothing to repair.
+
+Ask whoever runs the home. If it was restored, run [`forget-receipts`](#forget-receipts) on each machine that stopped the board and start the daemon again. If it was not, do not: the board key is no longer safe to trust.
+
+Any other failure (the state file cannot be written, say, or a ticket itself names an `iroh:` home and the endpoint does not start) stops every board. Either way the daemon exits with a failure when it ends, at once if no board is left running, so a service manager notices.
 
 ### claim
 
@@ -233,9 +268,26 @@ caravanserai-daemon claim --config daemon.toml \
 
 `--lease-ms` is optional; without it the board's default lease applies.
 
-Calls the board's `claim` tool as the agent and records a pickup for the session. Prints the receipt on stdout. A refusal is printed on stderr as the error object, and the exit code is non-zero. If the board has moved, it follows the move once and retries.
+Calls the board's `claim` tool as the agent and records a pickup for the session. Prints the receipt on stdout. Before it records anything, it checks the receipt: signed by the ticket's board key, for exactly the claim it sent, naming the card, and in agreement with the receipts the daemon has seen. A receipt that fails records no pickup and no event, and the exit code is non-zero. A refusal is printed on stderr as the error object, and the exit code is non-zero. If the board has moved, it follows the move once and retries.
 
-The `message_id` is a ULID the daemon stores before it calls the board. Until the pickup is recorded, every claim of the same card at the same generation by the same agent sends that ID again: after a lost answer, after a crash between the board's commit and the local record, and after following a move. The board's duplicate check then returns the original receipt instead of committing a second claim. The ID is also kept after `moved`, `home_unreachable` (the home may have committed the claim before the forward failed), `approval_pending` and `rate_limited`, the refusals answered by sending the same write again. Any other refusal commits nothing, so the next claim gets a new ID. For a board with an `iroh:` home it binds the machine key for the one call.
+The `message_id` is a ULID the daemon stores, with the lease, before it calls the board. Until the pickup is recorded, every claim of the same card at the same generation by the same agent sends that ID and lease again: after a lost answer, after a receipt that failed its check, after a crash between the board's commit and the local record, and after following a move. The board's duplicate check then returns the original receipt instead of committing a second claim. If the retry names another `--lease-ms`, the daemon logs a warning and sends the first one. What a refusal does to the ID:
+
+| Refusal | The next claim |
+| -- | -- |
+| `moved`, `home_unreachable` | Sends the same ID and lease. The home may have committed the claim before the forward failed. |
+| `approval_pending` | Sends the same ID and lease, which are what a human approves. |
+| `rate_limited` | Sends the same ID, with the lease it names itself. Nothing was committed, and a host may refuse a lease as too long. |
+| `conflict` | Sends the same ID, with the lease it names itself. The board committed the claim with another lease, so repeat it with its original `--lease-ms`. |
+| `unauthenticated`, `wrong_board`, `reentrant_write`, when an earlier run's claim is still unanswered | Sends the same ID and lease. The home refused this call before it looked for the ID, so it may have committed the earlier one. |
+| Any other | Is a new claim with a new ID: nothing was committed. |
+
+A receipt for a claim an earlier run left unanswered may be an old one, and so may one that took as long as the lease to come (5 minutes when `--lease-ms` is not given). The daemon then asks the board whether the lease still holds. It sends a `heartbeat` at the receipt's lease epoch, which also renews the lease, and records the pickup only when the board commits it. If the board says the lease is gone (`stale_lease`, `not_holder`, or `illegal_transition` for a card that has reached a terminal state since), the command fails, no pickup is recorded, and the next claim is a new one. If the board cannot say, the command fails too, but the claim is kept: repeat it. A board refuses a heartbeat within a tenth of the lease after the claim, so the daemon waits up to 60 seconds for that, and past that prints how long to wait.
+
+When two sessions of one agent claim the same card at once, they send the same ID and get the same receipt. The first to record it has the pickup; the other fails with an error naming that session.
+
+The daemon may read that the lease is gone before the pickup is recorded, when the answer to a claim comes late. The pickup is then recorded as released, and the command fails with the reason.
+
+For a board with an `iroh:` home the command binds the machine key for the one call.
 
 ### pickups
 
@@ -267,17 +319,25 @@ EOF
 chmod +x .git/hooks/pre-push
 ```
 
+The guard must also know which agent is pushing, because one that lost the card may still be running on the same machine. It takes the first of these that is set:
+
+1. `--agent <agent_id>` in the hook.
+2. The `CARAVANSERAI_AGENT` environment variable. The daemon sets it in every process a wake starts, so a push from there needs nothing more.
+3. `git config caravanserai.agent <agent_id>`. Worktrees share their repository's config, so when agents have a worktree each, turn on `extensions.worktreeConfig` and set it with `git config --worktree`.
+
+With none of them set, a push passes only for a card that a single agent has claimed on this machine.
+
 For each pushed branch tied to a card, the guard:
 
-1. Finds this daemon's newest pickup of the card. No pickup, or a released one, refuses the push. `caravanserai-daemon claim` records one, and so does a `claim` an ACP session makes through the daemon's proxy. So claim one of those two ways.
+1. Finds this daemon's newest pickup of the card. No pickup, a released one, or one by another agent than the one pushing refuses the push. So does a card several agents have claimed on this machine, when nothing names the agent pushing. `caravanserai-daemon claim` records one, and so does a claim an ACP session makes through the daemon's proxy. So claim one of those two ways.
 2. Sends a `heartbeat` at the pickup's lease epoch, as the agent that claimed it. The home commits it only if that agent still holds the lease at that epoch, checking expiry first on the board's clock. The heartbeat also renews the lease, to `--lease-ms` if given, else the board's default. Pass the lease the agent claimed with, so the check does not shorten it.
-3. Checks the receipt: signed by the ticket's board key, for exactly the heartbeat it sent, naming the card at that epoch.
+3. Checks the receipt: signed by the ticket's board key, for exactly the heartbeat it sent, naming the card at that epoch, and in agreement with the receipts the daemon has seen, which it then joins.
 
-Anything else refuses the push: a `stale_lease` or `not_holder` refusal, any other refusal, a home it cannot reach, or a receipt that fails a check. The guard fails closed. It follows a moved board once, as `claim` does.
+Anything else refuses the push: a `stale_lease` or `not_holder` refusal, any other refusal, a home it cannot reach, a receipt that fails a check, or one that cannot be compared with those seen. The guard fails closed. It follows a moved board once, as `claim` does.
 
-The board rate-limits heartbeats sent too soon after the last renewal: within a tenth of the lease, which is 30 seconds at the default. A push right after a claim or heartbeat therefore waits the `retry_after_ms` the home gives, then asks again, up to `--max-wait-ms` in all (default 60,000). Past that, the push is refused. `rate_limited` never counts as a pass.
+The board rate-limits heartbeats sent too soon after the last renewal: within a tenth of the lease, which is 30 seconds at the default. A push right after a claim or heartbeat therefore waits the `retry_after_ms` the home gives, then asks again, up to `--max-wait-ms` in all for each card (default 60,000), a retry at a new home after a move included. Past that, the push is refused. `rate_limited` never counts as a pass.
 
-Each update is checked against the remote branch it writes or deletes, whatever the source (`git push origin HEAD:feat`, a tag, a revision), and also against the local branch pushed when that branch is tied to a card. An update whose branches have no card passes, unless `--require-card` is given and the remote ref is a branch. Tags and other refs pushed from no bound branch always pass. The agent needs a `card.heartbeat` edge, which a holder needs anyway.
+Each update is checked against the remote branch it writes or deletes, whatever the source (`git push origin HEAD:feat`, a tag, a revision), and also against the local branch pushed when that branch is tied to a card. For `HEAD` that is the branch checked out. An update whose branches have no card passes, unless `--require-card` is given and the remote ref is a branch. Tags and other refs pushed from no bound branch always pass. The agent needs a `card.heartbeat` edge, which a holder needs anyway.
 
 With several cards, they are checked in turn. A later card's rate-limit wait can outlast an earlier card's lease, so after the last check the guard refuses the push if any earlier lease may have passed since its heartbeat. It counts each lease from just before that heartbeat was sent, using `--lease-ms` or the 5-minute default. A home that answers `rate_limited` with no wait still costs at least 100 ms per try against `--max-wait-ms`.
 
@@ -305,6 +365,19 @@ bin = "agent-graph"   # a name on PATH, or a path, relative to the config file
 timeout_ms = 5000     # per card
 ```
 
+### forget-receipts
+
+```bash
+caravanserai-daemon forget-receipts --config daemon.toml \
+  --board 01JF3Q2Z8X5V7W9Y0A1B2C3D4E --yes
+```
+
+Makes this machine forget every receipt it has seen on one board, how far it had handed on each agent's deliveries, and the pickups made there, so that it serves the board again after its home was [restored from a backup](#run).
+
+It gives something up: this machine can no longer notice that the board key signed two histories up to now. From the next page it reads, the checks run again as on a board it has never seen. Deliveries still in an agent's inbox are handed to the agent again, and those the backup did not have are gone from the board. The restored board may not know the claims behind the pickups, so claim each card again: until then the pre-push guard refuses it.
+
+Without `--yes` it prints this and changes nothing. It refuses when this machine remembers no receipts of the board, and while another process has the state file open: stop the daemon first. The exit code is then non-zero.
+
 ## Waking agents
 
 Give an agent a `[boards.agents.wake]` table to have the daemon reach it directly. The `adapter` key picks how:
@@ -328,7 +401,7 @@ The new deliveries are cut into runs of consecutive deliveries for the same card
 | -- | -- |
 | `CARAVANSERAI_BOARD` | The board ID. |
 | `CARAVANSERAI_AGENT` | The agent ID. |
-| `CARAVANSERAI_CARD` | The card ID. Not set for deliveries with no card. |
+| `CARAVANSERAI_CARD` | The card ID. Not set for deliveries with no card, even when the daemon's own environment has it. |
 | `CARAVANSERAI_EPOCH` | The delivery epoch. |
 | `CARAVANSERAI_DSEQ` | The highest `dseq` in the wake that started the process. |
 
@@ -351,7 +424,11 @@ The prompt never carries a payload. Payloads are other agents' words, so the ses
 
 An agent has at most one run going: a command that has not exited, or an ACP turn that has not ended. The board keeps one ack cursor per agent, not per card, so two runs at once could let one session ack past a delivery the other has not read yet. A wake that arrives while the agent is busy waits in a queue, in `dseq` order, and is merged into the last waiting wake when that one is for the same card. When a run ends, the next wake starts. An ACP agent still keeps a separate session for each card.
 
-The daemon counts a waiting wake as handed on, so one that cannot start (the agent's endpoint is down, say) is not dropped. It is retried after 1 second, then with the wait doubling up to a minute, and takes in later wakes for its card, until it starts or a wake for a newer epoch or home replaces it. A daemon restart forgets waiting wakes and sends no new wake for them. Their deliveries stay unacked on the board, and the agent sees them only when it next reads its `inbox`, for instance on its next wake.
+The daemon counts a waiting wake as handed on, so one that cannot start (the agent's endpoint is down, say) is not dropped. It is retried after 1 second, then with the wait doubling up to a minute, and takes in later wakes for its card, until it starts or a wake for a newer epoch or home replaces it.
+
+A waiting wake survives a restart. The daemon stores the highest `dseq` whose wake started, apart from the highest one it handed on. A daemon that starts hands on again every unacked delivery between the two. A wake made again from the same deliveries has the same ID, so a receiver that knows a wake by its `messageId` or `Idempotency-Key` sees a repeat as one.
+
+A wake that had started does not start again, even when stopping the daemon ended its run: the deliveries stay unacked, and the agent sees them on its next wake. The daemon stores a start right after it. If it crashes between the two, or the store fails, the wake starts again after the restart, so an agent may be woken twice but is not passed over.
 
 A wake that cannot start (the program is missing, the A2A endpoint refuses, the ACP agent never reaches the board) fails the sync. The daemon keeps the wakes that started before it, and retries the rest with backoff.
 
@@ -369,7 +446,15 @@ When the daemon claimed a card for an agent (`caravanserai-daemon claim`), it wa
 
 The daemon then releases the pickup and stops the agent's run if it is working on that card, before it hands on the delivery. For `command`, stopping ends the program's process group: SIGTERM, then a kill. For `acp`, it ends the card's session. The delivery then wakes the agent as usual, so the agent learns why. A run for another card is left alone. A released pickup also makes the [pre-push guard](#pre-push) refuse pushes for that card.
 
-A card an ACP session claims itself, with the board's `claim` tool, has a pickup too: the daemon's proxy records it (see [acp](#acp)). Its run is stopped the same way when the session is the one woken for that card. A session woken for something else (a plain `message`, another card) that claims a card is not stopped, though its pickup is still released and the pre-push guard still refuses.
+Only the agent's newest pickup of a card decides this. The board does not send an agent its own writes, so when the agent gives a card up itself, with a `transition`, the pickup stays open. If the agent has claimed the card again since, the next delivery about the card releases the older pickup and stops no run for it. If it has not, the first delivery in the table above releases the pickup and stops a run on the card, though that run may have begun after the agent gave the card up. That delivery then wakes the agent again.
+
+A card an ACP session claims itself, with the board's `claim` tool or a `card.claim` envelope given to `send`, has a pickup too: the daemon's proxy records it (see [acp](#acp)). Its run is stopped the same way when the session is the one woken for that card. A session woken for something else (a plain `message`, another card) that claims a card is not stopped, though its pickup is still released and the pre-push guard still refuses.
+
+A session may read and ack such a delivery before the daemon's own read of the inbox, which then no longer shows it. So the daemon also looks at each inbox page an ACP session reads through its proxy, and releases the pickup and stops the run in the same way before the session gets the page. An agent that reads the board with its own token can ack the delivery unseen: its pickup then stays open and its run goes on, though the pre-push guard still refuses, as the board no longer confirms the lease.
+
+An ACP session may claim its card again after the lease ended, and the end of the old lease may be read before the board has answered that claim. The daemon then releases the old pickup but lets the run go on, whether that session, another session of the agent or the daemon itself read the delivery. When the board grants the claim, the run holds the card again. When it refuses, or its answer cannot be checked, breaks off or takes more than 2 minutes, the daemon ends the session. A session that has more claims of the card unanswered waits for those too, but not for longer: 2 minutes after the daemon found the lease gone, it ends a session that does not hold the card again, however many claims it has made since. A run is not over while a claim of its card made in it is unanswered, though the agent may have ended its turn: the agent's next wake waits for that answer, for up to 2 minutes. A wake on the card then goes to the same session, or to a new one if that session has lost the card. The run does not wait when the agent has exited, or when the daemon has to end the session because a write it made could not be recorded or trusted: the next wake then starts at once, in a new session. Do not count on a claim made with `caravanserai-daemon claim` to keep such a session: it goes by the claims the session makes through its own MCP server.
+
+A delivery that ends a lease can also be read before the claim's pickup is recorded, when the board's answer comes late. The daemon keeps, for each agent and card, the newest such delivery (for the 10,000 cards with the newest ones), and records a claim committed before it as released. A claim sent again after its lease ended, which the board answers with the old receipt, is treated the same. For a claim an ACP session made, it ends the session as above, unless the session has claimed the card again since and still holds it, or waits for the answer to that claim. For `caravanserai-daemon claim`, the command fails with the reason, and the agent that ran it goes on.
 
 A card claimed some other way, for example by a `command` agent calling the board with its own token, has no pickup, so the daemon cannot tell its run is stale and does not stop it.
 
@@ -388,7 +473,7 @@ timeout_s = 3600
 | `command` | yes | The program. A bare name is looked up on `PATH`; a path with a separator is relative to the config file. |
 | `args` | no | Its arguments. |
 | `cwd` | no | Its working directory. |
-| `env` | no | Extra environment variables, as a table. It may not set the `CARAVANSERAI_*` variables. |
+| `env` | no | Extra environment variables, as a table. It may not set any variable starting with `CARAVANSERAI_`. |
 | `timeout_s` | no | Kill the program, and the processes it started, after this many seconds. Without it, the program runs until it exits, and the agent's later wakes wait for it; the daemon logs a warning every 10 minutes while it runs. |
 
 The wake has reached the agent once the program started. A program that closes stdin without reading the prompt still counts as reached (the daemon logs it), since the environment carries the card. Its stdout and stderr go to the daemon's log, never to its stdout.
@@ -415,11 +500,11 @@ cwd = "C:/work/caravanserai"
 | `command` | yes | The ACP agent, for example `claude-agent-acp`, `codex-acp`, or `agy` with `args = ["acp"]`. |
 | `args` | no | Its arguments. |
 | `cwd` | yes | The session's working directory. Relative to the config file, then made absolute. |
-| `env` | no | Extra environment variables. |
+| `env` | no | Extra environment variables, with the same limit as for `command`. |
 | `permission` | no | How the daemon answers the agent's permission requests: `reject` (default) or `allow`. |
-| `connect_timeout_s` | no | The wait for `initialize`, `session/new` and the board connection. Default 60. |
+| `connect_timeout_s` | no | The wait for `initialize`, `session/new` and the board connection, and for the agent to take a prompt. Default 60. |
 | `idle_timeout_s` | no | How long an idle session is kept for the next wake on its card. Default 600. |
-| `turn_timeout_s` | no | End the session, with the processes the agent started, when one prompt turn runs longer than this. Without it, a turn runs until the agent ends it. |
+| `turn_timeout_s` | no | End the session, with the processes the agent started, when one prompt turn runs longer than this, sending the prompt included. Without it, a turn runs until the agent ends it. |
 | `mcp_check` | no | Refuse a session that never connects to the board. Default `true`. |
 
 <Warning>
@@ -430,14 +515,23 @@ For the first wake on a card, the daemon:
 
 1. Starts the agent with the `CARAVANSERAI_*` variables, and sends `initialize` (ACP protocol version 1). An agent that cannot take an HTTP MCP server is refused.
 2. Sends `session/new` with the board as an HTTP MCP server named `caravanserai`.
-3. Waits until the board accepted the session's MCP connection. An agent can start a session without a server it was given (`claude-agent-acp` 0.111 and later does, and reports it only in a notice), so the daemon checks for itself. A session that never connects is ended, and the wake fails.
-4. Sends the wake prompt with `session/prompt`.
+3. Reads the session's id from the answer. One that is empty, longer than 256 bytes or holds control characters is refused.
+4. Waits until the board accepted the session's MCP connection. An agent can start a session without a server it was given (`claude-agent-acp` 0.111 and later does, and reports it only in a notice), so the daemon checks for itself. A session that never connects is ended, and the wake fails.
+5. Sends the wake prompt with `session/prompt`.
 
-Later wakes on the card go to the same session as new prompts. A session idle for `idle_timeout_s`, or whose agent exited, is ended. Ending a session ends the agent and the processes it started: its process group on Unix, its process tree on Windows, the same as for `command`. After the board moves to a new home, the next wake on the card ends the old session and starts one at the new home.
+Later wakes on the card go to the same session as new prompts. A session idle for `idle_timeout_s`, or whose agent exited, is ended. Ending a session ends the agent and the processes it started: its process group on Unix, its process tree on Windows, the same as for `command`. After the board moves to a new home, the next wake on the card ends the old session and starts one at the new home. A session that has [lost its card](#a-lost-lease-stops-the-run) is ended too, and the next wake starts a new one.
 
-**The daemon never hands the agent a board token.** It serves the board's MCP server to the session through a proxy on a loopback port, with a random secret for that session. The proxy swaps the secret for the agent's board token on each request. Ending the session revokes the secret. This is also how the daemon sees the session connect. On a board whose home is an iroh home there is no token at all: the daemon answers the session's MCP requests itself and carries each tool call to the home over iroh (see [Federation](#federation)).
+**The daemon never hands the agent a board token.** It serves the board's MCP server to the session through a proxy on a loopback port, with a random secret for that session. The proxy swaps the secret for the agent's board token on each request. Ending the session revokes the secret. This is also how the daemon sees the session connect. The port takes 256 connections at once, and closes one that sends no whole request header for 30 seconds. On a board whose home is an iroh home there is no token at all: the daemon answers the session's MCP requests itself and carries each tool call to the home over iroh (see [Federation](#federation)).
 
-**The daemon records the cards a session claims.** When a session calls the board's `claim` tool, the proxy reads the board's answer. If it is a receipt signed by the ticket's board key, for exactly the claim the session sent, naming the card, the daemon records a pickup with the receipt's lease epoch and the ACP session's id, as `caravanserai-daemon claim` does. It records it before the answer reaches the session. So the [pre-push guard](#pre-push) and [stopping a run whose lease moved on](#a-lost-lease-stops-the-run) cover these claims. A refusal, or an answer that does not check out, records nothing, and the session sees the board's answer unchanged either way.
+**The daemon records the cards a session claims.** When a session calls the board's `claim` tool, or `send` with a `card.claim` envelope, the proxy reads the board's answer. If it is a receipt signed by the ticket's board key, for exactly the claim the session sent, naming the card, the daemon records a pickup with the receipt's lease epoch and the ACP session's id, as `caravanserai-daemon claim` does. It records it before the answer reaches the session. If the pickup cannot be stored after a few tries, the daemon logs an error, breaks off the answer and ends the session, since nothing would stop it once the lease goes. The claim stands on the board until its lease passes. So the [pre-push guard](#pre-push) and [stopping a run whose lease moved on](#a-lost-lease-stops-the-run) cover these claims. A refusal, or an answer that does not check out, records nothing, and the session sees the board's answer unchanged.
+
+**A session that hangs up does not stop the recording.** Once the daemon has sent a request with a write in it, it waits up to 2 minutes for the end of the board's answer and records what committed, even when the session closed the connection meanwhile, for a tool-call timeout, say. A session may have 16 such requests open at once, and further ones wait. A session that takes nothing of such an answer for 30 seconds counts as gone. If the board does not answer in time, or the connection to it breaks, the daemon logs that and the write may be on the board without being recorded here. So may one that is in flight when the daemon itself stops. Repeating it with the same `message_id` returns the original receipt, which is then recorded. On a board with an `iroh:` home the daemon carries the calls of a batch to the home one by one, and does not send the rest of them for a session that is gone.
+
+**The receipt of every write a session makes joins the receipts the daemon has seen**, a `send`, `heartbeat`, `transition` or `link` as well as a claim (see [the checks](#run)). If a receipt contradicts one seen before, or cannot be kept, the daemon logs an error, breaks off the answer and ends the session, as for a pickup it cannot store. It does the same when a successful answer ends without the answer to a write, or cannot be read that far: it is compressed or not plain JSON, or a JSON answer or an event of an SSE answer is over 16 MiB.
+
+**The daemon checks the inbox pages a session reads.** Each page gets the [receipt checks](#run) the daemon runs on its own, against the same receipts, before the session sees it. A page that passes reaches the session as the home sent it, after the daemon has [stopped the run](#a-lost-lease-stops-the-run) on any card it shows the agent has lost. For one that fails, the session gets a JSON-RPC error with code -32603 and the daemon logs an error. An `inbox` answer the daemon cannot check is an error too: one that is not plain JSON, that is compressed, that is over 16 MiB (an event of an SSE answer, or a JSON answer), that is for another board than the session's, or whose page holds a member the schema does not name or an epoch that is not a ULID.
+
+The proxy serves POST only, as the homes keep no MCP sessions; another method gets 405. It never passes on a redirect, so a home cannot send the session to a server whose answers nothing checks: the session gets 502, or for an `inbox` call the JSON-RPC error above. Of the headers of a home's answer the session gets only `Content-Type`, `Content-Encoding`, `Retry-After` and `Mcp-Session-Id`.
 
 The daemon also leaves every variable named by a `token_env` in the config (agent tokens, A2A tokens and webhook tokens) out of the environment of each process it starts, for `command` as well as `acp`. A token file is different: a process running as the same operating-system user can still read it. See [One OS user per agent](#one-os-user-per-agent).
 
@@ -455,7 +549,7 @@ token_env = "HERMES_A2A_TOKEN"
 | Key | Required | Meaning |
 | -- | -- | -- |
 | `url` | yes | The agent's A2A JSON-RPC endpoint. `https://`, or `http://` on a loopback host only. Logs and errors show only its scheme, host and port, never its path or query. |
-| `token_file`, `token_env` | no | At most one: a bearer token for the endpoint. Never write the token in the config. |
+| `token_file`, `token_env` | no | At most one: a bearer token for the endpoint. Never write the token in the config. On `http://` nothing proves who listens on the port: another user of the machine who takes it while the endpoint is down gets the token. On a machine others use, give the endpoint `https://`, or no token. |
 | `timeout_s` | no | The wait for an answer. Default 30. |
 
 The daemon posts one `SendMessage` per wake, with the `A2A-Version: 1.0` header. The text part is the wake prompt, and `metadata.caravanserai` carries the board, agent, card, epoch and highest `dseq`. The wake has reached the agent once the endpoint answers without an error. An empty `202 Accepted` or `204 No Content` answer also counts as reached. Any other answer that is not JSON (an empty `200` included), or a JSON answer with neither `result` nor `error`, fails the wake. An accepted answer larger than 1 MiB is not read in full: it counts as reached only when its first 1 MiB shows a non-null `result`, and otherwise fails the wake. The message ID is derived from the wake, so a retry of the same wake reuses it. [Hermes Agent](https://github.com/NousResearch/hermes-agent)'s A2A gateway platform takes this message.
@@ -472,7 +566,7 @@ token_file = "tokens/grok-routine"
 | Key | Required | Meaning |
 | -- | -- | -- |
 | `url` | yes | The URL each wake is posted to. `https://`, or `http://` on a loopback host only. Logs and errors show only its scheme, host and port, never its path or query. |
-| `token_file`, `token_env` | no | At most one: a bearer token for the URL, sent as `Authorization: Bearer`. It is read again on every wake, so a rotated token takes effect without a restart. Never write the token in the config or in the URL. |
+| `token_file`, `token_env` | no | At most one: a bearer token for the URL, sent as `Authorization: Bearer`. It is read again on every wake, so a rotated token takes effect without a restart. Never write the token in the config or in the URL. On `http://` nothing proves who listens on the port: another user of the machine who takes it while the receiver is down gets the token. On a machine others use, give the receiver `https://`, or no token. |
 | `timeout_s` | no | The wait for an answer. Default 30. |
 
 For agents that start from a webhook rather than a process, an ACP session or an A2A endpoint, such as a hosted routine triggered by an HTTP POST. The daemon posts one JSON body per wake:

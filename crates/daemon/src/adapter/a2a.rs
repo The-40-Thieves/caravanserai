@@ -10,9 +10,10 @@
 
 use serde_json::{Value, json};
 
-use super::{Adapter, Run, Wake};
+use super::{AGENT_TEXT, Adapter, Run, Wake, log_text};
 use crate::BoxFut;
 use crate::config::A2aWake;
+use crate::http::Clients;
 
 /// The largest answer read. A `SendMessage` answer is a task or a message.
 const ANSWER_LIMIT: usize = 1024 * 1024;
@@ -21,7 +22,7 @@ const ANSWER_LIMIT: usize = 1024 * 1024;
 #[derive(Debug, Clone)]
 pub struct A2aAdapter {
     cfg: A2aWake,
-    client: reqwest::Client,
+    clients: Clients,
     /// The endpoint as logs and errors show it: scheme, host and port. The
     /// path and query may carry a secret, so no message prints them.
     origin: String,
@@ -29,11 +30,11 @@ pub struct A2aAdapter {
 
 impl A2aAdapter {
     pub fn new(cfg: A2aWake) -> Result<Self, String> {
-        let client = super::http_client(cfg.timeout)?;
+        let clients = super::http_clients(cfg.timeout)?;
         let origin = redacted_origin(&cfg.url);
         Ok(A2aAdapter {
             cfg,
-            client,
+            clients,
             origin,
         })
     }
@@ -80,7 +81,8 @@ impl Adapter for A2aAdapter {
             let id = request["id"].clone();
             let body = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
             let req = self
-                .client
+                .clients
+                .for_url(url)
                 .post(url)
                 .header("content-type", "application/json")
                 .header("accept", "application/json")
@@ -153,16 +155,15 @@ impl Adapter for A2aAdapter {
                 );
                 return Ok(Box::pin(async {}) as Run);
             }
-            let answer: Value = serde_json::from_slice(&bytes)
+            let answer: Value = crate::json::from_slice(&bytes)
                 .map_err(|_| format!("POST {origin}: the answer is not JSON"))?;
             // Some servers send `"error": null` beside a result.
             if let Some(err) = answer.get("error").filter(|e| !e.is_null()) {
-                let message = err
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("no message");
+                let message = err.get("message").and_then(Value::as_str).unwrap_or("");
                 let code = err.get("code").and_then(Value::as_i64).unwrap_or(0);
-                return Err(format!("POST {origin}: A2A error {code}: {message}"));
+                tracing::debug!(target: AGENT_TEXT, agent = %wake.agent, card = wake.card.as_deref().unwrap_or("none"), %origin, code, text = ?log_text(message), "the A2A endpoint answered with an error");
+                // The daemon logs this error by default: the code alone.
+                return Err(format!("POST {origin}: A2A error {code}"));
             }
             if answer.get("result").is_none_or(Value::is_null) {
                 return Err(format!("POST {origin}: the answer has no result"));

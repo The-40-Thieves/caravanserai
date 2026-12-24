@@ -12,9 +12,13 @@
 //! limit logs a warning, so it is never silent, and [`SyncReport::pending`]
 //! tells the caller to read again later, as an ack emits no wake event.
 //!
-//! Every receipt on the page is checked first ([`crate::receipts`]). A page
-//! with a receipt that fails a check is not dispatched, and the sync fails
-//! with [`SyncError::Receipt`], which stops the board.
+//! A session may ack a delivery before the daemon has read it. So a page a
+//! session reads through the MCP proxy is looked at for ended leases too, with
+//! the same code as here.
+//!
+//! The page and every receipt on it are checked first ([`crate::receipts`]).
+//! A page that fails a check is not dispatched, and the sync fails with
+//! [`SyncError::Receipt`], which stops the board.
 
 use std::io::Write as _;
 
@@ -25,7 +29,7 @@ use crate::BoxFut;
 use crate::api::{ApiError, BoardApi, InboxItem};
 use crate::events::Event;
 use crate::receipts::Bad;
-use crate::store::{Store, StoreError};
+use crate::store::{Pickup, Store, StoreError};
 
 /// Whose deliveries a dispatch carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,11 +71,22 @@ pub trait Dispatcher: Send + Sync {
         items: &'a [InboxItem],
     ) -> BoxFut<'a, Result<(), DispatchError>>;
 
-    /// Stop the agent's run on `card`, if one is going, because its lease
-    /// moved on (F-09). Returns whether a run was stopped. Dispatchers that
-    /// start no runs stop nothing.
-    fn stop(&self, to: Recipient<'_>, card: &str) -> bool {
-        let _ = (to, card);
+    /// Whether deliveries handed on for this agent may still wait for their
+    /// wake to start when [`Dispatcher::deliver`] returns. Then the
+    /// dispatcher records each start with [`Store::set_started`], and a
+    /// daemon that starts again hands the waiting ones on again. Otherwise
+    /// handing on is all there is, and the sync records it.
+    fn queues(&self, to: Recipient<'_>) -> bool {
+        let _ = to;
+        false
+    }
+
+    /// Stop the agent's run on `card`, if one is going, because the lease of
+    /// the claim at `seq` moved on (F-09), unless the run holds a newer one.
+    /// Returns whether a run was stopped. Dispatchers that start no runs stop
+    /// nothing.
+    fn stop(&self, to: Recipient<'_>, card: &str, seq: i64) -> bool {
+        let _ = (to, card, seq);
         false
     }
 }
@@ -162,7 +177,7 @@ pub enum SyncError {
     /// The page's delivery epoch is not a ULID (spec 9.2). Nothing on the page
     /// is stored or dispatched, and the epoch's text is not logged.
     BadEpoch,
-    /// A receipt on the page failed a check. Nothing on the page is
+    /// The page or a receipt on it failed a check. Nothing on the page is
     /// dispatched; the board cannot be trusted any more.
     Receipt(Bad),
 }
@@ -204,6 +219,7 @@ pub async fn sync(
     agent: &str,
     home: &str,
 ) -> Result<SyncReport, SyncError> {
+    let noted = crate::receipts::noted(store, board, agent).await?;
     let page = api.inbox(Some(INBOX_LIMIT)).await.map_err(SyncError::Api)?;
     // The epoch reaches the wake prompt, so it must be a ULID and nothing
     // else: a home is trusted for its board, but not to put free text in
@@ -211,14 +227,13 @@ pub async fn sync(
     if !is_board_id(&page.epoch) {
         return Err(SyncError::BadEpoch);
     }
-    let mut seen = Vec::with_capacity(page.items.len());
-    for item in &page.items {
-        seen.push(crate::receipts::read(item, board, board_key).map_err(SyncError::Receipt)?);
-    }
-    seen.sort_by_key(|s| s.dseq);
+    // This also makes sure the items are in `dseq` order, which the rest
+    // relies on.
+    let seen = crate::receipts::read_page(&page.items, board, board_key, agent)
+        .map_err(SyncError::Receipt)?;
     let (b, a, e) = (board.to_owned(), agent.to_owned(), page.epoch.clone());
     store
-        .call(move |s| s.check_receipts(&b, &a, &e, &seen))
+        .call(move |s| s.check_receipts_from(&b, &a, &e, noted.as_ref(), &seen))
         .await?
         .map_err(SyncError::Receipt)?;
     let pending = page.items.len();
@@ -239,12 +254,11 @@ pub async fn sync(
         }
         None => (0, true),
     };
-    let mut fresh: Vec<InboxItem> = page
+    let fresh: Vec<InboxItem> = page
         .items
         .into_iter()
         .filter(|i| i.dseq > highest)
         .collect();
-    fresh.sort_by_key(|i| i.dseq);
     let dispatched = fresh.len();
     if full {
         tracing::warn!(
@@ -266,7 +280,10 @@ pub async fn sync(
     // with the news (F-09). A store error here ends the sync before the
     // cursor moves: going on would hand on the delivery that proves the
     // lease is gone, and no later sync would see it again to stop the run.
-    stop_lost_runs(store, dispatcher, to, &fresh).await?;
+    stop_lost_runs(store, board, agent, &fresh, &|lost| {
+        dispatcher.stop(to, &lost.card, lost.seq)
+    })
+    .await?;
     let base = highest;
     let mut failed = None;
     if let Some(last) = fresh.last() {
@@ -296,8 +313,14 @@ pub async fn sync(
     // changes, and the next sync starts over.
     if highest > base || (new_epoch && failed.is_none()) {
         let (b, a, e) = (board.to_owned(), agent.to_owned(), page.epoch.clone());
+        let queues = dispatcher.queues(to);
         let stored = store
-            .call(move |s| s.set_dispatched(&b, &a, &e, highest))
+            .call(move |s| {
+                if !queues {
+                    s.set_started(&b, &a, &e, highest)?;
+                }
+                s.set_dispatched(&b, &a, &e, highest)
+            })
             .await;
         if let Err(e) = stored {
             // The store error is returned; a dispatch failure in the same
@@ -321,50 +344,66 @@ pub async fn sync(
     })
 }
 
-/// For each card among `items` this daemon claimed for the agent (an open
-/// pickup), check whether the deliveries show the lease is gone
-/// ([`crate::pickup::lost`]). If so, release the pickup, at the proving
-/// write's board time, and stop the agent's run on the card.
-async fn stop_lost_runs(
+/// Release the agent's pickups whose leases `items` show are gone
+/// ([`Store::end_leases`]), and stop its runs on those cards with `stop`,
+/// which is given the lost pickup and says whether a run was stopped.
+///
+/// Only the agent's newest pickup of a card says anything about a run. The
+/// board does not deliver to an agent that it gave a card up itself, so a
+/// pickup from before that stays open. Once the agent has claimed the card
+/// again, that lease is over, and it is released without stopping a run.
+///
+/// The sync and the pages a session reads through the MCP proxy may bring the
+/// same delivery, at the same time too: only the one that releases a pickup
+/// logs that and stops the run.
+pub(crate) async fn stop_lost_runs(
     store: &Store,
-    dispatcher: &dyn Dispatcher,
-    to: Recipient<'_>,
+    board: &str,
+    agent: &str,
     items: &[InboxItem],
-) -> Result<(), SyncError> {
-    let mut cards: Vec<&str> = items.iter().filter_map(InboxItem::card).collect();
-    cards.sort_unstable();
-    cards.dedup();
-    for card in cards {
-        let (b, c, a) = (to.board.to_owned(), card.to_owned(), to.agent.to_owned());
-        let open = store
-            .call(move |s| s.pickups_for_card(&b, &c))
-            .await?
-            .into_iter()
-            .filter(|p| p.agent == a && p.released_at.is_none())
-            .max_by_key(|p| p.seq);
-        let Some(pickup) = open else { continue };
-        let Some((item, why)) = items
-            .iter()
-            .find_map(|i| crate::pickup::lost(i, &pickup).map(|why| (i, why)))
-        else {
+    stop: &(dyn Fn(&Pickup) -> bool + Sync),
+) -> Result<(), StoreError> {
+    let about_cards: Vec<InboxItem> = items
+        .iter()
+        .filter(|i| i.card().is_some())
+        .cloned()
+        .collect();
+    if about_cards.is_empty() {
+        return Ok(());
+    }
+    let (b, a) = (board.to_owned(), agent.to_owned());
+    let ended = store
+        .call(move |s| s.end_leases(&b, &a, &about_cards))
+        .await?;
+    // First every stop, so that no run goes on longer than it must.
+    let ended: Vec<_> = ended
+        .into_iter()
+        .map(|e| {
+            let stopped = e.shown_by.is_some() && stop(&e.pickup);
+            (e, stopped)
+        })
+        .collect();
+    for (e, stopped) in ended {
+        let p = &e.pickup;
+        store.events().record(&Event::released(p, e.at, &e.why));
+        let Some(dseq) = e.shown_by else {
+            tracing::info!(
+                board,
+                agent,
+                card = %p.card,
+                lease_epoch = p.lease_epoch,
+                reason = %e.why,
+                "released a pickup left open from an earlier claim"
+            );
             continue;
         };
-        let at = item
-            .receipt
-            .get("committed_at")
-            .and_then(serde_json::Value::as_i64)
-            .unwrap_or_else(crate::now_ms);
-        let (b, c, e) = (to.board.to_owned(), card.to_owned(), pickup.lease_epoch);
-        store.call(move |s| s.release(&b, &c, e, at)).await?;
-        store.events().record(&Event::released(&pickup, at, &why));
-        let stopped = dispatcher.stop(to, card);
         tracing::warn!(
-            board = to.board,
-            agent = to.agent,
-            card,
-            lease_epoch = pickup.lease_epoch,
-            dseq = item.dseq,
-            reason = %why,
+            board,
+            agent,
+            card = %p.card,
+            lease_epoch = p.lease_epoch,
+            dseq,
+            reason = %e.why,
             stopped,
             "the agent's lease on the card moved on; released the pickup{}",
             if stopped { " and stopped its run" } else { "" }

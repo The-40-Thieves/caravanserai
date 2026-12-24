@@ -14,36 +14,41 @@ export const Board = boardObject({ wasm, policy: (board, env) => policy });
 
 export default boardWorker({
   boards: (env) => env.BOARDS,
+  origin: "https://boards.example.com", // where this deployment is served
   authorizationServers: (env) => [env.ISSUER],
   validateToken: (env) => env.AUTH_SERVER.validateToken,
 });
 ```
 
-The class needs the SQLite backend (`new_sqlite_classes`) and the `nodejs_compat` flag (the agents SDK uses `AsyncLocalStorage`). `test/fixture` is a working example. Create boards with `createBoard(env.BOARDS)`. There is deliberately no HTTP route for it.
+The class needs the SQLite backend (`new_sqlite_classes`) and the `nodejs_compat` flag (the agents SDK uses `AsyncLocalStorage`). `test/fixture` is a working example. Create boards with `createBoard(env.BOARDS)`. There is deliberately no HTTP route for it. An object stores nothing until its board is created or prepared for import, so a request for an unknown board leaves its storage empty.
+
+A policy that brings no `admission` gets `HOSTED_LIMITS` from `@caravanserai/core/admission`. A policy that brings one, as `standalonePolicy` does by default, is used as it is, so limits are never counted twice. `boardObject({ admission: false })` turns the default off.
 
 ## Routes
 
-Each board is one OAuth protected resource, `https://{host}/boards/{board}`. A token is bound to one board through its audience. `OAuthResourceServer` (workers-oauth-provider) checks the token before anything else runs, with three exceptions: `/boards/{board}/home` and `/boards/{board}/.well-known/agent-card.json` are served with no token, and every other request under a board first asks the board object `moved()` (spec section 10, step 1), so a moved board answers 409 `moved` whatever the token. The resource server publishes the resource's RFC 9728 metadata at `/.well-known/oauth-protected-resource/boards/{board}`.
+Each board is one OAuth protected resource, `{origin}/boards/{board}`. A token is bound to one board through its audience. `OAuthResourceServer` (workers-oauth-provider) checks the token before anything else runs, with three exceptions: `/boards/{board}/home` and `/boards/{board}/.well-known/agent-card.json` are served with no token, and every other request under a board first asks the board object `moved()` (spec section 10, step 1), so a moved board answers 409 `moved` whatever the token. The resource server publishes the resource's RFC 9728 metadata at `/.well-known/oauth-protected-resource/boards/{board}`.
 
 | Path | Serves |
 | -- | -- |
-| `/boards/{board}/mcp` | The eight tools of spec section 11. The agents SDK's `createMcpHandler` builds an SDK v2 server for each request. |
+| `/boards/{board}/mcp` | The eight tools of spec section 11. The agents SDK's `createMcpHandler` builds an SDK v2 server for each request. It takes a body of at most 4 MiB, the SDK's own limit, and answers a larger one with 413. |
 | `/boards/{board}/partyline/wake/{agent}` | The agent's wake events (spec section 9.3), over the partyline v1 protocol. |
 | `/boards/{board}/home` | The board's newest home record (spec section 12.3), with no token. 404 for a board not hosted here. |
 | `/boards/{board}/a2a` | The board's cards as A2A tasks (spec section 13): A2A 1.0 JSON-RPC, `GetTask` and `ListTasks`, read-only. The other A2A 1.0 methods get `UnsupportedOperationError` (-32004); unknown method names get -32601. 404 for a board not hosted here, before the token check. |
 | `/boards/{board}/.well-known/agent-card.json` | The board's A2A Agent Card, with no token. Its endpoint is `{origin}/boards/{board}/a2a`. 404 for a board not hosted here. |
 
-The A2A endpoint and its rules (versions, visibility, errors, signing) are shared with the Bun host and described in [`@caravanserai/core`](../core/README.md#a2a-projection). The Worker calls the board object's `cards` RPC with the authenticated agent id. To sign Agent Cards, pass `cardSigner: (env, board) => ({ kid, sign })`, with a key of their own: never the board key, which signs receipts and home records only. `agentCard: (env, board) => ({ name, description, provider })` sets what the card says.
+The A2A endpoint and its rules (versions, visibility, errors, signing) are shared with the Bun host and described in [`@caravanserai/core`](../core/README.md#a2a-projection). The Worker calls the board object's `cards` RPC with the authenticated agent id. To sign Agent Cards, pass `cardSigner: (env, board) => ({ kid, sign })`, with a key of their own: never the board key, which signs receipts, home records and move exports only. `agentCard: (env, board) => ({ name, description, provider })` sets what the card says.
 
-Home locators are `{origin}/boards/{board}`, where `origin` is the `origin` option (default: the request's origin; set it under a local `wrangler dev`, since the core accepts only https locators).
+`origin` is the `boardWorker` option of that name, required: this deployment's public origin, as a string or as `(env) => string | undefined`. Home locators, token audiences, the resource metadata and the Agent Card's endpoint are all built from it, whatever hostname a request comes to. A missing or malformed origin throws when the Worker is constructed (a malformed one from a function, at the first request). A function that finds nothing set is for local development: requests to `localhost`, `127.0.0.1` or `[::1]` are then served at their own origin, any other gets a 500 naming the option, and `/home` signs no record, because a record is permanent.
 
 The agent id is the token's subject by default (override it with `identify`). It must match the agent_id grammar, else the token is refused. The tools call the board object over RPC with that agent id as an argument, so identity never travels in a header a client could set. A tool call that names another board is refused with `wrong_board`.
 
 ## Moving a board
 
-The operator moves a board over RPC (spec section 12.4), never through a tool: `move(locator, from)` on the old home (`from` is its own locator, so a move to itself is refused) drains the cascade queue, commits `board.move`, cancels the expiry job and closes the wake sockets, and returns the export, the new home record and the seed (absent when a host signer holds the key). `import(board, export, locator, seed?)` on the new home's object creates the board with that seed (or the deployment's signer key) and verifies and loads the export in one transaction, so a refused import leaves nothing. `releaseKey()` on the old home then deletes the seed; it refuses a board that has not moved. Until then, repeating `move` with the same locator exports the board again (for an operator whose export failed); another locator is refused with `moved`. Seeds travel as 64 lowercase hex digits. A lease job that finds the board moved ends quietly.
+The operator moves a board over RPC (spec section 12.4), never through a tool: `prepareImport()` on the new home's object makes a one-off X25519 key and returns its public half with that home's `maxExportBytes`, `x25519:...;max-export=8388608`. `move(locator, from, to)` on the old home (`from` is its own locator, so a move to itself is refused; `to` is that key) drains the cascade queue, checks the export's size, commits `board.move`, cancels the expiry job and closes the wake sockets, and returns the export, the new home record and the sealed seed (absent when a host signer holds the key). `import(board, export, locator, sealedSeed?)` on the new home's object creates the board with that seed (or the deployment's signer key) and verifies and loads the export in one transaction, so a refused import leaves nothing but the import key. `releaseKey()` on the old home then deletes the seed; it refuses a board that has not moved. Until then, repeating `move` with the same locator exports the board again (for an operator whose export failed); another locator is refused with `moved`. The seed never leaves an object in plaintext: `sealedSeed` opens only with the new home's import key, for that board and `locator`. A lease job that finds the board moved ends quietly.
 
-A moved board is read from its store alone, without its key. Before the token check, the Worker asks the object `moved()` and answers every request under the board except `/home` (the Agent Card and the A2A endpoint included) with HTTP 409 `moved` and `details.home` (a WebSocket upgrade is closed with 4403). The old home keeps serving its record naming the new home. `test/fixture` serves two homes (the root and `/b`) to move boards between.
+A moved board takes no more writes, so `move` first works out the size of the export and refuses with `export_too_large` (`details.limit`) if the export could not be handed over, or is more than the new home's key says it takes. The board then stays as it was. The limit is `boardObject`'s `maxExportBytes`, 8 MiB by default. A Bun home reads the limit in the key too. Two platform limits set it: one RPC answer carries 32 MiB, so the option goes up to 31 MiB, and an isolate has 128 MB of memory, of which, as measured on exports of about 8 MiB, an export took up to 6 times its size and an import up to 9 times. Raise it only when both homes' objects have that memory to spare. Repeating the move of a board that has already moved is never refused for size.
+
+A moved board is read from its store alone, without its key. Before the token check, the Worker asks the object `moved()` and answers every request under the board except `/home` (the Agent Card and the A2A endpoint included) with HTTP 409 `moved` and `details.home` (a WebSocket upgrade is closed with 4403). The old home keeps serving its record naming the new home. `test/fixture` serves two homes (the root and `/b`) to move boards between, and a third (`/s`) for the boards a host signer signs for.
 
 ## Lease expiry
 
@@ -61,11 +66,12 @@ The hub works as follows:
 - **Storage.** Events are stored in the board's own SQLite in the same turn as the write that produced them.
 - **Retention.** A channel keeps 1,000 events or 24 hours, whichever is smaller. A reconnect can replay up to 1,000 missed events.
 - **Heartbeat.** The `ping` heartbeat is answered without waking the object.
+- **Expiry.** A stream ends with the token that opened it. The Worker passes the token's `expiresAt` to the object, which keeps it with the socket, across hibernation, and closes the stream with 4401 when it passes. The `wake-expiry` job does this on the same alarm as lease expiry, and every publish checks too. A token without an expiry keeps its stream open.
 - **Tokens.** Browsers cannot set headers on a WebSocket, so the token may come in the `token` query parameter. The Worker removes it before the request reaches the object.
 
 ## Store schema version
 
-The core stamps every board store with its schema version (`meta.schema_version`, THE-1935) when the board object loads it, inside the init transaction. A store with no version is stamped as the baseline without rewriting data. A store a newer build stamped is refused before the core changes any board table (the host's own wake and key tables are created with `IF NOT EXISTS` before that), with a message naming both versions; the object reports it as unavailable. Migrations run in the same transaction and never change what a receipt covers, so every receipt still verifies.
+The core stamps every board store with its schema version (`meta.schema_version`, THE-1935) when the board object loads it, inside the init transaction. A store with no version is stamped as the baseline without rewriting data. A store a newer build stamped is refused before the core changes any board table (the host's own key table is created with `IF NOT EXISTS` before that), with a message naming both versions; the object reports it as unavailable. Migrations run in the same transaction and never change what a receipt covers, so every receipt still verifies.
 
 ## Metrics and traces
 

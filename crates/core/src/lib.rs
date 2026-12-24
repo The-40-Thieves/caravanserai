@@ -20,8 +20,8 @@
 //! * **Cascades.** A commit that moves a card to `failed`, `canceled` or
 //!   `rejected` queues its `cancel` dependents in a table. After commit the
 //!   host calls [`Board::cascade_next`], one transaction per call, until it
-//!   returns `None`. The queue survives a crash, and the bytes are fixed, so
-//!   a replay after a crash is absorbed by the duplicate check.
+//!   returns [`Cascade::Empty`]. The queue survives a crash, and the bytes
+//!   are fixed, so a replay after a crash is absorbed by the duplicate check.
 
 #![forbid(unsafe_code)]
 
@@ -40,10 +40,10 @@ mod write;
 pub use caravanserai_jcs as jcs;
 pub use envelope::{
     BOARD, Envelope, Kind, is_agent_id, is_board_id, is_home_locator, is_id, is_key_id,
-    locator_names_board,
+    locator_names_board, parse_envelope,
 };
 pub use error::Refusal;
-pub use home::HOME_DOMAIN;
+pub use home::{EXPORT_DOMAIN, HOME_DOMAIN};
 pub use json::{Obj, hash, obj};
 pub use locate::{HomeChoice, HomeRecord, TICKET_PREFIX, Ticket, choose_home, verify_home_record};
 pub use read::{
@@ -53,7 +53,7 @@ pub use receipt::{
     Ed25519Signer, HostSigner, RECEIPT_DOMAIN, Signer, b64url, b64url_decode, verify_chain,
 };
 pub use schema::{MIGRATIONS, Migration, SCHEMA_VERSION, VERSION_KEY, check_statement};
-pub use write::{Committed, Sent, WakeEvent};
+pub use write::{Cascade, Committed, Sent, WakeEvent};
 
 use jcs::Value;
 
@@ -137,12 +137,16 @@ pub struct Admission {
     pub waiting: Option<i64>,
     /// Canonical bytes of every envelope the board stores.
     pub stored_bytes: i64,
+    /// Canonical bytes of the stored envelopes `sender` sent. What the board
+    /// writes itself (expiries, cascades, a move) counts toward no sender.
+    pub sender_stored_bytes: i64,
     /// For `card.heartbeat` on a held card: when its lease was last set (by
     /// a claim or heartbeat) and that lease's length.
     pub renewed_at: Option<i64>,
     pub held_lease_ms: Option<i64>,
     /// The write lets work in flight finish: a heartbeat, a transition to a
-    /// terminal state, or a reply to an open `assign` sent to the sender.
+    /// terminal state, or the `result` that closes an open `assign` sent to
+    /// the sender. `progress` and `message` replies do not count.
     pub finishing: bool,
 }
 
@@ -190,8 +194,9 @@ pub trait Host {
     /// Approval gate over the stored envelope.
     fn approve(&mut self, stored: &Value) -> Approval;
     /// Receipt signer (section 14): the 64-byte Ed25519 signature by the
-    /// board key over exactly `message` (the section 8.3 domain prefix and
-    /// the canonical receipt body). Synchronous. Only called for boards
+    /// board key over exactly `message`: a domain prefix and the canonical
+    /// bytes of a receipt body (section 8.3), a home record (12.3) or a move's
+    /// export statement (12.4). Synchronous. Only called for boards
     /// whose signer is a [`HostSigner`], which verifies the result; the
     /// default has no signer and fails the write.
     fn sign(&mut self, message: &[u8]) -> Result<[u8; 64], HostError> {
@@ -312,6 +317,13 @@ impl<S: Signer> Board<S> {
         Ok(())
     }
 }
+
+// The integration tests' host, for unit tests that reach private functions.
+#[cfg(test)]
+extern crate self as caravanserai_core;
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod common;
 
 #[cfg(test)]
 mod display_tests {

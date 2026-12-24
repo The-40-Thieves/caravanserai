@@ -24,12 +24,13 @@ use serde_json::{Value, json};
 use super::{Adapter, Run, Wake};
 use crate::BoxFut;
 use crate::config::WebhookWake;
+use crate::http::Clients;
 
 /// Posts wakes to a URL.
 #[derive(Debug, Clone)]
 pub struct WebhookAdapter {
     cfg: WebhookWake,
-    client: reqwest::Client,
+    clients: Clients,
     /// The URL as logs and errors show it: scheme, host and port. The path
     /// and query may carry a secret, so no message prints them.
     origin: String,
@@ -37,11 +38,11 @@ pub struct WebhookAdapter {
 
 impl WebhookAdapter {
     pub fn new(cfg: WebhookWake) -> Result<Self, String> {
-        let client = super::http_client(cfg.timeout)?;
+        let clients = super::http_clients(cfg.timeout)?;
         let origin = redacted_origin(&cfg.url);
         Ok(WebhookAdapter {
             cfg,
-            client,
+            clients,
             origin,
         })
     }
@@ -70,7 +71,8 @@ impl Adapter for WebhookAdapter {
             let body =
                 serde_json::to_vec(&WebhookAdapter::body(wake)).map_err(|e| e.to_string())?;
             let req = self
-                .client
+                .clients
+                .for_url(&self.cfg.url)
                 .post(&self.cfg.url)
                 .header("content-type", "application/json")
                 .header("idempotency-key", wake.id())

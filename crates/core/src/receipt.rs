@@ -1,6 +1,6 @@
 //! Receipts (spec/v1.md section 8): build, sign inside the transaction, verify a chain.
 
-use crate::json::{canonical, get, get_str, hash, n, obj, s};
+use crate::json::{as_int, canonical, get, get_str, hash, n, obj, s, sha_hex};
 use crate::{Host, HostError};
 use caravanserai_jcs::Value;
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
@@ -25,8 +25,9 @@ pub struct Ed25519Signer {
 }
 
 impl Ed25519Signer {
-    /// From a 32-byte secret seed. The board key signs receipts only; it MUST
-    /// NOT be an iroh endpoint key or an agent key (section 8.3).
+    /// From a 32-byte secret seed. The board key signs receipts,
+    /// home records and move exports only; it MUST NOT be an iroh endpoint
+    /// key or an agent key (section 8.3).
     pub fn from_seed(seed: &[u8; 32]) -> Self {
         let key = SigningKey::from_bytes(seed);
         let key_id = format!("ed25519:{}", b64url(&key.verifying_key().to_bytes()));
@@ -195,75 +196,128 @@ fn without_sig(r: &Value) -> Value {
     }
 }
 
+/// Whether `sig` (canonical base64url) is a strict Ed25519 signature over
+/// `message` by the key `key_id` names.
+pub(crate) fn verify_sig(key_id: &str, message: &[u8], sig: &str) -> bool {
+    let sig: Option<[u8; 64]> = b64url_decode(sig).and_then(|b| b.try_into().ok());
+    match (HostSigner::from_key_id(key_id), sig) {
+        (Some(signer), Some(sig)) => signer
+            .key
+            .verify_strict(message, &Signature::from_bytes(&sig))
+            .is_ok(),
+        _ => false,
+    }
+}
+
+/// The checks of section 8.5 over receipts `1..n`, fed one at a time, so a
+/// long chain is verified without holding all of it parsed.
+pub(crate) struct ChainVerifier<'a> {
+    board_key: &'a str,
+    key: VerifyingKey,
+    /// Receipts seen so far.
+    count: usize,
+    /// The board the first receipt names.
+    board: Option<String>,
+    /// The hash of the last receipt, which the next one's `prev` must hold.
+    head: String,
+    /// The failure to report: the lowest check, then the earliest receipt.
+    failed: Option<(u8, String)>,
+}
+
+impl<'a> ChainVerifier<'a> {
+    pub fn new(board_key: &'a str) -> Result<Self, (u8, String)> {
+        let key_bytes: [u8; 32] = board_key
+            .strip_prefix("ed25519:")
+            .and_then(b64url_decode)
+            .and_then(|b| b.try_into().ok())
+            .ok_or((1, "board key is not a canonical ed25519 key_id".to_owned()))?;
+        Ok(ChainVerifier {
+            board_key,
+            key: VerifyingKey::from_bytes(&key_bytes).map_err(|e| (1, e.to_string()))?,
+            count: 0,
+            board: None,
+            head: format!("sha256:{}", "0".repeat(64)),
+            failed: None,
+        })
+    }
+
+    /// Check the next receipt; check 7 only when the hash of its stored
+    /// envelope is given. Returns the receipt's own hash (section 8.2).
+    pub fn push(&mut self, receipt: &Value, envelope: Option<&str>) -> String {
+        self.count += 1;
+        if self.count == 1 {
+            self.board = get_str(receipt, "board").map(str::to_owned);
+        }
+        let body = canonical(&without_sig(receipt));
+        if let Err(failure) = self.check(receipt, &body, envelope)
+            && self.failed.as_ref().is_none_or(|(c, _)| failure.0 < *c)
+        {
+            self.failed = Some(failure);
+        }
+        self.head = format!("sha256:{}", sha_hex(body.as_bytes()));
+        self.head.clone()
+    }
+
+    /// The first check one receipt fails, in section 8.5 order.
+    fn check(&self, r: &Value, body: &str, envelope: Option<&str>) -> Result<(), (u8, String)> {
+        let n = self.count;
+        if get_str(r, "key") != Some(self.board_key) {
+            return Err((1, format!("receipt {n}: key is not the board key")));
+        }
+        if get(r, "v").and_then(as_int) != Some(1) {
+            return Err((2, format!("receipt {n}: v is not 1")));
+        }
+        if self.board.is_none() || get_str(r, "board") != self.board.as_deref() {
+            return Err((2, format!("receipt {n}: board differs")));
+        }
+        let seq = get(r, "seq").and_then(as_int);
+        let linked = get_str(r, "prev") == Some(self.head.as_str());
+        if n == 1 {
+            if seq != Some(1) || !linked {
+                return Err((3, "receipt 1: seq is not 1 or prev is not zero".to_owned()));
+            }
+        } else if seq != Some(n as i64) {
+            return Err((4, format!("receipt {n}: seq is {seq:?}")));
+        } else if !linked {
+            return Err((5, format!("receipt {n}: prev does not match")));
+        }
+        let sig: [u8; 64] = get_str(r, "sig")
+            .and_then(b64url_decode)
+            .and_then(|b| b.try_into().ok())
+            .ok_or((6, format!("receipt {n}: sig is not canonical")))?;
+        let mut msg = RECEIPT_DOMAIN.to_vec();
+        msg.extend_from_slice(body.as_bytes());
+        self.key
+            .verify_strict(&msg, &Signature::from_bytes(&sig))
+            .map_err(|_| (6, format!("receipt {n}: bad signature")))?;
+        if envelope.is_some() && get_str(r, "envelope") != envelope {
+            return Err((7, format!("receipt {n}: envelope hash does not match")));
+        }
+        Ok(())
+    }
+
+    /// The result over every receipt pushed.
+    pub fn finish(self) -> Result<(), (u8, String)> {
+        self.failed.map_or(Ok(()), Err)
+    }
+}
+
 /// Verify receipts `1..n` against a trusted board key (section 8.5, checks 1
 /// to 6; check 7 when `envelopes` is given, aligned with `receipts`).
-/// Returns the failing check number and a reason.
+/// Returns the failing check number and a reason: the first check, in
+/// section 8.5 order, that any receipt fails.
 pub fn verify_chain(
     receipts: &[Value],
     board_key: &str,
     envelopes: Option<&[Value]>,
 ) -> Result<(), (u8, String)> {
-    let key_bytes: [u8; 32] = board_key
-        .strip_prefix("ed25519:")
-        .and_then(b64url_decode)
-        .and_then(|b| b.try_into().ok())
-        .ok_or((1, "board key is not a canonical ed25519 key_id".to_owned()))?;
-    let vk = VerifyingKey::from_bytes(&key_bytes).map_err(|e| (1, e.to_string()))?;
-    let n = |i: usize| i + 1;
-    // Each check runs over every receipt before the next check starts, so the
-    // first failing check (in section 8.5 order) is the one reported.
+    let mut chain = ChainVerifier::new(board_key)?;
     for (i, r) in receipts.iter().enumerate() {
-        if get_str(r, "key") != Some(board_key) {
-            return Err((1, format!("receipt {}: key is not the board key", n(i))));
-        }
+        // A receipt with no envelope to match fails check 7.
+        let envelope = envelopes.map(|e| e.get(i).map(hash).unwrap_or_default());
+        chain.push(r, envelope.as_deref());
     }
-    let first_board = receipts.first().and_then(|r| get_str(r, "board"));
-    for (i, r) in receipts.iter().enumerate() {
-        if get(r, "v").and_then(crate::json::as_int) != Some(1) {
-            return Err((2, format!("receipt {}: v is not 1", n(i))));
-        }
-        if get_str(r, "board").is_none() || get_str(r, "board") != first_board {
-            return Err((2, format!("receipt {}: board differs", n(i))));
-        }
-    }
-    let zero = format!("sha256:{}", "0".repeat(64));
-    if let Some(r) = receipts.first()
-        && (get(r, "seq").and_then(crate::json::as_int) != Some(1)
-            || get_str(r, "prev") != Some(zero.as_str()))
-    {
-        return Err((3, "receipt 1: seq is not 1 or prev is not zero".to_owned()));
-    }
-    for (i, r) in receipts.iter().enumerate().skip(1) {
-        let seq = get(r, "seq").and_then(crate::json::as_int);
-        if seq != Some(n(i) as i64) {
-            return Err((4, format!("receipt {}: seq is {seq:?}", n(i))));
-        }
-    }
-    let bodies: Vec<Value> = receipts.iter().map(without_sig).collect();
-    for i in 1..receipts.len() {
-        if get_str(&receipts[i], "prev") != Some(hash(&bodies[i - 1]).as_str()) {
-            return Err((5, format!("receipt {}: prev does not match", n(i))));
-        }
-    }
-    for (i, r) in receipts.iter().enumerate() {
-        let sig: [u8; 64] = get_str(r, "sig")
-            .and_then(b64url_decode)
-            .and_then(|b| b.try_into().ok())
-            .ok_or((6, format!("receipt {}: sig is not canonical", n(i))))?;
-        let mut msg = RECEIPT_DOMAIN.to_vec();
-        msg.extend_from_slice(canonical(&bodies[i]).as_bytes());
-        vk.verify_strict(&msg, &Signature::from_bytes(&sig))
-            .map_err(|_| (6, format!("receipt {}: bad signature", n(i))))?;
-    }
-    if let Some(envs) = envelopes {
-        for (i, r) in receipts.iter().enumerate() {
-            let want = envs.get(i).map(hash);
-            if get_str(r, "envelope").map(str::to_owned) != want {
-                return Err((7, format!("receipt {}: envelope hash does not match", n(i))));
-            }
-        }
-    }
-    Ok(())
+    chain.finish()
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@
 // workerd: a free port, the wrangler child process, and a partyline client.
 
 import { type ChildProcess, spawn } from "node:child_process";
-import { createServer } from "node:net";
+import { connect, createServer } from "node:net";
 import { isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -63,7 +63,7 @@ export async function startWrangler(port: number): Promise<{ child: ChildProcess
 }
 
 /** A partyline client socket that collects frames. */
-export function partyline(url: string) {
+export function partyline(url: string, onFrame?: (f: Frame) => void) {
   const frames: Frame[] = [];
   const raw: string[] = [];
   let closed: { code: number; reason: string } | undefined;
@@ -71,7 +71,10 @@ export function partyline(url: string) {
   ws.onmessage = (e) => {
     const text = String(e.data);
     raw.push(text);
-    if (text !== "pong") frames.push(JSON.parse(text) as Frame);
+    if (text === "pong") return;
+    const frame = JSON.parse(text) as Frame;
+    frames.push(frame);
+    onFrame?.(frame);
   };
   ws.onclose = (e) => {
     closed = { code: e.code, reason: e.reason };
@@ -98,3 +101,43 @@ export function partyline(url: string) {
   };
 }
 
+/**
+ * A partyline client on a bare socket, for when the server closes it: a
+ * WebSocket client reports a close only once the connection ends, which
+ * local workerd leaves for 10 seconds. `opened` settles at the first frame,
+ * `closed` when the server's close frame arrives.
+ */
+export function rawPartyline(url: string) {
+  const { hostname, port, pathname, search, host } = new URL(url);
+  const socket = connect(Number(port), hostname);
+  socket.write(
+    [`GET ${pathname}${search} HTTP/1.1`, `Host: ${host}`, "Upgrade: websocket", "Connection: Upgrade", "Sec-WebSocket-Version: 13", "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==", "", ""].join("\r\n"),
+  );
+  const opened = Promise.withResolvers<void>();
+  const closed = Promise.withResolvers<{ code: number; reason: string; at: number }>();
+  let data = Buffer.alloc(0);
+  let upgraded = false;
+  socket.on("error", closed.reject);
+  socket.on("data", (chunk: Buffer) => {
+    data = Buffer.concat([data, chunk]);
+    if (!upgraded) {
+      const end = data.indexOf("\r\n\r\n");
+      if (end === -1) return;
+      upgraded = true;
+      data = data.subarray(end + 4);
+    }
+    // Server frames are unmasked: an opcode byte, then a 7- or 16-bit length.
+    while (data.length >= 2) {
+      const long = data[1] === 126;
+      if (long && data.length < 4) return;
+      const start = long ? 4 : 2;
+      const end = start + (long ? data.readUInt16BE(2) : data[1]!);
+      if (data.length < end) return;
+      const body = data.subarray(start, end);
+      if ((data[0]! & 0x0f) === 8) closed.resolve({ code: body.readUInt16BE(0), reason: body.subarray(2).toString(), at: Date.now() });
+      else opened.resolve();
+      data = data.subarray(end);
+    }
+  });
+  return { opened: opened.promise, closed: closed.promise, end: () => socket.destroy() };
+}

@@ -283,7 +283,7 @@ export default function (driver: () => HostDriver): void {
     await bob.close();
   });
 
-  test("12: a stale-epoch lease writes no expiry: release and reclaim before a short lease would have passed", async () => {
+  test("12: a lease released and reclaimed before its deadline writes no expiry when that deadline passes", async () => {
     const b = await driver().board();
     const alice = await b.agent("alice");
     const bob = await b.agent("bob");
@@ -307,7 +307,7 @@ export default function (driver: () => HostDriver): void {
     await carol.close();
   }, 15_000);
 
-  test("12: a host expires a passed lease on its own, wakes the holder, and a replayed expiry is absorbed", async () => {
+  test("12: a host expires a passed lease on its own, once, and wakes the holder", async () => {
     const b = await driver().board();
     const alice = await b.agent("alice");
     const bob = await b.agent("bob");

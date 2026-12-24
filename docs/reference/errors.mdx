@@ -19,10 +19,10 @@ The step is the [write path](https://github.com/The-40-Thieves/caravanserai/blob
 | -- | -- | -- | -- | -- |
 | `unauthenticated` | 401 | 1 | | No token, or the token was refused. |
 | `moved` | 409 | 1 | `home` | The board moved. `home` is the new home's locator. |
-| `home_unreachable` | 503 | forward | `retry_after_ms` | A forwarding machine cannot reach the home. Federation only; not built yet. |
+| `home_unreachable` | 503 | forward | `retry_after_ms` | Federation only: the home machine did not answer, or its host is down. Nothing was queued; retry with the same bytes. |
 | `not_plain_json` | 400 | 2 | `reason` | Not I-JSON within the spec's limits. |
 | `unsupported_version` | 400 | 2 | `supported` | `v` is not a version this board speaks. |
-| `too_large` | 413 | 2 | `limit` | The stored envelope is over 262,144 bytes. |
+| `too_large` | 413 | 2 | `limit` | The stored envelope is over 262,144 bytes, or the envelope's text is over 4 MiB, whitespace included. `limit` is the one it passed. |
 | `bad_envelope` | 400 | 2, 8 | `path` | Wrong shape, an unknown member, a `null`, or a member that must be absent. |
 | `wrong_board` | 400 | 2 | | The envelope or tool call names another board, or a tool call reaches a board not hosted here. The token-free routes (home record, Agent Card) answer HTTP 404 for such a board instead. |
 | `sender_mismatch` | 403 | 2 | | `sender` differs from the token's agent. |
@@ -75,9 +75,23 @@ When several rules fail in step 8, the board reports the first in this order:
 | Response | When |
 | -- | -- |
 | HTTP 503 | The token check failed without deciding (an unreachable JWKS, say). The body is host-defined: the Bun host sends `{ "error": "unavailable", ... }`. Do not discard your token. |
+| HTTP 413 | The request body is over the endpoint's limit. The Bun host sends `too_large` with `limit` in `details`, and the Durable Object host's MCP route a JSON-RPC error. A body over the web server's own limit (`Bun.serve`'s `maxRequestBodySize`) gets an empty 413, or a closed connection. |
 | HTTP 405 | A method other than `GET` or `HEAD` on `/boards/{board}/home`. |
 | WebSocket close 4400 | Malformed wake stream request. |
-| WebSocket close 4401 | Missing or refused token on the wake stream. |
+| WebSocket close 4401 | Missing or refused token on the wake stream, or its token expired. |
 | WebSocket close 4403 | Another agent's channel, an unknown board, or a moved board. |
 | WebSocket close 4426 | Another partyline protocol version. |
 | WebSocket close 1011 | The token check or the board failed. |
+
+### Board object calls
+
+On the [Durable Object host](/hosts/durable-object#moving-a-board), an operator moves a board with RPC calls on its board object. A refused call throws, and `parseRefusal(error)` from `@caravanserai/worker` reads the error object back. Besides codes from the table above, it can hold one of these. They are the host's own, so they have no status.
+
+| Code | Call | Details | Meaning |
+| -- | -- | -- | -- |
+| `exists` | `prepareImport`, `import` | | The object already holds the board. |
+| `export_too_large` | `move` | `limit` | The export would be over `maxExportBytes`, or over what the new home takes. Nothing was committed, and the board stays where it is. `BoardHost.move` on the Bun host refuses the same way, with a `BoardRefused`. |
+| `key_released` | `move` | | The board has moved and `releaseKey` has deleted its key here, so it cannot be exported again. |
+| `no_key` | `import` | | The board's sealed seed is missing, or this object has no import key from `prepareImport` to open it with. |
+| `no_origin` | `home` | | No home record is signed yet, and the deployment has no `origin` to sign one for. Over HTTP, `/boards/{board}/home` answers 500. |
+| `not_moved` | `releaseKey` | | The board has not moved, so its key stays. |

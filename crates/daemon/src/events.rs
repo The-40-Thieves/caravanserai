@@ -4,10 +4,12 @@
 //! Three events are written:
 //!
 //! * `delivered`: an inbox delivery the daemon handed on to an agent;
-//! * `sent`: a board write that committed, made by the daemon (a claim, a
-//!   pre-push heartbeat) or by a spawned session through the MCP proxy (a
-//!   send, claim, heartbeat, transition or link);
-//! * `released`: a pickup the daemon ended because the agent lost the card.
+//! * `sent`: a board write that committed, made by the daemon (a claim, the
+//!   heartbeat that confirms one, a pre-push heartbeat) or by a spawned
+//!   session through the MCP proxy (a send, claim, heartbeat, transition or
+//!   link);
+//! * `released`: a pickup the daemon ended because the agent lost the card, or
+//!   claimed it again later.
 //!
 //! A line names the board, agent, kind, card, sequence numbers and times.
 //! It never carries a payload or a message body: the log is for joining,

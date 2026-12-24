@@ -5,6 +5,7 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
+import type { Pacer } from "../src/admission";
 import { BunBoard, type Committed } from "../src/bun";
 import { DRAIN_BATCH } from "../src/board";
 import { Core } from "../src/index";
@@ -215,6 +216,68 @@ describe.skipIf(!present)("wasm core under bun:sqlite", () => {
     // A drain that stops at its limit with the queue empty reports no more.
     expect(b.drain(200 - DRAIN_BATCH - 10)).toEqual({ drained: 200 - DRAIN_BATCH - 10 });
     expect(b.drain()).toEqual({ drained: 0 });
+  });
+
+  test("a drain drops queued entries whose card has ended in several short steps", async () => {
+    const actions = ["card.create", "card.transition"];
+    const { b } = await board(actions.map((k) => ["alice", "@board", k] as [string, string, string]));
+    const card = (id: string, extra: Record<string, unknown> = {}) => ({ card: { id, ...extra }, recipient: "@board" });
+    const both = ["P", "Q"].map((id) => ({ card: id, on_failure: "cancel" }));
+    for (const id of ["P", "Q"]) b.send("alice", env(id, "card.create", card(id), { title: id }));
+    for (let i = 0; i < 150; i++) b.send("alice", env(`d${i}`, "card.create", card(`D${i}`), { title: "d", prerequisites: both }));
+    const cancel = (id: string) => b.send("alice", env(`x${id}`, "card.transition", card(id, { generation: 1 }), { to: "canceled" }));
+    cancel("P");
+    expect(b.drain()).toEqual({ drained: 150 - DRAIN_BATCH });
+
+    // Q queues the same 150 cards, all canceled by now.
+    const steps: unknown[] = [];
+    const write = b.write.bind(b);
+    b.write = (req) => {
+      const res = write(req);
+      if (req.op === "cascade_next") steps.push(res.ok);
+      return res;
+    };
+    const res = cancel("Q");
+    expect(res).toHaveProperty("ok");
+    expect(res).not.toHaveProperty("cascades_pending");
+    expect(steps).toEqual([{ dropped: true }, null]);
+  });
+
+  /** A board with `n` queued entries, each for a card that has already ended. */
+  async function finishedQueue(n: number) {
+    const actions = ["card.create", "card.transition"];
+    const { b, db } = await board(actions.map((k) => ["alice", "@board", k] as [string, string, string]));
+    const card = (id: string, extra: Record<string, unknown> = {}) => ({ card: { id, ...extra }, recipient: "@board" });
+    const both = ["P", "Q"].map((id) => ({ card: id, on_failure: "cancel" }));
+    for (const id of ["P", "Q"]) b.send("alice", env(id, "card.create", card(id), { title: id }));
+    for (let i = 0; i < n; i++) b.send("alice", env(`d${i}`, "card.create", card(`D${i}`), { title: "d", prerequisites: both }));
+    const cancel = (id: string) => b.send("alice", env(`x${id}`, "card.transition", card(id, { generation: 1 }), { to: "canceled" }));
+    cancel("P");
+    b.drain();
+    // Q queues the same cards again. Its own send drains nothing.
+    const paced = b.drainPaced;
+    b.drainPaced = () => ({ drained: 0, more: true });
+    expect(cancel("Q")).toHaveProperty("ok");
+    b.drainPaced = paced;
+    const queued = () => db.query("SELECT COUNT(*) FROM cascade_queue").values()[0]![0];
+    expect(queued()).toBe(n);
+    return { b, queued };
+  }
+
+  test("a step that only drops finished entries counts toward a drain's limit", async () => {
+    const { b, queued } = await finishedQueue(250);
+    expect(b.drain(1)).toEqual({ drained: 0, more: true });
+    // One step drops at most 100 entries.
+    expect(queued()).toBe(150);
+  });
+
+  test("dropping finished entries costs the pacer nothing", async () => {
+    const { b, queued } = await finishedQueue(250);
+    let took = 0;
+    const pacer: Pacer = { wait: () => 0, took: () => void took++, batch: DRAIN_BATCH };
+    expect(b.drain(10, pacer)).toEqual({ drained: 0 });
+    expect(queued()).toBe(0);
+    expect(took).toBe(0);
   });
 
   test("a send whose cascades fill exactly one batch reports none pending", async () => {

@@ -7,6 +7,8 @@ The Durable Object host, `@caravanserai/worker`, runs each board as one SQLite-b
 
 The Worker in front of the objects is an OAuth **protected resource** server. It validates bearer tokens issued by an authorization server you choose. It does not issue tokens itself.
 
+If you update a host that has boards already, read [Upgrading](/upgrading) first.
+
 ## Requirements
 
 - A Cloudflare account with Workers and Durable Objects.
@@ -14,7 +16,7 @@ The Worker in front of the objects is an OAuth **protected resource** server. It
 - Rust with the `wasm32-unknown-unknown` target, to build the core.
 
 <Note>
-The packages are not published yet. Build your Worker inside a clone of the repository so the `@caravanserai/*` workspace packages resolve. [`packages/worker/test/fixture`](https://github.com/The-40-Thieves/caravanserai/tree/main/packages/worker/test/fixture) is a working deployment used by the tests.
+The packages are not published yet. Build your Worker at the root of a clone of the repository, so the `@caravanserai/*` workspace packages resolve. [`packages/worker/test/fixture`](https://github.com/The-40-Thieves/caravanserai/tree/main/packages/worker/test/fixture) is a working deployment used by the tests.
 </Note>
 
 ## Set up
@@ -86,6 +88,7 @@ interface Env {
 
 export default boardWorker<Env>({
   boards: (env) => env.BOARDS,
+  origin: "https://boards.example.com", // where this Worker is served
   authorizationServers: () => [ISSUER],
   validateToken: () => validate,
 });
@@ -95,7 +98,7 @@ Adjust the wasm import path to where your entry module sits; wrangler compiles t
 
 ## Routes
 
-Each board is one OAuth protected resource, `https://{host}/boards/{board}`.
+Each board is one OAuth protected resource, `{origin}/boards/{board}`, where `{origin}` is the `origin` option of `boardWorker`.
 
 | Path | Serves |
 | -- | -- |
@@ -104,7 +107,7 @@ Each board is one OAuth protected resource, `https://{host}/boards/{board}`.
 | `/boards/{board}/home` | The board's newest home record, no token. 404 for a board not hosted here. |
 | `/.well-known/oauth-protected-resource/boards/{board}` | The resource's RFC 9728 metadata, naming your `authorizationServers`. |
 
-A tool call that names another board than the one in the path is refused with `wrong_board`.
+A tool call that names another board than the one in the path is refused with `wrong_board`. The MCP route reads at most 4 MiB of a request body, the MCP library's own limit; a larger body gets 413 with a JSON-RPC error.
 
 ## Tokens
 
@@ -112,7 +115,7 @@ The Worker uses `OAuthResourceServer` from `@cloudflare/workers-oauth-provider`.
 
 `validateToken` is the token check. The standalone package gives you `resourceValidator(check)`, which adapts any token check:
 
-- `resourceValidator(jwtTokens({ issuer, jwks }))` accepts JWT access tokens from any OAuth issuer. Because the Worker passes the board's resource URL, a token's `aud` must include `https://{host}/boards/{board}` (RFC 8707). That binds each token to one board.
+- `resourceValidator(jwtTokens({ issuer, jwks }))` accepts JWT access tokens from any OAuth issuer. Because the Worker passes the board's resource URL, a token's `aud` must include `{origin}/boards/{board}` (RFC 8707). That binds each token to one board. The audience follows the `origin` option, not the hostname a request comes to.
 - `resourceValidator(staticTokens(entries))` accepts a fixed list of hashed tokens. The list must be bundled with the Worker.
 
 The agent ID is the token's subject by default. Override it with `identify(auth, props)`. A result outside the `agent_id` grammar is refused. The tools call the board object over RPC with that agent ID as an argument, so identity never travels in a header a client could set.
@@ -120,6 +123,8 @@ The agent ID is the token's subject by default. Override it with `identify(auth,
 <Warning>
 The agent ID decides which policy edges apply. `identify`, like `jwtTokens`'s `agentClaim`, must return a value the issuer sets and the user cannot change. The default, the token's subject, is the safe choice. A user-controlled claim such as `preferred_username` or an unverified `email` lets a user choose an agent ID and with it another agent's edges.
 </Warning>
+
+A wake stream ends with the token that opened it: when the token expires, the board object closes the stream with 4401, and the client reconnects with a fresh token. A token without an expiry keeps its stream open.
 
 When the token check throws (an unreachable JWKS, say), the request fails closed with 503, not 401.
 
@@ -134,7 +139,7 @@ Browsers cannot set headers on a WebSocket, so the wake stream accepts the token
 | `boards` | `(env) => namespace` of the board objects. |
 | `authorizationServers` | `(env) => issuers`, published in each board's resource metadata. |
 | `validateToken` | `(env, request) => validator`. The token check. |
-| `origin` | `(env, request) => "https://{host}"`. Boards' home locators are `{origin}/boards/{board}`. Default: the request's origin. Set it under a local `wrangler dev`, because home locators must be `https`. |
+| `origin` | Required. This deployment's public origin, such as `"https://boards.example.com"`, or `(env) => origin`. Boards' home locators and token audiences are `{origin}/boards/{board}`. A missing or malformed origin throws at startup, and a malformed one from a function at the first request. See [Local development](#local-development) for a function that returns nothing. |
 | `identify` | `(auth, props) => agent_id`. Default: the token's subject. Must return a value the user cannot choose. |
 | `allowedOriginHostnames` | Browser `Origin`s the MCP endpoint accepts. Requests without an `Origin` always pass. Default: localhost-class origins only. |
 | `requiredScopes` | Scopes published in the metadata. Not enforced. |
@@ -145,6 +150,8 @@ Browsers cannot set headers on a WebSocket, so the wake stream accepts the token
 | -- | -- |
 | `wasm` | The compiled core, as a wasm import. |
 | `policy` | `(board, env) => Policy`. Standalone default: `standalonePolicy(config, { tokens, hosted: true })`. |
+| `admission` | `false` turns off the default limits. Without it, a policy that brings no `admission` of its own gets `HOSTED_LIMITS`. A policy that brings one, as `standalonePolicy` does by default, is used as it is. |
+| `maxExportBytes` | The largest export a move hands over, and the largest this home says it takes. Default: 8 MiB, at most 31 MiB. See [Moving a board](#moving-a-board). |
 | `signer` | `(board, env) => Signer`, when the deployment holds board keys itself. Boards created with it refuse to open under any other key. |
 | `onError` | Called for failures the object handles on its own. |
 | `warn` | Called with operator warnings: a move that hands out the seed while the object still holds it. Never given the seed. Default: `console.warn`. |
@@ -157,6 +164,8 @@ Call `createBoard(env.BOARDS)`, exported by `@caravanserai/worker`. It returns `
 caravanserai:1/<board>?key=<key>&home=https://<host>/boards/<board>
 ```
 
+A board object stores nothing until its board is created or prepared for import, so requests for unknown boards leave its storage empty.
+
 There is deliberately no HTTP route for creating boards. Call `createBoard` from code you control, for example an operator route you protect yourself. The test fixture's `POST /test/boards` shows the call; do not deploy a route like it unprotected.
 
 ## Lease expiry
@@ -167,13 +176,25 @@ Lease expiry runs on the agents SDK's Lifecycle job queue. One job, `lease-expir
 
 Moves are RPC calls on the board object, never MCP tools:
 
-1. New home: `prepareImport()` on the new home's object for the board. It makes a one-off X25519 key, keeps the private half in the object, and returns the public half, `x25519:...`. Repeating it returns the same key.
-2. Old home: `move(locator, from, to)`, where `from` is the old home's own locator and `to` is the key from step 1. It drains cascades, commits `board.move`, cancels the expiry job, closes the wake sockets, and returns `{ export, record, sealedSeed? }`. A board with a seed refuses to move without `to`, before anything commits.
-3. New home: `import(board, export, locator, sealedSeed?)`. It opens the seal, verifies the chain, and deletes its import key once the board is in. A refused import leaves nothing behind but the import key, so it can be repeated.
+1. New home: `prepareImport()` on the new home's object for the board. It makes a one-off X25519 key, keeps the private half in the object, and returns the public half with this home's `maxExportBytes`, `x25519:...;max-export=8388608`. It does so with a `signer` too. Repeating it returns the same key.
+2. Old home: `move(locator, from, to)`, where `from` is the old home's own locator and `to` is the key from step 1. It drains cascades, checks the export's size, commits `board.move`, cancels the expiry job, closes the wake sockets, and returns `{ export, record, sealedSeed? }`. A board with a seed refuses to move without `to`, before anything commits.
+3. New home: `import(board, export, locator, sealedSeed?)`. It opens the seal, verifies the export's signature by the board key and the whole chain, and deletes its import key once the board is in. With a `signer` at both homes there is no `sealedSeed`: leave it out. A refused import leaves nothing behind but the import key, so it can be repeated.
 4. Old home: `releaseKey()` deletes the seed. It refuses a board that has not moved. Until then two homes can sign for the board, and the object warns about it at each move.
+
+A moved board takes no more writes, so step 2 refuses with `export_too_large` before anything commits when the export is over `maxExportBytes`, or over the limit in the new home's key, and the board stays where it is. A Bun home reads that limit too. When a `signer` holds the board key, no seed is sealed and `move` works without `to`, but pass the key from step 1 all the same: it is how the old home learns this home's limit. Without it, a Bun home's `move` needs this home's limit as `maxExportBytes`, and a Durable Object home checks only its own `maxExportBytes`, so give both homes the same. Two platform limits set the default of 8 MiB:
+
+- One Workers RPC answer carries at most 32 MiB, so `maxExportBytes` goes up to 31 MiB.
+- An isolate has 128 MB of memory. In measurements on exports of about 8 MiB, making one took up to 6 times its size, and importing one up to 9 times.
+
+Raise `maxExportBytes` only when both homes' objects have that memory to spare. If a move's answer is lost, repeat the call with the same `locator`: a board that has already moved is exported again whatever its size.
 
 RPC errors carry only a message. `parseRefusal(error)` reads a refusal back out of it. The seed never leaves an object in plaintext: `sealedSeed` opens only with the new home's import key, for that board and `locator`. The Bun host uses the same format.
 
 ## Local development
 
-`npx wrangler dev` runs the Worker under local workerd. Set the `origin` option to an `https` origin, because the core accepts only `https` home locators. The repository's `packages/worker/test/worker.test.ts` runs the fixture this way.
+`npx wrangler dev` runs the Worker under local workerd. Two ways to set `origin` there:
+
+- **An `https` origin.** `/home` signs records, because the core accepts only `https` home locators. Tokens need that origin in their `aud`, even though you call `localhost`.
+- **A function that returns nothing**, such as `(env) => env.ORIGIN` with `ORIGIN` unset. Requests to `localhost`, `127.0.0.1` or `[::1]` are served at their own origin, which is also the token audience. Any other hostname gets a 500 that names the option. `/home` signs no record.
+
+The repository's `packages/worker/test/worker.test.ts` runs the fixture this way.

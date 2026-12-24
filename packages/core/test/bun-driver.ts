@@ -6,7 +6,7 @@
 
 import type { BoardHandle, Wake, WakeEvent } from "@caravanserai/conformance/driver";
 import { mcpAgent } from "@caravanserai/conformance/driver";
-import { type AgentName, type Knobs, THROWING_TOKEN, TOKENS, testPolicy, token } from "@caravanserai/conformance/policy";
+import { type AgentName, boardToken, boardTokenOf, type Knobs, THROWING_TOKEN, TOKENS, testPolicy, token } from "@caravanserai/conformance/policy";
 import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -32,7 +32,9 @@ export interface BunHome {
 
 const authenticate = (t: string) => {
   if (t === THROWING_TOKEN) throw new Error("token check unavailable");
-  return TOKENS[t];
+  // Good at every endpoint of the host, for calls to its own board only.
+  const bound = boardTokenOf(t);
+  return bound ? { agent: bound.agent, boards: [bound.board] } : TOKENS[t];
 };
 
 /**
@@ -96,6 +98,17 @@ export function bunHandle(at: BunHome, board: string, key: string, move?: () => 
       });
       return { events, close: () => void stop() };
     },
+    async onWake(agent, seen) {
+      // Called from the host's own publish, so `seen` runs before it returns.
+      const stop = at.host.subscribe((e) => {
+        if (e.board === board && e.recipient === agent) seen(e);
+      });
+      return { close: () => void stop() };
+    },
+    async holdCascades() {
+      at.knobs.set(board, { ...at.knobs.get(board), hold_cascades: true });
+    },
+    boardToken: async (agent) => boardToken(agent, board),
     // Over HTTP, without a token, as any reader fetches it (section 12.3).
     async home() {
       const res = await fetch(`${at.origin}/boards/${board}/home`);

@@ -35,6 +35,7 @@ use caravanserai_core::{Kind, is_id};
 
 use crate::BoxFut;
 use crate::api::InboxItem;
+use crate::store::Store;
 use crate::sync::{DispatchError, Dispatcher, Recipient, StdoutDispatcher};
 
 /// The name the board's MCP server is given in a spawned session.
@@ -180,12 +181,32 @@ pub fn wakes(to: Recipient<'_>, items: &[InboxItem]) -> Vec<Wake> {
 /// exits, or the prompt turn ends.
 pub type Run = BoxFut<'static, ()>;
 
+/// Stops an agent's run, as [`Slots::stop`] does: given the board, the agent,
+/// the card and the `seq` of the lost claim, whether a run was signalled.
+pub type StopRun = Arc<dyn Fn(&str, &str, &str, i64) -> bool + Send + Sync>;
+
 /// One way of reaching an agent.
 pub trait Adapter: Send + Sync + 'static {
     /// Reach the agent with `wake`. `Ok` means the wake reached it: the
     /// process started, or the prompt was sent. The returned [`Run`]
     /// completes when the work it started ends.
     fn start<'a>(&'a self, wake: &'a Wake) -> BoxFut<'a, Result<Run, String>>;
+
+    /// Take the way to stop the runs this adapter started, for one that sees
+    /// the deliveries its agent reads: they may show a lease is gone before
+    /// the daemon's own read does.
+    fn set_stop(&self, stop: StopRun) {
+        let _ = stop;
+    }
+
+    /// Whether the run on `card` goes on for now although the lease of the
+    /// claim at `seq` is gone: its session holds the card under a newer claim,
+    /// or has made one that the board has not answered. The adapter then ends
+    /// the run itself if nothing comes of that claim.
+    fn claims_again(&self, card: &str, seq: i64) -> bool {
+        let _ = (card, seq);
+        false
+    }
 }
 
 type LaneKey = (String, String);
@@ -218,6 +239,18 @@ fn mark_running(
         },
     );
     stop
+}
+
+/// Signal the current run of `agent` on `board` to stop, if it is on `card`.
+fn stop_run(running: &Running, board: &str, agent: &str, card: &str) -> bool {
+    let key = (board.to_owned(), agent.to_owned());
+    match lock_running(running).get(&key) {
+        Some(c) if c.card.as_deref() == Some(card) => {
+            c.stop.notify_one();
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Wait for `run`, or drop it when `stop` is signalled. Dropping a run ends
@@ -272,6 +305,26 @@ async fn start_or_stop(
     }
 }
 
+/// Record that `wake` started, so a daemon that starts again does not start
+/// it again. When that cannot be stored the run goes on: waking the agent
+/// twice after a restart is better than not at all.
+async fn record_start(starts: Option<&Store>, wake: &Wake) {
+    let Some(store) = starts else { return };
+    let w = wake.clone();
+    let stored = store
+        .call(move |s| s.set_started(&w.board, &w.agent, &w.epoch, w.highest()))
+        .await;
+    if let Err(e) = stored {
+        tracing::error!(
+            board = %wake.board,
+            agent = %wake.agent,
+            through = wake.highest(),
+            error = %e,
+            "cannot record that a wake started; a restart may start it again"
+        );
+    }
+}
+
 /// Put a wake whose start was stopped back at the front of its lane. It
 /// starts again next, so the agent still hears of its deliveries, the news
 /// of the lost lease included; the inbox is the source of truth either way.
@@ -305,13 +358,17 @@ fn lock_lanes(lanes: &Lanes) -> std::sync::MutexGuard<'_, HashMap<LaneKey, VecDe
 /// The sync has already recorded a waiting wake as handed on, so a waiting
 /// wake that cannot start is not dropped: it is retried with backoff, taking
 /// in later wakes for the same card, until it starts or a wake for a newer
-/// epoch or home supersedes it. A daemon restart forgets waiting wakes; their
-/// deliveries stay unacked on the board.
+/// epoch or home supersedes it. A daemon restart forgets waiting wakes. With
+/// [`Slots::record_starts`] the store knows which had started, so the next
+/// daemon hands on the deliveries of the others again
+/// ([`Store::hand_on_waiting`]).
 pub struct Slots {
     adapter: Arc<dyn Adapter>,
     lanes: Lanes,
     running: Running,
+    stop: StopRun,
     backoff: (Duration, Duration),
+    starts: Option<Store>,
 }
 
 impl Slots {
@@ -324,28 +381,39 @@ impl Slots {
     /// so retries never spin.
     pub fn with_backoff(adapter: Arc<dyn Adapter>, first: Duration, max: Duration) -> Self {
         let first = first.max(Duration::from_millis(1));
+        let running = Running::default();
+        // The adapter keeps this, so this must not keep the adapter.
+        let (weak, runs) = (Arc::downgrade(&adapter), running.clone());
+        let stop: StopRun = Arc::new(move |board, agent, card, seq| {
+            let goes_on = weak.upgrade().is_some_and(|a| a.claims_again(card, seq));
+            !goes_on && stop_run(&runs, board, agent, card)
+        });
+        adapter.set_stop(stop.clone());
         Slots {
             adapter,
             lanes: Arc::default(),
-            running: Arc::default(),
+            running,
+            stop,
             backoff: (first, max.max(first)),
+            starts: None,
         }
     }
 
-    /// Stop `agent`'s run on `board` if it is working on `card`. Returns
-    /// whether a run on the card was signalled; one that was just ending
-    /// counts, and the signal then has no effect (each run has its own). The
-    /// result is only reported in the log. Waiting wakes are left as they
-    /// are: the next one starts as when a run ends, so the agent hears why.
-    pub fn stop(&self, board: &str, agent: &str, card: &str) -> bool {
-        let key = (board.to_owned(), agent.to_owned());
-        match lock_running(&self.running).get(&key) {
-            Some(c) if c.card.as_deref() == Some(card) => {
-                c.stop.notify_one();
-                true
-            }
-            _ => false,
-        }
+    /// Record in `store` which wakes started.
+    pub fn record_starts(mut self, store: Store) -> Self {
+        self.starts = Some(store);
+        self
+    }
+
+    /// Stop `agent`'s run on `board` if it is working on `card`, whose claim
+    /// at `seq` is lost. Returns whether a run on the card was signalled; one
+    /// that was just ending counts, and the signal then has no effect (each run
+    /// has its own). The result is only reported in the log. Waiting wakes are
+    /// left as they are: the next one starts as when a run ends, so the agent
+    /// hears why. A run that holds the card under a newer claim, or waits for
+    /// the answer to one, is left to the adapter ([`Adapter::claims_again`]).
+    pub fn stop(&self, board: &str, agent: &str, card: &str, seq: i64) -> bool {
+        (self.stop)(board, agent, card, seq)
     }
 
     /// How many agents have a run going.
@@ -368,11 +436,11 @@ impl Slots {
             lanes.insert(key.clone(), VecDeque::new());
         }
         let started = start_or_stop(self.adapter.as_ref(), &wake, &self.running, &key).await;
-        let (run, result) = match started {
-            Started::Run(run) => (run, Ok(())),
+        let (run, began) = match started {
+            Started::Run(run) => (run, Some(wake)),
             Started::Stopped => {
                 requeue(&self.lanes, &key, wake);
-                (Box::pin(async {}) as Run, Ok(()))
+                (Box::pin(async {}) as Run, None)
             }
             Started::Failed(e) => {
                 let mut lanes = lock_lanes(&self.lanes);
@@ -393,7 +461,7 @@ impl Slots {
                 );
                 waiting.push_front(wake);
                 // Its first retry waits the backoff's first delay too.
-                (Box::pin(tokio::time::sleep(self.backoff.0)) as Run, Ok(()))
+                (Box::pin(tokio::time::sleep(self.backoff.0)) as Run, None)
             }
         };
         tokio::spawn(drain(
@@ -403,8 +471,13 @@ impl Slots {
             key,
             run,
             self.backoff,
+            self.starts.clone(),
         ));
-        result
+        // After the run has its task, so that it goes on if this is dropped.
+        if let Some(wake) = began {
+            record_start(self.starts.as_ref(), &wake).await;
+        }
+        Ok(())
     }
 }
 
@@ -417,6 +490,7 @@ async fn drain(
     key: LaneKey,
     mut run: Run,
     (first, max): (Duration, Duration),
+    starts: Option<Store>,
 ) {
     loop {
         let stop = lock_running(&running).get(&key).map(|c| c.stop.clone());
@@ -435,7 +509,10 @@ async fn drain(
         let mut delay = first;
         run = loop {
             let e = match start_or_stop(adapter.as_ref(), &next, &running, &key).await {
-                Started::Run(r) => break r,
+                Started::Run(r) => {
+                    record_start(starts.as_ref(), &next).await;
+                    break r;
+                }
                 Started::Stopped => {
                     requeue(&lanes, &key, next);
                     break Box::pin(async {});
@@ -497,17 +574,15 @@ impl Router {
     }
 }
 
-/// The HTTP client for an adapter that posts wakes: `timeout` for the whole
+/// The HTTP clients for an adapter that posts wakes: `timeout` for the whole
 /// request, ten seconds to connect, and no redirects, so a bearer token is
-/// never carried to another URL.
-pub(crate) fn http_client(timeout: Duration) -> Result<reqwest::Client, String> {
-    crate::install_crypto();
-    reqwest::Client::builder()
-        .timeout(timeout)
-        .connect_timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| format!("http client: {e}"))
+/// never carried to another URL. Nor to a proxy, for a loopback URL.
+pub(crate) fn http_clients(timeout: Duration) -> Result<crate::http::Clients, String> {
+    crate::http::Clients::new(|b| {
+        b.timeout(timeout)
+            .connect_timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+    })
 }
 
 /// Send a wake's `POST`, with a bearer token from `token` when there is one
@@ -549,6 +624,28 @@ pub fn origin_or(url: &str, fallback: &str) -> String {
     }
 }
 
+/// Set the environment of a program started for `wake`: the configured
+/// variables, then the wake's own, with the ones in `scrub` left out. The
+/// daemon's environment may hold wake variables of its own (a daemon started
+/// from a woken session, say), so they are cleared first: a wake with no
+/// card must not show another's.
+pub(crate) fn set_env(
+    cmd: &mut tokio::process::Command,
+    configured: &[(String, String)],
+    wake: &Wake,
+    scrub: &[String],
+) {
+    cmd.envs(configured.iter().map(|(k, v)| (k, v)));
+    for name in crate::config::WAKE_ENV {
+        cmd.env_remove(name);
+    }
+    cmd.envs(wake.env());
+    // Last, so no configured variable can put a token back.
+    for name in scrub {
+        cmd.env_remove(name);
+    }
+}
+
 /// The environment variables that hold tokens in a config: every agent's
 /// `token_env` and every A2A or webhook wake's `token_env`. A process the daemon starts
 /// does not inherit them, so no agent gets another's token (or its own)
@@ -577,12 +674,14 @@ pub fn secret_env(boards: &[crate::config::BoardConfig]) -> Vec<String> {
 /// stdout line. The MCP proxy starts only when an agent uses ACP. ACP
 /// sessions on a board whose home is an iroh home reach it over
 /// `federation`. The cards ACP sessions claim are recorded in `store` as
-/// pickups.
+/// pickups, and so are the wakes that start. Deliveries whose wakes were still
+/// waiting when the last daemon stopped are handed on again, so call this once,
+/// before the first sync.
 pub async fn router_for(
     boards: &[crate::config::BoardConfig],
     endpoint: &crate::Endpoint,
     federation: &crate::daemon::FederationSlot,
-    store: &crate::store::Store,
+    store: &Store,
 ) -> Result<Router, String> {
     use crate::config::WakeConfig;
     let mut router = Router::new();
@@ -590,6 +689,15 @@ pub async fn router_for(
     let scrub = secret_env(boards);
     for board in boards {
         for agent in &board.agents {
+            let (b, a) = (board.board().to_owned(), agent.id.clone());
+            let waiting = store.call(move |s| s.hand_on_waiting(&b, &a)).await;
+            if waiting.map_err(|e| e.to_string())? {
+                tracing::info!(
+                    board = board.board(),
+                    agent = %agent.id,
+                    "wakes were still waiting when the daemon last stopped; handing on their deliveries again"
+                );
+            }
             let adapter: Arc<dyn Adapter> = match &agent.wake {
                 WakeConfig::Stdout => continue,
                 WakeConfig::Command(c) => {
@@ -620,17 +728,24 @@ pub async fn router_for(
                     )
                 }
             };
-            router.route(board.board(), &agent.id, Arc::new(Slots::new(adapter)));
+            let slots = Slots::new(adapter).record_starts(store.clone());
+            router.route(board.board(), &agent.id, Arc::new(slots));
         }
     }
     Ok(router)
 }
 
 impl Dispatcher for Router {
-    fn stop(&self, to: Recipient<'_>, card: &str) -> bool {
+    fn queues(&self, to: Recipient<'_>) -> bool {
         self.routes
             .get(&(to.board.to_owned(), to.agent.to_owned()))
-            .is_some_and(|slots| slots.stop(to.board, to.agent, card))
+            .is_some_and(|slots| slots.starts.is_some())
+    }
+
+    fn stop(&self, to: Recipient<'_>, card: &str, seq: i64) -> bool {
+        self.routes
+            .get(&(to.board.to_owned(), to.agent.to_owned()))
+            .is_some_and(|slots| slots.stop(to.board, to.agent, card, seq))
     }
 
     fn deliver<'a>(
@@ -749,6 +864,17 @@ fn complete_utf8_prefix(bytes: &[u8]) -> usize {
     }
     n
 }
+
+/// The log target for text an agent wrote. It is logged at `debug` only and,
+/// but for a child's output, which is read by line, quoted: it cannot break a
+/// log line.
+pub(crate) const AGENT_TEXT: &str = "caravanserai_daemon::wake";
+
+/// `text` cut to at most [`LOG_LINE_MAX`] bytes, for the log.
+pub(crate) fn log_text(text: &str) -> &str {
+    &text[..text.floor_char_boundary(LOG_LINE_MAX)]
+}
+
 /// Read a pipe line by line into the log, so a child's output never mixes
 /// with the daemon's stdout. Child output is logged at `debug` (F-13): it is
 /// whatever the agent prints, file contents and paths included, so the
@@ -762,7 +888,7 @@ where
         let mut buf = Vec::new();
         while let Some(line) = next_line_lossy(&mut reader, &mut buf, LOG_LINE_MAX).await {
             tracing::debug!(
-                target: "caravanserai_daemon::wake",
+                target: AGENT_TEXT,
                 %agent,
                 card = card.as_deref().unwrap_or("none"),
                 stream,

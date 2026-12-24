@@ -117,6 +117,8 @@ An entry in `agents` is an exact `agent_id`, or `*@<suffix>`. A suffix pattern m
 | `tokens` | The board's token check, so a subject `*` row is checked against it (see Edges). |
 | `warn` | Where load-time warnings go. Default `console.warn`. A policy built per board from one config warns each sink once. |
 
+On the Durable Object host, `admission: false` here does not turn the limits off by itself, and neither does `admit` alone: a board object gives a policy without an `admission` the `HOSTED_LIMITS`. Pass `admission: false` to [`boardObject`](/hosts/durable-object) as well.
+
 ### Limits
 
 The optional `limits` member overrides the defaults of the [threat model, section 6](https://github.com/The-40-Thieves/caravanserai/blob/main/design/0002-threat-model.md). Leave a member out to keep its default.
@@ -131,6 +133,7 @@ The optional `limits` member overrides the defaults of the [threat model, sectio
     "createsPerHour": 1000,
     "waitingDeliveries": 10000,
     "storedBytes": 1073741824,
+    "storedBytesPerSender": 268435456,
     "leaseMsMax": null,
     "cascades": { "perSecond": 100, "burst": 100 },
     "cascadeBatch": 10,
@@ -144,10 +147,12 @@ The optional `limits` member overrides the defaults of the [threat model, sectio
 - A heartbeat sooner than `lease_ms / heartbeatDivisor` after the last renewal is refused.
 - Any member except `cascadeBatch` may be `null` to turn that limit off.
 - `waitingDeliveries` counts a recipient's unacknowledged deliveries and refuses agent kinds sent to it.
-- Past `storedBytes`, the board refuses every write except a terminal `card.transition`, a `card.heartbeat`, or a reply to an open assign.
+- `storedBytes` counts the canonical bytes of every envelope the board stores. Past it, the board takes only writes that let work in flight end, each of at most 4,096 bytes: a terminal `card.transition`, a `card.heartbeat`, or the `result` that closes an open assign. A larger one, `progress` and other replies are refused like any new write.
+- Those small writes may pass `storedBytes` by a tenth together. Beyond that the board takes only small terminal transitions, and each card has at most one. So a board's envelopes never hold more than 1.1 times `storedBytes`, plus 5 KiB for each card still open at that point (its last transition or cascade, and the expiry of its lease): 1.1 GiB plus the open cards by default. Receipts, deliveries and indexes are not counted and add roughly 1 KiB per write.
+- `storedBytesPerSender` is the most one agent may have stored on a board, with the same allowance for small finishing writes. Past it only that agent is refused, with `limit` `stored_bytes_per_sender`; the others go on. Expiries, cascades and moves, which the board writes itself, count toward no agent. The expiry of a lapsed lease takes about 1.4 times the bytes of a short claim, so two agents that keep letting leases lapse can fill a board at the default share. The default is a quarter of the default `storedBytes`, and it does not follow a changed one: lower both, or one agent can still fill the board. The board never prunes what it stores, so an agent that has used its share needs a higher limit.
 - `leaseMsMax` caps `lease_ms` on claims and heartbeats. `null` keeps the spec's one hour.
-- Cascades drain `cascadeBatch` at a time at the `cascades` rate, so client writes interleave between batches.
-- `readsPerAgent` limits `inbox` and `ready` per agent. `wakeConnections` limits open wake streams per agent; a stream over the limit closes with 1013.
+- Cascades drain `cascadeBatch` at a time at the `cascades` rate, so client writes interleave between batches. A write that queues cascades runs the first batch itself, and the board runs no second one before other clients get a turn.
+- `readsPerAgent` limits `inbox`, `ready`, `ack` and the A2A card reads together, per agent. `wakeConnections` limits open wake streams per agent; a stream over the limit closes with 1013.
 
 A refusal is `rate_limited` with `retry_after_ms` and `limit`, the name of the limit that refused.
 
@@ -182,7 +187,7 @@ Never put the tokens themselves in `tokens.json`, a config file, a ticket or a U
 
 `staticTokens` throws on a malformed list: an agent outside the grammar, a malformed or duplicate hash, or a bad board ID. It compares a presented token's hash with every entry in constant time.
 
-A token with `boards` is refused when the host cannot say which board a request is for. The [Bun host](/hosts/bun#tokens)'s MCP endpoint is such a case; its wake stream and the Durable Object host are not.
+A token with `boards` is refused when the host cannot say which board a request is for. A [Bun host](/hosts/bun#tokens) MCP endpoint that serves every board is such a case; one that serves a single board, the Bun host's wake stream and the Durable Object host are not. A tool call that names a board the token is not valid for is refused with `wrong_board`.
 
 ## JWT tokens
 
@@ -202,7 +207,7 @@ const check = jwtTokens({
 | -- | -- |
 | `issuer` | Expected `iss`, compared exactly. Required. |
 | `jwks` | A JWKS URL (fetched and cached) or the key set itself. |
-| `audience` | Expected `aud` when the host gives no resource. With a resource, `aud` must include the resource instead, and the resource must be a board resource (`https://{host}/boards/{board}`). With neither, every token is refused. |
+| `audience` | Expected `aud` when the host gives no resource. With a resource, `aud` must include the resource instead, and the resource must be a board resource (`https://{host}/boards/{board}`). With neither, every token is refused. A token accepted for a fallback `audience` that is a board resource acts on that board only. |
 | `algorithms` | Accepted `alg` values. Default: asymmetric algorithms (RS, PS, ES, EdDSA). `none` and `HS*` are refused, even if listed. |
 | `agentClaim` | The claim holding the agent ID. Default `sub`. Any other claim logs a warning when the check is built. |
 | `clockTolerance` | Leeway for `exp` and `nbf`. |
@@ -218,9 +223,29 @@ The agent ID decides which policy edges apply, so `agentClaim` must name a claim
 
 | Host | Adapter |
 | -- | -- |
-| Bun MCP endpoint | `authenticate(check)`, or `authenticate(check, boardResourceUrl)` for an endpoint that serves one board. |
-| Bun wake stream | `(token, board) => authenticate(check, resourceUrl(board))(token)` |
+| Bun MCP endpoint | `authenticate(check, boardResourceUrl)` for an endpoint that serves one board, or `authenticate(check)` for one that serves every board. |
+| Bun wake stream and A2A endpoint | `(token, board) => authenticate(check, resourceUrl(board))(token)`. The same function fits `mcpHandler` with its `board` option. |
 | Durable Object Worker | `validateToken: () => resourceValidator(check)` |
+
+`authenticate` passes on the token's boards and expiry, so a Bun handler refuses calls that name another board, and closes a wake stream when a JWT expires. It throws on a resource that is not a board resource (`https://{host}/boards/{board}`). `resourceValidator` passes on the expiry, and the Worker binds each token to the board it was presented for.
+
+### Combining checks
+
+A `TokenCheck` is `(token, resource?) => Promise<string | Verified | undefined>`, where `Verified` is `{ agent, expiresAt?, boards? }`. The checks built by `staticTokens` and `jwtTokens` answer with a `Verified`, so a check that wraps them keeps the expiry and the boards when it returns their answer as it is:
+
+```ts
+import { jwtTokens, staticTokens, type TokenCheck } from "@caravanserai/standalone";
+
+const statics = staticTokens(entries);
+const jwts = jwtTokens({ issuer, jwks });
+
+// A static token if the list has it, else a JWT.
+const either: TokenCheck = async (token, resource) => (await statics(token, resource)) ?? (await jwts(token, resource));
+```
+
+Pass `resource` on, or the inner checks cannot tell which board the token is for. `either` goes wherever a check goes: `authenticate(either, resourceUrl(board))`, or `resourceValidator(either)`.
+
+A check may also answer with the agent ID alone, as a string. The host then takes the token to have no expiry and no board restriction: its wake streams stay open after the token expires, and an endpoint that serves every board accepts it for all of them. `standalonePolicy` cannot tell whether a check it did not build is board-restricted, so it warns about subject `*` rows.
 
 ## Receipt signer
 
