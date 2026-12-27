@@ -1,6 +1,6 @@
 // The outward A2A projection (spec section 13, THE-1930): a board's cards
-// read as A2A tasks over the JSON-RPC binding, and its Agent Card. Version
-// 1 is read-only, so every inbound call is refused. Agents write through the
+// read as A2A tasks over the JSON-RPC binding, and its Agent Card. The
+// projection is read-only, so every inbound call is refused. Agents write through the
 // MCP tools as usual; only reads go through A2A here.
 
 import { expect, test } from "bun:test";

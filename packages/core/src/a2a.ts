@@ -1,5 +1,5 @@
 // The outward A2A projection of a board (spec section 13, THE-1930): cards
-// read as A2A tasks, and one Agent Card per board. Version 1 is read-only:
+// read as A2A tasks, and one Agent Card per board. It is read-only:
 // GetTask and ListTasks over the A2A JSON-RPC binding. Every other A2A
 // method, inbound messages included, is refused with UnsupportedOperationError.
 //
@@ -302,7 +302,7 @@ export const RPC = {
   versionNotSupported: -32009,
 } as const;
 
-/** A2A methods this endpoint knows but does not serve: version 1 projects cards outward only. */
+/** A2A methods this endpoint knows but does not serve: the hosts project cards outward only. */
 const UNSUPPORTED = new Set([
   "SendMessage",
   "SendStreamingMessage",

@@ -4,7 +4,7 @@ description: "Rivet, PocketBase and self-hosted Convex are planned board backend
 ---
 
 <Warning>
-None of the backends on this page is implemented. The repository has no code, design notes or tests for them. Today a board runs only on the [Bun host](/hosts/bun) or the [Durable Object host](/hosts/durable-object). This page records the plan and what any new backend must provide.
+None of the backends on this page is implemented. The repository has no code, design notes or tests for them. Today the only hosts are the [Bun host](/hosts/bun) and the [Durable Object host](/hosts/durable-object). This page records the plan and what any new backend must provide.
 </Warning>
 
 ## Planned backends
@@ -20,6 +20,12 @@ The plan (THE-1935) lists three fallback backends for people who cannot or do no
 <Note>
 Product details above come from each project's own site and repository as of December 2026. Check them before you rely on them.
 </Note>
+
+## Embed the core
+
+A [Node host](/hosts/compare) is not planned, but a Node program can run boards itself. `Core` from `@caravanserai/core` loads the wasm module, and `Board` from `@caravanserai/core/board` runs a board on any store with the [two synchronous calls](#a-single-writer-with-synchronous-transactions) below. In Node, `node:sqlite` can be that store. The packages export TypeScript source, which Node does not run as it is, so bundle your program first, with `bun build --target=node` for example.
+
+`Board` is the write path and the reads, not a host. `BoardHost`, the wake handler and the federation endpoint need Bun. What the next section asks for beyond the write path is up to your program.
 
 ## What a backend must provide
 
