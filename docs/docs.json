@@ -17,6 +17,13 @@
         ]
       },
       {
+        "group": "Use a board",
+        "pages": [
+          "connect",
+          "workflows"
+        ]
+      },
+      {
         "group": "Run Caravanserai",
         "pages": [
           "hosts/bun",

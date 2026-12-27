@@ -3,7 +3,7 @@
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { describe, expect, test } from "bun:test";
-import { HostFailure, type ToolHost } from "@caravanserai/core/tools";
+import { HostFailure, serverInstructions, TOOL_DEFINITIONS, type ToolHost } from "@caravanserai/core/tools";
 import { InMemoryTransport } from "@modelcontextprotocol/server";
 import { toolServer } from "../src/mcp";
 
@@ -22,6 +22,9 @@ describe("toolServer", () => {
     const client = new Client({ name: "test", version: "0" });
     // The v2 transport speaks the same messages; only its types differ.
     await client.connect(clientEnd as never);
+    expect(client.getInstructions()).toBe(serverInstructions("bob", BOARD));
+    const { tools } = await client.listTools();
+    expect(tools.map((t) => t.annotations as unknown)).toEqual(TOOL_DEFINITIONS.map((t) => t.annotations));
     const failure = await client.callTool({ name: "inbox", arguments: { board: BOARD } }).catch((e: unknown) => e);
     expect(failure).toBeInstanceOf(Error);
     expect((failure as Error).message).toContain("the board is unavailable");

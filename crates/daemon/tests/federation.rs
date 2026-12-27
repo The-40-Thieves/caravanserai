@@ -827,6 +827,18 @@ async fn an_acp_session_reaches_an_iroh_home_through_the_proxy() {
     let answer = answer.unwrap();
     assert_eq!(answer["result"]["protocolVersion"], "2025-06-18");
     assert_eq!(answer["result"]["serverInfo"]["name"], "caravanserai");
+    // The instructions are the hosts' own, and name this agent and board.
+    let instructions = answer["result"]["instructions"].as_str().unwrap();
+    let text: Value = serde_json::from_str(include_str!("../../../spec/tool-text.json")).unwrap();
+    let lines = text["instructions"].as_array().unwrap().iter();
+    let lines: Vec<&str> = lines.map(|l| l.as_str().unwrap()).collect();
+    assert_eq!(
+        instructions,
+        format!(
+            "{}\n\nYou are the agent `bob`, and this is the board `{BOARD}`.",
+            lines.join("\n")
+        )
+    );
     assert!(reg.wait_connected(Duration::from_secs(1)).await);
 
     // A notification gets 202 and no body.

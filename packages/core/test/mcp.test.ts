@@ -10,8 +10,9 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BoardHost } from "../src/host";
+import text from "../../../spec/tool-text.json";
 import { mcpHandler } from "../src/mcp";
-import { callTool, TOOL_DEFINITIONS, TOOL_NAMES, type ToolHost } from "../src/tools";
+import { callTool, serverInstructions, TOOL_DEFINITIONS, TOOL_NAMES, type ToolHost } from "../src/tools";
 
 const WASM = new URL(
   "../../../target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm",
@@ -85,8 +86,27 @@ describe.skipIf(!present)("MCP tools over HTTP", () => {
       expect(JSON.stringify(t.inputSchema)).not.toContain("$ref");
       expect(JSON.stringify(t.outputSchema)).not.toContain("$ref");
       expect(t.inputSchema.type).toBe("object");
+      // Only these two change nothing; a client may run them without asking.
+      expect(t.annotations?.readOnlyHint).toBe(["inbox", "ready"].includes(t.name));
     }
     await c.close();
+  });
+
+  test("the instructions name the agent, and the board of a one-board endpoint", async () => {
+    const connect = async (handle: (req: Request) => Promise<Response>) => {
+      const c = new Client({ name: "test", version: "1" });
+      const fetch = (input: string | URL, init?: RequestInit) => handle(new Request(String(input), init));
+      await c.connect(new StreamableHTTPClientTransport(url, { fetch, requestInit: { headers: { Authorization: "Bearer tok-alice" } } }));
+      const instructions = c.getInstructions();
+      await c.close();
+      return instructions;
+    };
+    expect(await connect(mcpHandler({ host, authenticate: (t) => TOKENS[t] }))).toBe(serverInstructions("alice"));
+    expect(await connect(mcpHandler({ host, board, authenticate: (t) => TOKENS[t] }))).toBe(serverInstructions("alice", board));
+    // A token good for one board makes any endpoint a one-board endpoint; one good for two does not.
+    const bound = (boards: string[]) => mcpHandler({ host, authenticate: (t) => ({ agent: TOKENS[t]!, boards }) });
+    expect(await connect(bound([board]))).toBe(serverInstructions("alice", board));
+    expect(await connect(bound([board, "01ARZ3NDEKTSV4RRFFQ69G5FAV"]))).toBe(serverInstructions("alice"));
   });
 
   test("send, inbox and ack: a message end to end", async () => {
@@ -305,9 +325,30 @@ describe("tool layer", () => {
     expect(TOOL_DEFINITIONS.map((t) => t.name)).toEqual(["send", "inbox", "ack", "ready", "claim", "heartbeat", "transition", "link"]);
   });
 
-  // The daemon serves the same definitions from its own copy
+  // Claude Code before 2.1.296 cuts server instructions and tool descriptions at 2,048 characters each.
+  test("the instructions and descriptions fit in what clients keep", () => {
+    const longest = serverInstructions("a".repeat(256), "01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    expect(Buffer.byteLength(longest)).toBeLessThan(2048);
+    for (const t of TOOL_DEFINITIONS) expect(Buffer.byteLength(t.description)).toBeLessThan(2048);
+  });
+
+  test("the instructions say who and where, with no placeholder left", () => {
+    expect(serverInstructions("bob@cave")).toBe(`${text.instructions.join("\n")}\n\nYou are the agent \`bob@cave\`.`);
+    expect(serverInstructions("bob@cave", "01ARZ3NDEKTSV4RRFFQ69G5FAV")).toBe(
+      `${text.instructions.join("\n")}\n\nYou are the agent \`bob@cave\`, and this is the board \`01ARZ3NDEKTSV4RRFFQ69G5FAV\`.`,
+    );
+  });
+
+  test("every tool argument says what it is", () => {
+    for (const t of TOOL_DEFINITIONS) {
+      const properties = Object.entries(t.inputSchema.properties as Record<string, { description?: string }>);
+      expect(properties.filter(([, p]) => !p.description).map(([name]) => `${t.name}.${name}`)).toEqual([]);
+    }
+  });
+
+  // The daemon builds the same definitions from the same files
   // (crates/daemon/src/federation/mcp.rs). Both sides check this digest of the
-  // canonical form, so neither can change without the other.
+  // canonical form, so they cannot drift apart.
   test("tool definitions match the committed digest", () => {
     const digest = new Bun.CryptoHasher("sha256").update(canonicalize(TOOL_DEFINITIONS as unknown as Value)).digest("hex");
     const committed = readFileSync(new URL("./tool-definitions.sha256", import.meta.url), "utf8").trim();

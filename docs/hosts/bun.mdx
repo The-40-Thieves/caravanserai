@@ -140,7 +140,7 @@ The MCP handler itself does not look at the path. Give it the path's board with 
 The MCP and A2A handlers read at most 4 MiB of a request body (`MAX_BODY_BYTES`), and the MCP handler at most 512 KiB of one sent without a token. A larger body gets 413 with the `too_large` error. Set `Bun.serve`'s `maxRequestBodySize` to twice `MAX_BODY_BYTES`, as above. Bun answers a body over its own limit itself, with an empty 413 or a closed connection, so at the handlers' own 4 MiB the client would never read `too_large`; at Bun's default of 128 MiB, Bun could take in far more than a handler reads.
 
 <Warning>
-Serve the host over HTTPS: put it behind a TLS-terminating reverse proxy, or use `Bun.serve`'s `tls` option. Tokens travel in the `Authorization` header. A daemon on the same machine can dial a loopback `http://` address with [`dial`](/daemon#dial); nothing else should.
+Serve the host over HTTPS: put it behind a TLS-terminating reverse proxy, or use `Bun.serve`'s `tls` option. Tokens travel in the `Authorization` header. Only programs on the same machine may use a loopback `http://` address: a daemon, with [`dial`](/daemon#dial), or an [agent's client](/connect).
 </Warning>
 
 ## Tokens

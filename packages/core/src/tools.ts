@@ -1,6 +1,7 @@
 // The eight MCP tools of spec section 11, independent of any transport: the
-// tool list (names, descriptions, JSON Schemas from spec/schemas) and one
-// call function that turns tool arguments into board calls. A transport
+// tool list (names, descriptions and annotations from spec/tool-text.json,
+// JSON Schemas from spec/schemas), the server instructions, and one call
+// function that turns tool arguments into board calls. A transport
 // (mcp.ts for Bun, the Durable Object host for Workers) authenticates the
 // caller and passes the agent id in.
 
@@ -9,6 +10,7 @@ import envelope from "../../../spec/schemas/envelope.schema.json";
 import error from "../../../spec/schemas/error.schema.json";
 import receipt from "../../../spec/schemas/receipt.schema.json";
 import tools from "../../../spec/schemas/tools.schema.json";
+import text from "../../../spec/tool-text.json";
 import { refuseBoardless } from "./board";
 import { type Telemetry, traceTool } from "./telemetry";
 
@@ -79,9 +81,22 @@ export interface ToolResult {
   isError?: true;
 }
 
+/**
+ * MCP's hints about a tool's effect. A call given again with the same
+ * arguments is the same envelope, so every tool that writes is idempotent.
+ * `send` and `transition` can end a card for good. openWorldHint is left at
+ * its default, true: a board carries text that other agents wrote.
+ */
+export interface ToolHints {
+  readOnlyHint: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+}
+
 export interface ToolDefinition {
   name: ToolName;
   description: string;
+  annotations: ToolHints;
   inputSchema: Json;
   outputSchema: Json;
 }
@@ -137,16 +152,18 @@ function inline(node: unknown, file: string, seen: string[] = []): unknown {
   return out;
 }
 
-const DESCRIPTIONS: Record<ToolName, string> = {
-  send: "Send an envelope through the board's write path. The envelope names its own board. Returns the signed receipt; resending the same envelope returns the same receipt.",
-  inbox: "Read your deliveries after your stored cursor, without moving it. Call it when a wake event arrives.",
-  ack: "Move your cursor to `through`, the highest dseq you have handled. `epoch` must be the current one.",
-  ready: "List ready cards you may claim, sorted by card id.",
-  claim: "Claim a ready card at its current generation. Returns a receipt with your lease epoch.",
-  heartbeat: "Extend your lease on a card you hold. Send one about every third of lease_ms.",
-  transition: "Move a card to another state, at its current generation (and your lease epoch if you hold it).",
-  link: "Make a card depend on a prerequisite card, at the card's current generation.",
-};
+const TOOL_TEXT = text.tools as Record<ToolName, { description: string; annotations: ToolHints }>;
+
+/**
+ * What the MCP server tells a client's model when it connects (the
+ * `instructions` of `initialize`): how to work on a board, then who it is.
+ * `agent` and `board` are ids the caller has checked against the spec's
+ * grammar. Give `board` where the endpoint serves only that one.
+ */
+export function serverInstructions(agent: string, board?: string): string {
+  const identity = board === undefined ? text.identity : text.identity_on_board.replace("{board}", () => board);
+  return [...text.instructions, "", identity.replace("{agent}", () => agent)].join("\n");
+}
 
 const ERROR_SCHEMA = inline(error, "error.schema.json") as Json;
 
@@ -160,7 +177,8 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = TOOL_NAMES.map((name)
   const defs = tools.$defs as Record<string, Json>;
   return {
     name,
-    description: DESCRIPTIONS[name],
+    description: TOOL_TEXT[name].description,
+    annotations: TOOL_TEXT[name].annotations,
     inputSchema: inline(defs[`${name}_input`], "tools.schema.json") as Json,
     outputSchema: { type: "object", anyOf: [inline(defs[`${name}_output`], "tools.schema.json") as Json, ERROR_SCHEMA] },
   };

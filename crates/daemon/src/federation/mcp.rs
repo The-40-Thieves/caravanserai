@@ -48,31 +48,26 @@ pub const TOOL_NAMES: [&str; 8] = [
     "link",
 ];
 
-/// The same descriptions as `tools.ts`.
-fn description(tool: &str) -> &'static str {
-    match tool {
-        "send" => {
-            "Send an envelope through the board's write path. The envelope names its own board. Returns the signed receipt; resending the same envelope returns the same receipt."
-        }
-        "inbox" => {
-            "Read your deliveries after your stored cursor, without moving it. Call it when a wake event arrives."
-        }
-        "ack" => {
-            "Move your cursor to `through`, the highest dseq you have handled. `epoch` must be the current one."
-        }
-        "ready" => "List ready cards you may claim, sorted by card id.",
-        "claim" => {
-            "Claim a ready card at its current generation. Returns a receipt with your lease epoch."
-        }
-        "heartbeat" => {
-            "Extend your lease on a card you hold. Send one about every third of lease_ms."
-        }
-        "transition" => {
-            "Move a card to another state, at its current generation (and your lease epoch if you hold it)."
-        }
-        "link" => "Make a card depend on a prerequisite card, at the card's current generation.",
-        _ => "",
-    }
+/// The server instructions, and each tool's description and annotations: the
+/// file `tools.ts` reads too.
+const TOOL_TEXT: &str = include_str!("../../../../spec/tool-text.json");
+
+/// What `initialize` tells a session's model: how to work on a board, then
+/// who it is, as `serverInstructions` in `tools.ts` builds it. Both ids were
+/// checked against the spec's grammar when the config was read.
+fn instructions(agent: &str, board: &str) -> Result<String, String> {
+    let text: Value =
+        serde_json::from_str(TOOL_TEXT).map_err(|e| format!("tool-text.json: {e}"))?;
+    let lines = text["instructions"]
+        .as_array()
+        .and_then(|lines| lines.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
+        .ok_or("tool-text.json has no instructions")?;
+    let identity = text["identity_on_board"]
+        .as_str()
+        .ok_or("tool-text.json has no identity_on_board")?
+        .replace("{board}", board)
+        .replace("{agent}", agent);
+    Ok(format!("{}\n\n{identity}", lines.join("\n")))
 }
 
 /// Required and optional argument names, as `tools.ts` checks them.
@@ -204,6 +199,8 @@ fn inline(node: &Value, file: &str, seen: &[String]) -> Result<Value, String> {
 
 fn build_tools() -> Result<Value, String> {
     let tools = schema_file("tools.schema.json")?;
+    let text: Value =
+        serde_json::from_str(TOOL_TEXT).map_err(|e| format!("tool-text.json: {e}"))?;
     let error = inline(&schema_file("error.schema.json")?, "error.schema.json", &[])?;
     let defs = tools.get("$defs").ok_or("tools.schema.json has no $defs")?;
     let mut out = Vec::new();
@@ -217,7 +214,8 @@ fn build_tools() -> Result<Value, String> {
         };
         out.push(json!({
             "name": name,
-            "description": description(name),
+            "description": text["tools"][name]["description"],
+            "annotations": text["tools"][name]["annotations"],
             "inputSchema": def("input")?,
             // A refusal is structuredContent too, and clients check every
             // structuredContent against outputSchema.
@@ -542,6 +540,8 @@ impl IrohMcp {
                     "protocolVersion": version,
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "caravanserai", "version": "1"},
+                    "instructions": instructions(self.api.agent(), self.api.board())
+                        .map_err(|e| (-32603, e))?,
                 }))
             }
             "ping" => Ok(json!({})),
@@ -627,6 +627,11 @@ mod tests {
         for t in tools {
             assert_eq!(t["inputSchema"]["type"], "object", "{}", t["name"]);
             assert!(!t["description"].as_str().unwrap().is_empty());
+            assert!(
+                t["annotations"]["readOnlyHint"].is_boolean(),
+                "{}",
+                t["name"]
+            );
             assert_eq!(t["outputSchema"]["anyOf"].as_array().unwrap().len(), 2);
         }
         let claim = &tools[4]["inputSchema"]["required"];
