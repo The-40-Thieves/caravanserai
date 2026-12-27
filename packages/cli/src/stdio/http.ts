@@ -54,11 +54,15 @@ export async function textOf(answer: IncomingMessage, alive: () => void): Promis
 export async function* eventsOf(answer: IncomingMessage, alive: () => void): AsyncGenerator<string> {
   let text = "";
   let data: string[] = [];
+  /** Whether the last piece ended with a CR. */
+  let cr = false;
   for await (const piece of pieces(answer, alive)) {
-    text += piece;
+    // A line ends with CRLF, LF or CR. A CR ends it at once, as the server may
+    // send nothing more, so an LF that comes next belongs to that line end.
+    text += cr && piece.startsWith("\n") ? piece.slice(1) : piece;
+    cr = piece.endsWith("\r");
     if (!/[\r\n]/.test(piece)) continue;
-    // A line ends with CRLF, LF or CR. A CR at the very end may be half of a CRLF.
-    const found = text.split(/\r\n|\n|\r(?!$)/);
+    const found = text.split(/\r\n|\n|\r/);
     text = found.pop()!;
     for (const line of found) {
       if (line === "") {

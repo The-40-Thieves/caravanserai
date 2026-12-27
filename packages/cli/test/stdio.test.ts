@@ -10,11 +10,13 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { chmodSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import type { IncomingMessage } from "node:http";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import ts from "typescript";
 import { bridge, MAX_MESSAGE_BYTES, MAX_OPEN, MAX_QUEUED, MAX_QUEUED_BYTES } from "../src/stdio/bridge";
+import { eventsOf } from "../src/stdio/http";
 import { boardUrl } from "../src/stdio/target";
 import { built, cleanUp, NODE, scratch } from "./run";
 
@@ -601,6 +603,32 @@ describe("an answer that comes as an event stream", () => {
     expect(await b.next()).toEqual({ jsonrpc: "2.0", id: 1, result: { text: "ß" } });
     expect(await b.end()).toEqual({ code: 0, rest: [], err: "" });
   });
+
+  test("is read with each kind of line end, cut anywhere", async () => {
+    for (const end of ["\n", "\r\n", "\r"]) {
+      const text = [`data: ${JSON.stringify(progress)}`, "", "data: one", "data: two", "", ""].join(end);
+      for (const size of [1, 2, 3, text.length]) {
+        const answer = {
+          setEncoding: () => {},
+          async *[Symbol.asyncIterator]() {
+            for (let at = 0; at < text.length; at += size) yield text.slice(at, at + size);
+          },
+        };
+        const events: string[] = [];
+        for await (const event of eventsOf(answer as unknown as IncomingMessage, () => {})) events.push(event);
+        expect(events).toEqual([JSON.stringify(progress), "one\ntwo"]);
+      }
+    }
+  });
+
+  test("gives the answer at once when lines end with a CR, though the stream stays open", async () => {
+    const answer = { jsonrpc: "2.0", id: 1, result: {} };
+    const { url } = fake(() => new Response(new ReadableStream({ start: (c) => c.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(answer)}\r\r`)) }), { headers: { "content-type": "text/event-stream" } }));
+    const b = start(url);
+    await b.send(request(1));
+    expect(await b.next()).toEqual(answer);
+    expect(await b.end()).toEqual({ code: 0, rest: [], err: "" });
+  }, 20_000);
 
   test("and ends without the answer is an error", async () => {
     const { url, seen } = fake(() => stream(`data: ${JSON.stringify(progress)}\n\n`, 'data: {"jsonrpc":"2.0","id":1,"result":{}}'));
