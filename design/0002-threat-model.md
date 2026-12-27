@@ -158,6 +158,7 @@ Apparitor's warning: when policy is keyed on one identifier and the attacker can
 **What holds.**
 
 - Federation is designed so that removing a machine key from peer policy takes effect at one point in board order (spec 12.5, design 0001 D7).
+- A machine that peer policy does not allow gets the same refusal whatever tool its `query` names, so it does not learn which tools the home has (`crates/core/src/federation.rs`, `Board::query`). Neither that refusal nor the one for an unknown tool writes a line to the home's log, and both calls count against the frame limits of section 6.
 - Writes forwarded before removal stay valid, since they are signed by the board key.
 - The daemon's store holds no message bodies. It holds cursors, home records, pickups, claims still open, the ends of leases, started wakes, and the hashes and numbers of receipts and deliveries it has seen (`crates/daemon/src/store.rs`, `SCHEMA`, `Store::init`; `sync.rs`, `sync`).
 
