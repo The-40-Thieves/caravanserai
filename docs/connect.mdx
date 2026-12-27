@@ -89,10 +89,13 @@ A file that holds a token, whether it is a token file or a client's config, belo
   $acl.SetAccessRuleProtection($true, $false)
   $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($me, "FullControl", "ContainerInherit, ObjectInherit", "None", "Allow")))
   Set-Acl -LiteralPath $folder -AclObject $acl
-  icacls $folder
   # A file that was there already may have permissions of its own.
   icacls $file /reset /Q
-  icacls $file
+  if ($LASTEXITCODE) { throw "The permissions of $file were not reset" }
+  foreach ($path in $folder, $file) {
+    icacls $path
+    if ($LASTEXITCODE) { throw "The permissions of $path could not be read" }
+  }
 }
 ```
 </CodeGroup>
