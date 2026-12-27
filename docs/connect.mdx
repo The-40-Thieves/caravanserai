@@ -185,7 +185,8 @@ async function call(name: string, args: Record<string, unknown>, expected: strin
   for (;;) {
     let answer: any;
     try {
-      answer = await client.callTool({ name, arguments: args }, undefined, { timeout: 10_000 });
+      const timeout = Math.min(10_000, end - Date.now());
+      answer = await client.callTool({ name, arguments: args }, undefined, { timeout });
     } catch (error: any) {
       // HTTP 4xx is an answer: a refused token, say, or a board that has moved.
       if (error.code >= 400 && error.code < 500) throw error;
@@ -196,7 +197,8 @@ async function call(name: string, args: Record<string, unknown>, expected: strin
     if (expected.includes(error)) return undefined;
     // Only `rate_limited` and `home_unreachable` name a wait.
     const wait = details?.retry_after_ms;
-    if (wait === undefined || Date.now() + wait > end) throw new Error(`${name} failed: ${error}, ${message}`);
+    // The next try needs a second of its own.
+    if (wait === undefined || Date.now() + wait + 1000 > end) throw new Error(`${name} failed: ${error}, ${message}`);
     await sleep(wait);
   }
 }

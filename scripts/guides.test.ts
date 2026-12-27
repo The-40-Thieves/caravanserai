@@ -283,6 +283,21 @@ describe.skipIf(!existsSync(WASM))("the program on the connect page", () => {
     }
   }, 120_000);
 
+  test("ends a call after 30 seconds, though the last answer never comes", async () => {
+    let first = 0;
+    const b = await open({}, ({ tool }, answer) => {
+      if (tool !== "inbox") return answer;
+      if (first) return new Promise<Response>(() => {});
+      first = Date.now();
+      return refuse(answer, "rate_limited", { retry_after_ms: 25_000, limit: "reads_per_agent" });
+    });
+    const { code, err } = await b.run();
+    // The last try starts after 25 seconds, so with 10 of its own it would end after 35.
+    expect(Date.now() - first).toBeLessThan(33_000);
+    expect(code).not.toBe(0);
+    expect(err).toContain("inbox failed: no answer");
+  }, 120_000);
+
   test("exits at once when the server refuses a call after it connected", async () => {
     for (const [status, error] of [
       [401, "unauthenticated"],
