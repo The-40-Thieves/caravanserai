@@ -1,0 +1,75 @@
+---
+title: "Build, test and report a problem"
+description: "Build Caravanserai from source, run the checks CI runs, and report a bug or a security problem."
+---
+
+## What you need
+
+- Rust. `rust-toolchain.toml` pins the version, and `rustup` installs it with the wasm target on first use.
+- [Bun](https://bun.sh). CI uses 1.4.4.
+- Node 22.19.0 or later, for the Durable Object host's tests. They start `wrangler dev` themselves, under Node, because wrangler does not forward requests when it runs under Bun.
+- Python 3.11 or later, as `python3`, for `bun run pack:check` only.
+
+## Build
+
+```bash
+git clone https://github.com/The-40-Thieves/caravanserai.git
+cd caravanserai
+bun install --frozen-lockfile --ignore-scripts
+cargo build --locked -p caravanserai-core-wasm --target wasm32-unknown-unknown --release
+cargo build --locked -p caravanserai-daemon
+```
+
+The first `cargo build` makes the wasm core, which both hosts load. The second makes the daemon.
+
+## Test
+
+```bash
+cargo test --locked
+bun run typecheck
+CARAVANSERAI_DAEMON_E2E=1 bun test
+CARAVANSERAI_IROH_E2E=1 cargo test --locked -p caravanserai-daemon --test iroh_conformance
+```
+
+In PowerShell, set the variables first, in place of the last two lines:
+
+```powershell
+$env:CARAVANSERAI_DAEMON_E2E = "1"; bun test
+$env:CARAVANSERAI_IROH_E2E = "1"; cargo test --locked -p caravanserai-daemon --test iroh_conformance
+```
+
+- `bun test` runs the conformance suite against both hosts, among other tests. `bun test packages/core` runs one directory.
+- The daemon's end-to-end tests run the daemon against a real Bun host. When the daemon binary is missing they are skipped. `CARAVANSERAI_DAEMON_E2E=1` makes that a failure.
+- The `iroh_conformance` tests run three machines on one, over iroh with relays off. When Bun or the wasm build is missing they do nothing, and `cargo test` still counts them as passed. `CARAVANSERAI_IROH_E2E=1` makes that a failure.
+
+<Warning>
+Without the wasm build, the tests that need it are skipped, not failed: both hosts' conformance suites, for example. Look at the number of skipped tests at the end of `bun test`. With `CI=1` set, a missing wasm build is a failure instead. `CARAVANSERAI_DAEMON_E2E=1` alone does not catch it.
+</Warning>
+
+On macOS, two tests in `crates/daemon/tests/federation.rs` need the address 127.0.0.2, which macOS does not set up. Add it before `cargo test`. It is gone after a reboot:
+
+```bash
+sudo ifconfig lo0 alias 127.0.0.2
+```
+
+CI runs on Linux only. Some tests are for Unix only and do not run on Windows, those of owner-only file modes for example.
+
+## The other checks CI runs
+
+```bash
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --locked -p caravanserai-core-wasm --target wasm32-unknown-unknown -- -D warnings
+bun run vectors:check
+bun run pack:check
+```
+
+`vectors:check` compares the shared test vectors with what their generator makes. `pack:check` builds the npm packages and uses them as a consumer would. It needs the wasm build. The [workflow file](https://github.com/The-40-Thieves/caravanserai/blob/main/.github/workflows/canonical-json.yml) has every step.
+
+## Ask, propose or report a bug
+
+Open a [GitHub issue](https://github.com/The-40-Thieves/caravanserai/issues). Numbers like `THE-1234` in the docs and the code name items in the maintainers' own tracker, which you cannot open. You do not need one: GitHub issues are where to ask a question or propose a change.
+
+## Report a security problem
+
+Do not open an issue for it. [Report it privately on GitHub](https://github.com/The-40-Thieves/caravanserai/security/advisories/new). The [security policy](https://github.com/The-40-Thieves/caravanserai/blob/main/SECURITY.md) says what to put in the report, what to expect, and which versions get fixes.

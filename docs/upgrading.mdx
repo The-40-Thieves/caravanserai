@@ -16,7 +16,7 @@ The packages and the daemon are still at version 0.1.0 and change without a new 
 |---|---|
 | Every daemon binary on a machine that uses one state file, the one your [pre-push hook](/daemon#pre-push) runs included | The old one refuses the upgraded state file, so its claims and pushes fail. |
 | The daemon of an [`iroh:` home](/daemon#a-machine-that-is-a-home) and the Bun host behind it | They now sign their requests and answers with the shared secret instead of sending it. An old one and a new one refuse each other. |
-| An `iroh:` home, its daemon included, before the machines that reach it | An older home does not know [`get_card`](/reference/tools#get-card). Agents on a newer machine get `home_unreachable` for it. |
+| An `iroh:` home, its daemon included, before the machines that reach it | An older home does not know [`get_card`](/reference/tools#get_card). Agents on a newer machine get `home_unreachable` for it. |
 | Both homes of a board you move | The new home takes only an export signed with the board's key, which older hosts do not make. An older host cannot read the import key of a new Durable Object home. |
 
 Finish a move before the upgrade, or start it after both homes are updated. An export made earlier has to be made again.
@@ -32,7 +32,7 @@ See [the daemon](/daemon) for each of these.
 
 ## Card details
 
-The new [`get_card`](/reference/tools#get-card) tool shows a card's `body` to its owner, its reviewer, its holder and every agent that [`ready`](/reference/tools) lists the card to. Before, only the owner and the reviewer named when the card was created got it. This covers the cards already on your boards. If the `body` of an open card has something its claimants must not read, cancel the card before the upgrade. Its owner and its reviewer can still read a canceled card, and that includes an owner who got the card by `card.handoff`.
+The new [`get_card`](/reference/tools#get_card) tool shows a card's `body` to its owner, its reviewer, its holder and every agent that [`ready`](/reference/tools) lists the card to. Before, only the owner and the reviewer named when the card was created got it. This covers the cards already on your boards. If the `body` of an open card has something its claimants must not read, cancel the card before the upgrade. Its owner and its reviewer can still read a canceled card, and that includes an owner who got the card by `card.handoff`.
 
 ## Bun host
 
