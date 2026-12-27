@@ -20,6 +20,7 @@
 
 import { createHash, timingSafeEqual } from "node:crypto";
 import type { Metrics } from "./metrics";
+import { badUrl } from "./request";
 
 export interface MetricsEndpointOptions {
   /** The recorder to expose, usually `BoardHost.metrics`. */
@@ -91,7 +92,8 @@ export function metricsHandler(options: MetricsEndpointOptions): (req: Request) 
   // entry are ignored.
   const allowed = new Set([options.bind, ...(options.allowedHosts ?? [])].map(hostName));
   return (req) => {
-    const url = new URL(req.url);
+    const url = URL.parse(req.url);
+    if (!url) return badUrl();
     if (url.pathname !== "/metrics") return new Response("not found", { status: 404 });
     if (req.method !== "GET") return new Response("method not allowed", { status: 405, headers: { allow: "GET" } });
     if (guardHost) {
@@ -120,5 +122,6 @@ export function metricsHandler(options: MetricsEndpointOptions): (req: Request) 
  */
 export function serveMetrics(options: MetricsEndpointOptions): ReturnType<typeof Bun.serve> {
   const fetch = metricsHandler(options);
-  return Bun.serve({ hostname: options.bind, port: options.port ?? DEFAULT_METRICS_PORT, fetch });
+  // An error page would show source code to whoever caused it.
+  return Bun.serve({ hostname: options.bind, port: options.port ?? DEFAULT_METRICS_PORT, fetch, development: false });
 }

@@ -167,6 +167,14 @@ describe.skipIf(!existsSync(WASM))("the server on the Bun host page", () => {
         }
         console.log("seen " + JSON.stringify(seen));
         console.log("development " + server.development);
+        const { connect } = await import("node:net");
+        const socket = connect(server.port!, "127.0.0.1");
+        let answer = "";
+        socket.on("data", (bytes) => (answer += bytes));
+        const over = new Promise((done) => socket.on("close", done));
+        socket.write("GET / HTTP/1.1\\r\\nHost: a b\\r\\nConnection: close\\r\\n\\r\\n");
+        await over;
+        console.log("malformed Host " + answer.split(" ")[1]);
         server.stop(true);
         await host.close();
         process.exit(0);
@@ -185,6 +193,7 @@ describe.skipIf(!existsSync(WASM))("the server on the Bun host page", () => {
       expect(out.match(/the new list is in force/g)).toHaveLength(3);
       // Bun's own default is true, and then an error page shows source code.
       expect(out).toMatch(/^development false\r?$/m);
+      expect(out).toMatch(/^malformed Host 400\r?$/m);
       // The number the page tells the reader to signal.
       expect(out).toMatch(new RegExp(`^process ID ${server.pid}\\r?$`, "m"));
     } finally {

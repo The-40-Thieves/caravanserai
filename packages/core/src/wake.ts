@@ -24,7 +24,7 @@
 import type { ServerWebSocket, WebSocketHandler } from "bun";
 import type { WakeSocket } from "./host";
 import { CHANNEL, CLOSE, type Cursor, expiryMs, parseCursor } from "./hub";
-import { type TokenResult, type TokenStanding, type Verified, verified } from "./request";
+import { badUrl, type TokenResult, type TokenStanding, type Verified, verified } from "./request";
 
 export type { TokenResult, TokenStanding, Verified } from "./request";
 
@@ -102,7 +102,8 @@ export interface WakeHandler {
    * Bun.serve's fetch for the wake path. Resolves to undefined for any other
    * path, so it composes with other handlers; to null once the request is
    * upgraded (Bun.serve's fetch then returns nothing); to a Response for a
-   * plain HTTP request on the path.
+   * plain HTTP request on the path, or to a 400 for one whose URL does not
+   * parse.
    */
   fetch(req: Request, server: WakeServer): Promise<Response | null | undefined>;
   /** Bun.serve's `websocket` option. */
@@ -128,7 +129,8 @@ export function wakeHandler(options: WakeOptions): WakeHandler {
   };
 
   async function fetch(req: Request, server: WakeServer): Promise<Response | null | undefined> {
-    const url = new URL(req.url);
+    const url = URL.parse(req.url);
+    if (!url) return badUrl();
     const m = PATH.exec(url.pathname);
     if (!m) return undefined;
     const board = m[1]!;
