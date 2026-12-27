@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { wasmUrl } from "@caravanserai/core/wasm";
 
-const MAIN = join(import.meta.dir, "../src/main.ts");
+const MAIN = join(import.meta.dir, "..", "src", "main.ts");
 
 /** Whether the board core is built. In CI it must be. */
 export const built = existsSync(wasmUrl);
@@ -88,10 +88,12 @@ export async function serve(dir: string, ...options: string[]): Promise<Serving>
 
 /** The arguments of a command line that a message tells the user to run, as a shell reads it. */
 export function shown(message: string): string[] {
-  const line = /run: caravanserai (.+)$/m.exec(message)?.[1];
+  const line = /run: (bun .+)$/m.exec(message)?.[1];
   if (line === undefined) throw new Error(`no command in: ${message}`);
-  const words = line.match(/(?:"[^"]*"|'[^']*'|\\'|[^\s"'])+/g)!;
-  return words.map((word) => word.replace(/"([^"]*)"|'([^']*)'|\\(')/g, "$1$2$3"));
+  const words = line.match(/(?:"[^"]*"|'[^']*'|\\'|[^\s"'])+/g)!.map((word) => word.replace(/"([^"]*)"|'([^']*)'|\\(')/g, "$1$2$3"));
+  // Bun and the source file: nothing puts the command on the PATH in a clone.
+  if (words[1] !== MAIN) throw new Error(`not this command: ${line}`);
+  return words.slice(2);
 }
 
 const made: string[] = [];

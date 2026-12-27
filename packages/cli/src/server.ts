@@ -8,12 +8,12 @@ import type { BoardHost } from "@caravanserai/core/host";
 import { MAX_BODY_BYTES, mcpHandler } from "@caravanserai/core/mcp";
 import { type WakeData, wakeHandler } from "@caravanserai/core/wake";
 import { authenticate, standalonePolicy, staticTokens } from "@caravanserai/standalone";
-import { locatorOf, originOf } from "./address";
+import { isHomeAt, locatorOf, originOf } from "./address";
 import { openHost, readPlaces } from "./boards";
 import { CliError, commandLine, errorCode, reason } from "./output";
 import type { Setup } from "./setup";
 
-/** How long the answers already on their way have to get out when the server stops. */
+/** How long the requests that run have to finish when the server stops, and then how long the last answers have to get out. */
 const DRAIN_MS = 2_000;
 const MCP_PATH = /^\/boards\/([0-9A-HJKMNP-TV-Z]{26})\/mcp$/;
 
@@ -43,15 +43,32 @@ function checkNoAddress(setup: Setup): void {
     throw new CliError(
       origin === undefined
         ? `the home record of board ${board} names ${record.home}, a home this command does not serve`
-        : `${setup.paths.settings} has no url, but board ${board} is signed for ${origin}. Finish with: ${commandLine("init", setup.paths.root, `--url ${origin}`)}`,
+        : `${setup.paths.settings} has no url, but board ${board} is signed for ${origin}. Finish with: ${commandLine("init", setup.paths.root, "--url", origin)}`,
     );
   }
 }
 
 /** Throw if `home`, which `board` is signed for, is not at `url`. */
 function checkHome(board: string, home: string, url: string): void {
-  if (home === locatorOf(url, board)) return;
+  if (isHomeAt(home, board, url)) return;
   throw new CliError(`board ${board} is signed for ${originOf(home, board) ?? home}, not for ${url}. A board keeps the address it was signed for until it is moved, so put that one back as "url"`);
+}
+
+/**
+ * Look at the boards in `dir` before any of them signs a home record, which
+ * is permanent. `check` gets each board that has one, with its home, and
+ * throws to refuse it. A store that cannot be read may name another address,
+ * so while there is one no board gets a first record.
+ */
+export function checkBoards(dir: string, check: (board: string, home: string) => void): void {
+  const { places, failed } = readPlaces(dir);
+  const live = places.filter(({ movedTo }) => movedTo === undefined);
+  for (const { board, record } of live) if (record) check(board, record.home);
+  const unsigned = live.find(({ record }) => record === undefined);
+  const [unread] = failed;
+  if (unsigned && unread) {
+    throw new CliError(`board ${unread[0]} cannot be read, so nobody can tell which address it is signed for: ${unread[1]}. Board ${unsigned.board} would be signed for good, so repair or remove the other one first`);
+  }
 }
 
 /** Sign the home record of each board that has none, and throw if one names another address than `url`. */
@@ -88,13 +105,7 @@ export async function startServer(options: ServerOptions): Promise<Running> {
       // Why a board failed to open has gone to the log.
       throw new CliError(host.unavailable().size > 0 ? `no board in ${paths.boards} can be served` : `there is no board in ${paths.boards}`);
     }
-    if (url !== undefined) {
-      // A signature is permanent, so look at every board before any of them signs.
-      for (const { board, record, movedTo } of readPlaces(paths.boards).places) {
-        if (record && movedTo === undefined) checkHome(board, record.home, url);
-      }
-      await signRecords(host, url);
-    }
+    if (url !== undefined) checkBoards(paths.boards, (board, home) => checkHome(board, home, url));
 
     // A static token is checked against the board in the resource's path. The
     // host in it is not looked at, so a board with no address has one too.
@@ -103,6 +114,18 @@ export async function startServer(options: ServerOptions): Promise<Running> {
     const home = homeHandler(host, { onError: (e, board) => failed(`home record of board ${board}`)(e) });
     const wake = wakeHandler({ host, authenticate: check, onError: failed("wake stream") });
     const a2a = a2aHandler({ host, authenticate: check, onError: failed("A2A"), ...(locator && { locator }) });
+
+    const route = async (req: Request, server: Bun.Server<WakeData>): Promise<Response | undefined> => {
+      const streamed = await wake.fetch(req, server);
+      if (streamed !== undefined) return streamed ?? undefined; // null: upgraded
+      const answer = (await home(req)) ?? (await a2a(req));
+      if (answer !== undefined) return answer;
+      const board = MCP_PATH.exec(new URL(req.url).pathname)?.[1];
+      if (board !== undefined) return mcpHandler({ host, board, authenticate: check, onError: failed("MCP") })(req);
+      return new Response("Not Found", { status: 404 });
+    };
+    /** The requests that have no answer yet. */
+    const running = new Set<Promise<unknown>>();
 
     let server: Bun.Server<WakeData>;
     try {
@@ -114,13 +137,13 @@ export async function startServer(options: ServerOptions): Promise<Running> {
         development: false,
         websocket: wake.websocket,
         async fetch(req, server) {
-          const streamed = await wake.fetch(req, server);
-          if (streamed !== undefined) return streamed ?? undefined; // null: upgraded
-          const answer = (await home(req)) ?? (await a2a(req));
-          if (answer !== undefined) return answer;
-          const board = MCP_PATH.exec(new URL(req.url).pathname)?.[1];
-          if (board !== undefined) return mcpHandler({ host, board, authenticate: check, onError: failed("MCP") })(req);
-          return new Response("Not Found", { status: 404 });
+          const answer = route(req, server);
+          running.add(answer);
+          try {
+            return await answer;
+          } finally {
+            running.delete(answer);
+          }
         },
       });
     } catch (e) {
@@ -128,13 +151,29 @@ export async function startServer(options: ServerOptions): Promise<Running> {
       throw new CliError(`cannot listen on port ${options.port} (${errorCode(e) ?? "no reason given"}): the port is taken, or the host is not an address of this machine`);
     }
 
+    // Only now: a server that could not listen has signed nothing. A request
+    // that comes in before this is done signs the same record.
+    if (url !== undefined) {
+      try {
+        await signRecords(host, url);
+      } catch (e) {
+        await server.stop(true);
+        throw e;
+      }
+    }
+
     return {
       origin: `http://${hostname.includes(":") ? `[${hostname}]` : hostname}:${server.port}`,
       boards: host.boards(),
       async stop() {
-        // Stop listening first. Closing the host then finishes the writes that
-        // run and closes the wake streams, and the last answers get out.
+        // Stop listening first, and let the requests that run finish: a host
+        // that is closed refuses them. Closing it then closes the wake
+        // streams, and the last answers get out.
         const drained = server.stop();
+        const late = Bun.sleep(DRAIN_MS);
+        let over = false;
+        void late.then(() => (over = true));
+        while (running.size > 0 && !over) await Promise.race([Promise.allSettled(running), late]);
         await host.close();
         await Promise.race([drained, Bun.sleep(DRAIN_MS)]);
         await server.stop(true);

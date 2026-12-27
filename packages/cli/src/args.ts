@@ -4,7 +4,7 @@
 // wrong place.
 
 import { parseArgs } from "node:util";
-import { CliError } from "./output";
+import { CliError, PROGRAM } from "./output";
 
 export interface OptionSpec {
   /** What the help calls the option's value. */
@@ -36,7 +36,7 @@ export interface Command {
 
 /** A command line that is wrong. */
 export function usage(message: string, command?: Command): CliError {
-  return new CliError(`${message}. Run "caravanserai${command ? ` ${command.name}` : ""} --help" for what it takes`, 2);
+  return new CliError(`${message}. For what it takes, run: ${PROGRAM}${command ? ` ${command.name}` : ""} --help`, 2);
 }
 
 /** The arguments of `command`, or "help" when they ask for it. */

@@ -2,6 +2,8 @@
 // the daemon does. Nothing here is ever given a token, a seed or text from a
 // token file.
 
+import { join } from "node:path";
+
 /** A line of the command's result, on stdout. */
 export function result(line: string): void {
   console.log(line);
@@ -23,11 +25,24 @@ export function errorCode(e: unknown): string | undefined {
   return typeof code === "string" ? code : undefined;
 }
 
-/** A caravanserai command for the user to run on the setup in `root`, which is quoted when a shell would not take it as it is. */
-export function commandLine(name: string, root: string, options = ""): string {
-  const plain = process.platform === "win32" ? /^[\w.:\\/+~-]+$/ : /^[\w.:/+-]+$/;
-  const quoted = process.platform === "win32" ? `"${root}"` : `'${root.replaceAll("'", "'\\''")}'`;
-  return `caravanserai ${name} ${plain.test(root) ? root : quoted}${options && ` ${options}`}`;
+/**
+ * `arg` as one word of a command line, just as it is. On Windows that is for
+ * PowerShell, where a double-quoted `$` or backtick still means something.
+ * What has neither gets double quotes, which cmd takes too.
+ */
+export function quote(arg: string): string {
+  if (process.platform !== "win32") return /^[\w.:/+-]+$/.test(arg) ? arg : `'${arg.replaceAll("'", "'\\''")}'`;
+  if (/^[\w.:\\/+~-]+$/.test(arg)) return arg;
+  // PowerShell takes the curly quotes for the straight ones.
+  return /[$`"\u201c-\u201e]/.test(arg) ? `'${arg.replace(/['\u2018-\u201b]/g, "$&$&")}'` : `"${arg}"`;
+}
+
+/** What starts this command: its name where a package manager put it, or Bun and the source file in a clone, which puts nothing on the PATH. */
+export const PROGRAM = /[\\/]node_modules[\\/]/.test(import.meta.dir) ? "caravanserai" : `bun ${quote(join(import.meta.dir, "main.ts"))}`;
+
+/** A command for the user to run on the setup in `root`, which a shell takes as it is. */
+export function commandLine(name: string, root: string, ...options: string[]): string {
+  return [PROGRAM, name, ...[root, ...options].map(quote)].join(" ");
 }
 
 /** A failure the command explains itself, one line for each thing that is wrong. */

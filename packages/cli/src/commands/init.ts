@@ -7,13 +7,14 @@
 
 import { closeSync, existsSync, mkdirSync, openSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { type StandaloneConfig, standalonePolicy } from "@caravanserai/standalone";
-import { locatorOf, originOf, publicOrigin, ticketOf } from "../address";
+import type { BoardHost, HostOptions } from "@caravanserai/core/host";
+import { type StandaloneConfig, standalonePolicy, staticTokens } from "@caravanserai/standalone";
+import { isHomeAt, locatorOf, originOf, publicOrigin, ticketOf } from "../address";
 import { type Command, usage } from "../args";
 import { openHost, readPlaces } from "../boards";
 import { CliError, commandLine, reason, result, say } from "../output";
-import { signRecords } from "../server";
-import { loadSettings, present, refuseUnfinished, type SetupPaths, setupPaths } from "../setup";
+import { checkBoards, signRecords } from "../server";
+import { loadSettings, loadSetup, present, refuseUnfinished, type Setup, type SetupPaths, setupPaths } from "../setup";
 import { readWasm } from "../wasm";
 
 /** The policy of the Bun guide: alice hands out work, bob does it. */
@@ -31,10 +32,10 @@ export const STARTER_POLICY: StandaloneConfig = {
 const policyText = () => `{\n  "edges": [\n${STARTER_POLICY.edges.map((e) => `    ${JSON.stringify(e)}`).join(",\n")}\n  ]\n}\n`;
 const settingsText = (url: string | undefined) => `${JSON.stringify({ url }, null, 2)}\n`;
 
-const hostOptions = (paths: SetupPaths, wasm: Uint8Array<ArrayBuffer>, url: string | undefined) => ({
+const hostOptions = (paths: SetupPaths, wasm: Uint8Array<ArrayBuffer>, url: string | undefined, policy: HostOptions["policy"]) => ({
   dir: paths.boards,
   wasm,
-  policy: () => standalonePolicy(STARTER_POLICY),
+  policy,
   onError: (e: unknown, { board, during }: { board: string; during: string }) => say(`board ${board}: ${during} failed: ${reason(e)}`),
   warn: say,
   ...(url !== undefined && { locator: (board: string) => locatorOf(url, board) }),
@@ -60,12 +61,14 @@ function undo(files: string[], dirs: string[]): string[] {
   return [];
 }
 
-/** Make the directory of a setup, for its owner only. Returns the ones that were missing, the innermost first. */
-function makeRoot(root: string): string[] {
+/** Make the directory of a setup, for its owner only. Puts each one it makes in `made`, the innermost first, also when a later one fails. */
+function makeRoot(root: string, made: string[]): void {
   const missing: string[] = [];
-  for (let dir = root; !existsSync(dir) && dirname(dir) !== dir; dir = dirname(dir)) missing.push(dir);
-  mkdirSync(root, { recursive: true, mode: 0o700 });
-  return missing;
+  for (let dir = root; !existsSync(dir) && dirname(dir) !== dir; dir = dirname(dir)) missing.unshift(dir);
+  for (const dir of missing) {
+    mkdirSync(dir, { mode: 0o700 });
+    made.unshift(dir);
+  }
 }
 
 /**
@@ -76,7 +79,7 @@ function makeRoot(root: string): string[] {
 export async function createSetup(dir: string, url: string | undefined, wasm: Uint8Array<ArrayBuffer>): Promise<{ board: string; ticket?: string }> {
   const paths = setupPaths(dir);
   const files: string[] = [];
-  let dirs: string[] = [];
+  const dirs: string[] = [];
   /** Make a file that is not there yet, for its owner only if `mode` says so. */
   const write = (path: string, text: string, mode?: number) => {
     const file = openSync(path, "wx", mode);
@@ -89,14 +92,14 @@ export async function createSetup(dir: string, url: string | undefined, wasm: Ui
     }
   };
   try {
-    dirs = makeRoot(paths.root);
+    makeRoot(paths.root, dirs);
     write(paths.unfinished, "caravanserai init makes this file first and removes it last.\n");
     mkdirSync(paths.boards, { mode: 0o700 });
     files.unshift(paths.boards);
     write(paths.policy, policyText());
     write(paths.tokens, "[]\n", 0o600);
     write(paths.settings, settingsText(url));
-    const host = await openHost(hostOptions(paths, wasm, url));
+    const host = await openHost(hostOptions(paths, wasm, url, () => standalonePolicy(STARTER_POLICY)));
     let made: { board: string; key: string };
     try {
       made = await host.create();
@@ -118,39 +121,59 @@ export async function createSetup(dir: string, url: string | undefined, wasm: Ui
 /**
  * Give the boards of a setup without a public address `url`, and return their
  * tickets. The new server.json is written first, so that a full disk or a
- * directory it cannot write to stops it before anything is signed. It takes
+ * directory it cannot write to stops it before any board is opened. It takes
  * the old one's place after the records are signed: cut short in between, the
  * same command finishes it, and with another address is refused.
+ *
+ * Opening a board does what is due on it, such as expiring a lease. So the
+ * boards are opened with the policy in board.json, as `serve` opens them.
  */
-async function giveAddress(paths: SetupPaths, url: string, wasm: Uint8Array<ArrayBuffer>): Promise<string[]> {
+async function giveAddress({ paths, config, tokens }: Setup, url: string, wasm: Uint8Array<ArrayBuffer>): Promise<string[]> {
   const live = () => readPlaces(paths.boards).places.filter((place) => place.movedTo === undefined);
-  // Look at every board before any of them signs.
-  for (const { board, record } of live()) {
-    if (record && record.home !== locatorOf(url, board)) {
-      throw new CliError(`board ${board} is already signed for ${originOf(record.home, board) ?? record.home}, and keeps that address`);
-    }
+  checkBoards(paths.boards, (board, home) => {
+    if (!isHomeAt(home, board, url)) throw new CliError(`board ${board} is already signed for ${originOf(home, board) ?? home}, and keeps that address`);
+  });
+  // An address in server.json that no board has would only be in the way of the board that comes later.
+  if (live().length === 0) {
+    const [unread] = readPlaces(paths.boards).failed;
+    throw new CliError(unread ? `board ${unread[0]} cannot be read: ${unread[1]}` : `there is no board in ${paths.boards} to give an address to`);
   }
-  const host = await openHost(hostOptions(paths, wasm, url));
-  const next = `${paths.settings}.new`;
+
+  // A name nobody has, so that no file of the user's is written over or removed.
+  const next = `${paths.settings}.${crypto.randomUUID()}.new`;
+  let staged = false;
+  let host: BoardHost | undefined;
   try {
+    const file = openSync(next, "wx");
+    staged = true;
+    try {
+      writeFileSync(file, settingsText(url));
+    } finally {
+      closeSync(file);
+    }
+    const checked = staticTokens(tokens);
+    host = await openHost(hostOptions(paths, wasm, url, () => standalonePolicy(config, { tokens: checked, warn: say })));
     const [unopened] = host.unavailable();
     if (unopened) throw new CliError(`board ${unopened[0]} cannot be opened: ${unopened[1]}`);
-    writeFileSync(next, settingsText(url));
     await signRecords(host, url);
     renameSync(next, paths.settings);
   } catch (e) {
-    try {
-      rmSync(next, { force: true });
-    } catch {
-      // The next init writes over it.
+    let left = false;
+    if (staged) {
+      try {
+        rmSync(next, { force: true });
+      } catch {
+        left = true;
+      }
     }
     const signed = live().some(({ record }) => record !== undefined);
     throw new CliError([
       `cannot give the board in ${paths.root} its address: ${reason(e)}${signed ? "" : ". Nothing was signed"}`,
-      ...(signed ? [`it is already signed for ${url} all the same, and that is permanent. To finish, run: ${commandLine("init", paths.root, `--url ${url}`)}`] : []),
+      ...(signed ? [`it is already signed for ${url} all the same, and that is permanent. To finish, run: ${commandLine("init", paths.root, "--url", url)}`] : []),
+      ...(left ? [`${next} is still there. Remove it`] : []),
     ]);
   } finally {
-    await host.close();
+    await host?.close();
   }
   return live().flatMap(({ record }) => (record ? [ticketOf(record)] : []));
 }
@@ -183,9 +206,9 @@ it one.`,
     const there = present(paths);
     if (there.length === 4 && loadSettings(paths).url === undefined) {
       if (url === undefined) {
-        throw new CliError(`${paths.root} already has a board. It has no public address yet. To give it one, run: ${commandLine("init", paths.root, "--url https://<host>")}`);
+        throw new CliError(`${paths.root} already has a board. It has no public address yet. To give it one, run: ${commandLine("init", paths.root, "--url", "https://<host>")}`);
       }
-      for (const ticket of await giveAddress(paths, url, readWasm())) result(ticket);
+      for (const ticket of await giveAddress(loadSetup(paths.root), url, readWasm())) result(ticket);
       say(`the board in ${paths.root} now has the address ${url}`);
       return;
     }
@@ -196,7 +219,7 @@ it one.`,
     if (ticket !== undefined) result(ticket);
     else {
       say("it has no public address, so it has no ticket yet. The first address it is given is permanent");
-      say(`to give it one, run: ${commandLine("init", paths.root, "--url https://<host>")}`);
+      say(`to give it one, run: ${commandLine("init", paths.root, "--url", "https://<host>")}`);
     }
     if (process.platform === "win32") say(`${paths.boards} holds the board's key, and has the permissions of the directory it is in. Keep it where only you can read`);
     say(`next, edit board.json and tokens.json there, then run: ${commandLine("serve", paths.root)}`);

@@ -1,7 +1,7 @@
 // The boards of a setup: what their stores say about where they live, read
 // beside a running server, and the host that opens them.
 
-import { Database } from "bun:sqlite";
+import { constants, Database } from "bun:sqlite";
 import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { movedTo, type Store, storedHomeRecord } from "@caravanserai/core/board";
@@ -43,12 +43,23 @@ export function readPlaces(dir: string): { places: Place[]; failed: Map<string, 
   return { places, failed };
 }
 
+/**
+ * Open a store for reading alone. A store that is open somewhere, or was when
+ * its program was killed, has a log beside it, and is read with it. One with
+ * no log is all in its one file: `immutable` reads that without making a log,
+ * which would stay behind, and which a read-only disk cannot take.
+ */
+function openStore(path: string): Database {
+  if (existsSync(`${path}-wal`)) return new Database(path, { readonly: true });
+  const slashed = process.platform === "win32" ? path.replaceAll("\\", "/") : path;
+  const uri = `file://${slashed.startsWith("/") ? "" : "/"}${slashed.replace(/[%?#]/g, encodeURIComponent)}?immutable=1`;
+  return new Database(uri, constants.SQLITE_OPEN_READONLY | constants.SQLITE_OPEN_URI);
+}
+
 function readPlace(dir: string, board: string): Place {
-  // Read-write, as a store in WAL mode needs, but told to refuse writes.
-  const db = new Database(join(dir, `${board}.sqlite`), { create: false, readwrite: true });
+  const db = openStore(join(dir, `${board}.sqlite`));
   try {
     db.run("PRAGMA busy_timeout = 5000");
-    db.run("PRAGMA query_only = ON");
     const store: Store = {
       sql: (statement, params) => db.query(statement).values(...params) as ReturnType<Store["sql"]>,
       transaction: (fn) => db.transaction(fn)(),

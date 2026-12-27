@@ -47,6 +47,15 @@ export function originOf(locator: string, board: string): string | undefined {
   return locator.startsWith("https://") && locator.endsWith(path) ? locator.slice(0, -path.length) : undefined;
 }
 
+/** Whether `locator` is the home of `board` at `origin`, which is in the form of publicOrigin. A record made elsewhere can spell the same origin another way. */
+export function isHomeAt(locator: string, board: string, origin: string): boolean {
+  try {
+    return publicOrigin(originOf(locator, board) ?? "") === origin;
+  } catch {
+    return false;
+  }
+}
+
 /** The ticket of a board. `key` is its public key. */
 export function ticketOf({ board, key, home }: { board: string; key: string; home: string }): string {
   return `caravanserai:1/${board}?key=${encodeURIComponent(key)}&home=${encodeURIComponent(home)}`;

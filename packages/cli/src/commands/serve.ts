@@ -11,7 +11,15 @@ const DEFAULT_PORT = "8787";
 
 /** Whether only programs on this machine reach a server on `host`. */
 export function isLoopback(host: string): boolean {
-  return /^(localhost|127\.\d{1,3}\.\d{1,3}\.\d{1,3}|::1)$/i.test(host);
+  let name: string;
+  try {
+    // A URL has one form for each IP address, however it is written.
+    name = new URL(`http://${host.includes(":") ? `[${host}]` : host}`).hostname;
+  } catch {
+    return false;
+  }
+  // The last one is 127.0.0.0/8 as an IPv6 address.
+  return /^(localhost|127\.\d+\.\d+\.\d+|\[::1\]|\[::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}\])$/.test(name);
 }
 
 /**
@@ -59,7 +67,7 @@ after a change.`,
       say(`warning: other machines can reach ${hostname}, and this server has no TLS, so tokens cross the network in plain text. Put a TLS proxy in front of it, and let only the proxy reach it`);
     }
     if (setup.settings.url === undefined) {
-      say(`the board has no public address, so it has no ticket. To give it one, stop the server and run: ${commandLine("init", setup.paths.root, "--url https://<host>")}`);
+      say(`the board has no public address, so it has no ticket. To give it one, stop the server and run: ${commandLine("init", setup.paths.root, "--url", "https://<host>")}`);
     }
     if (setup.tokens.length === 0) {
       say(`nobody can connect yet: ${setup.paths.tokens} is empty. Add each agent's ID and the SHA-256 of its token, then restart the server. See https://docs.the40thieves.dev/caravanserai/standalone#static-tokens`);

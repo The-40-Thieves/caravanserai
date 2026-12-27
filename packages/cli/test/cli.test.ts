@@ -10,6 +10,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { PROGRAM } from "../src/output";
 import { built, cleanUp, type Result, run, scratch, serve, shown } from "./run";
 
 // Each test starts the command several times, which takes seconds on a busy machine.
@@ -29,6 +30,19 @@ function ticket(out: string): { board: string; key: string; home: string } {
 
 const boardIn = (dir: string) => readdirSync(join(dir, "boards")).find((f) => f.endsWith(".key"))!.slice(0, 26);
 const listTokens = async (dir: string) => writeFileSync(join(dir, "tokens.json"), JSON.stringify([{ agent: "alice", sha256: await hashToken(ALICE) }]));
+
+/** Do something with the boards of a setup, as a program with a host of its own. */
+async function withHost(dir: string, task: (host: BoardHost) => Promise<unknown>, locator?: (board: string) => string) {
+  const host = await BoardHost.start({ dir: join(dir, "boards"), wasm: readFileSync(wasmUrl), policy: () => standalonePolicy({ edges: [] }), warn: () => {}, ...(locator && { locator }) });
+  try {
+    await task(host);
+  } finally {
+    await host.close();
+  }
+}
+
+/** Every file in the boards directory of a setup, with what is in it. */
+const filesIn = (dir: string) => Object.fromEntries(readdirSync(join(dir, "boards")).map((name) => [name, readFileSync(join(dir, "boards", name)).toString("base64")]));
 
 /** Expect a failure told in `lines` lines, each of them the command's own, with no stack trace. */
 function expectLines(refused: Result, lines: number) {
@@ -184,6 +198,14 @@ describe.skipIf(!built)("init", () => {
     expect(await run(["init", dir, "--url", URL_GIVEN])).toMatchObject({ code: 0 });
   });
 
+  test("removes the directories it made when it cannot make the last one", async () => {
+    const root = scratch();
+    const refused = await run(["init", join(root, "a", "b"), "--url", URL_GIVEN], { failing: "mkdir 2" });
+    expectLines(refused, 1);
+    expect(refused.err).toContain("ENOSPC");
+    expect(readdirSync(root)).toEqual([]);
+  });
+
   test("names what it could not remove after a failure", async () => {
     const dir = scratch();
     const refused = await run(["init", dir, "--url", URL_GIVEN], { failing: "write 3,rm 1" });
@@ -206,6 +228,40 @@ describe.skipIf(!built)("init", () => {
     expect(ticket((await run(["init", dir, "--url", "https://other.example.com"])).out).home).toStartWith("https://other.example.com/");
   });
 
+  test("leaves a file of the user's alone, also one called server.json.new", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    const mine = join(dir, "server.json.new");
+    writeFileSync(mine, "mine");
+    for (const failing of ["write 1", "rename 1", undefined]) {
+      expect((await run(["init", dir, "--url", URL_GIVEN], { failing })).code).toBe(failing === undefined ? 0 : 1);
+      expect(readFileSync(mine, "utf8")).toBe("mine");
+      expect(readdirSync(dir).sort()).toEqual(["board.json", "boards", "server.json", "server.json.new", "tokens.json"]);
+    }
+  });
+
+  test("gives no address to a directory with no board left in it", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    const boards = join(dir, "boards");
+    for (const name of readdirSync(boards)) rmSync(join(boards, name));
+    const refused = await run(["init", dir, "--url", URL_GIVEN]);
+    expectLines(refused, 1);
+    expect(refused.err).toContain("there is no board");
+    expect(JSON.parse(readFileSync(join(dir, "server.json"), "utf8"))).toEqual({});
+  });
+
+  test("opens the board with its own policy, so a bad one stops it before anything is signed", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    const before = filesIn(dir);
+    writeFileSync(join(dir, "board.json"), '{"edges":[],"edge":[]}');
+    const refused = await run(["init", dir, "--url", URL_GIVEN]);
+    expectLines(refused, 1);
+    expect(refused.err).toContain(join(dir, "board.json"));
+    expect(filesIn(dir)).toEqual(before);
+  });
+
   test("says that the address is permanent when it fails after signing, and the same command finishes it", async () => {
     const dir = scratch();
     await run(["init", dir]);
@@ -221,6 +277,17 @@ describe.skipIf(!built)("init", () => {
     const finished = await run(again);
     expect(finished).toMatchObject({ code: 0 });
     expect(ticket(finished.out).home).toStartWith(`${URL_GIVEN}/`);
+  });
+
+  test("prints commands that a shell takes as they are, whatever is in the path", async () => {
+    const root = scratch();
+    const dir = join(root, "it's $HOME & `co` (1)");
+    const printed = /run: (.+)$/m.exec((await run(["init", dir])).err)![1]!.replace("https://<host>", URL_GIVEN);
+    const shell = process.platform === "win32" ? ["powershell", "-NoProfile", "-NonInteractive", "-Command"] : ["sh", "-c"];
+    const child = Bun.spawn([...shell, printed], { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    const [out, err] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
+    expect(ticket(out.replaceAll("\r", "")).home, err).toStartWith(URL_GIVEN);
+    expect((await run(["ticket", dir])).out).toBe(out.replaceAll("\r", ""));
   });
 
   test("prints commands that work as they are, also for a path with a space", async () => {
@@ -400,7 +467,7 @@ describe.skipIf(!built)("serve", () => {
     expect(missing.err).toContain("tokens.json is missing");
     const nowhere = await run(["serve", join(dir, "nowhere")]);
     expect(nowhere.code).toBe(1);
-    expect(nowhere.err).toContain("caravanserai init");
+    expect(shown(nowhere.err.replace("with:", "run:"))).toEqual(["init", join(dir, "nowhere")]);
   });
 
   test("does not run with an address other than the one the board is signed for", async () => {
@@ -438,6 +505,46 @@ describe.skipIf(!built)("serve", () => {
     await serve(dir);
     const all = (await run(["ticket", dir])).out.trimEnd().split("\n");
     expect(all.map((line) => ticket(`${line}\n`).home)).toEqual([unsigned[0]!, board, unsigned[1]!].map((id) => `${URL_GIVEN}/boards/${id}`));
+  });
+
+  test("signs nothing while a store cannot be read, which may be signed for another address", async () => {
+    const dir = scratch();
+    await run(["init", dir, "--url", URL_GIVEN]);
+    let unsigned = "";
+    await withHost(dir, async (host) => (unsigned = (await host.create()).board));
+    const broken = "01JF3Q2Z8X5V7W9Y0A1B2C3D4E";
+    const store = join(dir, "boards", `${broken}.sqlite`);
+    writeFileSync(store, "not a database, but as long as this line of text is".repeat(100));
+    const refused = await run(["serve", dir, "--port", "0"]);
+    expect(refused).toMatchObject({ code: 1, out: "" });
+    expect(refused.err).toContain(`board ${broken} cannot be read`);
+    expect((await run(["ticket", dir])).err).toContain(`board ${unsigned} has signed no home record`);
+    // With every other board signed there is nothing to get wrong, and they are served.
+    rmSync(store);
+    await (await serve(dir)).end();
+    writeFileSync(store, "not a database, but as long as this line of text is".repeat(100));
+    expect((await serve(dir)).err()).toContain(`board ${unsigned} is at`);
+  });
+
+  test("takes a home record that spells the same address another way, and leaves it as it is", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    const board = boardIn(dir);
+    const home = `https://Boards.Example.com:443/boards/${board}`;
+    await withHost(dir, (host) => host.home(board), () => home);
+    expect(ticket((await run(["init", dir, "--url", URL_GIVEN])).out).home).toBe(home);
+    const server = await serve(dir);
+    expect(await (await fetch(`${server.origin}/boards/${board}/home`)).json()).toMatchObject({ home });
+  });
+
+  test("signs nothing when its port is taken", async () => {
+    const dir = scratch();
+    await run(["init", dir, "--url", URL_GIVEN]);
+    let unsigned = "";
+    await withHost(dir, async (host) => (unsigned = (await host.create()).board));
+    using taken = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("") });
+    expect((await run(["serve", dir, "--port", String(taken.port)])).err).toContain("cannot listen");
+    expect((await run(["ticket", dir])).err).toContain(`board ${unsigned} has signed no home record`);
   });
 
   test("says when its port is taken, and lets the directory go", async () => {
@@ -484,6 +591,38 @@ describe.skipIf(!built)("ticket", () => {
     expect((await fetch(`${server.origin}/boards/${board}/mcp`, { method: "POST" })).status).toBe(409);
   });
 
+  test("changes no file, also after a server that was killed", async () => {
+    const dir = scratch();
+    const { out } = await run(["init", dir, "--url", URL_GIVEN]);
+    // The board's own store, not the locks and logs beside it.
+    const stores = () => Object.entries(filesIn(dir)).filter(([name]) => name.endsWith(".sqlite"));
+    const [names, before] = [readdirSync(join(dir, "boards")).sort(), stores()];
+    expect((await run(["ticket", dir])).out).toBe(out);
+    expect([readdirSync(join(dir, "boards")).sort(), stores()]).toEqual([names, before]);
+
+    await listTokens(dir);
+    const server = await serve(dir);
+    await call(server.origin, boardIn(dir), ALICE, "send", message(boardIn(dir), "m1"));
+    await server.end("SIGKILL");
+    const killed = stores();
+    expect(readdirSync(join(dir, "boards")).some((name) => name.endsWith("-wal"))).toBe(true);
+    expect((await run(["ticket", dir])).out).toBe(out);
+    expect(stores()).toEqual(killed);
+  });
+
+  // Windows has no such modes, and root writes everywhere.
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)("works where nothing can be written", async () => {
+    const dir = scratch();
+    const { out } = await run(["init", dir, "--url", URL_GIVEN]);
+    const boards = join(dir, "boards");
+    const files = readdirSync(boards).map((name) => join(boards, name));
+    for (const path of files) chmodSync(path, 0o400);
+    chmodSync(boards, 0o500);
+    const read = await run(["ticket", dir]);
+    chmodSync(boards, 0o700);
+    expect(read).toEqual({ code: 0, out, err: "" });
+  });
+
   test("prints one ticket a line, and fails when a board has none", async () => {
     const dir = scratch();
     const first = ticket((await run(["init", dir, "--url", URL_GIVEN])).out);
@@ -506,7 +645,7 @@ describe.skipIf(!built)("ticket", () => {
     const dir = scratch();
     const none = await run(["ticket", dir]);
     expect(none).toMatchObject({ code: 1, out: "" });
-    expect(none.err).toContain("caravanserai init");
+    expect(shown(none.err.replace("with:", "run:"))).toEqual(["init", dir]);
     await run(["init", dir, "--url", URL_GIVEN]);
     writeFileSync(join(dir, "boards", "01JF3Q2Z8X5V7W9Y0A1B2C3D4E.sqlite"), "not a database, but as long as this line of text is".repeat(100));
     const broken = await run(["ticket", dir]);
@@ -577,6 +716,10 @@ describe("the command line", () => {
       expect([args, refused.code, refused.out]).toEqual([args, 2, ""]);
       expect(refused.err).toStartWith("caravanserai: ");
       expect(refused.err).not.toContain("made-up-value");
+      // A command that works in a clone, where no `caravanserai` is on the PATH.
+      const command = args.length > 0 && args[0] !== "agent" ? ` ${args[0]}` : "";
+      expect(refused.err).toEndWith(`run: ${PROGRAM}${command} --help\n`);
+      expect(PROGRAM).toStartWith("bun ");
     }
     expect(readdirSync(dir)).toEqual([]);
   });

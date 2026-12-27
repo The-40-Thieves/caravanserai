@@ -6,6 +6,7 @@ import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { hashToken } from "@caravanserai/standalone";
 import { publicOrigin } from "../src/address";
 import { createSetup } from "../src/commands/init";
 import { isLoopback } from "../src/commands/serve";
@@ -67,8 +68,8 @@ describe("a public address", () => {
 });
 
 test("only an address of this machine alone is loopback", () => {
-  for (const host of ["127.0.0.1", "127.1.2.3", "::1", "localhost", "LOCALHOST"]) expect(isLoopback(host), host).toBe(true);
-  for (const host of ["0.0.0.0", "::", "192.168.1.2", "127.example.com", "127.0.0.1.example.com", "localhost.example.com"]) expect(isLoopback(host), host).toBe(false);
+  for (const host of ["127.0.0.1", "127.1.2.3", "::1", "0:0:0:0:0:0:0:1", "::ffff:127.0.0.1", "127.1", "localhost", "LOCALHOST"]) expect(isLoopback(host), host).toBe(true);
+  for (const host of ["0.0.0.0", "::", "::2", "::ffff:192.168.1.2", "fe80::1", "192.168.1.2", "127.example.com", "127.0.0.1.example.com", "localhost.example.com"]) expect(isLoopback(host), host).toBe(false);
 });
 
 test("a missing board core is an error with the command that builds it", () => {
@@ -158,5 +159,48 @@ describe.skipIf(!built)("a set-up", () => {
     socket.write("}");
     await Promise.all([over, stopped]);
     expect(answer).toStartWith("HTTP/1.1 401");
+  });
+
+  test("is served to the last write: one that is still coming in when the server stops is made, with a wake stream open", async () => {
+    const dir = scratch();
+    await createSetup(dir, "https://a.example", readWasm());
+    const token = "made-up-token-of-alice";
+    writeFileSync(join(dir, "tokens.json"), JSON.stringify([{ agent: "alice", sha256: await hashToken(token) }]));
+    const start = () => startServer({ ...loadSetup(dir), wasm: readWasm(), hostname: "127.0.0.1", port: 0, log: () => {} });
+    const server = await start();
+    const board = server.boards[0]!;
+    const stream = new WebSocket(`${server.origin.replace("http", "ws")}/boards/${board}/partyline/wake/alice?v=1&token=${token}`);
+    await new Promise((r) => (stream.onmessage = r));
+
+    const envelope = { v: 1, board, message_id: "m1", recipient: "bob", kind: "assign", payload: { task: "Count the pages." } };
+    const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "send", arguments: { envelope } } });
+    const socket = connect(Number(new URL(server.origin).port), "127.0.0.1");
+    let answer = "";
+    socket.on("data", (bytes) => (answer += bytes));
+    const over = new Promise((done) => socket.on("close", done));
+    socket.on("error", () => {});
+    const headers = [`Host: a`, `Authorization: Bearer ${token}`, "Content-Type: application/json", "Accept: application/json, text/event-stream", "Connection: close", `Content-Length: ${body.length}`];
+    socket.write(`POST /boards/${board}/mcp HTTP/1.1\r\n${headers.join("\r\n")}\r\n\r\n${body.slice(0, 20)}`);
+    await Bun.sleep(300);
+    const stopped = server.stop();
+    await Bun.sleep(300);
+    socket.write(body.slice(20));
+    await Promise.all([over, stopped]);
+    expect(answer).toStartWith("HTTP/1.1 200");
+    expect(answer).toContain('"seq":1');
+  });
+
+  // A client that never sends the rest does not keep the server up.
+  test("stops all the same when a request never comes in whole", async () => {
+    const dir = scratch();
+    await createSetup(dir, "https://a.example", readWasm());
+    const server = await startServer({ ...loadSetup(dir), wasm: readWasm(), hostname: "127.0.0.1", port: 0, log: () => {} });
+    const socket = connect(Number(new URL(server.origin).port), "127.0.0.1");
+    const over = new Promise((done) => socket.on("close", done));
+    socket.on("error", () => {});
+    socket.write(`POST /boards/${server.boards[0]}/mcp HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\n{`);
+    await Bun.sleep(300);
+    await server.stop();
+    await over;
   });
 });

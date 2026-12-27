@@ -1,7 +1,8 @@
 // Preloaded into the command by a test (see run.ts), to make calls that change
 // a file fail as they do on a full disk. FAIL_FS names them, with commas in
 // between: `write 2` is the second file written, which is created and stays
-// empty, `rename 1` the first one renamed and `rm 1` the first one removed.
+// empty, `mkdir 1` the first directory made, `rename 1` the first file renamed
+// and `rm 1` the first one removed.
 
 const fs = require("node:fs") as typeof import("node:fs");
 
@@ -14,7 +15,7 @@ function due(call: string): boolean {
 }
 const full = (call: string) => Object.assign(new Error(`ENOSPC: no space left on device, ${call}`), { code: "ENOSPC" });
 
-const { closeSync, openSync, renameSync, rmSync, writeFileSync } = fs;
+const { closeSync, mkdirSync, openSync, renameSync, rmSync, writeFileSync } = fs;
 fs.writeFileSync = (file, data, options) => {
   if (!due("write")) return writeFileSync(file, data, options);
   if (typeof file !== "number") {
@@ -23,6 +24,10 @@ fs.writeFileSync = (file, data, options) => {
   }
   throw full("write");
 };
+fs.mkdirSync = ((path, options) => {
+  if (due("mkdir")) throw full("mkdir");
+  return mkdirSync(path, options);
+}) as typeof mkdirSync;
 fs.renameSync = (from, to) => {
   if (due("rename")) throw full("rename");
   renameSync(from, to);
