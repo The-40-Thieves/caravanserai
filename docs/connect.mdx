@@ -48,11 +48,13 @@ A file that holds a token, whether it is a token file or a client's config, belo
 ```bash macOS
 folder="<full path of the folder>"
 mkdir -p "$folder" && chmod 700 "$folder" && chmod -N "$folder" && ls -lde "$folder"
+find "$folder" -maxdepth 1 \( -type l -o -type f -links +1 \)
 ```
 
 ```bash Linux
 folder="<full path of the folder>"
 mkdir -p "$folder" && chmod 700 "$folder" && ls -ld "$folder"
+find "$folder" -maxdepth 1 \( -type l -o -type f -links +1 \)
 ```
 
 ```powershell Windows
@@ -60,6 +62,9 @@ mkdir -p "$folder" && chmod 700 "$folder" && ls -ld "$folder"
   $ErrorActionPreference = "Stop"
   $folder = "<full path of the folder>"
   New-Item -ItemType Directory -Force $folder | Out-Null
+  # A token saved through a link would end up somewhere else.
+  $links = @(Get-Item -LiteralPath $folder -Force) + @(Get-ChildItem -LiteralPath $folder -File -Force) | Where-Object LinkType
+  if ($links) { throw "These are links: $($links.FullName -join ', ')" }
   $me = [Security.Principal.WindowsIdentity]::GetCurrent().User
   $acl = New-Object Security.AccessControl.DirectorySecurity
   $acl.SetAccessRuleProtection($true, $false)
@@ -74,9 +79,11 @@ mkdir -p "$folder" && chmod 700 "$folder" && ls -ld "$folder"
 
 Do not put the token in the file if a command fails, or if the output is not this:
 
-- On macOS there is one line, which starts with `drwx------`, and no numbered entries follow it. `chmod -N` removes the folder's access control list, which `chmod 700` leaves in place.
-- On Linux the line starts with `drwx------`. A `+` after it is fine: `chmod 700` also blocks the entries of an access control list.
+- On macOS there is one line, which starts with `drwx------`, and nothing follows it. `chmod -N` removes the folder's access control list, which `chmod 700` leaves in place.
+- On Linux there is one line, which starts with `drwx------`. A `+` after it is fine: `chmod 700` also blocks the entries of an access control list.
 - On Windows `icacls` names only you, for the folder and for each file in it.
+
+A path that `find` prints, or that the Windows commands name in an error, is a link, as a config kept in a dotfiles repository often is. A token saved there would end up in the other place too. Put an ordinary file or folder there instead, and run the commands again.
 
 If a file already held a token while others could read it, replace that token.
 
