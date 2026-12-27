@@ -91,9 +91,9 @@ const idBytes = (id: Id | Raw | undefined) => (typeof id === "string" ? Buffer.b
 const echo = (id: unknown): Id | Raw | undefined => (isId(id) || isRawJSON(id) ? id : undefined);
 const isRequest = (value: unknown): value is Json & { id: Id } => isObject(value) && typeof value.method === "string" && isId(value.id);
 
-function parsed(text: string, reviver?: (key: string, value: unknown, context?: { source?: string }) => unknown): unknown {
+function parsed(text: string): unknown {
   try {
-    return JSON.parse(text, reviver);
+    return JSON.parse(text);
   } catch {
     return undefined;
   }
@@ -111,25 +111,50 @@ function isWhole(value: number, source: string): boolean {
   return end === 0 || Number(exponent) - fraction.length + digits.length - end >= 0;
 }
 
-/**
- * An id that is a number which parsing may change: one with 16 digits or more,
- * a point or an exponent. The name can have escapes: `requestId` has at most 54
- * characters then.
- */
-const INEXACT = /"(?:id|requestId|\w{0,8}\\u[\w\\]{4,52})"\s*:\s*-?(?:\d{16}|\d+[.eE])/;
+const NUMBER = /-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
 
 /**
- * `message`, which is `text` once parsed, but with each number that is no id
- * as it was written where an id belongs. Different numbers can be the same once
- * they are parsed, and an answer or a cancellation would then go to the wrong
- * call. Undefined if `text` is nested thousands of levels deep, as there is no
- * stack left to look then.
+ * Put each number that is no id back as it was written, where `message`, which
+ * is `text` once parsed, has an id. Different numbers can be the same once they
+ * are parsed, and an answer or a cancellation would then go to the wrong call.
+ * This goes over the text once and keeps no stack, so it takes any nesting.
  */
-function exactly(message: unknown, text: string): unknown {
-  if (!INEXACT.test(text)) return message;
-  return parsed(text, (key, value, { source } = {}) =>
-    (key === "id" || key === "requestId") && typeof value === "number" && source !== undefined && !isWhole(value, source) ? rawJSON(source) : value,
-  );
+function keepNumbers(message: unknown, text: string): void {
+  /** The name or the index of the current member, at each depth down to 2. */
+  const names: (string | number)[] = [];
+  let depth = 0;
+  let string = "";
+  for (let at = 0; at < text.length; at++) {
+    const char = text[at]!;
+    if (char === '"') {
+      const from = at;
+      while (text[++at] !== '"') if (text[at] === "\\") at++;
+      if (depth <= 2) string = text.slice(from, at + 1);
+    } else if (char === "{" || char === "[") {
+      if (++depth <= 2) names[depth] = char === "{" ? "" : 0;
+    } else if (char === "}" || char === "]") {
+      depth--;
+    } else if (char === ":" && depth <= 2) {
+      names[depth] = JSON.parse(string) as string;
+    } else if (char === "," && depth <= 2) {
+      const index = names[depth];
+      if (typeof index === "number") names[depth] = index + 1;
+    } else if (char === "-" || (char >= "0" && char <= "9")) {
+      NUMBER.lastIndex = at;
+      const source = NUMBER.exec(text)![0];
+      at += source.length - 1;
+      const [, first, second] = names;
+      let holder: unknown;
+      if (depth === 1 && first === "id") holder = message;
+      else if (depth === 2 && first === "params" && second === "requestId") holder = (message as Json).params;
+      else if (depth === 2 && typeof first === "number" && second === "id") holder = (message as unknown[])[first];
+      const name = names[depth]!;
+      // Of two members with one name the last one counts, and that may be no number.
+      if (!isObject(holder) || (typeof holder[name] !== "number" && !isRawJSON(holder[name]))) continue;
+      const value = Number(source);
+      holder[name] = isWhole(value, source) ? value : rawJSON(source);
+    }
+  }
 }
 
 /** A message for the board, with the id if it is a request. */
@@ -446,10 +471,9 @@ export async function bridge(options: BridgeOptions): Promise<void> {
       return void refuse(undefined, PARSE_ERROR, "the line is not UTF-8 text");
     }
     if (text.trim() === "") return;
-    const json = parsed(text);
-    if (json === undefined) return void refuse(undefined, PARSE_ERROR, "the line is not JSON: each message goes on a line of its own");
-    const message = exactly(json, text);
-    if (message === undefined) return void refuse(isObject(json) && typeof json.id === "string" ? json.id : undefined, INVALID_REQUEST, "the message is nested too deep to check the numbers in it that are ids. Write them as whole numbers, without a point or an exponent");
+    const message = parsed(text);
+    if (message === undefined) return void refuse(undefined, PARSE_ERROR, "the line is not JSON: each message goes on a line of its own");
+    keepNumbers(message, text);
     if (Array.isArray(message)) {
       // MCP has none since revision 2025-06-18.
       const ids = message.filter((m) => isObject(m) && typeof m.method === "string" && m.id !== undefined).map((m) => echo(m.id));

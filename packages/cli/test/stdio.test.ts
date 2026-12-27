@@ -387,11 +387,21 @@ describe("messages", () => {
     for (const name of ["id", "i\\u0064"]) {
       await b.write(`{"jsonrpc":"2.0","${name}":1.00000000000000001,"method":"ping","params":{"deep":${deep}}}\n`);
       const refused = await b.next();
-      expect(refused.error).toMatchObject({ code: -32600 });
+      expect(refused.error).toMatchObject({ code: -32600, data: { id: "1.00000000000000001" } });
       expect(refused.id).toBeUndefined();
     }
-    await b.write(`{"jsonrpc":"2.0","id":"named","method":"ping","params":{"id":1.5,"deep":${deep}}}\n`);
-    expect((await b.next()).id).toBe("named");
+    // What is called id elsewhere is not the client's id for a call.
+    for (const id of ["named", 3]) {
+      const text = `{"jsonrpc":"2.0","id":${JSON.stringify(id)},"method":"ping","params":{"id":1.5,"requestId":[1.5],"deep":${deep}}}`;
+      await b.write(`${text}\n`);
+      expect(await b.next()).toEqual({ jsonrpc: "2.0", id, result: {} });
+      expect(seen.at(-1)!.text === text).toBe(true);
+    }
+    // Of two members with one name, the last one counts, as for `JSON.parse`.
+    await b.write('{"jsonrpc":"2.0","id":1.00000000000000001,"id":4,"method":"ping"}\n{"jsonrpc":"2.0","id":5,"id":1.00000000000000001,"method":"ping"}\n');
+    const both = [await b.next(), await b.next()];
+    expect(both.find((m) => m.id !== undefined)).toEqual({ jsonrpc: "2.0", id: 4, result: {} });
+    expect(both.find((m) => m.id === undefined)!.error.data).toEqual({ id: "1.00000000000000001" });
     await b.write(`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1.00000000000000001,"_meta":{"deep":${deep}}}}\n`);
     await b.send(request(2));
     while (!seen.some((s) => s.message.id === 2)) await Bun.sleep(5);
