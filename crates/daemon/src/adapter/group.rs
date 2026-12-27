@@ -222,7 +222,10 @@ impl ProcessGroup {
         return self.kill_tree(taskkill, TASKKILL_WAIT).await;
         #[cfg(unix)]
         return match self.pid {
-            Some(pid) => self.kill_group(|signal| signal_group(pid, signal)).await,
+            Some(pid) => {
+                self.kill_group(|signal| signal_group(pid, signal), UNREACHED_WAIT)
+                    .await
+            }
             None => self.kill_program(Ok(())).await,
         };
         #[cfg(not(any(unix, windows)))]
@@ -231,17 +234,19 @@ impl ProcessGroup {
 
     /// [`ProcessGroup::kill`] on Unix, with the call that signals the group.
     /// SIGKILL goes out once, before the program is reaped, while the
-    /// group's ID cannot belong to another program.
+    /// group's ID cannot belong to another program. A group that it did not
+    /// reach is given up after `wait`.
     #[cfg(unix)]
     async fn kill_group(
         &mut self,
         signal: impl Fn(Option<Signal>) -> nix::Result<()>,
+        wait: Duration,
     ) -> Result<(), String> {
         let sent = signal(Some(Signal::SIGKILL));
         self.kill_program(Ok(())).await?;
         // The program is reaped.
         let mut group = group_after(sent, true);
-        let deadline = std::time::Instant::now() + UNREACHED_WAIT;
+        let deadline = std::time::Instant::now() + wait;
         while group == Ok(Group::Unreached) {
             // The last look starts at the deadline or later, so a group that
             // goes while this sleeps is still seen gone.
@@ -452,24 +457,17 @@ mod tests {
     async fn killing_a_group_of_zombies_is_not_an_error() {
         let killpg = Killpg::answering(&[EPERM, EPERM, ESRCH]);
         let mut group = ProcessGroup::new(exited().await);
-        let ended = group.kill_group(|s| killpg.signal(s)).await;
+        let ended = group.kill_group(|s| killpg.signal(s), UNREACHED_WAIT).await;
         assert_eq!(ended, Ok(()));
         assert_eq!(*killpg.sent.borrow(), [Signal::SIGKILL]);
     }
 
     #[tokio::test]
     async fn a_killed_group_is_looked_at_once_more_after_the_wait() {
-        let killpg = Killpg::answering(&[EPERM, EPERM, ESRCH]);
+        let killpg = Killpg::answering(&[EPERM, ESRCH]);
         let mut group = ProcessGroup::new(exited().await);
-        let ended = group
-            .kill_group(|s| {
-                // The first look takes the whole wait.
-                if s.is_none() && killpg.answers.borrow().len() == 2 {
-                    std::thread::sleep(UNREACHED_WAIT);
-                }
-                killpg.signal(s)
-            })
-            .await;
+        // The wait is over before the first look.
+        let ended = group.kill_group(|s| killpg.signal(s), Duration::ZERO).await;
         assert_eq!(ended, Ok(()));
     }
 
@@ -477,7 +475,7 @@ mod tests {
     async fn killing_a_group_that_stays_unreachable_is_an_error() {
         let killpg = Killpg::answering(&[EPERM]);
         let mut group = ProcessGroup::new(running());
-        let ended = group.kill_group(|s| killpg.signal(s)).await;
+        let ended = group.kill_group(|s| killpg.signal(s), UNREACHED_WAIT).await;
         assert_eq!(ended, Err(Errno::EPERM.to_string()));
         assert_eq!(*killpg.sent.borrow(), [Signal::SIGKILL]);
         assert!(
