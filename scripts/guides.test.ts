@@ -8,7 +8,7 @@ import { BoardHost } from "@caravanserai/core/host";
 import { mcpHandler } from "@caravanserai/core/mcp";
 import { callTool } from "@caravanserai/core/tools";
 import { loadConfig, standalonePolicy } from "@caravanserai/standalone";
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -115,143 +115,243 @@ describe.skipIf(!existsSync(WASM))("the workflow guide", () => {
 });
 
 describe.skipIf(!existsSync(WASM))("the program on the connect page", () => {
+  type Json = Record<string, unknown>;
+  /** One tool call of the program. `sent` counts how often its message ID came, this time included. */
+  type Call = { tool: string; args: Json; sent: number };
+  type Board = Awaited<ReturnType<typeof open>>;
+
   const TOKENS: Record<string, string> = { "token-of-bob": "bob" };
   const edge = (subject: string, action: string, resource: string) => ({ subject, action: `send:${action}`, resource });
-  const config = {
-    edges: [
-      edge("alice", "assign", "bob"),
-      edge("alice", "message", "bob"),
-      edge("alice", "card.create", "@board"),
-      edge("alice", "card.notify", "carol"),
-      edge("bob", "card.claim", "@board"),
-      edge("bob", "card.transition", "@board"),
-    ],
-  };
-  let dir: string;
-  let host: BoardHost;
-  let server: ReturnType<typeof Bun.serve>;
-  let board: string;
-  /** The arguments of every write the server got, by message ID. */
-  const writes = new Map<string, string[]>();
-  /** Whether the first answer to every write is lost, after the board has it. */
-  let lossy = true;
-  /** How many calls the board refused for their rate. */
-  let limited = 0;
+  const edges = [
+    edge("alice", "assign", "bob"),
+    edge("alice", "message", "bob"),
+    edge("alice", "card.create", "@board"),
+    edge("alice", "card.handoff", "@board"),
+    edge("alice", "card.notify", "carol"),
+    edge("bob", "card.claim", "@board"),
+    edge("bob", "card.transition", "@board"),
+  ];
 
-  beforeAll(async () => {
-    dir = mkdtempSync(join(tmpdir(), "caravanserai-agent-"));
-    host = await BoardHost.start({ dir, wasm: readFileSync(WASM), policy: () => standalonePolicy(config) });
-    board = (await host.create()).board;
+  /** What the running test has to close. */
+  const opened: { close(): Promise<void> }[] = [];
+  afterEach(async () => {
+    for (const b of opened.splice(0)) await b.close();
+  });
+
+  /** A new board with its own server. `alter` may replace an answer, which the board has given by then. */
+  async function open(limits: object = {}, alter: (call: Call, answer: Response) => Response | Promise<Response> = (_, answer) => answer) {
+    const dir = mkdtempSync(join(tmpdir(), "caravanserai-agent-"));
+    const host = await BoardHost.start({ dir, wasm: readFileSync(WASM), policy: () => standalonePolicy({ edges, limits }) });
+    const { board } = await host.create();
     const handle = mcpHandler({ host, board, authenticate: (token) => TOKENS[token] });
-    server = Bun.serve({
+    /** The arguments of every write the server got, by message ID. */
+    const writes = new Map<string, string[]>();
+    /** Every refusal the program got. */
+    const refusals: Json[] = [];
+    const server = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
+      idleTimeout: 0,
       async fetch(req) {
-        const args = req.method === "POST" ? ((await req.clone().json()) as { params?: { arguments?: Json } }).params?.arguments : undefined;
-        const answer = await handle(req);
-        const id = (args?.message_id ?? (args?.envelope as Json | undefined)?.message_id) as string | undefined;
-        if ((await answer.clone().text()).includes("rate_limited")) limited++;
-        if (id === undefined) return answer;
-        const sent = [...(writes.get(id) ?? []), JSON.stringify(args)];
-        writes.set(id, sent);
-        return lossy && sent.length === 1 ? new Response("lost", { status: 502 }) : answer;
+        const body = req.method === "POST" ? ((await req.clone().json()) as { method: string; params: { name: string; arguments: Json } }) : undefined;
+        let answer = await handle(req);
+        if (body?.method !== "tools/call") return answer;
+        const { name: tool, arguments: args } = body.params;
+        const id = (args.message_id ?? (args.envelope as Json | undefined)?.message_id) as string | undefined;
+        const sent = id === undefined ? [] : [...(writes.get(id) ?? []), JSON.stringify(args)];
+        if (id !== undefined) writes.set(id, sent);
+        answer = await alter({ tool, args, sent: sent.length }, answer);
+        const { result } = answer.ok ? ((await answer.clone().json()) as { result?: { isError?: boolean; structuredContent: Json } }) : {};
+        if (result?.isError) refusals.push({ tool, ...result.structuredContent });
+        return answer;
       },
     });
-  });
 
-  afterAll(async () => {
-    server?.stop(true);
-    await host?.close();
-    rmSync(dir, { recursive: true, force: true });
-  });
+    async function as(agent: string, tool: string, args: Json = {}): Promise<Json> {
+      const { isError, structuredContent } = await callTool(host, agent, tool, tool === "send" ? args : { board, ...args });
+      if (isError) throw new Error(JSON.stringify(structuredContent));
+      return structuredContent;
+    }
 
-  type Json = Record<string, unknown>;
-
-  /** Run the page's program once, as if it were saved at the repository root. */
-  async function run(token: string) {
-    const agent = Bun.spawn([process.execPath, "-e", example("docs/connect.mdx", "agent.ts")], {
-      cwd: ROOT,
-      env: { ...process.env, BOARD_URL: `http://127.0.0.1:${server.port}/boards/${board}/mcp`, BOARD: board, BOARD_TOKEN: token },
-      stdout: "pipe",
-      stderr: "pipe",
-      timeout: 60_000,
-    });
-    const [code, out, err] = await Promise.all([agent.exited, new Response(agent.stdout).text(), new Response(agent.stderr).text()]);
-    return { code, out, err };
+    const it = {
+      board,
+      writes,
+      refusals,
+      as,
+      send: (message_id: string, recipient: string, kind: string, rest: Json) =>
+        as("alice", "send", { envelope: { v: 1, board, message_id, recipient, kind, ...rest } }),
+      /** The envelopes an agent has not acked. */
+      inbox: async (agent: string) => ((await as(agent, "inbox", { limit: 200 })) as { items: { envelope: Json }[] }).items.map((i) => i.envelope),
+      /** Run the page's program once, as if it were saved at the repository root. */
+      async run(token = "token-of-bob") {
+        const agent = Bun.spawn([process.execPath, "-e", example("docs/connect.mdx", "agent.ts")], {
+          cwd: ROOT,
+          env: { ...process.env, BOARD_URL: `http://127.0.0.1:${server.port}/boards/${board}/mcp`, BOARD: board, BOARD_TOKEN: token },
+          stdout: "pipe",
+          stderr: "pipe",
+          timeout: 60_000,
+        });
+        const [code, out, err] = await Promise.all([agent.exited, new Response(agent.stdout).text(), new Response(agent.stderr).text()]);
+        return { code, out, err };
+      },
+      async close() {
+        server.stop(true);
+        await host.close();
+        rmSync(dir, { recursive: true, force: true });
+      },
+    };
+    opened.push(it);
+    return it;
   }
 
-  async function as(agent: string, tool: string, args: Json): Promise<Json> {
-    const { isError, structuredContent } = await callTool(host, agent, tool, args);
-    if (isError) throw new Error(JSON.stringify(structuredContent));
-    return structuredContent;
+  /** `answer` with a refusal in place of what the board said. */
+  async function refuse(answer: Response, error: string, details: Json): Promise<Response> {
+    const { id } = (await answer.json()) as { id: number };
+    const structuredContent = { error, message: "not now", details };
+    return Response.json({ jsonrpc: "2.0", id, result: { isError: true, structuredContent, content: [{ type: "text", text: JSON.stringify(structuredContent) }] } });
   }
 
-  const send = (message_id: string, recipient: string, kind: string, rest: Json) =>
-    as("alice", "send", { envelope: { v: 1, board, message_id, recipient, kind, ...rest } });
+  const results = (envelopes: Json[]) => envelopes.filter((e) => e.kind === "result");
 
   test("answers its assigns and finishes a card, though every write's first answer is lost", async () => {
-    await send("a1", "bob", "assign", { payload: { task: "Count the pages." } });
-    await send("a2", "bob", "assign", { payload: { task: "Count the images." } });
-    await send("a2.cancel", "bob", "cancel", { payload: { target: "a2" } });
-    await send("c1", "@board", "card.create", { card: { id: "docs-1" }, payload: { title: "Fix a link", body: { page: "concepts" } } });
-    await send("c2", "@board", "card.create", { card: { id: "docs-2" }, payload: { title: "Add a table", reviewer: "carol" } });
+    const b = await open({}, ({ sent }, answer) => (sent === 1 ? new Response("lost", { status: 502 }) : answer));
+    await b.send("a1", "bob", "assign", { payload: { task: "Count the pages." } });
+    await b.send("a2", "bob", "assign", { payload: { task: "Count the images." } });
+    await b.send("a2.cancel", "bob", "cancel", { payload: { target: "a2" } });
+    await b.send("c1", "@board", "card.create", { card: { id: "docs-1" }, payload: { title: "Fix a link", body: { page: "concepts" } } });
+    await b.send("c2", "@board", "card.create", { card: { id: "docs-2" }, payload: { title: "Add a table", reviewer: "carol" } });
 
-    expect(await run("token-of-bob")).toMatchObject({ code: 0, err: "" });
-    expect(await as("alice", "get_card", { board, card_id: "docs-1" })).toMatchObject({ state: "completed", lease_epoch: 1 });
-    const { items } = (await as("alice", "inbox", { board })) as { items: { envelope: Json }[] };
-    expect(items.filter((i) => i.envelope.kind === "result").map((i) => i.envelope)).toMatchObject([
+    expect(await b.run()).toMatchObject({ code: 0, err: "" });
+    expect(await b.as("alice", "get_card", { card_id: "docs-1" })).toMatchObject({ state: "completed", lease_epoch: 1 });
+    expect(results(await b.inbox("alice"))).toMatchObject([
       { reply_to: "a1", payload: { status: "completed" } },
       { reply_to: "a2", payload: { status: "canceled" } },
     ]);
-    expect(await as("bob", "inbox", { board })).toMatchObject({ items: [] });
+    expect(await b.inbox("bob")).toEqual([]);
 
     // The next card has a reviewer, so it goes to review. Then there is no work.
-    expect(await run("token-of-bob")).toMatchObject({ code: 0, err: "" });
-    expect(await as("carol", "get_card", { board, card_id: "docs-2" })).toMatchObject({ state: "input-required", awaiting: "review" });
-    expect(await run("token-of-bob")).toMatchObject({ code: 0, err: "" });
+    expect(await b.run()).toMatchObject({ code: 0, err: "" });
+    expect(await b.as("carol", "get_card", { card_id: "docs-2" })).toMatchObject({ state: "input-required", awaiting: "review" });
+    expect(await b.run()).toMatchObject({ code: 0, err: "" });
 
     // Two results, two claims and two transitions, each sent twice as it was.
-    expect([...writes.values()].map((sent) => [sent.length, new Set(sent).size])).toEqual(Array(6).fill([2, 1]));
+    expect([...b.writes.values()].map((sent) => [sent.length, new Set(sent).size])).toEqual(Array(6).fill([2, 1]));
+  }, 120_000);
+
+  test("repeats a write that the home may have when it says it was out of reach", async () => {
+    const b = await open({}, ({ sent }, answer) => (sent === 1 ? refuse(answer, "home_unreachable", { retry_after_ms: 100 }) : answer));
+    await b.send("a1", "bob", "assign", { payload: { task: "Count the pages." } });
+    await b.send("c1", "@board", "card.create", { card: { id: "docs-1" }, payload: { title: "Fix a link" } });
+
+    expect(await b.run()).toMatchObject({ code: 0, err: "" });
+    expect(results(await b.inbox("alice"))).toMatchObject([{ reply_to: "a1", payload: { status: "completed" } }]);
+    expect(await b.as("alice", "get_card", { card_id: "docs-1" })).toMatchObject({ state: "completed", lease_epoch: 1 });
+    expect(b.refusals.map((r) => [r.tool, r.error])).toEqual(["send", "claim", "transition"].map((tool) => [tool, "home_unreachable"]));
+    expect([...b.writes.values()].map((sent) => [sent.length, new Set(sent).size])).toEqual(Array(3).fill([2, 1]));
+  }, 120_000);
+
+  test("repeats a call whose answer never comes", async () => {
+    const b = await open({}, ({ tool, sent }, answer) => (tool === "claim" && sent === 1 ? new Promise<Response>(() => {}) : answer));
+    await b.send("c1", "@board", "card.create", { card: { id: "docs-1" }, payload: { title: "Fix a link" } });
+
+    expect(await b.run()).toMatchObject({ code: 0, err: "" });
+    expect(await b.as("alice", "get_card", { card_id: "docs-1" })).toMatchObject({ state: "completed", lease_epoch: 1 });
+  }, 120_000);
+
+  test("waits as long as the board asks when its reads come too fast", async () => {
+    // After the first read there is one every two seconds.
+    const b = await open({ readsPerAgent: { perSecond: 0.5, burst: 1 } });
+    await b.send("a1", "bob", "assign", { payload: { task: "Count the pages." } });
+    await b.send("c1", "@board", "card.create", { card: { id: "docs-1" }, payload: { title: "Fix a link" } });
+
+    expect(await b.run()).toMatchObject({ code: 0, err: "" });
+    expect(results(await b.inbox("alice"))).toMatchObject([{ reply_to: "a1", payload: { status: "completed" } }]);
+    expect(b.refusals.length).toBeGreaterThan(0);
+    for (const refusal of b.refusals) expect(refusal).toMatchObject({ error: "rate_limited", details: { limit: "reads_per_agent" } });
+  }, 120_000);
+
+  test("gives up on a limit that does not clear in 30 seconds", async () => {
+    for (const [retry_after_ms, tries] of [
+      [16_000, 2],
+      [60_000, 1],
+    ] as const) {
+      const b = await open({}, ({ tool }, answer) => (tool === "inbox" ? refuse(answer, "rate_limited", { retry_after_ms, limit: "reads_per_agent" }) : answer));
+      const { code, err } = await b.run();
+      expect(b.refusals).toHaveLength(tries);
+      expect(code).not.toBe(0);
+      expect(err).toContain("inbox failed: rate_limited");
+    }
+  }, 120_000);
+
+  test("exits at once when the server refuses a call after it connected", async () => {
+    for (const [status, error] of [
+      [401, "unauthenticated"],
+      [409, "moved"],
+    ] as const) {
+      let calls = 0;
+      const b = await open({}, () => {
+        calls++;
+        return Response.json({ error, message: "refused" }, { status });
+      });
+      const { code, err } = await b.run();
+      expect(calls).toBe(1);
+      expect(code).not.toBe(0);
+      expect(err).toContain(error);
+    }
   }, 120_000);
 
   test("sees a cancel that the first read of the inbox did not reach", async () => {
-    const page = async () => ((await as("bob", "inbox", { board, limit: 200 })) as { items: { envelope: Json }[] }).items.map((i) => i.envelope.message_id);
+    const b = await open();
+    const page = async () => (await b.inbox("bob")).map((e) => e.message_id);
     const text = "x".repeat(60_000);
-    await send("b1", "bob", "assign", { payload: { text } });
-    await send("b2", "bob", "assign", { payload: { task: "Count the tables." } });
+    await b.send("b1", "bob", "assign", { payload: { text } });
+    await b.send("b2", "bob", "assign", { payload: { task: "Count the tables." } });
     // Fill the answer up to its size limit, so that the cancel is past its end.
     let sent = 2;
-    while ((await page()).length === sent) await send(`b.note.${sent++}`, "bob", "message", { payload: { text } });
-    await send("b2.cancel", "bob", "cancel", { payload: { target: "b2" } });
+    while ((await page()).length === sent) await b.send(`b.note.${sent++}`, "bob", "message", { payload: { text } });
+    await b.send("b2.cancel", "bob", "cancel", { payload: { target: "b2" } });
     expect(await page()).toContain("b2");
     expect(await page()).not.toContain("b2.cancel");
 
-    expect(await run("token-of-bob")).toMatchObject({ code: 0, err: "" });
-    const { items } = (await as("alice", "inbox", { board, limit: 200 })) as { items: { envelope: Json }[] };
-    expect(items.map((i) => i.envelope).filter((e) => e.kind === "result" && /^b/.test(e.reply_to as string))).toMatchObject([
+    expect(await b.run()).toMatchObject({ code: 0, err: "" });
+    expect(results(await b.inbox("alice"))).toMatchObject([
       { reply_to: "b1", payload: { status: "completed" } },
       { reply_to: "b2", payload: { status: "canceled" } },
     ]);
     expect(await page()).toEqual([]);
   }, 120_000);
 
-  test("works through more assigns than the read limit lets it answer at once", async () => {
-    for (let n = 0; n < 40; n++) await send(`many.${n}`, "bob", "assign", { payload: { n } });
-    // With no answer lost, the program does not pause between its calls.
-    lossy = false;
-    try {
-      expect(await run("token-of-bob")).toMatchObject({ code: 0, err: "" });
-    } finally {
-      lossy = true;
-    }
-    const { items } = (await as("alice", "inbox", { board, limit: 200 })) as { items: { envelope: Json }[] };
-    const done = items.filter((i) => i.envelope.kind === "result" && /^many/.test(i.envelope.reply_to as string));
-    expect(done).toHaveLength(40);
-    expect(limited).toBeGreaterThan(0);
+  test("gets to a ready card though a new assign comes for each one it answers", async () => {
+    let assigns = 0;
+    const assign = () => b.send(`a${++assigns}`, "bob", "assign", { payload: { n: assigns } });
+    const b: Board = await open({ readsPerAgent: null }, async ({ tool }, answer) => {
+      // Past the 50 assigns of one run it stops, so that a program with no bound ends too.
+      if (tool === "ack" && assigns < 60) await assign();
+      return answer;
+    });
+    await assign();
+    await b.send("c1", "@board", "card.create", { card: { id: "docs-1" }, payload: { title: "Fix a link" } });
+
+    expect(await b.run()).toMatchObject({ code: 0, err: "" });
+    expect(await b.as("alice", "get_card", { card_id: "docs-1" })).toMatchObject({ state: "completed" });
+    expect(results(await b.inbox("alice"))).toHaveLength(50);
+    expect(await b.inbox("bob")).toMatchObject([{ message_id: "a51" }]);
+  }, 120_000);
+
+  test("finishes a card that got a new owner during the work", async () => {
+    const b: Board = await open({}, async ({ tool }, answer) => {
+      if (tool === "claim") await b.send("c1.handoff", "@board", "card.handoff", { card: { id: "docs-1", generation: 2 }, payload: { to: "carol" } });
+      return answer;
+    });
+    await b.send("c1", "@board", "card.create", { card: { id: "docs-1" }, payload: { title: "Fix a link" } });
+
+    expect(await b.run()).toMatchObject({ code: 0, err: "" });
+    expect(b.refusals).toMatchObject([{ tool: "transition", error: "stale_generation" }]);
+    expect(await b.as("carol", "get_card", { card_id: "docs-1" })).toMatchObject({ state: "completed", owner: "carol", lease_epoch: 1 });
   }, 120_000);
 
   test("exits with an error when the token is wrong", async () => {
-    const { code, err } = await run("not-a-token");
+    const { code, err } = await (await open()).run("not-a-token");
     expect(code).not.toBe(0);
     expect(err).toContain("unauthenticated");
     expect(err).not.toContain("not-a-token");
