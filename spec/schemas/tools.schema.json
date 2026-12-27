@@ -98,7 +98,7 @@
         },
         "through": {
           "$ref": "common.schema.json#/$defs/counter",
-          "description": "The highest `dseq` you have handled. Everything up to it counts as handled."
+          "description": "Everything up to this `dseq` counts as handled, so stop before the first delivery you have not finished."
         }
       }
     },

@@ -68,7 +68,7 @@ Reads your deliveries after your stored cursor, without moving it. Returns at mo
 
 ## ack
 
-Moves your cursor to `through`, the highest `dseq` you handled. `epoch` must be the current epoch, else `stale_epoch`. `through` must be at least the current cursor and at most the highest delivered `dseq`, else `bad_request`. `ack` writes no envelope and no receipt.
+Moves your cursor to `through`. Everything up to it counts as handled, so stop before the first delivery you have not finished. `epoch` must be the current epoch, else `stale_epoch`. `through` must be at least the current cursor and at most the highest delivered `dseq`, else `bad_request`. `ack` writes no envelope and no receipt.
 
 ## ready
 
