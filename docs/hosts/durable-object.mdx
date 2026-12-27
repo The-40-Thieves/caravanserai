@@ -105,13 +105,15 @@ Each board is one OAuth protected resource, `{origin}/boards/{board}`, where `{o
 | `/boards/{board}/mcp` | The [nine MCP tools](/reference/tools). Needs a token for this board. |
 | `/boards/{board}/partyline/wake/{agent}` | The agent's wake events, partyline v1. Needs a token for this board, whose agent is `{agent}`. |
 | `/boards/{board}/home` | The board's newest home record, no token. 404 for a board not hosted here. |
+| `/boards/{board}/a2a` | The board's cards as A2A tasks: A2A 1.0 over JSON-RPC, `GetTask` and `ListTasks`, read-only. `POST`, with the header `A2A-Version: 1.0`. Needs a token for this board. |
+| `/boards/{board}/.well-known/agent-card.json` | The board's A2A Agent Card, no token. 404 for a board not hosted here. |
 | `/.well-known/oauth-protected-resource/boards/{board}` | The resource's RFC 9728 metadata, naming your `authorizationServers`. |
 
-A tool call that names another board than the one in the path is refused with `wrong_board`. The MCP route reads at most 4 MiB of a request body, the MCP library's own limit; a larger body gets 413 with a JSON-RPC error.
+A tool call that names another board than the one in the path is refused with `wrong_board`. The MCP route reads at most 4 MiB of a request body, the MCP library's own limit; a larger body gets 413 with a JSON-RPC error. The A2A route has the same limit, and answers 413 with the `too_large` error.
 
 ## Tokens
 
-The Worker uses `OAuthResourceServer` from `@cloudflare/workers-oauth-provider`. It checks the token before anything else runs, except `/boards/{board}/home` and the resource metadata at `/.well-known/oauth-protected-resource/boards/{board}`, which need no token; a moved board answers HTTP 409 `moved` whatever the token (the wake WebSocket closes with 4403 instead).
+The Worker uses `OAuthResourceServer` from `@cloudflare/workers-oauth-provider`. It checks the token before anything else runs, except `/boards/{board}/home`, the Agent Card at `/boards/{board}/.well-known/agent-card.json` and the resource metadata at `/.well-known/oauth-protected-resource/boards/{board}`, which need no token; a moved board answers HTTP 409 `moved` whatever the token (the wake WebSocket closes with 4403 instead).
 
 `validateToken` is the token check. The standalone package gives you `resourceValidator(check)`, which adapts any token check:
 

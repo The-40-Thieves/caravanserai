@@ -134,6 +134,10 @@ Bun.serve({
 | `/boards/{board}/mcp` | The [nine MCP tools](/reference/tools), over Streamable HTTP, stateless, JSON responses. Needs a bearer token. |
 | `/boards/{board}/home` | The board's newest home record, `GET` or `HEAD`, no token. 404 `wrong_board` for a board not here. |
 | `/boards/{board}/partyline/wake/{agent}?v=1` | The agent's wake events, a partyline v1 WebSocket. Needs the same token as the tools. |
+| `/boards/{board}/a2a` | The board's cards as A2A tasks: A2A 1.0 over JSON-RPC, `GetTask` and `ListTasks`, read-only. `POST`, with the header `A2A-Version: 1.0`. Needs the same token as the tools. |
+| `/boards/{board}/.well-known/agent-card.json` | The board's A2A Agent Card, no token. |
+
+The last two come from `a2aHandler`, which the example leaves out. To serve them, import it from `@caravanserai/core/a2a`, build it with `a2aHandler({ host, authenticate: check, locator })`, and call it before the MCP handler. Like `homeHandler`, it answers `undefined` for a path that is not its own.
 
 The MCP handler itself does not look at the path. Give it the path's board with the `board` option, as the example does: it then serves that board only, and refuses a tool call that names another (`board`, or `envelope.board` for `send`) with `wrong_board`, as the Durable Object host does. Without `board`, one handler serves every board of the host, each call naming its own. The daemon calls `{home}/mcp`, which is why the example routes `/boards/{board}/mcp` to it.
 
