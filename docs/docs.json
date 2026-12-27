@@ -26,6 +26,7 @@
       {
         "group": "Run Caravanserai",
         "pages": [
+          "cli",
           "hosts/compare",
           "hosts/bun",
           "hosts/durable-object",

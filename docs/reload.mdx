@@ -7,12 +7,13 @@ Most settings are read once, when a program starts. Tokens are the main exceptio
 
 ## Bun host
 
-This is for a server written as in [the guide](/hosts/bun#a-minimal-server). It reads its files at the start, and `tokens.json` again when you send it a signal.
+This is for a server written as in [the guide](/hosts/bun#a-minimal-server), and for [`caravanserai serve`](/cli#serve). Both read their files at the start. The guide's server also reads `tokens.json` again when you send it a signal. `caravanserai serve` does not: it takes a new token list on restart only.
 
 | What you change | Takes effect | Open connections |
 | -- | -- | -- |
 | The token list, `tokens.json` | When you [send the server `SIGUSR2`](/hosts/bun#change-the-token-list), or on restart. A server that uses `staticTokens` in place of `liveTokens` takes it on restart only. | A wake stream whose token the new list does not accept closes with 4401. The others stay open. A tool call whose token was accepted before may finish. A restart ends every stream, and a wake client reconnects with its last cursor. |
 | The policy, `board.json`, with its `limits` and `peers` | On restart. | The restart ends the host's own wake streams. The new rules apply to every call after it. A machine you removed from `peers` may still get [wake events](/concepts#wake-events) from the home machine's daemon, without payloads, for up to 10 minutes after its last allowed read, or until its next read is refused. |
+| The public address, `server.json`, for `caravanserai serve` only | On restart. A board that is signed for one address keeps it, and `serve` does not start with another. | The restart ends them. |
 | JWT signing keys, with `jwks` as a URL | Without a restart, when the host fetches the key set again (see below). | A wake stream stays open until its token's `exp`. |
 | JWT signing keys, with `jwks` as a key set in your code | On restart. | The restart ends them. |
 

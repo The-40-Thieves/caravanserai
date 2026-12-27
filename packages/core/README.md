@@ -17,6 +17,7 @@ The TypeScript side of the board core: the wasm loader, the board shell, the Bun
 | `@caravanserai/core/federation-endpoint` | `serveFederation`, the loopback endpoint the home machine's daemon hands federated frames to. |
 | `@caravanserai/core/telemetry` | OpenTelemetry spans around MCP tool calls and board writes. Workers-safe. |
 | `@caravanserai/core/a2a` | The outward A2A projection: cards as tasks, the Agent Card, and the Bun host's A2A handler. Shared with the Durable Object host. |
+| `@caravanserai/core/wasm` | `wasmUrl`, where the compiled board core is: the release build in the workspace, the bundled file in the published package. |
 
 ## Wake events
 

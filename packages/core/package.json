@@ -23,7 +23,8 @@
     "./seal": "./src/seal.ts",
     "./telemetry": "./src/telemetry.ts",
     "./ulid": "./src/ulid.ts",
-    "./wake": "./src/wake.ts"
+    "./wake": "./src/wake.ts",
+    "./wasm": "./src/wasm.ts"
   },
   "dependencies": {
     "@caravanserai/jcs": "workspace:*",
