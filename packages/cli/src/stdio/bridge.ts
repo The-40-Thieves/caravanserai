@@ -79,7 +79,12 @@ export interface BridgeOptions {
   drainMs?: number;
 }
 
-const isId = (value: unknown): value is Id => typeof value === "string" || typeof value === "number";
+/**
+ * Whether `value` is an id, as MCP has them: a string or a whole number. Two
+ * different numbers beyond the safe ones can be the same once they are parsed,
+ * and an answer or a cancellation would then go to the wrong call.
+ */
+const isId = (value: unknown): value is Id => typeof value === "string" || Number.isSafeInteger(value);
 const idBytes = (id: Id | undefined) => (typeof id === "string" ? Buffer.byteLength(id) : 0);
 const isRequest = (value: unknown): value is Json & { id: Id } => isObject(value) && typeof value.method === "string" && isId(value.id);
 
@@ -412,7 +417,8 @@ export async function bridge(options: BridgeOptions): Promise<void> {
     }
     if (!isObject(message) || (typeof message.method !== "string" && message.result === undefined && message.error === undefined) || (message.id !== undefined && !isId(message.id))) {
       const id = isObject(message) && isId(message.id) ? message.id : undefined;
-      return void refuse(id, INVALID_REQUEST, "the line is not a JSON-RPC request, notification or response");
+      const problem = isObject(message) && typeof message.id === "number" && id === undefined ? `the id is not a whole number from -${Number.MAX_SAFE_INTEGER} to ${Number.MAX_SAFE_INTEGER}` : "the line is not a JSON-RPC request, notification or response";
+      return void refuse(id, INVALID_REQUEST, problem);
     }
     const cancels = message.method === "notifications/cancelled" && message.jsonrpc === "2.0" && message.id === undefined;
     const call = cancels ? cancel(message.params) : undefined;

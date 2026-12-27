@@ -316,6 +316,33 @@ describe("messages", () => {
     expect(headers.get("mcp-protocol-version")).toBeNull();
   });
 
+  test("with a number as id that another one can be mistaken for are refused, and cancel nothing", async () => {
+    let answer = () => {};
+    const cancelled = new Promise<void>((r) => (answer = r));
+    const { url, seen } = fake(async (s) => {
+      if (s.message.id === undefined) return new Response(null, { status: 202 });
+      await cancelled;
+      return ok(s);
+    });
+    const b = start(url);
+    const last = Number.MAX_SAFE_INTEGER;
+    await b.send(request(last), request(-last));
+    // As text, as JavaScript has no number for the second one.
+    for (const id of ["9007199254740992", "9007199254740993", "-9007199254740992", "1.5", "1e300"]) {
+      await b.write(`{"jsonrpc":"2.0","id":${id},"method":"ping"}\n`);
+      const refused = await b.next();
+      expect(refused.error).toMatchObject({ code: -32600, message: expect.stringContaining(`the id is not a whole number from -${last} to ${last}`) });
+      // The one that was read is not always the one that was sent.
+      expect(refused.id ?? null).toBeNull();
+    }
+    await b.write('{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":9007199254740993}}\n');
+    while (seen.length < 3) await Bun.sleep(5);
+    answer();
+    expect([(await b.next()).id, (await b.next()).id].sort((x, y) => x - y)).toEqual([-last, last]);
+    expect(seen.filter((s) => s.message.id !== undefined)).toHaveLength(2);
+    expect(await b.end()).toMatchObject({ code: 0, rest: [] });
+  }, 20_000);
+
   test("after initialize carry the version and the session the server gave, also when they were sent early", async () => {
     const { url, seen } = fake(async (s) => {
       if (s.message.method !== "initialize") return s.message.id === undefined ? new Response(null, { status: 202 }) : ok(s);
