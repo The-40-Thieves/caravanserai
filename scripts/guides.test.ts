@@ -155,6 +155,7 @@ describe.skipIf(!existsSync(WASM))("the program on the connect page", () => {
   const config = {
     edges: [
       edge("alice", "assign", "bob"),
+      edge("alice", "message", "bob"),
       edge("alice", "card.create", "@board"),
       edge("alice", "card.notify", "carol"),
       edge("bob", "card.claim", "@board"),
@@ -167,6 +168,10 @@ describe.skipIf(!existsSync(WASM))("the program on the connect page", () => {
   let board: string;
   /** The arguments of every write the server got, by message ID. */
   const writes = new Map<string, string[]>();
+  /** Whether the first answer to every write is lost, after the board has it. */
+  let lossy = true;
+  /** How many calls the board refused for their rate. */
+  let limited = 0;
 
   beforeAll(async () => {
     dir = mkdtempSync(join(tmpdir(), "caravanserai-agent-"));
@@ -180,11 +185,11 @@ describe.skipIf(!existsSync(WASM))("the program on the connect page", () => {
         const args = req.method === "POST" ? ((await req.clone().json()) as { params?: { arguments?: Json } }).params?.arguments : undefined;
         const answer = await handle(req);
         const id = (args?.message_id ?? (args?.envelope as Json | undefined)?.message_id) as string | undefined;
+        if ((await answer.clone().text()).includes("rate_limited")) limited++;
         if (id === undefined) return answer;
         const sent = [...(writes.get(id) ?? []), JSON.stringify(args)];
         writes.set(id, sent);
-        // The first answer to every write is lost, after the board has it.
-        return sent.length === 1 ? new Response("lost", { status: 502 }) : answer;
+        return lossy && sent.length === 1 ? new Response("lost", { status: 502 }) : answer;
       },
     });
   });
@@ -242,6 +247,42 @@ describe.skipIf(!existsSync(WASM))("the program on the connect page", () => {
 
     // Two results, two claims and two transitions, each sent twice as it was.
     expect([...writes.values()].map((sent) => [sent.length, new Set(sent).size])).toEqual(Array(6).fill([2, 1]));
+  }, 120_000);
+
+  test("sees a cancel that the first read of the inbox did not reach", async () => {
+    const page = async () => ((await as("bob", "inbox", { board, limit: 200 })) as { items: { envelope: Json }[] }).items.map((i) => i.envelope.message_id);
+    const text = "x".repeat(60_000);
+    await send("b1", "bob", "assign", { payload: { text } });
+    await send("b2", "bob", "assign", { payload: { task: "Count the tables." } });
+    // Fill the answer up to its size limit, so that the cancel is past its end.
+    let sent = 2;
+    while ((await page()).length === sent) await send(`b.note.${sent++}`, "bob", "message", { payload: { text } });
+    await send("b2.cancel", "bob", "cancel", { payload: { target: "b2" } });
+    expect(await page()).toContain("b2");
+    expect(await page()).not.toContain("b2.cancel");
+
+    expect(await run("token-of-bob")).toMatchObject({ code: 0, err: "" });
+    const { items } = (await as("alice", "inbox", { board, limit: 200 })) as { items: { envelope: Json }[] };
+    expect(items.map((i) => i.envelope).filter((e) => e.kind === "result" && /^b/.test(e.reply_to as string))).toMatchObject([
+      { reply_to: "b1", payload: { status: "completed" } },
+      { reply_to: "b2", payload: { status: "canceled" } },
+    ]);
+    expect(await page()).toEqual([]);
+  }, 120_000);
+
+  test("works through more assigns than the read limit lets it answer at once", async () => {
+    for (let n = 0; n < 40; n++) await send(`many.${n}`, "bob", "assign", { payload: { n } });
+    // With no answer lost, the program does not pause between its calls.
+    lossy = false;
+    try {
+      expect(await run("token-of-bob")).toMatchObject({ code: 0, err: "" });
+    } finally {
+      lossy = true;
+    }
+    const { items } = (await as("alice", "inbox", { board, limit: 200 })) as { items: { envelope: Json }[] };
+    const done = items.filter((i) => i.envelope.kind === "result" && /^many/.test(i.envelope.reply_to as string));
+    expect(done).toHaveLength(40);
+    expect(limited).toBeGreaterThan(0);
   }, 120_000);
 
   test("exits with an error when the token is wrong", async () => {
