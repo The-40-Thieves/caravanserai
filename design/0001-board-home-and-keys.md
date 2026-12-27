@@ -96,7 +96,7 @@ The move is itself a committed write, so the chain shows exactly where the old h
 
 Because the key does not change, verifiers need nothing new: 8.5 checks pass across the move. Leases keep their recorded expiry times; any that passed during the move are expired by expire-first on the next write that names the card.
 
-**The risk:** two homes holding the key can each commit a receipt at the same `seq`. That fork is provable (two valid signatures, same `board` and `seq`, different bodies), and a co-signer (8.4) that has signed one head refuses the other. Step 5 and co-signing are the guard; v1 does not try to prevent it cryptographically.
+**The risk:** two homes holding the key can each commit a receipt at the same `seq`. That fork is provable (two valid signatures, same `board` and `seq`, different bodies), and step 5 is the guard. v1 does not try to prevent it cryptographically. A co-signer that has signed one head would refuse the other, but co-signatures are only a [draft](../spec/drafts/co-signatures.md): no host makes, stores or checks one.
 
 **Not in v1:** rotating the board key. It would need a `board.rekey` envelope signed by the old key, and a verifier rule that the key may change at that `seq`. Reserved for a later version; until then a compromised board key means starting a new board.
 

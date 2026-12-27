@@ -37,7 +37,7 @@
 //! a page stops the board: the daemon cannot tell
 //! which of its homes or keys to trust any more. These checks catch forged
 //! and forked receipts, not dropped ones: a home can still leave out the
-//! newest receipts, which only co-signing (THE-1925) bounds.
+//! newest receipts, and no check here notices (spec section 8.5).
 
 use caravanserai_core::federation::verify_receipt;
 use caravanserai_core::{BOARD, Kind, hash, is_agent_id, is_board_id, is_id, jcs};

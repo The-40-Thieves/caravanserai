@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/The-40-Thieves/caravanserai/spec/drafts/cosignature.schema.json",
+  "title": "caravanserai co-signature (draft)",
+  "description": "Draft, not part of version 1: see co-signatures.md. No host makes, stores or checks one. sig covers JCS(co-signature without sig), anchor included.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "v",
+    "board",
+    "seq",
+    "head",
+    "key",
+    "sig"
+  ],
+  "properties": {
+    "v": {
+      "const": 1
+    },
+    "board": {
+      "$ref": "../schemas/common.schema.json#/$defs/board_id"
+    },
+    "seq": {
+      "$ref": "../schemas/common.schema.json#/$defs/seq"
+    },
+    "head": {
+      "$ref": "../schemas/common.schema.json#/$defs/hash"
+    },
+    "key": {
+      "$ref": "../schemas/common.schema.json#/$defs/key_id"
+    },
+    "anchor": {
+      "type": "string"
+    },
+    "sig": {
+      "$ref": "../schemas/common.schema.json#/$defs/sig"
+    }
+  }
+}
