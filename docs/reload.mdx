@@ -12,7 +12,7 @@ This is for a server written as in [the guide](/hosts/bun#a-minimal-server), whi
 | What you change | Takes effect | Open connections |
 | -- | -- | -- |
 | The token list, `tokens.json` | On restart. | The restart ends them. A wake client reconnects with its last cursor, and a token that is no longer listed is refused with 4401. |
-| The policy, `board.json`, with its `limits` and `peers` | On restart. | The restart ends them. The new rules apply to every call after it. |
+| The policy, `board.json`, with its `limits` and `peers` | On restart. | The restart ends the host's own wake streams. The new rules apply to every call after it. A machine you removed from `peers` may still get [wake events](/concepts#wake-events) from the home machine's daemon, without payloads, for up to 10 minutes after its last allowed read, or until its next read is refused. |
 | JWT signing keys, with `jwks` as a URL | Without a restart. A new key: the first token signed with it makes the host fetch the key set again, at most once in 30 seconds. A removed key: within 10 minutes, when the fetched set is too old to use. | A wake stream stays open until its token's `exp`. |
 | JWT signing keys, with `jwks` as a key set in your code | On restart. | The restart ends them. |
 
@@ -60,7 +60,7 @@ If the config takes the token from an environment variable, as in [these example
 
 - **A static token.** Remove its entry from `tokens.json` and restart the host. The restart closes every wake stream, and the token is refused from then on. To replace the token, put the new hash in the list before you restart.
 - **A JWT.** Stop your issuer from issuing new ones for the agent. One that is already out is good until its `exp`: the check asks no revocation list. To refuse it sooner, [wrap the check](/standalone#combining-checks) so that it returns `undefined` for the agent, and restart the host. Removing the signing key refuses every token signed with it, within 10 minutes, or at once if you also restart the host.
-- **A machine on an `iroh:` home.** It has no token. Remove its row from `peers` in the policy and restart the host.
+- **A machine on an `iroh:` home.** It has no token. Remove its row from `peers` in the policy and restart the host. From then on the host refuses the machine's tool calls. The home machine's daemon may still send it wake events, without payloads, for up to 10 minutes. To stop those at once, restart that daemon too, after the host.
 
 ### On a Durable Object host
 
