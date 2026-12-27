@@ -439,6 +439,7 @@ impl HomeService {
     /// Forget the readers whose time has passed.
     pub fn sweep(&self) {
         self.readers.sweep(self.elapsed_ms());
+        self.pace().sweep(Instant::now());
     }
 
     /// Read the host's wake events until `stop`, sending each to the
@@ -508,31 +509,39 @@ impl HomeService {
 
     /// Send `machine` what waits for it.
     async fn send_to(self: Arc<Self>, federation: Arc<Federation>, machine: String) {
-        while let Some(Event { board, agent, body }) = self.outbox.next(&machine) {
-            // It may have been refused while the event waited.
-            if !self.readers(&board, &agent).contains(&machine) {
-                continue;
+        loop {
+            // Until the machine may get one more, all of them wait in the
+            // outbox, where a newer one takes the place of an older one.
+            while !self.pace().allow(&machine, Instant::now()) {
+                tokio::time::sleep(PACE_EVERY).await;
             }
+            let next = self.outbox.next(&machine);
+            let done = next.is_none();
+            // It may have been refused while the event waited.
+            let next = next.filter(|e| self.readers(&e.board, &e.agent).contains(&machine));
+            let Some(Event {
+                board,
+                agent: _,
+                body,
+            }) = next
+            else {
+                self.pace().give_back(&machine);
+                if done {
+                    return;
+                }
+                continue;
+            };
             let body = Arc::unwrap_or_clone(body);
             if let Err(e) = federation.event(&machine, &board, body).await {
                 tracing::debug!(%machine, %board, error = %e, "could not send a wake event");
                 self.outbox.clear(&machine);
             }
-            // What comes meanwhile waits in the outbox.
-            while !self.pace(&machine) {
-                tokio::time::sleep(PACE_EVERY).await;
-            }
+            self.pace().done(&machine);
         }
     }
 
-    /// Count an event sent to `machine`. `false`: it may not get more yet.
-    fn pace(&self, machine: &str) -> bool {
-        let mut pace = self.pace.lock().expect("pace lock");
-        let more = pace.allow(machine, Instant::now());
-        if more {
-            pace.done(machine);
-        }
-        more
+    fn pace(&self) -> std::sync::MutexGuard<'_, FrameRate> {
+        self.pace.lock().expect("pace lock")
     }
 }
 
@@ -935,6 +944,71 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(has(102) && !has(101));
+    }
+
+    #[tokio::test]
+    async fn a_machine_gets_no_more_events_at_once_than_the_burst() {
+        use super::super::Machine;
+        use super::super::transport::BindOptions;
+        const BOARD: &str = "01JF3Q2Z8X5V7W9Y0A1B2C3D4E";
+        let bind = async |seed: u8| {
+            let machine = Arc::new(Machine::from_seed([seed; 32]));
+            let off = BindOptions { relay: false };
+            Federation::bind(machine, off).await.unwrap()
+        };
+        let (home, live) = (bind(1).await, bind(2).await);
+        let got = Arc::new(Events::default());
+        let _serve = live.serve(got.clone());
+        home.learn(live.addr());
+        let mut service = HomeService::new(None);
+        // Three at once, and in effect none after that.
+        service.pace = Mutex::new(FrameRate::new(1e-6, 3.0, 1));
+        let service = Arc::new(service);
+        let send = |agent: &str, dseq: i64| {
+            let to = live.key_id();
+            service
+                .readers
+                .ask(BOARD, agent, to, service.elapsed_ms())
+                .allowed();
+            let event = json!({
+                "v": 1, "board": BOARD, "recipient": agent, "epoch": BOARD,
+                "dseq": dseq, "seq": dseq, "kind": "message"
+            });
+            service.send_event(&home, event.to_string().as_bytes());
+        };
+        let events = async |count: usize| {
+            for _ in 0..500 {
+                if got.0.lock().unwrap().len() >= count {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            // Any more would be here soon after.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let got = got.0.lock().unwrap();
+            let seen = got
+                .iter()
+                .map(|e| (e["recipient"].clone(), e["dseq"].clone()));
+            let mut seen: Vec<_> = seen.map(|(a, d)| format!("{a}{d}")).collect();
+            seen.sort();
+            seen.join(" ").replace('"', "")
+        };
+        // A task that finds nothing more to send does not use up the burst.
+        send("a", 1);
+        assert_eq!(events(1).await, "a1");
+        for agent in ["b", "c", "d", "e"] {
+            send(agent, 1);
+        }
+        assert_eq!(events(3).await, "a1 b1 c1");
+        // The others still wait, so a newer event takes the place of one.
+        send("d", 2);
+        *service.pace() = FrameRate::new(1e3, 1e3, 1);
+        assert_eq!(events(5).await, "a1 b1 c1 d2 e1");
+
+        // And once it is quiet, nothing is kept for the machine.
+        assert_eq!(service.pace().len(), 1);
+        service.sweep();
+        assert!(service.pace().is_empty());
     }
 
     #[tokio::test]
