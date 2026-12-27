@@ -711,7 +711,7 @@ A handoff does not end a lease. An agent that holds the card keeps it, but the g
 { "card": { "id": "docs-13", "generation": 3, "lease_epoch": 1 } }
 ```
 
-`bob` still holds the card, so it keeps sending heartbeats while it waits. If the lease passes, the card is ready again and anyone may claim it.
+`bob` still holds the card, so it keeps sending heartbeats while it waits. If the lease passes, the card is ready again, and any agent that is allowed to may claim it.
 
 ```json bob calls heartbeat
 {
