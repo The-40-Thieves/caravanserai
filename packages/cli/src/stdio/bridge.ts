@@ -13,7 +13,7 @@
 
 import type { IncomingMessage } from "node:http";
 import type { Writable } from "node:stream";
-import { connectionFailure, Failure, httpFailure, isObject, noAnswer, notAnAnswer } from "./failure.ts";
+import { connectionFailure, Failure, httpFailure, isObject, noAnswer, notAnAnswer, notSent } from "./failure.ts";
 import { eventsOf, post, textOf } from "./http.ts";
 import { NoToken, type TokenSource } from "./target.ts";
 
@@ -21,8 +21,15 @@ import { NoToken, type TokenSource } from "./target.ts";
 export const MAX_MESSAGE_BYTES = 4 * 1024 * 1024;
 /** The largest line that is still read for the id to refuse it by. */
 const MAX_LINE_BYTES = 8 * MAX_MESSAGE_BYTES;
-/** How many messages are under way at once. The input waits while there are more. */
-const MAX_OPEN = 64;
+/** How many messages are under way at once. */
+export const MAX_OPEN = 64;
+/**
+ * How many more wait their turn, and how large they are together. The input is
+ * read all the while, as only there a client cancels a call or says that it is
+ * done. So what does not fit is refused.
+ */
+export const MAX_QUEUED = 1024;
+export const MAX_QUEUED_BYTES = 32 * 1024 * 1024;
 /** How long the board may be silent during a call. Longer than clients wait themselves: 60 seconds is usual. */
 const IDLE_MS = 120_000;
 /** How long the calls under way have once the input has ended. */
@@ -58,6 +65,16 @@ function parsed(text: string): unknown {
   } catch {
     return undefined;
   }
+}
+
+/** A message for the board, with the id if it is a request. */
+interface Message {
+  text: string;
+  bytes: number;
+  id: Id | undefined;
+  /** Whether it is the request that opens the handshake. */
+  first: boolean;
+  stop: AbortController;
 }
 
 /** The answer to a request: the JSON text of it, and the headers it came with. */
@@ -116,15 +133,29 @@ export async function bridge(options: BridgeOptions): Promise<void> {
   let session: Record<string, string> = {};
   /** What to do about a refused token. */
   let remedy = token.remedy;
-  /** Resolves when the handshake under way is over: messages after it need its headers. */
-  let handshake: Promise<unknown> = Promise.resolve();
-  const open = new Set<Promise<void>>();
-  const calls = new Map<Id, AbortController>();
-  const stops = new Set<AbortController>();
+  /** Whether a handshake is under way: messages after it need its headers. */
+  let shaking = false;
+  /** The messages under way, each until the client has its answer. */
+  const open = new Map<Message, Promise<void>>();
+  /** The messages that wait their turn, in the order they came in. */
+  const queue: Message[] = [];
+  let queuedBytes = 0;
+  /** Whether the log has been told that no more can wait. */
+  let full = false;
+  /** The calls that can be canceled. */
+  const calls = new Map<Id, Message>();
+  /** Resolves when the client has taken everything written so far. */
+  let written: Promise<void> = Promise.resolve();
+  /** The size of the refusals that the client has not taken yet. */
+  let refusals = 0;
 
-  /** Write one message. Resolves when the client has taken it, so a call stays open until then and a slow client slows the input down. */
-  const write = (text: string): Promise<void> => new Promise((done) => output.write(`${text}\n`, () => done()));
-  const refuse = (id: Id | undefined, code: number, message: string, data?: Json) => write(JSON.stringify({ jsonrpc: "2.0", id, error: { code, message, data } }));
+  /** Write one message. Resolves when the client has taken it, so a call stays open until then and a slow client slows the calls down. */
+  const write = (text: string): Promise<void> => (written = new Promise((done) => output.write(`${text}\n`, () => done())));
+  function refuse(id: Id | undefined, code: number, message: string, data?: Json): void {
+    const text = JSON.stringify({ jsonrpc: "2.0", id, error: { code, message, data } });
+    refusals += text.length;
+    void write(text).then(() => (refusals -= text.length));
+  }
 
   /** Post `text`, and once more if the board refuses the token and the token file has another one by now. */
   async function send(text: string, headers: Record<string, string>, signal: AbortSignal): Promise<IncomingMessage> {
@@ -199,11 +230,8 @@ export async function bridge(options: BridgeOptions): Promise<void> {
   }
 
   /** Send one message, and give the client the answer if it is a request. */
-  async function pass(text: string, message: Json, id: Id | undefined, before: Promise<unknown>, stop: AbortController): Promise<void> {
-    const first = id !== undefined && message.method === "initialize";
+  async function pass({ text, id, first, stop }: Message): Promise<void> {
     try {
-      await before;
-      stop.signal.throwIfAborted();
       const answer = await exchange(text, stop, first ? {} : session, id);
       if (answer === undefined) return;
       if (first) session = sessionOf(answer.text, answer.headers);
@@ -215,12 +243,47 @@ export async function bridge(options: BridgeOptions): Promise<void> {
         throw e;
       }
       log(id === undefined ? `a message that asks for no answer was not taken: ${e.summary}` : e.summary);
-      if (id !== undefined) await refuse(id, INTERNAL_ERROR, e.message, e.data);
+      if (id !== undefined) {
+        refuse(id, INTERNAL_ERROR, e.message, e.data);
+        await written;
+      }
     }
   }
 
+  /** Send the messages that wait, in their order, as far as there is room. */
+  function pump(): void {
+    while (queue.length > 0 && open.size < MAX_OPEN && !shaking) {
+      const message = queue.shift()!;
+      queuedBytes -= message.bytes;
+      if (message.first) shaking = true;
+      const passed = pass(message).finally(() => {
+        open.delete(message);
+        if (message.first) shaking = false;
+        if (message.id !== undefined && calls.get(message.id) === message) calls.delete(message.id);
+        pump();
+      });
+      open.set(message, passed);
+    }
+    if (queue.length === 0) full = false;
+  }
+
+  /** Let a message wait its turn, or refuse it when too many do. */
+  function enqueue(message: Message): void {
+    if (queue.length >= MAX_QUEUED || queuedBytes + message.bytes > MAX_QUEUED_BYTES) {
+      const { message: text, data } = notSent("too many messages wait for the board");
+      if (!full) log("too many messages wait for the board, so no more are taken until some are done");
+      full = true;
+      if (message.id !== undefined) refuse(message.id, INTERNAL_ERROR, text, data);
+      return;
+    }
+    queue.push(message);
+    queuedBytes += message.bytes;
+    if (message.id !== undefined) calls.set(message.id, message);
+    pump();
+  }
+
   /** Take one line of the input. */
-  function take(line: Uint8Array | undefined): Promise<void> | undefined {
+  function take(line: Uint8Array | undefined): void {
     if (line === undefined) return refuse(undefined, INVALID_REQUEST, `the message is over ${MAX_LINE_BYTES} bytes, too long to look for its id`);
     let text: string;
     try {
@@ -228,14 +291,14 @@ export async function bridge(options: BridgeOptions): Promise<void> {
     } catch {
       return refuse(undefined, PARSE_ERROR, "the line is not UTF-8 text");
     }
-    if (text.trim() === "") return undefined;
+    if (text.trim() === "") return;
     const message = parsed(text);
     if (message === undefined) return refuse(undefined, PARSE_ERROR, "the line is not JSON: each message goes on a line of its own");
     if (Array.isArray(message)) {
       // MCP has none since revision 2025-06-18.
       const ids = message.filter(isRequest).map((m) => m.id);
-      const each = (ids.length > 0 ? ids : [undefined]).map((id) => refuse(id, INVALID_REQUEST, "batches are not taken: send each message on a line of its own"));
-      return Promise.all(each).then(() => {});
+      for (const id of ids.length > 0 ? ids : [undefined]) refuse(id, INVALID_REQUEST, "batches are not taken: send each message on a line of its own");
+      return;
     }
     if (!isObject(message) || (typeof message.method !== "string" && message.result === undefined && message.error === undefined) || (message.id !== undefined && !isId(message.id))) {
       const id = isObject(message) && isId(message.id) ? message.id : undefined;
@@ -245,42 +308,51 @@ export async function bridge(options: BridgeOptions): Promise<void> {
     if (line.byteLength > MAX_MESSAGE_BYTES) {
       if (id !== undefined) return refuse(id, INVALID_REQUEST, `the message is ${line.byteLength} bytes, and a board takes at most ${MAX_MESSAGE_BYTES}. Send less in one call`, { error: "too_large", limit: MAX_MESSAGE_BYTES });
       log("a message that asks for no answer was dropped: it is too large for a board");
-      return undefined;
+      return;
     }
-    if (message.method === "notifications/cancelled") cancel(message.params);
-
-    const stop = new AbortController();
-    stops.add(stop);
-    if (id !== undefined) calls.set(id, stop);
-    const passed = pass(text, message, id, handshake, stop).finally(() => {
-      stops.delete(stop);
-      if (id !== undefined && calls.get(id) === stop) calls.delete(id);
-    });
-    if (id !== undefined && message.method === "initialize") handshake = passed;
-    return passed;
+    if (message.method === "notifications/cancelled" && cancel(message.params)) return;
+    enqueue({ text, bytes: line.byteLength, id, first: id !== undefined && message.method === "initialize", stop: new AbortController() });
   }
 
   /**
    * Drop the call that the client cancels. A client no longer waits for it, so
-   * it would only take up room, and one that has not gone out yet need not. A
-   * write that the board has is made all the same. The board gets the
-   * notification too, as a closed connection cancels nothing in MCP.
+   * it would only take up room. A write that the board has is made all the
+   * same, and the board gets the notification too, as a closed connection
+   * cancels nothing in MCP. Returns true for a call that has not gone out yet:
+   * the board never hears of that one.
    */
-  function cancel(params: unknown): void {
-    if (isObject(params) && isId(params.requestId)) calls.get(params.requestId)?.abort();
+  function cancel(params: unknown): boolean {
+    const call = isObject(params) && isId(params.requestId) ? calls.get(params.requestId) : undefined;
+    if (call?.id === undefined) return false;
+    calls.delete(call.id);
+    const at = queue.indexOf(call);
+    if (at < 0) {
+      call.stop.abort();
+      return false;
+    }
+    queue.splice(at, 1);
+    queuedBytes -= call.bytes;
+    return true;
+  }
+
+  /** Wait until no message is under way, and the client has taken every answer. */
+  async function settled(): Promise<void> {
+    while (open.size > 0) await Promise.all(open.values());
+    await written;
   }
 
   for await (const line of linesOf(input)) {
-    const passed = take(line);
-    if (passed === undefined) continue;
-    const kept: Promise<void> = passed.finally(() => open.delete(kept));
-    open.add(kept);
-    while (open.size >= MAX_OPEN) await Promise.race(open);
+    take(line);
+    // Refusals cost a client nothing, so one that does not read them has to wait at some point.
+    if (refusals > MAX_QUEUED_BYTES) await written;
   }
-  await within(drainMs, Promise.all(open));
-  for (const stop of stops) stop.abort(noAnswer("the input ended before the board answered"));
+  await within(drainMs, settled());
+  if (queue.length > 0) log(`the input ended before ${queue.length} messages could be sent`);
+  const { message, data } = notSent("the input ended before its turn came");
+  for (const { id } of queue.splice(0)) if (id !== undefined) refuse(id, INTERNAL_ERROR, message, data);
+  for (const { stop } of open.keys()) stop.abort(noAnswer("the input ended before the board answered"));
   // A client that no longer reads does not keep the bridge.
-  await within(1_000, Promise.all(open));
+  await within(1_000, settled());
 }
 
 /** `text` on one line. JSON has a newline only between its parts, where a space does as well. */

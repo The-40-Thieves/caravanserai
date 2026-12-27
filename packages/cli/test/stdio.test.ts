@@ -14,7 +14,7 @@ import { createServer } from "node:net";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import ts from "typescript";
-import { bridge, MAX_MESSAGE_BYTES } from "../src/stdio/bridge";
+import { bridge, MAX_MESSAGE_BYTES, MAX_OPEN, MAX_QUEUED, MAX_QUEUED_BYTES } from "../src/stdio/bridge";
 import { boardUrl } from "../src/stdio/target";
 import { built, cleanUp, NODE, scratch } from "./run";
 
@@ -405,6 +405,176 @@ describe("messages", () => {
     expect(await b.end()).toEqual({ code: 0, rest: [], err: "" });
     expect(seen.map((s) => s.message.method)).toContain("notifications/cancelled");
   });
+});
+
+describe("while as many calls are under way as may be", () => {
+  const cancelled = (requestId: string | number) => ({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId } });
+  const hung = Array.from({ length: MAX_OPEN }, (_, i) => request(i, "hang"));
+  const ids = (messages: Json[]) => messages.map((m) => m.id);
+  /** The numbers from `from` up to, but not with, `to`. */
+  const range = (from: number, to: number) => Array.from({ length: to - from }, (_, i) => from + i);
+  const until = async (done: () => boolean) => {
+    for (const from = Date.now(); !done(); await Bun.sleep(10)) if (Date.now() - from > 20_000) throw new Error("it has not come to that in 20 seconds");
+  };
+
+  /** A server that answers a "hang" only when told to. */
+  function hanging() {
+    const release = new Map<unknown, () => void>();
+    const server = fake(async (s) => {
+      if (s.message.id === undefined) return new Response(null, { status: 202 });
+      if (s.message.method === "hang") await new Promise<void>((r) => release.set(s.message.id, r));
+      return ok(s);
+    });
+    return { ...server, release: (id: unknown) => release.get(id)!() };
+  }
+
+  /** The bridge in this process, with its limits in the test's hands. */
+  function here(url: string, drainMs = 200) {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const log: string[] = [];
+    const got: Json[] = [];
+    let text = "";
+    output.on("data", (chunk) => {
+      const lines = (text += chunk).split("\n");
+      text = lines.pop()!;
+      got.push(...lines.map((l) => JSON.parse(l) as Json));
+    });
+    const token = { remedy: "", read: () => TOKEN, again: () => undefined };
+    const over = bridge({ url: new URL(url), bearer: TOKEN, token, input, output, log: (line) => log.push(line), drainMs });
+    return {
+      got,
+      log,
+      send: (...messages: unknown[]) => void input.write(messages.map((m) => `${JSON.stringify(m)}\n`).join("")),
+      async end() {
+        input.end();
+        await over;
+      },
+    };
+  }
+
+  for (const [name, runtime] of RUNTIMES) {
+    test(`a cancel is still acted on, for a call that waits too, run by ${name}`, async () => {
+      const { url, seen } = hanging();
+      const b = start(url, { runtime });
+      await b.send(...hung, request("waits"), request("next"));
+      await until(() => seen.length === MAX_OPEN);
+      await b.send(cancelled("waits"), cancelled(0));
+      expect((await b.next()).id).toBe("next");
+      await b.send(...hung.slice(1).map((m) => cancelled(m.id)));
+      expect(await b.end()).toEqual({ code: 0, rest: [], err: "" });
+      // The board never had the call that waited, so it does not hear of it.
+      expect(ids(seen.map((s) => s.message))).not.toContain("waits");
+      const told = seen.filter((s) => s.message.method === "notifications/cancelled").map((s) => s.message.params.requestId);
+      expect(told.sort((x, y) => x - y)).toEqual(ids(hung));
+    });
+
+    test(`the end of the input is still seen, run by ${name}`, async () => {
+      // These calls are never silent for long, so only the end of the bridge stops them.
+      const { url, seen } = fake(
+        () =>
+          new Response(
+            new ReadableStream({
+              async pull(c) {
+                await Bun.sleep(500);
+                c.enqueue(new TextEncoder().encode(": comment\n\n"));
+              },
+            }),
+            { headers: { "content-type": "text/event-stream" } },
+          ),
+      );
+      const b = start(url, { runtime });
+      await b.send(...hung, request("waits"), { jsonrpc: "2.0", method: "notifications/x" }, request("too"));
+      await until(() => seen.length === MAX_OPEN);
+      const end = await Promise.race([b.end(), Bun.sleep(20_000)]);
+      if (!end) throw new Error("the bridge is still there after 20 seconds");
+      expect(end.code).toBe(0);
+      const error = new Map(end.rest.map((m) => [m.id, m.error]));
+      expect(end.rest).toHaveLength(MAX_OPEN + 2);
+      for (const id of ids(hung)) expect(error.get(id)).toMatchObject({ code: -32603, data: { error: "no_answer" } });
+      for (const id of ["waits", "too"]) expect(error.get(id)).toMatchObject({ code: -32603, message: expect.stringContaining("not sent"), data: { error: "not_sent" } });
+      expect(seen).toHaveLength(MAX_OPEN);
+    });
+  }
+
+  test("the others go out in the order they came in", async () => {
+    const { url, seen, release } = hanging();
+    const b = here(url);
+    b.send(...hung);
+    await until(() => seen.length === MAX_OPEN);
+    const later = range(100, 110);
+    b.send(...later.map((id) => request(id, "hang")));
+    for (const i of later.keys()) {
+      release(i);
+      await until(() => seen.length === MAX_OPEN + i + 1);
+    }
+    expect(ids(seen.slice(MAX_OPEN).map((s) => s.message))).toEqual(later);
+    expect(ids(b.got)).toEqual(range(0, later.length));
+    await b.end();
+  });
+
+  test("only so many wait, and each one more is refused at once", async () => {
+    const { url, seen } = hanging();
+    // While a handshake is under way, everything after it waits.
+    for (const first of [hung, [initialize("init")]]) {
+      seen.length = 0;
+      const server = first === hung ? url : fake((s) => new Promise<Response>(() => seen.push(s))).url;
+      const b = here(server);
+      b.send(...first);
+      await until(() => seen.length === first.length);
+      const waiting = range(1000, 1000 + MAX_QUEUED);
+      b.send(...waiting.map((id) => request(id)), request("over"), { jsonrpc: "2.0", method: "notifications/x" }, request("more"));
+      await until(() => b.got.length === 2);
+      expect(ids(b.got)).toEqual(["over", "more"]);
+      expect(b.got[0]).toMatchObject({ error: { code: -32603, message: expect.stringContaining("not sent"), data: { error: "not_sent" } } });
+      expect(b.log).toHaveLength(1);
+      // One that is cancelled makes room for another.
+      b.send(cancelled(1000), request("fits"), request("last"));
+      await until(() => b.got.length === 3);
+      expect(b.got[2]!.id).toBe("last");
+      await b.end();
+      expect(seen).toHaveLength(first.length);
+      expect(new Set(ids(b.got))).toEqual(new Set([...ids(first), ...waiting.slice(1), "over", "more", "fits", "last"]));
+      expect(b.got).toHaveLength(first.length + MAX_QUEUED + 3);
+    }
+  });
+
+  test("only so many bytes wait", async () => {
+    const { url, seen } = hanging();
+    const b = here(url);
+    b.send(...hung);
+    await until(() => seen.length === MAX_OPEN);
+    const large = (id: string) => {
+      const room = MAX_MESSAGE_BYTES - JSON.stringify(request(id, "ping", "")).length;
+      return request(id, "ping", "x".repeat(room));
+    };
+    const waiting = range(0, MAX_QUEUED_BYTES / MAX_MESSAGE_BYTES).map((i) => `large-${i}`);
+    b.send(...waiting.map(large), request("over"));
+    await until(() => b.got.length === 1);
+    expect(b.got[0]).toMatchObject({ id: "over", error: { data: { error: "not_sent" } } });
+    await b.end();
+    expect(ids(b.got).sort()).toEqual([...ids(hung), ...waiting, "over"].sort());
+  });
+});
+
+test("a client that reads no refusals is not read from without end either", async () => {
+  const output = new PassThrough();
+  let taken = 0;
+  const line = Buffer.from(`${JSON.stringify({ id: "x".repeat(1024 * 1024) })}\n`);
+  async function* input() {
+    for (; taken < 100; taken++) {
+      yield line;
+      await Bun.sleep(0);
+    }
+  }
+  const token = { remedy: "", read: () => TOKEN, again: () => undefined };
+  const over = bridge({ url: new URL("http://127.0.0.1:1/mcp"), bearer: TOKEN, token, input: input(), output, log: () => {} });
+  await Bun.sleep(1_000);
+  expect(taken).toBeLessThan(40);
+  let lines = 0;
+  output.on("data", (chunk: Buffer) => (lines += chunk.toString().split("\n").length - 1));
+  await over;
+  expect(lines).toBe(100);
 });
 
 describe("an answer that comes as an event stream", () => {

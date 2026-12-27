@@ -24,6 +24,9 @@ export class Failure extends Error {
 /** No answer, or one that breaks off. */
 export const noAnswer = (summary: string) => new Failure(summary, REPEAT, { error: "no_answer" });
 
+/** A call that the bridge kept to itself. */
+export const notSent = (why: string) => new Failure(`the call was not sent: ${why}`, "The board does not have it, so it can be made again later", { error: "not_sent" });
+
 /** An answer that is not an MCP answer to the call. */
 export const notAnAnswer = (status: number) =>
   new Failure("the server's answer is not an MCP answer to the call", `Check that the URL is a board's MCP URL. ${REPEAT}`, { error: "no_answer", status });
