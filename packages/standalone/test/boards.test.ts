@@ -91,6 +91,7 @@ describe.skipIf(!present)("a token accepted for one board", () => {
     ["send", { envelope: JSON.stringify(message(board, "text")) }],
     ["inbox", { board }],
     ["ready", { board }],
+    ["get_card", { board, card_id: "C1" }],
     ["ack", { board, epoch, through: 1 }],
     ["claim", { board, message_id: "k", card_id: "C1", generation: 1 }],
     ["heartbeat", { board, message_id: "h", card_id: "C1", lease_epoch: 1 }],

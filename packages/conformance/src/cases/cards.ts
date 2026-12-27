@@ -1,6 +1,6 @@
-// Section 16 items 9, 10, 11 and 13: prerequisite refusals, generation and
-// lease epoch checks, readiness, blocked cards and cascade order, and the
-// reviewer rules. Lease expiry (item 12) is cases/leases.ts.
+// Section 16 items 9, 10, 11, 13 and 23: prerequisite refusals, generation
+// and lease epoch checks, readiness, blocked cards and cascade order, the
+// reviewer rules, and get_card. Lease expiry (item 12) is cases/leases.ts.
 
 import { expect, test } from "bun:test";
 import type { Agent, BoardHandle, Call, HostDriver, Out } from "../driver";
@@ -476,5 +476,49 @@ export default function (driver: () => HostDriver): void {
     ok(await bob.call("transition", { board: b.board, message_id: "done", card_id: "T", generation: c.generation, lease_epoch: c.lease_epoch, to: "completed" }));
     await alice.close();
     await bob.close();
+  });
+
+  // ---------- item 23: get_card ----------
+
+  test("23: a card's parties, and the agents ready lists it to, read all of it", async () => {
+    const b = await driver().board();
+    const [alice, bob, carol] = [await b.agent("alice"), await b.agent("bob"), await b.agent("carol")];
+    const read = (a: Agent, id: string) => a.call("get_card", { board: b.board, card_id: id });
+    ok(await create(b, alice, "P"));
+    const body = { text: "caf\u00e9", n: 1.5, list: [null, { deep: true }] };
+    ok(await create(b, alice, "D", { reviewer: "carol", body, prerequisites: [{ card: "P", on_failure: "cancel" }] }));
+    const waiting = { id: "D", state: "submitted", generation: 1, lease_epoch: 0, owner: "alice", reviewer: "carol", title: "D", body };
+    const prerequisites = [{ card: "P", on_failure: "cancel" }];
+
+    // D waits on P: only its owner and its reviewer see it.
+    for (const party of [alice, carol]) expect(ok(await read(party, "D"))).toEqual({ ...waiting, prerequisites });
+    expect(await readyIds(b, bob)).toEqual(["P"]);
+    refused(await read(bob, "D"), "unknown_card", { card: "D" });
+
+    // Once D is ready, bob, who may claim it, sees the same.
+    await claimAnd(b, bob, "P", 1, "completed");
+    expect(await readyIds(b, bob)).toEqual(["D"]);
+    const before = (await b.dump()).receipts.length;
+    expect(ok(await read(bob, "D"))).toEqual({ ...waiting, prerequisites });
+    expect((await b.dump()).receipts).toHaveLength(before);
+
+    // Claimed, it is its parties' again, and the record has its holder.
+    const c = ok(await bob.call("claim", { board: b.board, message_id: "claim-D", card_id: "D", generation: 1 }));
+    const held = { ...waiting, state: "working", generation: c.card.generation, lease_epoch: 1, holder: "bob", lease_expires_at: expect.any(Number), prerequisites };
+    for (const party of [alice, bob, carol]) expect(ok(await read(party, "D"))).toEqual(held);
+    for (const a of [alice, bob, carol]) await a.close();
+  });
+
+  test("23: a card an agent may not see is refused exactly like one that does not exist", async () => {
+    const b = await driver().board();
+    const [alice, bob, carol] = [await b.agent("alice"), await b.agent("bob"), await b.agent("carol")];
+    const read = (a: Agent, id: string) => a.call("get_card", { board: b.board, card_id: id });
+    ok(await create(b, alice, "T1", { body: { note: "for the holder" } }));
+    ok(await bob.call("claim", { board: b.board, message_id: "claim-T1", card_id: "T1", generation: 1 }));
+    const hidden = refused(await read(carol, "T1"), "unknown_card", { card: "T1" });
+    const missing = refused(await read(carol, "T2"), "unknown_card", { card: "T2" });
+    expect(JSON.stringify(hidden)).toBe(JSON.stringify(missing).replaceAll("T2", "T1"));
+    refused(await carol.call("get_card", { board: b.board, card_id: "not a card" }), "bad_request", { path: "card_id" });
+    for (const a of [alice, bob, carol]) await a.close();
   });
 }

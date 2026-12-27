@@ -1,5 +1,5 @@
 // The MCP endpoint for the Bun host: Streamable HTTP, stateless (a server and
-// transport per request), the eight tools from tools.ts and nothing else.
+// transport per request), the nine tools from tools.ts and nothing else.
 // Authentication is the token check of spec section 14, and its agent id is
 // the sender of every call. Only the `moved` refusal comes before it.
 

@@ -380,6 +380,14 @@ where
     FakeHost { url, secret, calls }
 }
 
+fn the_card() -> Value {
+    json!({
+        "id": "T1", "state": "working", "generation": 2, "lease_epoch": 1,
+        "owner": "alice", "holder": "bob", "lease_expires_at": 5, "title": "t",
+        "body": {"n": 1}, "prerequisites": [{"card": "T0", "on_failure": "block"}],
+    })
+}
+
 fn host_answer(request: &Value) -> Value {
     match request["op"].as_str() {
         Some("query") if request["agent"] == "carol" => {
@@ -388,6 +396,7 @@ fn host_answer(request: &Value) -> Value {
         Some("query") if request["board"] != BOARD => {
             json!({"error": "wrong_board", "message": "not here", "status": 400})
         }
+        Some("query") if request["tool"] == "get_card" => json!({"ok": the_card()}),
         Some("query") => json!({"ok": {"epoch": EPOCH, "cursor": 0, "items": []}}),
         Some("forward") => {
             json!({"error": "moved", "message": "gone", "details": {"home": "https://b.example"}, "status": 409})
@@ -869,6 +878,7 @@ async fn an_acp_session_reaches_an_iroh_home_through_the_proxy() {
             "inbox",
             "ack",
             "ready",
+            "get_card",
             "claim",
             "heartbeat",
             "transition",
@@ -891,6 +901,31 @@ async fn an_acp_session_reaches_an_iroh_home_through_the_proxy() {
         json!({"limit": 5})
     );
 
+    // So does get_card, with nothing but the card's ID.
+    let args = json!({"board": BOARD, "card_id": "T1"});
+    let (_, card) = rpc(&url, &auth, call(8, "get_card", args)).await;
+    let result = &card.unwrap()["result"];
+    assert_eq!(result["structuredContent"], the_card());
+    assert_ne!(result["isError"], true);
+    {
+        let calls = host.calls.lock().unwrap();
+        let last = calls.last().unwrap();
+        assert_eq!(last["tool"], "get_card");
+        assert_eq!(last["args"], json!({"card_id": "T1"}));
+    }
+    for args in [
+        json!({"board": BOARD}),
+        json!({"board": BOARD, "card_id": 7}),
+        json!({"board": BOARD, "card_id": "a b"}),
+        // Too long for a frame, which the home would drop unanswered.
+        json!({"board": BOARD, "card_id": "x".repeat(400_000)}),
+        json!({"board": BOARD, "card_id": "T1", "limit": 1}),
+    ] {
+        let (_, bad) = rpc(&url, &auth, call(9, "get_card", args)).await;
+        let result = &bad.unwrap()["result"];
+        assert_eq!(result["structuredContent"]["error"], "bad_request");
+    }
+
     // Another board is refused here, without a call to the home.
     let calls = host.calls.lock().unwrap().len();
     let other = "01JF3Q2Z8X5V7W9Y0A1B2C3D4F";
@@ -898,6 +933,14 @@ async fn an_acp_session_reaches_an_iroh_home_through_the_proxy() {
     let result = &wrong.unwrap()["result"];
     assert_eq!(result["isError"], true);
     assert_eq!(result["structuredContent"]["error"], "wrong_board");
+    // A bad card ID comes before the board, as it does at the HTTP tools.
+    for (card_id, error) in [("a b", "bad_request"), ("T1", "wrong_board")] {
+        let args = json!({"board": other, "card_id": card_id});
+        let (_, refused) = rpc(&url, &auth, call(10, "get_card", args)).await;
+        let result = &refused.unwrap()["result"];
+        assert_eq!(result["isError"], true);
+        assert_eq!(result["structuredContent"]["error"], error);
+    }
     // A missing argument is a bad_request with its path.
     let (_, bad) = rpc(
         &url,

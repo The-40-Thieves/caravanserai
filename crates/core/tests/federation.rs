@@ -1,6 +1,6 @@
 //! Federation (spec/v1.md section 12.5): frames and their receiver checks
 //! (section 16 item 18), peer policy on `forward` (item 19) and `query`
-//! frames for `inbox`, `ack` and `ready` (item 22).
+//! frames for `inbox`, `ack`, `ready` and `get_card` (item 22).
 
 mod common;
 
@@ -220,8 +220,72 @@ fn a_query_checks_peer_policy_and_its_arguments() {
     assert_eq!(q.code, "bad_request");
     let q = query(&mut f, m.key_id(), B, QueryTool::Ack, r#"{"epoch":"x"}"#).unwrap_err();
     assert_eq!(q.code, "bad_request");
+    for args in ["{}", r#"{"card_id":7}"#, r#"{"card_id":"T1","limit":1}"#] {
+        let q = query(&mut f, m.key_id(), B, QueryTool::GetCard, args).unwrap_err();
+        assert_eq!(q.code, "bad_request", "{args}");
+    }
+    let q = query(
+        &mut f,
+        m.key_id(),
+        A,
+        QueryTool::GetCard,
+        r#"{"card_id":"T1"}"#,
+    )
+    .unwrap_err();
+    assert_eq!(q.code, "unauthenticated");
     let q = query(&mut f, m.key_id(), B, QueryTool::Home, "{}").unwrap_err();
     assert_eq!(q.code, "bad_request");
+}
+
+/// Create card `id` as alice, with `payload`, and let bob claim cards.
+fn card_for_bob(f: &mut Fixture, id: &str, payload: &str) {
+    f.host.allow(A, "@board", "card.create");
+    f.host.allow(B, "@board", "card.claim");
+    f.send(
+        A,
+        &card_env(
+            &format!("create-{id}"),
+            "card.create",
+            &format!(r#"{{"id":"{id}"}}"#),
+            payload,
+        ),
+    )
+    .receipt();
+}
+
+#[test]
+fn get_card_crosses_as_a_query_and_its_largest_answer_fits_a_frame() {
+    let mut f = messaging();
+    let (home, asker) = (machine(1), machine(2));
+    f.host.peer_allow(asker.key_id(), B);
+    // A body near the 262,144-byte envelope limit, and more prerequisites
+    // than fit with it.
+    let big = "x".repeat(261_000);
+    card_for_bob(
+        &mut f,
+        "T1",
+        &format!(r#"{{"title":"t","body":{{"text":"{big}"}}}}"#),
+    );
+    for n in 0..2_000 {
+        let row = [format!("{n:0>128}")];
+        for sql in [
+            "INSERT INTO card_edges (card, prerequisite, on_failure) VALUES ('T1', ?1, 'block')",
+            "INSERT INTO cards (id, state, generation, lease_epoch, owner, title) VALUES (?1, 'completed', 1, 0, 'alice', 't')",
+        ] {
+            f.host
+                .db
+                .execute(sql, rusqlite::params_from_iter(&row))
+                .unwrap();
+        }
+    }
+    let args = r#"{"card_id":"T1"}"#;
+    let card = query(&mut f, asker.key_id(), B, QueryTool::GetCard, args).unwrap();
+    assert_eq!(text(get(&card, &["body", "text"])).len(), big.len());
+    assert_eq!(get(&card, &["more_prerequisites"]), &Value::Bool(true));
+    let answer = answer_frame(&home, asker.key_id(), card);
+    assert!(answer.len() <= MAX_FRAME_BYTES, "{} bytes", answer.len());
+    let answer = check_frame(answer.as_bytes(), asker.key_id(), T0).unwrap();
+    verify_reply(&answer, &f.key(), Some(QueryTool::GetCard)).unwrap();
 }
 
 /// Sign an `answer` to a query for `result`, from the home to `to`.
@@ -799,7 +863,22 @@ fn an_answer_has_the_shape_of_the_tool_that_was_asked() {
         title: "t".into(),
         owner: A.into(),
     }]);
+    f.host.allow(A, "carol", "card.notify");
+    card_for_bob(
+        &mut f,
+        "T1",
+        r#"{"title":"t","reviewer":"carol","body":{}}"#,
+    );
+    let card = query(
+        &mut f,
+        asker.key_id(),
+        B,
+        QueryTool::GetCard,
+        r#"{"card_id":"T1"}"#,
+    )
+    .unwrap();
     let real = [
+        (QueryTool::GetCard, card),
         (QueryTool::Inbox, inbox),
         (QueryTool::Ack, ack),
         (QueryTool::Ready, ready),
@@ -883,6 +962,44 @@ fn a_ready_answer_stays_within_the_federation_limit() {
     let answer = answer_frame(&home, asker.key_id(), ready);
     assert!(answer.len() <= MAX_FRAME_BYTES, "{} bytes", answer.len());
     check_frame(answer.as_bytes(), asker.key_id(), T0).unwrap();
+}
+
+#[test]
+fn a_get_card_answer_has_every_member_a_card_must_and_no_other() {
+    let f = messaging();
+    let (home, asker) = (machine(1), machine(2));
+    let key = f.key();
+    let check = |result: &str| {
+        let text = answer_frame(&home, asker.key_id(), parse(result));
+        let frame = check_frame(text.as_bytes(), asker.key_id(), T0).unwrap();
+        verify_reply(&frame, &key, Some(QueryTool::GetCard))
+    };
+    let full = r#"{"id":"T1","state":"input-required","generation":2,"lease_epoch":1,"owner":"alice","reviewer":"carol","holder":"bob","lease_expires_at":5,"awaiting":"review","title":"t","body":{"a":1},"prerequisites":[{"card":"P","on_failure":"block"}],"more_prerequisites":true}"#;
+    check(full).unwrap();
+    for (from, to) in [
+        (r#""id":"T1","#, ""),
+        (r#""title":"t","#, ""),
+        (r#""lease_epoch":1,"#, ""),
+        (r#"[{"card":"P","on_failure":"block"}]"#, "{}"),
+        (r#""id":"T1""#, r#""id":"a b""#),
+        ("input-required", "paused"),
+        (r#""generation":2"#, r#""generation":0"#),
+        (r#""lease_expires_at":5"#, r#""lease_expires_at":"5""#),
+        (r#""owner":"alice""#, r#""owner":"@board""#),
+        (r#""holder":"bob""#, r#""holder":null"#),
+        (r#""awaiting":"review""#, r#""awaiting":"lunch""#),
+        (r#"{"a":1}"#, r#""text""#),
+        (r#""on_failure":"block""#, r#""on_failure":"retry""#),
+        (
+            r#""more_prerequisites":true"#,
+            r#""more_prerequisites":false"#,
+        ),
+        (r#""title":"t""#, r#""title":"t","extra":1"#),
+    ] {
+        let bad = full.replace(from, to);
+        assert_ne!(bad, full);
+        assert_eq!(check(&bad).unwrap_err().check, 8, "{bad}");
+    }
 }
 
 /// A message to bob whose envelope nests 32 deep, the most the board takes.

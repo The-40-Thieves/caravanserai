@@ -115,9 +115,19 @@ impl Card {
 
     /// `(prerequisite, on_failure)` pairs, sorted by prerequisite.
     pub fn prerequisites(host: &mut dyn Host, id: &str) -> Result<Vec<(String, String)>> {
+        // A negative LIMIT is none, and a number every host can carry exactly.
+        Card::first_prerequisites(host, id, -1)
+    }
+
+    /// The first `limit` of [`Card::prerequisites`].
+    pub fn first_prerequisites(
+        host: &mut dyn Host,
+        id: &str,
+        limit: i64,
+    ) -> Result<Vec<(String, String)>> {
         let rows = host.sql(
-            "SELECT prerequisite, on_failure FROM card_edges WHERE card = ? ORDER BY prerequisite",
-            &[id.into()],
+            "SELECT prerequisite, on_failure FROM card_edges WHERE card = ? ORDER BY prerequisite LIMIT ?",
+            &[id.into(), limit.into()],
         )?;
         Ok(rows
             .into_iter()
@@ -128,6 +138,16 @@ impl Card {
                 )
             })
             .collect())
+    }
+
+    /// Whether every prerequisite of `id` is `completed`.
+    pub fn prerequisites_done(host: &mut dyn Host, id: &str) -> Result<bool> {
+        let rows = host.sql(
+            "SELECT 1 FROM card_edges e JOIN cards c ON c.id = e.prerequisite \
+             WHERE e.card = ? AND c.state != 'completed' LIMIT 1",
+            &[id.into()],
+        )?;
+        Ok(rows.is_empty())
     }
 
     /// Prerequisites of `id` that are not `completed`, with their states.

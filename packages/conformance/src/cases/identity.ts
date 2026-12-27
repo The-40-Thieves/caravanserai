@@ -204,6 +204,7 @@ export default function (driver: () => HostDriver): void {
         ["claim", { board: b.board, message_id: "crossed-claim", card_id: "C1", generation: 1 }],
         ["inbox", { board: b.board }],
         ["ready", { board: b.board }],
+        ["get_card", { board: b.board, card_id: "C1" }],
         ["ack", { board: b.board, epoch: waiting.epoch, through: waiting.items[0].dseq }],
       ] as const) {
         const r = await tryToken(at, token, (agent) => agent.call(tool, args));

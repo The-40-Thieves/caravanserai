@@ -1,7 +1,9 @@
-//! Reads: `inbox`, `ack` and `ready` (spec/v1.md sections 9.2 and 11), and
-//! `cards`, the card view behind the outward A2A projection (section 13).
+//! Reads: `inbox`, `ack`, `ready` and `get_card` (spec/v1.md sections 9.2 and
+//! 11), and `cards`, the card view behind the outward A2A projection
+//! (section 13).
 
-use crate::envelope::{BOARD, STATES, is_agent_id};
+use crate::card::Card;
+use crate::envelope::{BOARD, STATES, is_agent_id, is_id};
 use crate::json::{canonical, n, obj, parse_stored, s};
 use crate::schema::meta;
 use crate::{Board, Host, HostError, Refusal, Result, Signer, Sql};
@@ -10,6 +12,16 @@ use caravanserai_jcs::Value;
 /// `inbox` stops once the items' canonical envelopes total this many bytes,
 /// `ready` and `cards` once the cards' titles do.
 pub const INBOX_BYTES: usize = 1_048_576;
+
+/// The most canonical bytes a `get_card` answer takes. Its title and body
+/// came in one envelope, so only prerequisites that `card.link` added can
+/// pass it: the list is cut there. The same on every path, and small enough
+/// for a federation `answer` frame (section 12.5).
+pub const CARD_BYTES: usize = crate::federation::QUERY_INBOX_BYTES;
+
+/// More prerequisites than [`CARD_BYTES`] can hold, so `get_card` reads no
+/// more: the shortest is `{"card":"x","on_failure":"block"}` and its comma.
+const CARD_PREREQUISITES: i64 = CARD_BYTES as i64 / 34 + 1;
 
 /// The bytes one inbox item's wire form adds to its envelope and receipt.
 const ITEM_OVERHEAD: usize = 64;
@@ -82,6 +94,62 @@ pub fn ready_value(cards: &[ReadyCard]) -> Value {
         })
         .collect();
     obj([("cards", Some(Value::Array(cards)))])
+}
+
+/// The whole record of one card, as `get_card` returns it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FullCard {
+    /// The record. A passed lease is already released, as in `ready`.
+    pub card: Card,
+    /// `(prerequisite, on_failure)`, by card ID as UTF-8 bytes. Of a list
+    /// too long for an answer, only the first ones, still too many for it.
+    pub prerequisites: Vec<(String, String)>,
+}
+
+impl FullCard {
+    /// The wire form, at most [`CARD_BYTES`]: `more_prerequisites` is there,
+    /// and true, only when the list was cut to fit. Fails only when the
+    /// stored body is corrupt.
+    pub fn to_value(&self) -> Result<Value> {
+        let c = &self.card;
+        let value = |prerequisites: Vec<Value>, more: bool| -> Result<Value> {
+            Ok(obj([
+                ("id", s(&c.id)),
+                ("state", s(&c.state)),
+                ("generation", n(c.generation)),
+                ("lease_epoch", n(c.lease_epoch)),
+                ("owner", s(&c.owner)),
+                ("reviewer", c.reviewer.as_deref().and_then(s)),
+                ("holder", c.holder.as_deref().and_then(s)),
+                ("lease_expires_at", c.lease_expires_at.and_then(n)),
+                ("awaiting", c.awaiting.as_deref().and_then(s)),
+                ("title", s(&c.title)),
+                ("body", c.body.as_deref().map(parse_stored).transpose()?),
+                ("prerequisites", Some(Value::Array(prerequisites))),
+                ("more_prerequisites", more.then_some(Value::Bool(true))),
+            ]))
+        };
+        let edges: Vec<Value> = self
+            .prerequisites
+            .iter()
+            .map(|(p, f)| obj([("card", s(p)), ("on_failure", s(f))]))
+            .collect();
+        // Each edge with its comma; the first one has none.
+        let sizes: Vec<usize> = edges.iter().map(|e| canonical(e).len() + 1).collect();
+        let bare = canonical(&value(Vec::new(), false)?).len();
+        if bare + sizes.iter().sum::<usize>() <= CARD_BYTES + 1 {
+            return value(edges, false);
+        }
+        let mut bytes = canonical(&value(Vec::new(), true)?).len();
+        let fit = sizes
+            .iter()
+            .take_while(|size| {
+                bytes += **size;
+                bytes <= CARD_BYTES + 1
+            })
+            .count();
+        value(edges.into_iter().take(fit).collect(), true)
+    }
 }
 
 /// One card as `cards` shows it to one agent. A passed lease is shown as
@@ -482,6 +550,45 @@ impl<S: Signer> Board<S> {
             })
             .collect();
         Ok(Cards { cards, total, more })
+    }
+
+    /// The whole record of card `id`, for its parties (owner, reviewer and
+    /// holder) and for an agent that `ready` lists it to: whoever may claim
+    /// the card now could see all of it as its holder, so it may look first.
+    /// Like `ready`, this does not ask the approval gate.
+    /// A passed lease is shown as released, as `ready` counts it, but not
+    /// expired: this only reads. A card the agent may not see is
+    /// `unknown_card`, exactly like one that does not exist.
+    pub fn get_card(&self, host: &mut dyn Host, agent: &str, id: &str) -> Result<FullCard> {
+        self.not_moved(host)?;
+        check_agent(agent)?;
+        if !is_id(id) {
+            return Err(bad_request("card_id", "card_id is not a card ID"));
+        }
+        let unknown = || Refusal::new("unknown_card", format!("no card {id}")).detail("card", id);
+        let mut card = Card::load(host, id)?.ok_or_else(unknown)?;
+        if card.lease_passed(host.now()) {
+            // As `card.expire` would leave it (section 6.6).
+            card.state = "submitted".to_owned();
+            card.generation += 1;
+            card.awaiting = None;
+            card.clear_lease();
+        }
+        let party = |a: &Option<String>| a.as_deref() == Some(agent);
+        let seen = card.owner == agent
+            || party(&card.reviewer)
+            || party(&card.holder)
+            || (card.state == "submitted"
+                && card.holder.is_none()
+                && host.edge(agent, BOARD, "card.claim")
+                && Card::prerequisites_done(host, id)?);
+        if !seen {
+            return Err(unknown().into());
+        }
+        Ok(FullCard {
+            prerequisites: Card::first_prerequisites(host, id, CARD_PREREQUISITES)?,
+            card,
+        })
     }
 
     /// Ready cards the agent may claim and does not review, by card ID as

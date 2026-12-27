@@ -7,7 +7,7 @@ The TypeScript side of the board core: the wasm loader, the board shell, the Bun
 | `@caravanserai/core` | The wasm loader and its JSON ABI. |
 | `@caravanserai/core/board` | The board shell over any synchronous SQLite store. |
 | `@caravanserai/core/host` | `BoardHost`, the Bun host: many boards, one SQLite file each. |
-| `@caravanserai/core/mcp` | The MCP endpoint (the eight tools) for the Bun host. |
+| `@caravanserai/core/mcp` | The MCP endpoint (the nine tools) for the Bun host. |
 | `@caravanserai/core/home` | `GET /boards/{board}/home`, the tokenless home record route. |
 | `@caravanserai/core/wake` | The partyline wake stream for the Bun host. |
 | `@caravanserai/core/hub` | The partyline v1 hub, shared by the Bun and Durable Object hosts. |
@@ -71,7 +71,7 @@ The wire format is the released A2A 1.0 (the protocol's latest release; there is
 
 - **Methods.** `GetTask` (by card id) and `ListTasks` (most recently updated first, then by card id; at most 100 a page, default 50; filters `status` and `contextId`). `SendMessage`, `SendStreamingMessage`, `CancelTask`, `SubscribeToTask`, the push notification methods and `GetExtendedAgentCard` are not supported by this read-only endpoint: they get `UnsupportedOperationError` (-32004) and write nothing. Other method names get -32601. Batches and notifications are refused with -32600. `statusTimestampAfter` gets -32004, because a card keeps no status timestamp.
 - **Projection.** A card is a Task: its id is the card id, its `contextId` is the board, its state is the card state in A2A 1.0 form (`working` is `TASK_STATE_WORKING`). `auth-required` and `unknown` never occur. `metadata.caravanserai` holds the board, `generation` (send it back as `card.generation` through the board's tools; A2A has no write precondition), the title and the owner. Cards have no message history or artifacts, so tasks have none.
-- **Who sees what.** An agent sees exactly what the board's read tools show it. As a party to a card (its owner, reviewer, or holder) it sees the card's record: `lease_epoch`, `reviewer`, `holder` and `awaiting` are added to the metadata. A card in its `ready` list shows only what `ready` shows. Any other card is `TaskNotFoundError`, the same as a card that does not exist. A passed lease shows as released, the way `ready` counts it.
+- **Who sees what.** An agent sees the same cards as through the board's read tools, but not all that `get_card` shows: `body`, prerequisites and `lease_expires_at` are left out. As a party to a card (its owner, reviewer, or holder) it sees the card's record: `lease_epoch`, `reviewer`, `holder` and `awaiting` are added to the metadata. A card in its `ready` list shows only what `ready` shows. Any other card is `TaskNotFoundError`, the same as a card that does not exist. A passed lease shows as released, the way `ready` counts it.
 - **Errors.** JSON-RPC errors come back with HTTP 200. A host failure is -32603 with a fixed message; the details go to `onError`. A read over the agent's read limit is -32603 too (A2A files it under system errors), with an `ErrorInfo` whose `reason` is `RATE_LIMITED` and a `RetryInfo` with how long to wait.
 - **Agent Card signing.** Optional. The board key signs receipts, home records and move exports only (spec section 8.3), so cards get a key of their own: pass `cardSigner`. It needs `locator`: a signed card never names an address taken from the request, so `a2aHandler` throws without it. The signature is a JWS (`alg` EdDSA, `typ` JOSE, your `kid`) over the RFC 8785 form of the card without `signatures` (A2A section 8.4). `verifyAgentCard` checks one.
 - **Moves and unknown boards.** A moved board answers both paths with 409 `moved` before the token check, as the MCP endpoint does. A board this host does not have gets 404 `wrong_board`.
@@ -91,7 +91,7 @@ serveFederation({ host, secret, port: 7466 });
 | `op` | Members | Runs |
 | --- | --- | --- |
 | `forward` | `machine`, `agent`, `envelope` (the envelope's JSON text) | `host.forward`: the write path, with peer policy in place of the token check |
-| `query` | `board`, `machine`, `agent`, `tool` (`inbox`, `ack` or `ready`), `args`? | `host.query`: peer policy first, then the tool; an `inbox` or `ready` answer stays within the frame limit |
+| `query` | `board`, `machine`, `agent`, `tool` (`inbox`, `ack`, `ready` or `get_card`), `args`? | `host.query`: peer policy first, then the tool; every answer stays within the frame limit |
 | `home` | `board` | `host.home`: the board's newest home record |
 
 Status 200 means the body is the board's answer (`{"ok"}`, `{"duplicate"}`, an error body or `{"host_error"}`) for the daemon's reply frame. A `host_error` has a fixed message; the details go to the `onError` option (default `console.error`). Any other status is the endpoint's own: 401 for a request that is not signed with the secret, 403 for a foreign Host header, 400 for a malformed request, 413 past the size limit.
@@ -130,7 +130,7 @@ The conventions follow Reliquary-TC's observability strip.
 | `caravanserai_wake_events_published_total` | counter | none |
 | `caravanserai_wake_events_delivered_total` | counter | none |
 | `caravanserai_wake_sockets` | gauge | none |
-| `caravanserai_mcp_requests_total` | counter | `tool` (the eight tools), `status` (ok, denied, error) |
+| `caravanserai_mcp_requests_total` | counter | `tool` (the nine tools), `status` (ok, denied, error) |
 | `caravanserai_mcp_request_duration_seconds` | histogram | `tool`; Prometheus default buckets |
 
 `denied` is a refusal in the 401, 403 or 429 class; `error` is any other refusal or a host failure. A request refused before any tool runs (no token, a bad token, a moved board) is not a tool call.

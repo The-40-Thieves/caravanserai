@@ -121,6 +121,7 @@ export default function (driver: () => HostDriver): void {
       expect(await movedHome(() => alice.call("send", message(b, "m2", "after the move")))).toBe(moved.locator);
       expect(await movedHome(() => bob.call("inbox", { board: b.board }))).toBe(moved.locator);
       expect(await movedHome(() => bob.call("ready", { board: b.board }))).toBe(moved.locator);
+      expect(await movedHome(() => bob.call("get_card", { board: b.board, card_id: "no-such-card" }))).toBe(moved.locator);
       expect(
         await movedHome(async () => {
           const carol = await b.agent("carol");

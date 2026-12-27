@@ -47,7 +47,8 @@ pub use home::{EXPORT_DOMAIN, HOME_DOMAIN};
 pub use json::{Obj, hash, obj};
 pub use locate::{HomeChoice, HomeRecord, TICKET_PREFIX, Ticket, choose_home, verify_home_record};
 pub use read::{
-    Ack, CardQuery, CardView, Cards, Inbox, InboxItem, PartyView, ReadyCard, ready_value,
+    Ack, CARD_BYTES, CardQuery, CardView, Cards, FullCard, Inbox, InboxItem, PartyView, ReadyCard,
+    ready_value,
 };
 pub use receipt::{
     Ed25519Signer, HostSigner, RECEIPT_DOMAIN, Signer, b64url, b64url_decode, verify_chain,

@@ -77,7 +77,7 @@ export interface Limits {
   cascades: Rate | null;
   /** Cascades a host writes before letting other work run. Default 10. */
   cascadeBatch: number;
-  /** `inbox`, `ready`, `ack` and A2A card reads together, per (board, agent). Default 20 per second, burst 50. */
+  /** `inbox`, `ready`, `get_card`, `ack` and A2A card reads together, per (board, agent). Default 20 per second, burst 50. */
   readsPerAgent: Rate | null;
   /** Open wake streams per (board, agent). Default 4. */
   wakeConnections: number | null;
@@ -254,7 +254,7 @@ export interface Pacer {
  * and cascade pacing. A policy carries them as `admission`.
  */
 export interface HostLimits {
-  /** Admit an `inbox`, `ready`, `ack` or A2A card read, or say how long to wait. */
+  /** Admit an `inbox`, `ready`, `get_card`, `ack` or A2A card read, or say how long to wait. */
   read(board: string, agent: string): Limited | undefined;
   /** Whether an agent with `open` wake streams on a board may open another. */
   wake(open: number): Limited | undefined;
@@ -353,7 +353,7 @@ export class Admission implements HostLimits {
     if (b && committed) b.take(this.#now());
   }
 
-  /** Admit an `inbox`, `ready`, `ack` or A2A card read, or say how long to wait. */
+  /** Admit an `inbox`, `ready`, `get_card`, `ack` or A2A card read, or say how long to wait. */
   read(board: string, agent: string): Limited | undefined {
     if (!this.#reads) return undefined;
     const now = this.#now();

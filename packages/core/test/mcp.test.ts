@@ -1,4 +1,4 @@
-// The MCP tool surface: the eight tools over Streamable HTTP on a real
+// The MCP tool surface: the nine tools over Streamable HTTP on a real
 // BoardHost, driven by the SDK's own client (which also checks every result
 // against the tool's outputSchema). Needs the release wasm build.
 
@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { BoardHost } from "../src/host";
 import text from "../../../spec/tool-text.json";
 import { mcpHandler } from "../src/mcp";
-import { callTool, serverInstructions, TOOL_DEFINITIONS, TOOL_NAMES, type ToolHost } from "../src/tools";
+import { callTool, onlyBoards, serverInstructions, TOOL_DEFINITIONS, TOOL_NAMES, type ToolHost } from "../src/tools";
 
 const WASM = new URL(
   "../../../target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm",
@@ -77,7 +77,7 @@ describe.skipIf(!present)("MCP tools over HTTP", () => {
     };
   }
 
-  test("lists exactly the eight tools, each schema standing alone", async () => {
+  test("lists exactly the nine tools, each schema standing alone", async () => {
     const c = new Client({ name: "test", version: "1" });
     await c.connect(new StreamableHTTPClientTransport(url, { requestInit: { headers: { Authorization: "Bearer tok-alice" } } }));
     const { tools } = await c.listTools();
@@ -86,8 +86,8 @@ describe.skipIf(!present)("MCP tools over HTTP", () => {
       expect(JSON.stringify(t.inputSchema)).not.toContain("$ref");
       expect(JSON.stringify(t.outputSchema)).not.toContain("$ref");
       expect(t.inputSchema.type).toBe("object");
-      // Only these two change nothing; a client may run them without asking.
-      expect(t.annotations?.readOnlyHint).toBe(["inbox", "ready"].includes(t.name));
+      // Only these three change nothing; a client may run them without asking.
+      expect(t.annotations?.readOnlyHint).toBe(["inbox", "ready", "get_card"].includes(t.name));
     }
     await c.close();
   });
@@ -159,6 +159,11 @@ describe.skipIf(!present)("MCP tools over HTTP", () => {
     // Only B is ready now.
     const ready = await bob.call("ready", { board });
     expect(ready.out.cards.map((c: Structured) => c.id)).toEqual(["B"]);
+    // get_card: bob may read the card he may claim, and not the one that waits.
+    const card = await bob.call("get_card", { board, card_id: "B" });
+    expect(card).toMatchObject({ error: false, out: { id: "B", state: "submitted", generation: 1, lease_epoch: 0, owner: "alice", prerequisites: [] } });
+    expect(await bob.call("get_card", { board, card_id: "A" })).toMatchObject({ error: true, out: { error: "unknown_card", details: { card: "A" } } });
+    expect((await alice.call("get_card", { board, card_id: "A" })).out.prerequisites).toEqual([{ card: "B", on_failure: "block" }]);
     expect(await bob.call("claim", { board, message_id: "k0", card_id: "A", generation: 2 })).toMatchObject({
       error: true,
       out: { error: "not_ready" },
@@ -195,6 +200,9 @@ describe.skipIf(!present)("MCP tools over HTTP", () => {
   test("bad inputs: bad_request for calls that never become an envelope, bad_envelope for ones that do", async () => {
     const alice = await client("tok-alice");
     expect(await alice.call("inbox", { board, limit: 0 })).toMatchObject({ error: true, out: { error: "bad_request", details: { path: "limit" } } });
+    for (const args of [{ board }, { board, card_id: 7 }, { board, card_id: "" }, { board, card_id: "a b" }, { board, card_id: "x".repeat(129) }, { board, card_id: "T1\n" }]) {
+      expect(await alice.call("get_card", args)).toMatchObject({ error: true, out: { error: "bad_request", details: { path: "card_id" } } });
+    }
     expect(await alice.call("inbox", { board, cursor: 3 })).toMatchObject({ error: true, out: { error: "bad_request", details: { path: "cursor" } } });
     expect(await alice.call("claim", { board, card_id: "A", generation: 1 })).toMatchObject({
       error: true,
@@ -260,7 +268,7 @@ describe("MCP handler", () => {
     const errors: unknown[] = [];
     const fail = async () => ({ host_error: "disk full at /srv/boards/x.sqlite" });
     const handle = mcpHandler({
-      host: { send: fail, inbox: fail, ack: fail, ready: fail },
+      host: { send: fail, inbox: fail, ack: fail, ready: fail, getCard: fail },
       authenticate: () => "alice",
       onError: (e, during) => errors.push([String(e), during]),
     });
@@ -287,6 +295,7 @@ describe("tool layer", () => {
       inbox: async () => ({ ok: {} }),
       ack: async () => ({ ok: {} }),
       ready: async () => ({ ok: {} }),
+      getCard: async () => ({ ok: {} }),
     };
     return { host, sent };
   }
@@ -306,12 +315,35 @@ describe("tool layer", () => {
     ]);
   });
 
+  test("get_card refuses a bad card ID without a call to the host, which would spend a read", async () => {
+    const asked: string[] = [];
+    const host: ToolHost = { ...recorder().host, getCard: async (_board, _agent, card) => (asked.push(card), { ok: {} }) };
+    for (const card_id of ["", "a b", "x".repeat(129), "T1\n", "\ud800", "\u00e9"]) {
+      expect(await callTool(host, "bob", "get_card", { board: "B", card_id })).toMatchObject({
+        isError: true,
+        structuredContent: { error: "bad_request", details: { path: "card_id" } },
+      });
+    }
+    expect(asked).toEqual([]);
+    for (const card_id of ["x".repeat(128), "a.b_c:d-1"]) await callTool(host, "bob", "get_card", { board: "B", card_id });
+    expect(asked).toEqual(["x".repeat(128), "a.b_c:d-1"]);
+    // A bad ID comes before a board this handler does not serve, as at the daemon.
+    for (const [card_id, error] of [["a b", "bad_request"], ["T1", "wrong_board"]]) {
+      expect(await callTool(onlyBoards(host, ["A"]), "bob", "get_card", { board: "B", card_id })).toMatchObject({
+        isError: true,
+        structuredContent: { error },
+      });
+    }
+    expect(asked).toHaveLength(2);
+  });
+
   test("a host failure throws instead of posing as a refusal", async () => {
     const host: ToolHost = {
       send: async () => ({ host_error: "disk full" }),
       inbox: async () => ({ host_error: "disk full" }),
       ack: async () => ({}),
       ready: async () => ({}),
+      getCard: async () => ({}),
     };
     await expect(callTool(host, "a", "inbox", { board: "B" })).rejects.toThrow("disk full");
     await expect(callTool(host, "a", "claim", { board: "B", message_id: "m", card_id: "C", generation: 1 })).rejects.toThrow("disk full");
@@ -322,7 +354,7 @@ describe("tool layer", () => {
   });
 
   test("tool definitions match the spec's tool list", () => {
-    expect(TOOL_DEFINITIONS.map((t) => t.name)).toEqual(["send", "inbox", "ack", "ready", "claim", "heartbeat", "transition", "link"]);
+    expect(TOOL_DEFINITIONS.map((t) => t.name)).toEqual(["send", "inbox", "ack", "ready", "get_card", "claim", "heartbeat", "transition", "link"]);
   });
 
   // Claude Code before 2.1.296 cuts server instructions and tool descriptions at 2,048 characters each.

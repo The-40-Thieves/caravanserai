@@ -168,10 +168,17 @@ export default function (driver: () => HostDriver): void {
     expect(await readyIds(b, carol)).not.toContain("T");
 
     await b.knobs({ offset_ms: PAST });
+    // get_card shows the passed lease as released. It reads first, so that the
+    // host has had no call yet that would expire it. That reading commits no
+    // expiry is checked in crates/core/tests/cards.rs.
+    const seen = (await carol.call("get_card", { board: b.board, card_id: "T" })).out;
+    expect(seen).toEqual({ id: "T", state: "submitted", generation: expect.any(Number), lease_epoch: 1, owner: "alice", title: "T", prerequisites: [] });
     const ready = await carol.call("ready", { board: b.board });
     expect(ready.error).toBe(false);
     const listed = ready.out.cards.find((c: { id: string }) => c.id === "T");
     expect(listed).toMatchObject({ id: "T", title: "T", owner: "alice" });
+    expect(listed.generation).toBe(seen.generation);
+    for (const who of [alice, bob]) expect((await who.call("get_card", { board: b.board, card_id: "T" })).out).toEqual(seen);
     const claimed = await claim(b, carol, "T", listed.generation, LEASE);
     expect(claimed.card).toMatchObject({ id: "T", lease_epoch: 2 });
     const expired = expiries(rows(await b.dump()), "T");

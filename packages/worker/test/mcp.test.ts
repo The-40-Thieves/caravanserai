@@ -14,7 +14,7 @@ describe("toolServer", () => {
     const fail = async () => {
       throw new HostFailure("SQLITE_CORRUPT at /var/do/board.sqlite");
     };
-    const host = { send: fail, inbox: fail, ack: fail, ready: fail } as unknown as ToolHost;
+    const host = { send: fail, inbox: fail, ack: fail, ready: fail, getCard: fail } as unknown as ToolHost;
     const authInfo = { token: "t", clientId: "c", scopes: [], extra: { agent: "bob", board: BOARD } };
     const server = toolServer(host, authInfo, { name: "test", version: "0" });
     const [clientEnd, serverEnd] = InMemoryTransport.createLinkedPair();

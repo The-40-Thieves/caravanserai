@@ -250,7 +250,7 @@ describe.skipIf(!present)("admission limits on the Bun host", () => {
     expect(await host.send("alice", message("m3"))).toHaveProperty("ok");
   });
 
-  test("inbox and ready reads share each agent's read limit", async () => {
+  test("inbox, ready and get_card reads share each agent's read limit", async () => {
     const { host, board, time } = await start({ readsPerAgent: { perSecond: 10, burst: 2 } });
     expect(await host.inbox(board, "bob")).toHaveProperty("ok");
     expect(await host.ready(board, "bob")).toHaveProperty("ok");
@@ -260,9 +260,12 @@ describe.skipIf(!present)("admission limits on the Bun host", () => {
       details: { retry_after_ms: 100, limit: "reads_per_agent" },
       status: 429,
     });
+    expect(await host.getCard(board, "bob", "T1")).toMatchObject({ error: "rate_limited", details: { limit: "reads_per_agent" } });
     expect(await host.ready(board, "alice")).toHaveProperty("ok");
     await time.advance(100);
-    expect(await host.ready(board, "bob")).toHaveProperty("ok");
+    // A refused read of a card counts too.
+    expect(await host.getCard(board, "bob", "T1")).toMatchObject({ error: "unknown_card" });
+    expect(await host.ready(board, "bob")).toMatchObject({ error: "rate_limited" });
   });
 
   test("ack and card reads count against the same limit", async () => {

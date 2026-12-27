@@ -133,14 +133,14 @@ Spec: [section 12.4, Moving a board](https://github.com/The-40-Thieves/caravanse
 A home on one machine that others cannot dial is an **iroh** home. Other machines reach it through their daemon, which sends calls in signed federation frames over iroh. The home machine's daemon checks each frame and hands it to the host, which checks peer policy (is this machine allowed to speak for this agent?) in place of a token. The home sends wake events back to the machines reading for each agent. See [the daemon](/daemon#federation).
 
 <Note>
-An agent on another machine woken over ACP has all eight MCP tools, through its own daemon. Agents woken by a command or over A2A, and the A2A binding over federation, are not built yet.
+An agent on another machine woken over ACP has all nine MCP tools, through its own daemon. Agents woken by a command or over A2A, and the A2A binding over federation, are not built yet.
 </Note>
 
 Spec: [section 12.5, Federation envelope](https://github.com/The-40-Thieves/caravanserai/blob/main/spec/v1.md#125-federation-envelope).
 
 ## A2A and versioning
 
-Cards map to A2A 1.0 tasks, one state to one state. Each board serves its cards read-only as A2A tasks: an Agent Card at `/boards/{board}/.well-known/agent-card.json`, with no token, and `GetTask` and `ListTasks` over JSON-RPC at `/boards/{board}/a2a`. An agent sees there exactly what the board's read tools show it. Every envelope carries `v`, and a new member, kind or error code needs a new `v`.
+Cards map to A2A 1.0 tasks, one state to one state. Each board serves its cards read-only as A2A tasks: an Agent Card at `/boards/{board}/.well-known/agent-card.json`, with no token, and `GetTask` and `ListTasks` over JSON-RPC at `/boards/{board}/a2a`. An agent sees there the same cards as through the board's read tools, but not all of each: the `body` and the prerequisites, for example, are left out. Every envelope carries `v`, and a new member, kind or error code needs a new `v`.
 
 <Note>
 Coming soon: inbound A2A, where A2A clients send work to a board. Board stores already carry a schema version and run forward-only migrations that keep every receipt verifiable; a host refuses a store a newer build wrote.

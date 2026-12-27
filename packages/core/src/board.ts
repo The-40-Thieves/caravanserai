@@ -300,9 +300,9 @@ export class Board {
   }
 
   /**
-   * Serve a federated `query` frame: `inbox`, `ack` or `ready` for
-   * `agent`, asked by machine `machine`. Peer policy runs first, and an
-   * `inbox` or `ready` answer stays within the frame limit.
+   * Serve a federated `query` frame: `inbox`, `ack`, `ready` or `get_card`
+   * for `agent`, asked by machine `machine`. Peer policy runs first, and
+   * every answer stays within the frame limit.
    */
   query(machine: string, agent: string, tool: string, args: Json = {}): Json {
     return this.write({ op: "query", machine, agent, tool, args });

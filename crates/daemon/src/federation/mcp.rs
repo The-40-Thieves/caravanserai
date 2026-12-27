@@ -6,11 +6,11 @@
 //! endpoint this machine can reach, and the agent has no token there, so the
 //! daemon terminates MCP itself. [`IrohMcp`] answers `initialize`, `ping`,
 //! `tools/list` and `tools/call` for one agent on one board, with the same
-//! eight tools, schemas and results as `packages/core/src/tools.ts`:
+//! nine tools, schemas and results as `packages/core/src/tools.ts`:
 //!
 //! * `send` and the card tools (`claim`, `heartbeat`, `transition`, `link`)
 //!   are `forward` frames carrying the envelope the home's tool would build.
-//! * `inbox`, `ack` and `ready` are `query` frames.
+//! * `inbox`, `ack`, `ready` and `get_card` are `query` frames.
 //!
 //! The home checks peer policy for this machine and the agent instead of a
 //! token. A call naming another board is refused with `wrong_board`. A home
@@ -24,7 +24,7 @@
 use std::sync::OnceLock;
 
 use caravanserai_core::federation::QueryTool;
-use caravanserai_core::jcs;
+use caravanserai_core::{is_id, jcs};
 use serde_json::{Map, Value, json};
 
 use super::client::IrohBoardApi;
@@ -37,11 +37,12 @@ use crate::store::Store;
 pub const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 /// The tool names, in the order `tools.ts` lists them.
-pub const TOOL_NAMES: [&str; 8] = [
+pub const TOOL_NAMES: [&str; 9] = [
     "send",
     "inbox",
     "ack",
     "ready",
+    "get_card",
     "claim",
     "heartbeat",
     "transition",
@@ -75,6 +76,7 @@ fn keys(tool: &str) -> (&'static [&'static str], &'static [&'static str]) {
     match tool {
         "send" => (&["envelope"], &[]),
         "inbox" | "ready" => (&["board"], &["limit"]),
+        "get_card" => (&["board", "card_id"], &[]),
         "ack" => (&["board", "epoch", "through"], &[]),
         "claim" => (
             &["board", "message_id", "card_id", "generation"],
@@ -225,7 +227,7 @@ fn build_tools() -> Result<Value, String> {
     Ok(Value::Array(out))
 }
 
-/// The eight tool definitions, with the spec's schemas inlined.
+/// The nine tool definitions, with the spec's schemas inlined.
 pub fn tool_definitions() -> &'static Value {
     static TOOLS: OnceLock<Value> = OnceLock::new();
     TOOLS.get_or_init(|| {
@@ -465,6 +467,12 @@ impl IrohMcp {
         {
             return bad_request("limit", "limit must be an integer from 1 to 200");
         }
+        // Checked here too: the home drops a frame that is too long, and would
+        // leave this call without its bad_request. Before the board, as the
+        // HTTP tools do it.
+        if name == "get_card" && !args["card_id"].as_str().is_some_and(is_id) {
+            return bad_request("card_id", "card_id is not a card ID");
+        }
         let board = args.get("board").and_then(Value::as_str).unwrap_or("");
         if name != "send" && board != self.api.board() {
             return self.wrong_board(board);
@@ -492,6 +500,10 @@ impl IrohMcp {
             "send" => self.send(&args["envelope"]).await,
             "inbox" => self.inbox(pick(args, &["limit"])).await,
             "ready" => self.query(QueryTool::Ready, pick(args, &["limit"])).await,
+            "get_card" => {
+                self.query(QueryTool::GetCard, pick(args, &["card_id"]))
+                    .await
+            }
             "ack" => {
                 if !args["epoch"].is_string() {
                     return bad_request("epoch", "epoch must be a string");
@@ -617,7 +629,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_eight_tools_inline_the_spec_schemas() {
+    fn the_nine_tools_inline_the_spec_schemas() {
         let tools = tool_definitions().as_array().unwrap();
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names, TOOL_NAMES);
@@ -634,7 +646,8 @@ mod tests {
             );
             assert_eq!(t["outputSchema"]["anyOf"].as_array().unwrap().len(), 2);
         }
-        let claim = &tools[4]["inputSchema"]["required"];
+        let claim =
+            &tools.iter().find(|t| t["name"] == "claim").unwrap()["inputSchema"]["required"];
         assert_eq!(
             claim,
             &json!(["board", "message_id", "card_id", "generation"])

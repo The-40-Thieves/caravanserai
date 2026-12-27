@@ -1,4 +1,4 @@
-// The eight MCP tools of spec section 11, independent of any transport: the
+// The nine MCP tools of spec section 11, independent of any transport: the
 // tool list (names, descriptions and annotations from spec/tool-text.json,
 // JSON Schemas from spec/schemas), the server instructions, and one call
 // function that turns tool arguments into board calls. A transport
@@ -22,6 +22,7 @@ export interface ToolHost {
   inbox(board: string, agent: string, limit?: number): Promise<Json>;
   ack(board: string, agent: string, epoch: string, through: number): Promise<Json>;
   ready(board: string, agent: string, limit?: number): Promise<Json>;
+  getCard(board: string, agent: string, card: string): Promise<Json>;
   /**
    * The new home's locator if `board` has moved away from this host
    * (section 12.4), else undefined. Optional: a transport that can ask
@@ -71,6 +72,7 @@ export function onlyBoards(host: ToolHost, boards: readonly string[]): ToolHost 
     inbox: (board, agent, limit) => on(board, () => host.inbox(board, agent, limit)),
     ack: (board, agent, epoch, through) => on(board, () => host.ack(board, agent, epoch, through)),
     ready: (board, agent, limit) => on(board, () => host.ready(board, agent, limit)),
+    getCard: (board, agent, card) => on(board, () => host.getCard(board, agent, card)),
     ...(host.telemetry && { telemetry: host.telemetry }),
   };
 }
@@ -101,7 +103,7 @@ export interface ToolDefinition {
   outputSchema: Json;
 }
 
-export const TOOL_NAMES = ["send", "inbox", "ack", "ready", "claim", "heartbeat", "transition", "link"] as const;
+export const TOOL_NAMES = ["send", "inbox", "ack", "ready", "get_card", "claim", "heartbeat", "transition", "link"] as const;
 export type ToolName = (typeof TOOL_NAMES)[number];
 
 /** Thrown for a host failure, which is not a protocol refusal: transports report it as an internal error. */
@@ -168,7 +170,7 @@ export function serverInstructions(agent: string, board?: string): string {
 const ERROR_SCHEMA = inline(error, "error.schema.json") as Json;
 
 /**
- * The eight tools, with their spec schemas inlined. A refusal also comes back
+ * The nine tools, with their spec schemas inlined. A refusal also comes back
  * as structuredContent (the error object), and MCP clients check every
  * structuredContent against outputSchema, so the advertised outputSchema is
  * the tool's output or the error object.
@@ -189,6 +191,7 @@ const KEYS: Record<ToolName, { required: string[]; optional: string[] }> = {
   inbox: { required: ["board"], optional: ["limit"] },
   ack: { required: ["board", "epoch", "through"], optional: [] },
   ready: { required: ["board"], optional: ["limit"] },
+  get_card: { required: ["board", "card_id"], optional: [] },
   claim: { required: ["board", "message_id", "card_id", "generation"], optional: ["lease_ms"] },
   heartbeat: { required: ["board", "message_id", "card_id", "lease_epoch"], optional: ["lease_ms"] },
   transition: { required: ["board", "message_id", "card_id", "generation", "to"], optional: ["lease_epoch", "awaiting", "reason"] },
@@ -225,6 +228,9 @@ function plain(res: Json): ToolResult {
   if ("ok" in res && res.ok !== null && typeof res.ok === "object") return { structuredContent: res.ok as Json };
   throw new HostFailure(typeof res.host_error === "string" ? res.host_error : `unexpected board response: ${JSON.stringify(res)}`);
 }
+
+/** A card ID (spec section 2), as the core's `is_id` checks it. */
+const CARD_ID = /^[A-Za-z0-9._:-]{1,128}$/;
 
 /** Copy only the members that were given: the spec never fills a default. */
 function pick(args: Json, names: string[]): Json {
@@ -282,6 +288,10 @@ async function runTool(host: ToolHost, agent: string, name: string, rawArgs: unk
       return plain(await host.inbox(board, agent, args.limit as number | undefined));
     case "ready":
       return plain(await host.ready(board, agent, args.limit as number | undefined));
+    case "get_card":
+      // Checked before the host, so that a bad ID spends none of the agent's reads.
+      if (typeof args.card_id !== "string" || !CARD_ID.test(args.card_id)) return badRequest("card_id", "card_id is not a card ID");
+      return plain(await host.getCard(board, agent, args.card_id));
     case "ack": {
       if (typeof args.epoch !== "string") return badRequest("epoch", "epoch must be a string");
       if (!isInt(args.through) || args.through < 0) return badRequest("through", "through must be a non-negative integer");

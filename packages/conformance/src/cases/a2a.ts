@@ -137,7 +137,7 @@ export default function (driver: () => HostDriver): void {
     });
   });
 
-  test("a2a: an agent sees exactly what the read tools show it, and an unseen task is not found", async () => {
+  test("a2a: an agent sees the cards the read tools show it, and an unseen task is not found", async () => {
     const b = await driver().board();
     await withAgents(b, ["alice", "bob"], async ([alice, bob]) => {
       ok(await alice!.call("send", create(b, "T1")));
