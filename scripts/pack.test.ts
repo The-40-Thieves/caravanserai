@@ -15,6 +15,12 @@ test("do not manufacture or silently change missing or inconsistent license meta
   expect(() => publishedManifest("core", { ...source, license: "MIT" }, {})).toThrow("license metadata");
 });
 
+test("the command line package is not published yet", async () => {
+  expect(PACKAGES as readonly string[]).not.toContain("cli");
+  expect(await Bun.file(new URL("../packages/cli/package.json", import.meta.url)).json()).toMatchObject({ private: true });
+  expect((await Bun.file(new URL("../tsconfig.pack.json", import.meta.url)).json()).include).not.toContain("packages/cli/src");
+});
+
 test("a package holds the root LICENSE and NOTICE unchanged", () => {
   const work = mkdtempSync(join(tmpdir(), "cvs-legal-"));
   try {

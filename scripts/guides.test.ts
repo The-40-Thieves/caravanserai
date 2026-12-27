@@ -3,18 +3,23 @@
 // to save it, at the repository root. The workflow page's calls must run, in
 // the page's order, and get the answers it shows, and the connect page's
 // program must work a board. Those two need the release wasm build. The connect
-// page's client configs must parse, and none may hold a token.
+// page's client configs must parse, and none may hold a token. The command line
+// page must show commands, options and files that the command takes.
 
 import { BoardHost } from "@caravanserai/core/host";
 import { mcpHandler } from "@caravanserai/core/mcp";
 import { callTool } from "@caravanserai/core/tools";
-import { loadConfig, standalonePolicy } from "@caravanserai/standalone";
+import { loadConfig, loadTokens, standalonePolicy } from "@caravanserai/standalone";
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import ts from "typescript";
 import { parse as parseYaml } from "yaml";
+import { parse as parseArgs } from "../packages/cli/src/args";
+import { STARTER_POLICY } from "../packages/cli/src/commands/init";
+import { COMMANDS } from "../packages/cli/src/main";
+import { parseSettings } from "../packages/cli/src/setup";
 
 const ROOT = resolve(import.meta.dir, "..");
 
@@ -53,6 +58,34 @@ describe("the programs in the guides", () => {
       expect(check(code, name, config, types)).toEqual([]);
     }, 120_000);
   }
+});
+
+describe("the command line page", () => {
+  const read = (page: string) => readFileSync(join(ROOT, page), "utf8").replaceAll("\r\n", "\n");
+  const page = read("docs/cli.mdx");
+  const block = (text: string, title: string) => new RegExp(`^ *\`\`\`json ${title}\\n([\\s\\S]*?)^ *\`\`\`$`, "m").exec(text)![1]!;
+
+  test("shows only commands that the command takes, and each of them", () => {
+    const shown = [...page.matchAll(/^ *bun packages\/cli\/src\/main\.ts (\S+)(.*)$/gm)];
+    for (const [, name, rest] of shown) {
+      const command = COMMANDS.find((c) => c.name === name);
+      if (!command) throw new Error(`there is no command ${name}`);
+      expect(parseArgs(command, rest!.split(" ").filter(Boolean))).not.toBe("help");
+    }
+    expect([...new Set(shown.map((m) => m[1]!))].sort()).toEqual(COMMANDS.map((c) => c.name).sort());
+  });
+
+  test("lists every option", () => {
+    const listed = [...page.matchAll(/^\| `(\w+)` \| `--(\w+)[^`]*` \|/gm)].map((m) => `${m[1]} ${m[2]}`);
+    expect(listed).toEqual(COMMANDS.flatMap((c) => Object.keys(c.options).map((option) => `${c.name} ${option}`)));
+  });
+
+  test("shows files that load, and the policy that init writes is the Bun guide's", () => {
+    expect(parseSettings(block(page, "server.json"))).toEqual({ url: "https://boards.example.com" });
+    expect(loadTokens(block(page, "tokens.json").replace(/<[^>]+>/, "0".repeat(64)))).toMatchObject([{ agent: "alice" }]);
+    const guide = /Save it as `board\.json`:\n *```json\n([\s\S]*?)^ *```$/m.exec(read("docs/hosts/bun.mdx"))![1]!;
+    expect(loadConfig(guide)).toEqual(STARTER_POLICY);
+  });
 });
 
 describe("the client setups on the connect page", () => {

@@ -5,6 +5,8 @@ description: "Serve boards from one Bun process: MCP tools, the home route and t
 
 The Bun host, `BoardHost` in `@caravanserai/core/host`, serves many boards from one process. Each board is one SQLite file and one instance of the wasm core. Writes to a board run one at a time, and lease expiry survives restarts.
 
+To run one without writing a server, use [the command line](/cli). This page is for a server of your own.
+
 If you update a host that has boards already, read [Upgrading](/upgrading) first.
 
 ## Requirements
