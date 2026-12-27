@@ -10,12 +10,13 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { afterEach, describe, expect, spyOn, setDefaultTimeout, test } from "bun:test";
 import { chmodSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
 import type { IncomingMessage } from "node:http";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import ts from "typescript";
-import { bridge, MAX_CANCEL_BYTES, MAX_MESSAGE_BYTES, MAX_OPEN, MAX_QUEUED, MAX_QUEUED_BYTES } from "../src/stdio/bridge";
+import { bridge, MAX_CANCEL_BYTES, MAX_ID_BYTES, MAX_MESSAGE_BYTES, MAX_OPEN, MAX_QUEUED, MAX_QUEUED_BYTES, MAX_UNREAD_BYTES, Unread } from "../src/stdio/bridge";
 import { eventsOf } from "../src/stdio/http";
 import { boardUrl } from "../src/stdio/target";
 import { NODE, NODE_PROXIES, withoutNodeWarning } from "./node";
@@ -382,6 +383,8 @@ describe("messages", () => {
     await refused('{"jsonrpc":"2.0","id":4}', -32600, 4);
     await refused(JSON.stringify([request(5), { jsonrpc: "2.0", method: "x" }, request("six")]), -32600, 5, "six");
     await refused("[]", -32600, undefined);
+    const long = `${"é".repeat(MAX_ID_BYTES / 2)}x`;
+    await refused(JSON.stringify(request(long)), -32600, long);
     // Too long to look for an id in.
     await refused("x".repeat(9 * MAX_MESSAGE_BYTES), -32600, undefined);
     await b.send(request(7));
@@ -608,99 +611,183 @@ describe("while as many calls are under way as may be", () => {
   });
 });
 
-test.each(["x", "語"])("a client that reads no refusals is not read from without end either, with ids of %s", async (letter) => {
-  const output = new PassThrough();
-  let taken = 0;
-  const line = Buffer.from(`${JSON.stringify({ id: letter.repeat((1024 * 1024) / Buffer.byteLength(letter)) })}\n`);
-  async function* input() {
-    for (; taken < 100; taken++) {
+describe("a client that does not read", () => {
+  const token = { remedy: "", read: () => TOKEN, again: () => undefined };
+  const nowhere = new URL("http://127.0.0.1:1/mcp");
+  /** An output that nobody reads until `read` is called, which returns the lines so far from then on. */
+  function unread() {
+    const output = new PassThrough();
+    let text = "";
+    return {
+      output,
+      read: () => {
+        output.on("data", (chunk) => (text += chunk));
+        return () => text.split("\n").slice(0, -1);
+      },
+    };
+  }
+
+  test.each(["x", "語"])("ends the bridge when it leaves too many errors, with ids of %s", async (letter) => {
+    const line = Buffer.from(`${JSON.stringify({ id: letter.repeat((1024 * 1024) / Buffer.byteLength(letter)) })}\n`);
+    for (const reads of [false, true]) {
+      let taken = 0;
+      async function* input() {
+        for (; taken < 100; taken++) {
+          yield line;
+          await Bun.sleep(0);
+        }
+      }
+      const { output, read } = unread();
+      const lines = reads ? read() : undefined;
+      const over = bridge({ url: nowhere, bearer: TOKEN, token, input: input(), output, log: () => {} });
+      if (reads) {
+        await over;
+        await Bun.sleep(50);
+        expect(lines!()).toHaveLength(100);
+      } else {
+        expect(await over.catch((e) => e)).toBeInstanceOf(Unread);
+        expect(taken).toBeLessThan(40);
+      }
+    }
+  });
+
+  test("ends it with one large batch as well", async () => {
+    const batch = (count: number) => Buffer.from(`[${range(count).map((id) => `{"method":"","id":${id}}`).join()}]\n`);
+    async function* input(line: Buffer) {
       yield line;
-      await Bun.sleep(0);
     }
-  }
-  const token = { remedy: "", read: () => TOKEN, again: () => undefined };
-  const over = bridge({ url: new URL("http://127.0.0.1:1/mcp"), bearer: TOKEN, token, input: input(), output, log: () => {} });
-  await Bun.sleep(1_000);
-  expect(taken).toBeLessThan(40);
-  let lines = 0;
-  output.on("data", (chunk: Buffer) => (lines += chunk.toString().split("\n").length - 1));
-  await over;
-  expect(lines).toBe(100);
-});
-
-test("nor is a client that reads nothing and cancels call after call", async () => {
-  const output = new PassThrough();
-  const progress = `data: ${JSON.stringify({ jsonrpc: "2.0", method: "notifications/progress", params: { text: "x".repeat(1024 * 1024) } })}\n\n`;
-  let asked = 0;
-  const { url } = fake(({ message }) => {
-    if (message.id === undefined) return new Response(null, { status: 202 });
-    asked++;
-    return new Response(new ReadableStream({ start: (c) => c.enqueue(new TextEncoder().encode(progress)) }), { headers: { "content-type": "text/event-stream" } });
+    // Each refusal is made by one call.
+    const made = spyOn(JSON, "stringify");
+    const over = await bridge({ url: nowhere, bearer: TOKEN, token, input: input(batch(400_000)), output: unread().output, log: () => {} }).catch((e) => e);
+    const bytes = made.mock.calls.length * JSON.stringify(made.mock.calls[0]![0]).length;
+    made.mockRestore();
+    expect(over).toBeInstanceOf(Unread);
+    expect(bytes).toBeGreaterThan(MAX_UNREAD_BYTES / 2);
+    expect(bytes).toBeLessThan(MAX_UNREAD_BYTES * 1.1);
+    const { output, read } = unread();
+    const lines = read();
+    await bridge({ url: nowhere, bearer: TOKEN, token, input: input(batch(100_000)), output, log: () => {} });
+    await Bun.sleep(50);
+    expect(lines()).toHaveLength(100_000);
   });
-  let taken = 0;
-  async function* input() {
-    for (; taken < 60; taken++) {
-      yield Buffer.from(`${JSON.stringify(request(taken))}\n`);
-      while (asked === taken) await Bun.sleep(1);
-      await Bun.sleep(30);
-      yield Buffer.from(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: taken } })}\n`);
-    }
-  }
-  const token = { remedy: "", read: () => TOKEN, again: () => undefined };
-  const over = bridge({ url: new URL(url), bearer: TOKEN, token, input: input(), output, log: () => {} });
-  for (let at = -1; at !== taken; await Bun.sleep(1_000)) at = taken;
-  expect(taken).toBeGreaterThan(20);
-  expect(taken).toBeLessThan(40);
-  let lines = 0;
-  output.on("data", (chunk: Buffer) => {
-    for (const byte of chunk) if (byte === 0x0a) lines++;
-  });
-  await over;
-  expect(lines).toBe(60);
-}, 20_000);
 
-test("the refusal of one large batch waits for the client as well", async () => {
-  const output = new PassThrough();
-  // Each refusal is made by one call.
-  const made = spyOn(JSON, "stringify");
-  const count = 400_000;
-  const line = Buffer.from(`[${Array.from({ length: count }, (_, id) => `{"method":"","id":${id}}`).join()}]\n`);
-  async function* input() {
-    yield line;
-  }
-  const token = { remedy: "", read: () => TOKEN, again: () => undefined };
-  const over = bridge({ url: new URL("http://127.0.0.1:1/mcp"), bearer: TOKEN, token, input: input(), output, log: () => {} });
-  await Bun.sleep(1_000);
-  const bytes = made.mock.calls.length * JSON.stringify(made.mock.calls[0]![0]).length;
-  made.mockRestore();
-  expect(bytes).toBeGreaterThan(MAX_QUEUED_BYTES / 2);
-  expect(bytes).toBeLessThan(MAX_QUEUED_BYTES * 1.1);
-  let lines = 0;
-  output.on("data", (chunk: Buffer) => {
-    for (const byte of chunk) if (byte === 0x0a) lines++;
-  });
-  await over;
-  expect(lines).toBe(count);
-});
-
-test("the end of the input is seen while a client that reads nothing has to wait", async () => {
-  const refused = Buffer.from(`${JSON.stringify({ id: "x".repeat(MAX_MESSAGE_BYTES) })}\n`);
-  const count = MAX_QUEUED_BYTES / MAX_MESSAGE_BYTES;
-  const batch = Buffer.from(`[${Array.from({ length: 400_000 }, (_, id) => `{"method":"","id":${id}}`).join()}]\n`);
-  const after = Buffer.from(`${JSON.stringify(request("after"))}\n`);
-  for (const lines of [[...Array<Buffer>(count).fill(refused), after], [batch, after]]) {
+  test("leaves nothing behind of the calls it cancels", async () => {
+    const progress = `data: ${JSON.stringify({ jsonrpc: "2.0", method: "notifications/progress", params: { text: "x".repeat(1024 * 1024) } })}\n\n`;
+    const answer = `data: ${JSON.stringify({ jsonrpc: "2.0", id: "last", result: {} })}\n\n`;
+    const { url, seen } = fake(({ message }) => {
+      if (message.id === undefined) return new Response(null, { status: 202 });
+      return new Response(new ReadableStream({ start: (c) => c.enqueue(new TextEncoder().encode(message.id === "last" ? answer : progress)) }), { headers: { "content-type": "text/event-stream" } });
+    });
     async function* input() {
-      yield* lines;
+      for (let id = 0; id < 60; id++) {
+        yield Buffer.from(`${JSON.stringify(request(id))}\n`);
+        while (!seen.some((s) => s.message.id === id)) await Bun.sleep(1);
+        // Mostly long enough for the bridge to have the progress, so that there
+        // is something to drop. What comes out does not depend on it.
+        await Bun.sleep(30);
+        yield Buffer.from(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: id } })}\n`);
+      }
+      yield Buffer.from(`${JSON.stringify(request("last"))}\n`);
     }
-    const output = new Writable({ write: () => {} });
-    const token = { remedy: "", read: () => TOKEN, again: () => undefined };
+    const { output, read } = unread();
+    const over = bridge({ url: new URL(url), bearer: TOKEN, token, input: input(), output, log: () => {} });
+    while (!seen.some((s) => s.message.id === "last")) await Bun.sleep(10);
+    const lines = read();
+    await over;
+    await Bun.sleep(50);
+    // The client may have begun to take the first one before it was canceled.
+    expect(lines().length).toBeLessThanOrEqual(2);
+    expect(JSON.parse(lines().at(-1)!)).toEqual({ jsonrpc: "2.0", id: "last", result: {} });
+  }, 20_000);
+
+  test("gets no error of a call that it canceled before it read the error", async () => {
+    const { url, seen } = fake((s) => (s.message.id === "fails" ? new Response("", { status: 500 }) : ok(s)));
+    let text = "";
+    let held: (() => void) | undefined;
+    let reads = false;
+    const output = new Writable({
+      write(chunk, _, done) {
+        text += chunk;
+        if (reads) done();
+        else held = done;
+      },
+    });
+    const input = new PassThrough();
+    const send = (message: unknown) => void input.write(`${JSON.stringify(message)}\n`);
     const log: string[] = [];
-    const over = bridge({ url: new URL("http://127.0.0.1:1/mcp"), bearer: TOKEN, token, input: input(), output, log: (line) => log.push(line), drainMs: 200 });
-    const end = await Promise.race([over.then(() => "ended"), Bun.sleep(8_000)]);
-    expect(end).toBe("ended");
-    expect(log).toEqual(["the client did not read what it was sent, so the last of the input was not taken"]);
+    const over = bridge({ url: new URL(url), bearer: TOKEN, token, input, output, log: (line) => log.push(line) });
+    send(request("first"));
+    while (held === undefined) await Bun.sleep(5);
+    send(request("fails"));
+    // The error is made in the same step as this line.
+    while (log.length === 0) await Bun.sleep(5);
+    send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: "fails" } });
+    while (!seen.some((s) => s.message.method === "notifications/cancelled")) await Bun.sleep(5);
+    reads = true;
+    held();
+    input.end();
+    await over;
+    expect(text.trimEnd().split("\n").map((line) => JSON.parse(line).id)).toEqual(["first"]);
+  });
+
+  test("does not hide the end of its input, and gets every answer when it reads after all", async () => {
+    // Almost all the errors that may wait, and then far more input than a pipe holds.
+    const refused = range(7).map((i) => ({ id: `${i}${"x".repeat(MAX_MESSAGE_BYTES)}` }));
+    const calls = range(MAX_OPEN + 10).map((i) => request(i, "hang", "x".repeat(200_000)));
+    async function* input() {
+      for (const message of [...refused, ...calls]) yield Buffer.from(`${JSON.stringify(message)}\n`);
+    }
+    const { url, seen } = fake(() => new Promise<Response>(() => {}));
+    const { output, read } = unread();
+    const log: string[] = [];
+    const from = Date.now();
+    const over = bridge({ url: new URL(url), bearer: TOKEN, token, input: input(), output, log: (line) => log.push(line), drainMs: 1_500 });
+    while (!log.some((line) => line.startsWith("the input ended"))) {
+      if (Date.now() - from > 10_000) throw new Error("the end of the input was not seen");
+      await Bun.sleep(10);
+    }
+    const lines = read();
+    await over;
+    await Bun.sleep(50);
+    expect(seen).toHaveLength(MAX_OPEN);
+    const ids = lines().map((line) => JSON.parse(line).id);
+    expect(ids).toHaveLength(refused.length + calls.length);
+    expect(new Set(ids)).toEqual(new Set([...refused, ...calls].map((m) => m.id)));
+  }, 20_000);
+
+  // On Windows a write to stdout blocks until the client reads.
+  test.skipIf(process.platform === "win32")("makes the command exit with 1", async () => {
+    const child = spawn(process.execPath, [MAIN, nowhere.href], { env: { ...process.env, BOARD_TOKEN: TOKEN }, stdio: ["pipe", "pipe", "pipe"] });
+    opened.push(() => child.kill("SIGKILL"));
+    let err = "";
+    child.stderr.on("data", (chunk) => (err += chunk));
+    child.stdin.on("error", () => {});
+    const line = `${JSON.stringify({ id: "x".repeat(1024 * 1024) })}\n`;
+    for (const _ of range(40)) child.stdin.write(line);
+    expect(await new Promise((r) => child.on("exit", r))).toBe(1);
+    expect(err).toBe("caravanserai-stdio: the client left 32 MiB of errors unread\n");
+  });
+
+  for (const [name, runtime] of RUNTIMES) {
+    test(`of stderr still gets every answer, and the command ends, run by ${name}`, async () => {
+      const { url } = fake(() => new Response("", { status: 500 }));
+      const child = spawn(runtime, [MAIN, url], { env: { ...process.env, BOARD_TOKEN: TOKEN }, stdio: ["pipe", "pipe", "pipe"] });
+      opened.push(() => child.kill("SIGKILL"));
+      child.stderr.pause();
+      let answers = 0;
+      child.stdout.on("data", (chunk: Buffer) => {
+        for (const byte of chunk) if (byte === 0x0a) answers++;
+      });
+      const ended = new Promise((r) => child.on("exit", r));
+      for (let sent = 0; sent < 6_000; sent += 500) {
+        child.stdin.write(range(500).map((id) => `${JSON.stringify(request(sent + id))}\n`).join(""));
+        for (const from = Date.now(); answers < sent + 500; await Bun.sleep(5)) if (Date.now() - from > 15_000) throw new Error(`${answers} answers came for ${sent + 500} calls`);
+      }
+      child.stdin.end();
+      expect(await Promise.race([ended.then(() => "ended"), Bun.sleep(10_000)])).toBe("ended");
+    });
   }
-}, 20_000);
+});
 
 describe("an answer that comes as an event stream", () => {
   const stream = (...parts: string[]) => {
@@ -1035,13 +1122,18 @@ test("the proxy the environment names is for an https board on another machine o
   expect(seen).toHaveLength(RUNTIMES.length);
 });
 
-test("a proxy that opens no tunnel does not keep a call that the client cancels", async () => {
+test.each(["opens no tunnel", "opens one that leads nowhere"])("a proxy that %s does not keep a call that the client cancels, nor the connection", async (how) => {
   for (const [, runtime] of RUNTIMES) {
     if (runtime === NODE && !NODE_PROXIES) continue;
     let tunnels = 0;
+    let closed = 0;
     const proxy = createServer((socket) => {
       socket.on("error", () => {});
-      socket.on("data", () => tunnels++);
+      socket.on("close", () => closed++);
+      socket.once("data", () => {
+        tunnels++;
+        if (how !== "opens no tunnel") socket.write("HTTP/1.1 200 OK\r\n\r\n");
+      });
       opened.push(() => socket.destroy());
     });
     await new Promise<void>((r) => proxy.listen(0, "127.0.0.1", r));
@@ -1056,8 +1148,10 @@ test("a proxy that opens no tunnel does not keep a call that the client cancels"
     // The board is told in the place that the call leaves.
     await b.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 0 } });
     await come(MAX_OPEN + 1);
+    for (const from = Date.now(); closed < 1; await Bun.sleep(10)) if (Date.now() - from > 8_000) throw new Error("the connection of the canceled call is still open");
+    expect(closed).toBe(1);
   }
-}, 20_000);
+}, 40_000);
 
 test("a message is written only when the client has taken the one before", async () => {
   const { url } = fake((s) => ok(s));
@@ -1069,7 +1163,7 @@ test("a message is written only when the client has taken the one before", async
       most = Math.max(most, ++under);
       setTimeout(() => {
         under--;
-        got.push(JSON.parse(text).id);
+        for (const line of text.trimEnd().split("\n")) got.push(JSON.parse(line).id);
         done();
       }, 5);
       return true;
@@ -1110,14 +1204,18 @@ describe("the end of the bridge", () => {
       expect(err.trimEnd().split("\n")).toHaveLength(200);
     });
 
-    test(`and it says no more on stderr than a pipe holds, run by ${name}`, async () => {
+    test(`has exit code 0 when the client closes its output while calls fail, run by ${name}`, async () => {
       const { url } = fake(() => new Response("", { status: 500 }));
-      const b = start(url, { runtime });
-      await b.send(...range(1_000).map((id) => request(id)));
-      const { code, rest, err } = await b.end();
-      expect([code, rest.length]).toEqual([0, 1_000]);
-      expect(err.length).toBeLessThan(49 * 1024);
-      expect(err.trimEnd().split("\n").at(-1)).toContain("this was the last line");
+      const codes = await Promise.all(
+        range(8).map(async () => {
+          const b = start(url, { runtime });
+          await b.send(...range(1_000).map((id) => request(id)));
+          await b.next();
+          await b.closeOutput();
+          return (await b.ended()).code;
+        }),
+      );
+      expect(codes).toEqual(range(8).map(() => 0));
     });
 
     test(`is quiet when the client closes its output, run by ${name}`, async () => {

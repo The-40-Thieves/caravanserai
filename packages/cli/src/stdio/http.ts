@@ -15,8 +15,22 @@ const MAX_ANSWER = 32 * 1024 * 1024;
 
 /** With no proxy to use: newer versions of Node give the environment's to an agent that says nothing about it. */
 const direct = { http: new HttpAgent({ keepAlive: false, proxyEnv: {} }), https: new HttpsAgent({ keepAlive: false, proxyEnv: {} }) };
-/** An https call to another machine may use a proxy, which sees only the host name, as the daemon's may. */
-const proxied = new HttpsAgent({ keepAlive: false, proxyEnv: process.env });
+/**
+ * An https call to another machine may use a proxy, which sees only the host
+ * name, as the daemon's may. Until the proxy has opened its tunnel, the
+ * request does not know the connection, and would leave it open when `signal`
+ * ends the call. So the agent closes it.
+ */
+function proxied(signal: AbortSignal): HttpsAgent {
+  const agent = new HttpsAgent({ keepAlive: false, proxyEnv: process.env });
+  const connect = agent.createConnection;
+  agent.createConnection = function (...given) {
+    const connection = connect.apply(this, given);
+    signal.addEventListener("abort", () => connection?.destroy(), { once: true });
+    return connection;
+  };
+  return agent;
+}
 
 /** Post `body`. Resolves with the answer as soon as its headers are there. `signal` ends the call at any time, also while the answer is read. */
 export function post(url: URL, headers: Record<string, string>, body: string, signal: AbortSignal): Promise<IncomingMessage> {
@@ -26,10 +40,10 @@ export function post(url: URL, headers: Record<string, string>, body: string, si
     const options = { method: "POST", headers: { ...headers, "content-length": String(bytes.byteLength) }, signal };
     const call =
       url.protocol === "https:"
-        ? httpsRequest(url, { ...options, agent: isLoopback(url) ? direct.https : proxied }, resolve)
+        ? httpsRequest(url, { ...options, agent: isLoopback(url) ? direct.https : proxied(signal) }, resolve)
         : httpRequest(url, { ...options, agent: direct.http }, resolve);
     call.on("error", reject);
-    // While a proxy has not opened its tunnel, the call itself says nothing of the signal.
+    // Nor does the request say anything of the signal until then.
     signal.addEventListener("abort", () => reject(signal.reason), { once: true });
     call.end(bytes);
   });

@@ -8,8 +8,9 @@
 // imports node: modules and its own files alone, and runs on Bun and on Node
 // 22.18 or newer, but not on Node 23 before 23.6.
 
+import { write } from "node:fs";
 import { parseArgs } from "node:util";
-import { bridge, within } from "./bridge.ts";
+import { bridge, Unread, within } from "./bridge.ts";
 import { boardUrl, fromEnv, fromFile, type TokenSource } from "./target.ts";
 
 const DEFAULT_ENV = "BOARD_TOKEN";
@@ -82,27 +83,55 @@ function read(argv: string[]): { url: URL; token: TokenSource } | "help" {
   return { url, token: file === undefined ? fromEnv(env ?? DEFAULT_ENV) : fromFile(file) };
 }
 
+const WINDOWS = process.platform === "win32";
+/** How much may wait for a client that does not read stderr. More is dropped. */
+const MAX_UNSAID = 64 * 1024;
+/** The lines that wait for the write before them. */
+let unsaid = "";
+/** Resolves when every line is out on stderr. There is none when no write is under way. */
+let saying: Promise<void> | undefined;
+/** Whether the command is ending, and says nothing more. */
+let leaving = false;
+
 /**
- * How many bytes still go to stderr. A client need not read it, and a write to
- * a full pipe, which holds 64 KiB, can block the whole command.
+ * Write to stderr. On Windows a write to a full pipe blocks: with `write` it
+ * blocks a thread, and with `process.stderr` the whole command. But a console
+ * there needs `process.stderr` to show more than ASCII.
  */
-let left = 48 * 1024;
-/** Resolves when every line so far is out on stderr. */
-let said = Promise.resolve();
+const put = (text: string, done: () => void) => (WINDOWS && !process.stderr.isTTY ? write(2, text, done) : process.stderr.write(text, done));
+
+/** Write what waits, until nothing does. */
+async function speak(): Promise<void> {
+  while (unsaid !== "") {
+    const text = unsaid;
+    unsaid = "";
+    await new Promise<void>((done) => put(text, () => done()));
+  }
+  saying = undefined;
+}
+
 /** Write one line to stderr. */
 function say(line: string): void {
-  if (left <= 0) return;
-  let text = `caravanserai-stdio: ${line}\n`;
-  left -= Buffer.byteLength(text);
-  if (left <= 0) text += "caravanserai-stdio: this was the last line, as a client that does not read them would block the command\n";
-  said = said.then(() => new Promise((done) => process.stderr.write(text, () => done())));
+  const text = `caravanserai-stdio: ${line}\n`;
+  if (leaving || unsaid.length + text.length > MAX_UNSAID) return;
+  unsaid += text;
+  saying ??= speak();
+}
+
+/** End the command. A client that does not read stderr does not keep it. */
+async function leave(code: number): Promise<void> {
+  leaving = true;
+  await within(1_000, Promise.resolve(saying));
+  // Node would wait for the thread that a write to stderr still blocks.
+  if (WINDOWS && saying !== undefined) process.kill(process.pid, "SIGKILL");
+  process.exit(code);
 }
 
 // The client may have closed stderr, and the bridge goes on without it. Without stdout there is nobody to answer.
 process.stderr.on("error", () => {});
-process.stdout.on("error", () => process.exit(0));
+process.stdout.on("error", () => void leave(0));
 // SIGBREAK is Ctrl-Break on Windows, which has no SIGTERM to catch.
-for (const signal of process.platform === "win32" ? (["SIGINT", "SIGBREAK"] as const) : (["SIGINT", "SIGTERM"] as const)) process.on(signal, () => process.exit(0));
+for (const signal of WINDOWS ? (["SIGINT", "SIGBREAK"] as const) : (["SIGINT", "SIGTERM"] as const)) process.on(signal, () => void leave(0));
 
 let code = 0;
 try {
@@ -119,10 +148,9 @@ try {
     await bridge({ ...args, bearer, input: process.stdin, output: process.stdout, log: say });
   }
 } catch (e) {
-  if (!(e instanceof Refused)) throw e;
-  code = e.code;
+  if (e instanceof Refused) code = e.code;
+  else if (e instanceof Unread) code = 1;
+  else throw e;
   say(e.message);
 }
-// A client that does not read stderr does not keep the command.
-await within(1_000, said);
-process.exit(code);
+await leave(code);
