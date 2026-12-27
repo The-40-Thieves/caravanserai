@@ -1,14 +1,12 @@
 # Audit brief: independent security review
 
-Status: **open** 2026-12-15 (THE-2003, finding F-01). Updated 2026-12-23. Review the commit the maintainers name when the audit starts.
+Status: **not planned** 2026-12-27 (THE-2003, finding F-01). No release waits for an outside audit. This brief is kept in case the project goes to market and wants one. It was last brought up to date on 2026-12-23, so check it against the code before using it.
 
 This is the brief for an outside reviewer. It says what to review, what is already known, how to build and test, and what to hand back. The threat model (`design/0002-threat-model.md`) is the authors' own review; this audit is the check on it, so the reviewer should treat it as a map, not as a list of things already proven safe.
 
-## 1. Why now
+## 1. State of the findings
 
-The audit has to finish before the Reliquary-TC integration or the standalone package reaches outside users. The first npm publish (THE-2023) waits for it.
-
-The code is ready for it. Every other High finding in the threat model has a fix merged, and so do most of the Medium and Low ones:
+No audit is planned. When this brief was written, the code was ready for one: every other High finding in the threat model has a fix merged, and so do most of the Medium and Low ones:
 
 | Finding | Fix | Ticket |
 | -- | -- | -- |
@@ -28,7 +26,7 @@ These fixes are in scope. None has been checked by anyone but the authors and au
 
 ## 2. One pass
 
-The first version of this brief split the audit in two, because federation (spec section 12.5) had no code yet. It is now merged (THE-1929), with conformance cases 18, 19 and 22 run end to end over iroh (THE-2020). So the audit is one pass over everything in section 3, and THE-2003 closes when its findings are filed.
+The first version of this brief split the audit in two, because federation (spec section 12.5) had no code yet. It is now merged (THE-1929), with conformance cases 18, 19 and 22 run end to end over iroh (THE-2020). So the audit is one pass over everything in section 3, and it is done when its findings are filed.
 
 If time is short, take the areas in the order given.
 

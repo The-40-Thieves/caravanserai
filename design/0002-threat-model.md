@@ -340,7 +340,7 @@ Severity is for outside users: **High** means fix before outside users; **Medium
 
 | ID | Severity | Threat | Finding | Where it goes |
 | -- | -- | -- | -- | -- |
-| F-01 | High | all | No independent audit of caravanserai or of the projects it borrows from. Commission one before Reliquary integration reaches outside users. | New ticket |
+| F-01 | High | all | No independent audit of caravanserai or of the projects it borrows from. Not planned unless the project goes to market. | Accepted |
 | F-02 | High | T8 | A2A log and error lines print the full endpoint URL, which may carry a secret. | Daemon fix |
 | F-03 | High | T4 | Daemon state directory and database are created with default permissions; the machine key (THE-1929) will live there. | Daemon fix, before THE-1929 |
 | F-04 | High | T2 | `agentClaim` and `identify` can be pointed at a user-controlled claim, which lets a user choose their `agent_id`. | Docs and a load-time warning |
@@ -358,15 +358,15 @@ Severity is for outside users: **High** means fix before outside users; **Medium
 | F-16 | Medium | T8 | Unbounded child output lines; no ACP turn timeout; ACP children not killed as a process group. | Daemon fix |
 | F-17 | High | T9 | Admission admits everything. Implement the section 6 defaults in both hosts. | New ticket |
 
-Six findings are High. Two are code changes in the daemon (F-02, F-03). F-17 is a host change. F-04 and F-12 are documentation that must exist before outside users read the setup guides. F-01 is a process step.
+Six findings are High. Two are code changes in the daemon (F-02, F-03). F-17 is a host change. F-04 and F-12 are documentation that must exist before outside users read the setup guides. F-01 is not a change to the code.
 
 ### 7.1 Where the findings stand
 
-As of 2026-12-17. Every High finding except the audit is fixed.
+As of 2026-12-27. Every High finding is fixed except F-01, which is accepted. Release notes are to say that no one independent has audited the code.
 
 | Finding | State | Ticket |
 | -- | -- | -- |
-| F-01 | Open: brief written (`design/0003-audit-brief.md`), reviewer not yet engaged | THE-2003 |
+| F-01 | Accepted 2026-12-27: no outside audit is planned, and no release waits for one. Reviews with AI tools run before a release instead. `design/0003-audit-brief.md` is kept in case that changes | THE-2003 |
 | F-02, F-03 | Fixed | THE-1998, THE-1999 |
 | F-04, F-05 | Fixed | THE-2000 |
 | F-06 | Fixed | THE-2018 |
@@ -380,7 +380,7 @@ As of 2026-12-17. Every High finding except the audit is fixed.
 
 ### 7.2 Changes from the reviews of 2026-12-23
 
-The authors ran two more reviews with AI tools before engaging an outside reviewer, and fixed what they found. Sections 3 to 6 describe the result. These limits remain and are accepted:
+The authors ran two more reviews with AI tools and fixed what they found. Sections 3 to 6 describe the result. These limits remain and are accepted:
 
 - While machines the daemon does not know use up their shared allowance, the first call of a new peer may be dropped. After a daemon restart, so may the first call of every peer.
 - A machine removed from peer policy may get wake metadata (no payload) for up to 10 minutes, or until its next query is refused.
