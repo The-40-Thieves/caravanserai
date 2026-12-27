@@ -71,7 +71,7 @@
                 "$ref": "common.schema.json#/$defs/agent_id"
               },
               "envelope": {
-                "$comment": "An envelope of envelope.schema.json. The board checks it, and answers a bad one in a result (section 12.5 check 1).",
+                "$comment": "An envelope of envelope.schema.json. Once the frame has passed the receiver checks, the board checks it and answers a bad one in a result. One that names another board, or none, fails check 7 and gets no reply (section 12.5).",
                 "type": "object"
               }
             }
@@ -180,7 +180,7 @@
                     ]
                   },
                   "args": {
-                    "$comment": "The tool's input in tools.schema.json without board, which the frame names. The home checks it, and answers a bad one with bad_request (section 12.5 check 1).",
+                    "$comment": "The tool's input in tools.schema.json without board, which the frame names. Once the frame has passed the receiver checks, the home checks it and answers a bad one with bad_request (section 12.5).",
                     "type": "object",
                     "additionalProperties": {
                       "not": {
