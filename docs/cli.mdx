@@ -130,6 +130,6 @@ It runs from the clone, with Node 22.18 or newer or with Bun, and needs no build
 - **A moved board.** The error names the new home, and the command does not follow it. See [`moved`](/connect#check-the-connection).
 - **Cancelling.** When the client cancels a call, the command stops waiting for it, or never sends it if it was still waiting its turn. A write that the board already has is made all the same.
 - **Limits.** A message can have 4 MiB, as at [the endpoint](/hosts/bun#routes). A call fails after 2 minutes in which the board sends nothing. Up to 64 messages are under way at once, and up to 1,024 more, of 32 MiB together, wait their turn. A call beyond that is not sent, and gets an error that says so. JSON-RPC batches are refused, as MCP no longer has them.
-- **The end.** It ends when the client closes its input, after at most 10 seconds for the calls under way and those that wait. A call that was not sent by then gets an error that says so. On Ctrl-C or SIGTERM it ends at once. The exit codes are [the ones above](#commands).
+- **The end.** It ends when the client closes its input, after at most 10 seconds for the calls under way and those that wait. A call that was not sent by then gets an error that says so. A client that stays open but does not read what the command writes can hold up the end, above all on Windows. On Ctrl-C or SIGTERM it ends at once. The exit codes are [the ones above](#commands).
 
 Stdout carries MCP messages only. What went wrong goes to stderr, one line each, and never with a token or a message in it.

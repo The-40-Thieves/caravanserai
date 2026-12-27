@@ -351,7 +351,9 @@ export async function bridge(options: BridgeOptions): Promise<void> {
   const { message, data } = notSent("the input ended before its turn came");
   for (const { id } of queue.splice(0)) if (id !== undefined) refuse(id, INTERNAL_ERROR, message, data);
   for (const { stop } of open.keys()) stop.abort(noAnswer("the input ended before the board answered"));
-  // A client that no longer reads does not keep the bridge.
+  // A client that no longer reads does not keep the bridge, but for one case:
+  // on Windows a write to a full pipe blocks the process until the client
+  // reads or goes away.
   await within(1_000, settled());
 }
 
