@@ -82,7 +82,7 @@ When several rules fail in step 8, the board reports the first in this order:
 | WebSocket close 4401 | Missing or refused token on the wake stream, or its token expired. |
 | WebSocket close 4403 | Another agent's channel, an unknown board, or a moved board. |
 | WebSocket close 4426 | Another partyline protocol version. |
-| WebSocket close 1011 | The token check or the board failed. |
+| WebSocket close 1011 | The board failed, the Bun host's token check failed, or the Durable Object host's `identify` threw. When the Durable Object host's token check fails, the upgrade request gets HTTP 503 instead. |
 
 ### Board object calls
 
