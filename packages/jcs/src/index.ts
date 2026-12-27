@@ -28,7 +28,17 @@ export type Reason =
 /** Input is not plain JSON. Every reason is the wire error `not_plain_json`. */
 export class PlainJsonError extends Error {
   readonly code = "not_plain_json";
-  constructor(readonly reason: Reason) {
+  /**
+   * `offset`: where in the text the parser stopped, as a UTF-16 index. It
+   * does not tell whether the text ended early: in an unfinished literal,
+   * number or `\u` escape the parser stops before the end. Only `parse` gives
+   * one, and only when its parser ran: not for invalid UTF-8, nor for a lone
+   * surrogate that stands unescaped in a string given to it.
+   */
+  constructor(
+    readonly reason: Reason,
+    readonly offset?: number,
+  ) {
     super(`not_plain_json: ${reason}`);
     this.name = "PlainJsonError";
   }
@@ -67,16 +77,22 @@ export function parse(input: Uint8Array | string): Value {
     }
   }
   const p = new Parser(text);
-  p.ws();
-  const v = p.value(1);
-  p.ws();
-  if (p.i !== text.length) refuse("syntax");
-  return v;
+  try {
+    p.ws();
+    const v = p.value(1);
+    p.ws();
+    if (p.i !== text.length) refuse("syntax");
+    return v;
+  } catch (e) {
+    if (e instanceof PlainJsonError) throw new PlainJsonError(e.reason, p.i);
+    throw e;
+  }
 }
 
 const NUMBER = /-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/y;
 
 class Parser {
+  /** The next character to read, and so an error's offset: do not step past a character before refusing it. */
   i = 0;
   constructor(private readonly s: string) {}
 
@@ -128,9 +144,10 @@ class Parser {
       this.ws();
       items.push(this.value(depth + 1));
       this.ws();
-      const c = this.s[this.i++];
+      const c = this.s[this.i];
+      if (c !== "]" && c !== ",") refuse("syntax");
+      this.i++;
       if (c === "]") return items;
-      if (c !== ",") refuse("syntax");
     }
   }
 
@@ -151,14 +168,16 @@ class Parser {
       if (names.has(name)) refuse("duplicate_name");
       names.add(name);
       this.ws();
-      if (this.s[this.i++] !== ":") refuse("syntax");
+      if (this.s[this.i] !== ":") refuse("syntax");
+      this.i++;
       this.ws();
       // defineProperty, so a member named "__proto__" is an ordinary member.
       Object.defineProperty(obj, name, { value: this.value(depth + 1), enumerable: true, writable: true, configurable: true });
       this.ws();
-      const c = this.s[this.i++];
+      const c = this.s[this.i];
+      if (c !== "}" && c !== ",") refuse("syntax");
+      this.i++;
       if (c === "}") return obj;
-      if (c !== ",") refuse("syntax");
     }
   }
 
@@ -210,6 +229,7 @@ class Parser {
           break;
         }
         default:
+          this.i--;
           refuse("syntax");
       }
     }

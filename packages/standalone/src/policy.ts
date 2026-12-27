@@ -279,7 +279,7 @@ export function loadConfig(text: string): StandaloneConfig {
   } catch (e) {
     let reason = e instanceof PlainJsonError ? e.reason : e instanceof Error ? e.message : String(e);
     if (reason === "syntax") {
-      // The strict parser names no position; JSON.parse does.
+      // JSON.parse's message says more: what it found and, on some runtimes, where.
       try {
         JSON.parse(text);
       } catch (detail) {

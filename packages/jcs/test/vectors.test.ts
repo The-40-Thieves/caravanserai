@@ -94,3 +94,66 @@ describe("already-parsed values (MCP path)", () => {
     expect(reason(() => parse('"\ud800"'))).toBe("lone_surrogate");
   });
 });
+
+describe("PlainJsonError.offset", () => {
+  const refusal = (f: () => unknown): PlainJsonError => {
+    try {
+      f();
+    } catch (e) {
+      if (e instanceof PlainJsonError) return e;
+      throw e;
+    }
+    throw new Error("not refused");
+  };
+
+  test("parse says where in the text it stopped", () => {
+    // `^` marks the place, and is not part of the text.
+    const cases: [string, string][] = [
+      ["syntax", "^"],
+      ["syntax", "^nope"],
+      ["syntax", "[1,^]"],
+      ["syntax", "[1 ^2]"],
+      ["syntax", "[1^"],
+      ["syntax", "[1]\n^x"],
+      ["syntax", '{"a"^}'],
+      ["syntax", '{"a":1 ^"b":2}'],
+      ["syntax", '{"a":1,^}'],
+      ["syntax", '{"a":1^'],
+      ["syntax", '{"a^'],
+      ["syntax", '["a^\nb"]'],
+      ["syntax", '["a\\^\nb"]'],
+      ["syntax", '["a\\^x"]'],
+      ["syntax", '["a\\^'],
+      ["syntax", '["\\u^12"]'],
+      ["syntax", "0^1"],
+      // Text that ends inside one of these stops the parser before its end.
+      ["syntax", "[^tru"],
+      ["syntax", "[^-"],
+      ["syntax", "[1^."],
+      ["syntax", '["\\u^12'],
+      ["duplicate_name", '{"a":1,"a"^:2}'],
+      ["duplicate_name", '{"a":1,"\\u0061"^:2}'],
+      ["too_deep", `${"[".repeat(32)}^[`],
+      // UTF-16 units, not characters or bytes.
+      ["syntax", '["\u{1f42a}\u00e9",^]'],
+    ];
+    for (const [why, marked] of cases) {
+      const at = marked.indexOf("^");
+      const text = marked.replace("^", "");
+      for (const input of [text, new TextEncoder().encode(text)]) {
+        const e = refusal(() => parse(input));
+        expect([marked, e.reason, e.offset]).toEqual([marked, why as typeof e.reason, at]);
+        // The rest of the error is as it was.
+        expect([e.code, e.name, e.message]).toEqual(["not_plain_json", "PlainJsonError", `not_plain_json: ${why}`]);
+      }
+    }
+    expect(refusal(() => parsePlain("[1,]")).offset).toBe(3);
+  });
+
+  test("no offset when the parser did not run, or the value broke the rule", () => {
+    expect(refusal(() => parse('"\ud800"')).offset).toBeUndefined();
+    expect(refusal(() => parse(Uint8Array.of(0x22, 0xff, 0x22))).offset).toBeUndefined();
+    expect(refusal(() => parsePlain("[9007199254740992]")).offset).toBeUndefined();
+    expect(refusal(() => checkPlain(undefined)).offset).toBeUndefined();
+  });
+});

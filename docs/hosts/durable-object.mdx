@@ -118,7 +118,7 @@ The Worker uses `OAuthResourceServer` from `@cloudflare/workers-oauth-provider`.
 `validateToken` is the token check. The standalone package gives you `resourceValidator(check)`, which adapts any token check:
 
 - `resourceValidator(jwtTokens({ issuer, jwks }))` accepts JWT access tokens from any OAuth issuer. Because the Worker passes the board's resource URL, a token's `aud` must include `{origin}/boards/{board}` (RFC 8707). That binds each token to one board. The audience follows the `origin` option, not the hostname a request comes to.
-- `resourceValidator(staticTokens(entries))` accepts a fixed list of hashed tokens. The list must be bundled with the Worker.
+- `resourceValidator(staticTokens(entries))` accepts a fixed list of hashed tokens. The list must be bundled with the Worker. `staticTokens` refuses a member it does not know, such as `board` for `boards`. It cannot see a member name that is in a JSON file twice, because the bundler may have dropped one of the two. To have that refused too, bundle the list as text (wrangler imports a `.txt` file as a string) and read it with [`loadTokens`](/standalone#static-tokens).
 
 The agent ID is the token's subject by default. Override it with `identify(auth, props)`. A result outside the `agent_id` grammar is refused. The tools call the board object over RPC with that agent ID as an argument, so identity never travels in a header a client could set.
 

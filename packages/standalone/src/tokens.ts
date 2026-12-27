@@ -1,14 +1,17 @@
 // Token check defaults (spec/v1.md section 14, section 7 step 1): a bearer
 // token becomes an agent_id or is refused. Two sources, for solo use and for
 // any OAuth issuer, and adapters for the Bun and Worker hosts. WebCrypto,
-// fetch and jose only, so the same code runs in Bun and in Workers.
+// fetch, jose and our own JSON parser only, so the same code runs in Bun and
+// in Workers.
 //
 // Every check refuses a subject outside the agent_id grammar of section 2,
 // `@board` included. A refusal resolves to undefined; an error the token is
 // not to blame for (an unreachable JWKS) is thrown, so a host can fail
 // closed with a server error rather than tell the client its token is bad.
-// Tokens are never logged.
+// Tokens are never logged, and an error about a token list quotes nothing
+// from it: someone may have pasted a token where its hash belongs.
 
+import { parse, PlainJsonError, type Reason } from "@caravanserai/jcs";
 import { createLocalJWKSet, createRemoteJWKSet, errors, type JSONWebKeySet, type JWTPayload, type JWTVerifyGetKey, jwtVerify } from "jose";
 
 /** The spec's agent_id grammar (section 2). `@board` and other board names never match. */
@@ -120,35 +123,100 @@ export interface StaticToken {
   boards?: string[];
 }
 
+const ENTRY_MEMBERS: ReadonlySet<PropertyKey> = new Set(["agent", "sha256", "boards"]);
+
+function tokenEntry(value: unknown, i: number): StaticToken {
+  const refuse = (reason: string) => new TypeError(`static token ${i}: ${reason}`);
+  if (value === null || typeof value !== "object" || Array.isArray(value)) throw refuse("must be an object");
+  // Plain objects only: another prototype can hold members that are not the entry's own.
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) throw refuse("must be an object");
+  // An ignored member could be a misspelt `boards`, and the token then good for every board.
+  if (!Reflect.ownKeys(value).every((k) => ENTRY_MEMBERS.has(k))) {
+    throw refuse("unknown member; an entry has only agent, sha256 and boards");
+  }
+  // Read each member once: what is checked is what is returned.
+  const { agent, sha256, boards } = value as Record<string, unknown>;
+  if (!isAgentId(agent)) throw refuse("agent is not an agent_id");
+  if (typeof sha256 !== "string" || !SHA256_HEX.test(sha256)) throw refuse("sha256 must be 64 lowercase hex digits");
+  if (boards === undefined) return { agent, sha256 };
+  if (!Array.isArray(boards)) throw refuse("boards must be an array");
+  const ids = Array.from(boards, (board: unknown) => {
+    if (typeof board !== "string" || !BOARD_ID.test(board)) throw refuse("bad board id");
+    return board;
+  });
+  return { agent, sha256, boards: ids };
+}
+
+/**
+ * Validate a static token list strictly and return a fresh copy. Throws a
+ * TypeError that names the entry by its index, from 0, for an entry that is
+ * not a plain object, an unknown member, an agent outside the grammar, a
+ * malformed or duplicate hash, or a bad board id. So a misspelt `boards`
+ * never silently makes a token good for every board. The message quotes
+ * nothing from the list.
+ */
+export function parseTokens(value: unknown): StaticToken[] {
+  if (!Array.isArray(value)) throw new TypeError("static token list: must be an array");
+  const seen = new Set<string>();
+  // Array.from also visits the holes of a sparse array, which are no entries.
+  return Array.from(value, (v: unknown, i) => {
+    const entry = tokenEntry(v, i);
+    if (seen.has(entry.sha256)) throw new TypeError(`static token ${i}: duplicate sha256`);
+    seen.add(entry.sha256);
+    return entry;
+  });
+}
+
+/** Why text did not parse, in words that quote none of it. */
+function parseFailure(reason: Reason): string {
+  switch (reason) {
+    case "duplicate_name":
+      return "a member name appears twice in one object";
+    case "lone_surrogate":
+      return "a string has half of a surrogate pair";
+    case "too_deep":
+      return "arrays and objects are nested too deep";
+    case "not_finite":
+      return "a number is too large";
+    default:
+      return "not valid JSON";
+  }
+}
+
+/**
+ * Parse the text of a token list file, then parseTokens. The parser refuses
+ * duplicate member names, where JSON.parse would silently keep the last one,
+ * the last of two `boards` say. Text that does not parse throws a
+ * SyntaxError with the reason and the line. Unlike JSON.parse's, its message
+ * quotes nothing from the text.
+ */
+export function loadTokens(text: string): StaticToken[] {
+  let value: unknown;
+  try {
+    value = parse(text);
+  } catch (e) {
+    if (!(e instanceof PlainJsonError)) throw e;
+    const line = e.offset === undefined ? "" : `, line ${text.slice(0, e.offset).split(/\r\n|\r|\n/).length}`;
+    throw new SyntaxError(`static token list: ${parseFailure(e.reason)}${line}`);
+  }
+  return parseTokens(value);
+}
+
 /**
  * A token check over a fixed list, for solo use. The list holds hashes only,
  * so the file it comes from is not a secret. A presented token is hashed and
- * compared with every entry in constant time. Throws on a malformed list:
- * an agent outside the grammar, a malformed or duplicate hash, or a bad
- * board id. A token restricted to `boards` is refused when the host gives no
- * resource.
+ * compared with every entry in constant time. Throws on a malformed list, as
+ * parseTokens does, and works on a copy. Read a list from a file with
+ * loadTokens. A token restricted to `boards` is refused when the host gives
+ * no resource.
  */
 export function staticTokens(entries: StaticToken[]): TokenCheck {
-  const table = entries.map((entry, i) => {
-    if (!isAgentId(entry.agent)) throw new TypeError(`static token ${i}: agent is not an agent_id`);
-    if (typeof entry.sha256 !== "string" || !SHA256_HEX.test(entry.sha256)) {
-      throw new TypeError(`static token ${i}: sha256 must be 64 lowercase hex digits`);
-    }
-    let boards: Set<string> | undefined;
-    if (entry.boards !== undefined) {
-      if (!Array.isArray(entry.boards)) throw new TypeError(`static token ${i}: boards must be an array`);
-      for (const board of entry.boards) {
-        if (typeof board !== "string" || !BOARD_ID.test(board)) throw new TypeError(`static token ${i}: bad board id`);
-      }
-      boards = new Set(entry.boards);
-    }
-    return { agent: entry.agent, hash: unhex(entry.sha256), boards };
-  });
-  const seen = new Set<string>();
-  for (const [i, entry] of entries.entries()) {
-    if (seen.has(entry.sha256)) throw new TypeError(`static token ${i}: duplicate sha256`);
-    seen.add(entry.sha256);
-  }
+  const table = parseTokens(entries).map(({ agent, sha256, boards }) => ({
+    agent,
+    hash: unhex(sha256),
+    boards: boards === undefined ? undefined : new Set(boards),
+  }));
 
   return tokenCheck(async (token, resource) => {
     if (typeof token !== "string" || token.length === 0) return undefined;

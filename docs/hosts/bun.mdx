@@ -81,14 +81,14 @@ import { homeHandler } from "@caravanserai/core/home";
 import { BoardHost } from "@caravanserai/core/host";
 import { MAX_BODY_BYTES, mcpHandler } from "@caravanserai/core/mcp";
 import { wakeHandler } from "@caravanserai/core/wake";
-import { authenticate, loadConfig, staticTokens, standalonePolicy } from "@caravanserai/standalone";
+import { authenticate, loadConfig, loadTokens, staticTokens, standalonePolicy } from "@caravanserai/standalone";
 
 // The public origin agents reach this server at. Home locators must be https.
 const origin = "https://boards.example.com";
 const locator = (board: string) => `${origin}/boards/${board}`;
 
 const config = loadConfig(readFileSync("board.json", "utf8"));
-const tokens = staticTokens(JSON.parse(readFileSync("tokens.json", "utf8")));
+const tokens = staticTokens(loadTokens(readFileSync("tokens.json", "utf8")));
 const host = await BoardHost.start({
   dir: "boards",
   wasm: readFileSync("target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm"),

@@ -3,7 +3,8 @@
 // integrates with Reliquary-TC replaces these (THE-1925).
 //
 //   Interface         Default
-//   token check       staticTokens (hashed key list) or jwtTokens (any OAuth issuer)
+//   token check       staticTokens (hashed key list, read by loadTokens) or jwtTokens
+//                     (any OAuth issuer)
 //   edge-kind policy  a config file of AuthZEN-shaped rows (loadConfig, configEvaluator)
 //   admission         Admission with the threat model's limits (THE-2002)
 //   approval gate     allow all, or deny listed kinds (approvalGate)
@@ -16,7 +17,7 @@
 // Bun host:
 //
 //   const config = loadConfig(readFileSync("board.json", "utf8"));
-//   const tokens = staticTokens(JSON.parse(readFileSync("tokens.json", "utf8")));
+//   const tokens = staticTokens(loadTokens(readFileSync("tokens.json", "utf8")));
 //   // `tokens` lets the policy warn about subject "*" rows (F-05).
 //   const host = await BoardHost.start({ dir, wasm, policy: () => standalonePolicy(config, { tokens }) });
 //   // Every path names its board, so a token is checked against that
