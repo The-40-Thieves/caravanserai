@@ -190,6 +190,22 @@ describe.skipIf(!built)("a set-up", () => {
     expect(answer).toContain('"seq":1');
   });
 
+  test("answers a request whose Host header makes no URL with a fixed 400", async () => {
+    const dir = scratch();
+    await createSetup(dir, "https://a.example", readWasm());
+    const server = await startServer({ ...loadSetup(dir), wasm: readWasm(), hostname: "127.0.0.1", port: 0, log: () => {} });
+    const socket = connect(Number(new URL(server.origin).port), "127.0.0.1");
+    let answer = "";
+    socket.on("data", (bytes) => (answer += bytes));
+    socket.on("error", () => {});
+    const over = new Promise((done) => socket.on("close", done));
+    socket.write(`GET /boards/${server.boards[0]}/home HTTP/1.1\r\nHost: a b\r\nConnection: close\r\n\r\n`);
+    await over;
+    await server.stop();
+    expect(answer).toStartWith("HTTP/1.1 400");
+    expect(answer).toEndWith("\r\n\r\nbad request");
+  });
+
   // A client that never sends the rest does not keep the server up.
   test("stops all the same when a request never comes in whole", async () => {
     const dir = scratch();

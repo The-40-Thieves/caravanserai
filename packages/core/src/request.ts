@@ -1,5 +1,6 @@
-// What the MCP, A2A, wake and federation handlers share about a request: what
-// a token check answers, and a body read within a limit. No Bun or Workers APIs.
+// What the HTTP handlers share about a request: what a token check answers, a
+// body read within a limit, and the refusal of a URL that does not parse. No
+// Bun or Workers APIs.
 
 /** The spec's agent_id grammar (section 2). `@board` and other board names never match. */
 const AGENT_ID = /^[A-Za-z0-9._:/+-][A-Za-z0-9._:@/+-]{0,255}$/;
@@ -112,6 +113,14 @@ export async function readBytes(req: Request, limit: number): Promise<Uint8Array
     at += chunk.byteLength;
   }
   return bytes;
+}
+
+/**
+ * The answer to a request whose URL does not parse. Bun puts the Host header
+ * into the URL as the client sent it, so a malformed one gets this far.
+ */
+export function badUrl(): Response {
+  return new Response("bad request", { status: 400 });
 }
 
 /** The answer to a body over `limit` bytes. */

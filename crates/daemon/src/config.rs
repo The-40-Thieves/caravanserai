@@ -37,8 +37,8 @@
 //! A board whose home is another machine (`home=iroh:<key_id>`) is reached
 //! over iroh, with this machine's key. Its agents give no token: the home's
 //! peer policy names this machine instead. They are woken on stdout or over
-//! ACP, whose sessions the daemon serves the board's MCP tools itself; a
-//! command or A2A wake needs an HTTPS home, for now. The machine key is
+//! ACP, whose sessions the daemon serves the board's MCP tools itself. A
+//! command, A2A or webhook wake needs an HTTPS home. The machine key is
 //! made on first run and never leaves the machine; the daemon logs its
 //! `key_id` at start, for the home's peer policy. A machine that is a home for other machines names its Bun host's
 //! loopback federation endpoint and the secret file that host keeps:
@@ -809,18 +809,22 @@ impl Config {
                     Some(w) => parse_wake(w, base, &format!("{at}.wake"))?,
                 };
                 // An ACP session reaches an iroh home through the daemon, which
-                // answers its MCP requests itself. A command, A2A or webhook
-                // agent would need a board token and an HTTPS home to reach
-                // the board.
-                if iroh
-                    && matches!(
-                        wake,
-                        WakeConfig::Command(_) | WakeConfig::A2a(_) | WakeConfig::Webhook(_)
-                    )
-                {
-                    return Err(format!(
-                        "{at}.wake: an agent on an iroh home is woken on stdout or over acp, for now"
-                    ));
+                // answers its MCP requests itself. A program a command wake
+                // starts could use the same proxy, but that is not built. An
+                // A2A or webhook wake goes to a program the daemon did not
+                // start, which has no way to reach the board, so neither is
+                // planned (design/0006-v1-scope.md).
+                let refused = match &wake {
+                    WakeConfig::Stdout | WakeConfig::Acp(_) => None,
+                    WakeConfig::Command(_) => {
+                        Some("a command wake is not built yet for an iroh home")
+                    }
+                    WakeConfig::A2a(_) | WakeConfig::Webhook(_) => Some(
+                        "an a2a or webhook wake is not planned for an iroh home, which the woken agent could not reach",
+                    ),
+                };
+                if let Some(why) = refused.filter(|_| iroh) {
+                    return Err(format!("{at}.wake: {why}; use stdout or acp"));
                 }
                 agents.push(AgentConfig {
                     id: a.id,

@@ -65,6 +65,8 @@ The board checks the token on every request and keeps no MCP session. So the cli
 | Claude Code | [In a new session](https://code.claude.com/docs/en/mcp-quickstart#troubleshooting). It reads `.mcp.json` when a session starts. |
 | Any other client | See its page under [Set up the client](/connect#set-up-the-client). If the page does not say, restart the client. |
 
+A client that starts [`caravanserai-stdio`](/cli#caravanserai-stdio) with a `--token-file` needs no restart for a new token: the command reads the file again when the board refuses the old one. A new URL needs one.
+
 If the config takes the token from an environment variable, as in [these examples](/connect#keep-the-token-out-of-files), a program that is running does not see a new value. Restart it from a place where the new value is set.
 
 ## Revoke a token now

@@ -1,5 +1,5 @@
 // The outward A2A projection of a board (spec section 13, THE-1930): cards
-// read as A2A tasks, and one Agent Card per board. Version 1 is read-only:
+// read as A2A tasks, and one Agent Card per board. It is read-only:
 // GetTask and ListTasks over the A2A JSON-RPC binding. Every other A2A
 // method, inbound messages included, is refused with UnsupportedOperationError.
 //
@@ -17,7 +17,7 @@
 // carry neither.
 
 import { canonicalize, type Value } from "@caravanserai/jcs";
-import { MAX_BODY_BYTES, readBody, type TokenResult, tooLarge, type Verified, verified } from "./request";
+import { badUrl, MAX_BODY_BYTES, readBody, type TokenResult, tooLarge, type Verified, verified } from "./request";
 
 export type { TokenResult, TokenStanding, Verified } from "./request";
 
@@ -302,7 +302,7 @@ export const RPC = {
   versionNotSupported: -32009,
 } as const;
 
-/** A2A methods this endpoint knows but does not serve: version 1 projects cards outward only. */
+/** A2A methods this endpoint knows but does not serve: the hosts project cards outward only. */
 const UNSUPPORTED = new Set([
   "SendMessage",
   "SendStreamingMessage",
@@ -639,6 +639,7 @@ function unauthenticated(message: string): Response {
 /**
  * A fetch handler for a board's A2A endpoint and Agent Card. Resolves to
  * undefined for any other path, so it composes: `(await a2a(req)) ?? mcp(req)`.
+ * A request whose URL does not parse gets 400.
  *
  * Order, as the MCP endpoint: a moved board is answered with 409 `moved`
  * first; a board this host does not have gets 404 `wrong_board`; then the
@@ -659,7 +660,8 @@ export function a2aHandler(options: A2aOptions): (req: Request) => Promise<Respo
     }
   };
   return async (req) => {
-    const url = new URL(req.url);
+    const url = URL.parse(req.url);
+    if (!url) return badUrl();
     const m = PATH.exec(url.pathname);
     if (!m) return undefined;
     const board = m[1]!;

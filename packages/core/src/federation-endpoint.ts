@@ -5,7 +5,8 @@
 //
 // - `forward`: run the envelope through the write path, with peer policy
 //   in place of the token check.
-// - `query`: `inbox`, `ack`, `ready` or `get_card` for an agent, peer policy first.
+// - `query`: `inbox`, `ack`, `ready` or `get_card` for an agent, peer policy
+//   first. The host refuses any other tool, after peer policy too.
 // - `home`: the board's newest home record, for a `query` with tool `home`.
 // - `GET /federation/events`: every wake event the host emits, one JSON line
 //   each, for the daemon to push to the machines that read that agent's inbox.
@@ -36,7 +37,7 @@ import { closeSync, fchmodSync, fstatSync, openSync, readFileSync, rmSync, write
 import { parse, PlainJsonError } from "@caravanserai/jcs";
 import { BoardRefused, UnknownBoard, type BoardHost } from "./host";
 import { hostName, isLoopback } from "./metrics-endpoint";
-import { readBytes } from "./request";
+import { badUrl, readBytes } from "./request";
 import { HostFailure } from "./tools";
 
 type Json = Record<string, unknown>;
@@ -96,8 +97,6 @@ const CLOCK_STEP_MS = 1_000;
 
 /** The header a response carries its MAC in. */
 export const RESPONSE_MAC_HEADER = "x-caravanserai-mac";
-
-const TOOLS = new Set(["inbox", "ack", "ready", "get_card"]);
 
 function sha256(data: string | Uint8Array): string {
   return createHash("sha256").update(data).digest("hex");
@@ -300,7 +299,8 @@ async function ask(host: FederationEndpointOptions["host"], op: string | undefin
     const board = text(r, "board");
     if (!board) return bad("query needs board", "board");
     const tool = text(r, "tool");
-    if (!tool || !TOOLS.has(tool)) return bad("tool must be inbox, ack, ready or get_card", "tool");
+    // Any name goes on: which tools there are is told only after peer policy.
+    if (!tool) return bad("query needs tool", "tool");
     const args = r.args ?? {};
     if (args === null || typeof args !== "object" || Array.isArray(args)) return bad("args must be an object", "args");
     return answer(await host.query(board, machine, agent, tool, args as Json), op, report);
@@ -341,7 +341,8 @@ export function federationHandler(options: FederationEndpointOptions, now: () =>
     }
   };
   return async (req) => {
-    const url = new URL(req.url);
+    const url = URL.parse(req.url);
+    if (!url) return badUrl();
     const events = url.pathname === EVENTS_PATH;
     if (url.pathname !== FEDERATION_PATH && !events) return new Response("not found", { status: 404 });
     const method = events ? "GET" : "POST";
@@ -402,7 +403,8 @@ function eventStream(host: FederationEndpointOptions["host"], secret: string, no
 export function serveFederation(options: FederationEndpointOptions): ReturnType<typeof Bun.serve> {
   const fetch = federationHandler(options);
   // No idle timeout: the event stream stays open while the daemon reads it.
-  return Bun.serve({ hostname: options.bind ?? "127.0.0.1", port: options.port ?? 0, fetch, maxRequestBodySize: 2 * MAX_REQUEST_BYTES, idleTimeout: 0 });
+  // An error page would show source code to whoever caused it.
+  return Bun.serve({ hostname: options.bind ?? "127.0.0.1", port: options.port ?? 0, fetch, maxRequestBodySize: 2 * MAX_REQUEST_BYTES, idleTimeout: 0, development: false });
 }
 
 /**

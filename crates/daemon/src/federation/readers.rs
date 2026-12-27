@@ -1,8 +1,8 @@
 //! The machines that get an agent's wake events (spec/v1.md section 12.5,
-//! "Wake events"): each one whose query for that agent peer policy allowed
-//! in the last [`READER_MS`].
+//! "Wake events"): each one whose query for that agent was answered with a
+//! result in the last [`READER_MS`].
 //!
-//! Only an allowed query adds an entry, so machines peer policy does not
+//! Only such a query adds an entry, so machines peer policy does not
 //! know take no memory here. A machine may name any agent its policy row
 //! matches, and a row may match them all, so the entries are capped too.
 //!
@@ -105,7 +105,7 @@ impl Readers {
 }
 
 impl Ask<'_> {
-    /// Peer policy allowed the query: the machine reads for the agent, from
+    /// The query got its result: the machine reads for the agent, from
     /// the time it asked.
     pub fn allowed(self) {
         let mut state = self.readers.lock();

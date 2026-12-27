@@ -10,15 +10,16 @@
 //! moved comes back `moved`, which is the reply.
 //!
 //! **Wake events** (filling a gap in section 12.5, which names the `event`
-//! frame but not who gets one). A machine whose query for
-//! an agent (any tool but `home`) passed peer policy is that agent's reader for the
-//! ten minutes ([`Readers`]); the client side asks again well within that.
+//! frame but not who gets one). A machine whose query for an agent (any tool
+//! but `home`) got a result is that agent's reader for the next ten minutes
+//! ([`Readers`]); the client side asks again well within that.
 //! The wake events the host emits go, as `event` frames, to the agent's
 //! current readers, only the newest for an agent when several wait
-//! ([`Outbox`]). A refused query ends the machine's reading at once, so a
-//! peer policy change stops events within ten minutes at most. Events are
-//! hints: they carry no envelope, and a reader acts on one only by querying
-//! the inbox, which peer policy checks again.
+//! ([`Outbox`]). A query peer policy refuses ends the machine's reading at
+//! once, so a policy change stops events within ten minutes at most. Any
+//! other refusal, that of a tool the host does not have included, neither
+//! starts nor ends it. Events are hints: they carry no envelope, and a reader
+//! acts on one only by querying the inbox, which peer policy checks again.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -346,14 +347,15 @@ impl HomeService {
                     }
                 };
             }
-            (FrameType::Query, Some(tool)) => (
+            // The host refuses a tool it does not have, after peer policy.
+            (FrameType::Query, _) => (
                 "result",
                 json!({
                     "op": "query",
                     "board": frame.board,
                     "machine": frame.from,
                     "agent": frame.agent()?,
-                    "tool": tool.as_str(),
+                    "tool": frame.tool_name()?,
                     "args": to_json(frame.args()?)?,
                 }),
             ),

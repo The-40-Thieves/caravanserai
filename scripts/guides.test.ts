@@ -3,13 +3,16 @@
 // to save it, at the repository root. The workflow page's calls must run, in
 // the page's order, and get the answers it shows, and the connect page's
 // program must work a board. Those two need the release wasm build. The connect
-// page's client configs must parse, and none may hold a token. The command line
-// page must show commands, options and files that the command takes.
+// page's client configs must parse, none may hold a token, and the one that
+// starts a local command must reach a board. The command line page must show
+// commands, options and files that the command takes.
 
 import { BoardHost } from "@caravanserai/core/host";
 import { mcpHandler } from "@caravanserai/core/mcp";
 import { callTool } from "@caravanserai/core/tools";
 import { hashToken, loadConfig, loadTokens, standalonePolicy } from "@caravanserai/standalone";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -20,6 +23,7 @@ import { parse as parseArgs } from "../packages/cli/src/args";
 import { STARTER_POLICY } from "../packages/cli/src/commands/init";
 import { COMMANDS } from "../packages/cli/src/main";
 import { parseSettings } from "../packages/cli/src/setup";
+import { NODE } from "../packages/cli/test/node";
 
 const ROOT = resolve(import.meta.dir, "..");
 
@@ -80,6 +84,14 @@ describe("the command line page", () => {
     expect(listed).toEqual(COMMANDS.flatMap((c) => Object.keys(c.options).map((option) => `${c.name} ${option}`)));
   });
 
+  test("lists the options of caravanserai-stdio, as its help does", () => {
+    const { stdout } = Bun.spawnSync([process.execPath, join(ROOT, "packages/cli/src/stdio/main.ts"), "--help"]);
+    const options = (text: string, pattern: RegExp) => [...text.matchAll(pattern)].map((m) => m[1]);
+    const listed = options(page, /^\| `(--[\w-]+ <\w+>)` \|/gm);
+    expect(listed).toEqual(options(stdout.toString(), /^  (--[\w-]+ <\w+>)/gm));
+    expect(listed.length).toBeGreaterThan(0);
+  }, 60_000);
+
   test("shows files that load, and the policy that init writes is the Bun guide's", () => {
     expect(parseSettings(block(page, "server.json"))).toEqual({ url: "https://boards.example.com" });
     expect(loadTokens(block(page, "tokens.json").replace(/<[^>]+>/, "0".repeat(64)))).toMatchObject([{ agent: "alice" }]);
@@ -87,6 +99,9 @@ describe("the command line page", () => {
     expect(loadConfig(guide)).toEqual(STARTER_POLICY);
   });
 });
+
+/** The stdio command, as the connect page names it. */
+const STDIO_SHOWN = "/full/path/to/caravanserai/packages/cli/src/stdio/main.ts";
 
 describe("the client setups on the connect page", () => {
   const PARSE: Record<string, (text: string) => unknown> = { json: JSON.parse, toml: Bun.TOML.parse, yaml: parseYaml };
@@ -100,10 +115,10 @@ describe("the client setups on the connect page", () => {
     typeof value === "string" ? [value] : value && typeof value === "object" ? Object.values(value).flatMap(strings) : [];
 
   const URL_SHOWN = /^https:\/\/boards\.example\.com\/boards\/[0-9A-HJKMNP-TV-Z]{26}\/mcp$/;
-  // A variable in the syntax of some client, the placeholder, or a bare variable name.
-  const TOKEN = /^(Bearer (\$\{(env:)?BOARD_(TOKEN|AUTH)\}|\{env:BOARD_TOKEN\}|REPLACE-WITH-TOKEN)|BOARD_TOKEN)$/;
+  // A variable in the syntax of some client, the placeholder, a bare variable name, or a token file.
+  const TOKEN = /^(Bearer (\$\{(env:)?BOARD_(TOKEN|AUTH)\}|\{env:BOARD_TOKEN\}|REPLACE-WITH-TOKEN)|BOARD_TOKEN|\/full\/path\/to\/alice\.token)$/;
   // The other strings the clients' formats need. Anything else may be a token.
-  const OTHER = ["http", "remote", "*", "https://opencode.ai/config.json"];
+  const OTHER = ["http", "remote", "*", "https://opencode.ai/config.json", "node", "--token-file", STDIO_SHOWN];
 
   test("are all in a language this test reads", () => {
     expect(blocks).toHaveLength(page.match(/^ *```\S/gm)!.length);
@@ -182,11 +197,20 @@ describe.skipIf(!existsSync(WASM))("the server on the Bun host page", () => {
           seen.push(await look("m" + i));
         }
         console.log("seen " + JSON.stringify(seen));
+        console.log("development " + server.development);
+        const { connect } = await import("node:net");
+        const socket = connect(server.port!, "127.0.0.1");
+        let answer = "";
+        socket.on("data", (bytes) => (answer += bytes));
+        const over = new Promise((done) => socket.on("close", done));
+        socket.write("GET / HTTP/1.1\\r\\nHost: a b\\r\\nConnection: close\\r\\n\\r\\n");
+        await over;
+        console.log("malformed Host " + answer.split(" ")[1]);
         server.stop(true);
         await host.close();
         process.exit(0);
       `;
-      const server = Bun.spawn([process.execPath, "-e", code], { cwd: ROOT, stdout: "pipe", stderr: "pipe", timeout: 60_000 });
+      const server = Bun.spawn([process.execPath, "-e", code], { cwd: ROOT, stdout: "pipe", stderr: "pipe", timeout: 60_000, env: { ...process.env, NODE_ENV: undefined } });
       const [exit, out, err] = await Promise.all([server.exited, new Response(server.stdout).text(), new Response(server.stderr).text()]);
       const kept = "not loaded, the last good version stays in force:";
       expect(err.trim().split(/\r?\n/)).toEqual([
@@ -208,12 +232,45 @@ describe.skipIf(!existsSync(WASM))("the server on the Bun host page", () => {
       expect([...out.matchAll(/^(?:tokens|board)\.json: .*$/gm)].map((m) => m[0])).toEqual(
         ["tokens", "board", "tokens", "board", "tokens", "board"].map((f) => expect.stringContaining(`${f}.json: the version just read is in force`)),
       );
+      // Bun's own default is true, and then an error page shows source code.
+      expect(out).toMatch(/^development false\r?$/m);
+      expect(out).toMatch(/^malformed Host 400\r?$/m);
       // The number the page tells the reader to signal.
       expect(out).toMatch(new RegExp(`^process ID ${server.pid}\\r?$`, "m"));
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 120_000);
+});
+
+describe.skipIf(!existsSync(WASM))("the setup for a client that can only start a local command", () => {
+  test("reaches a board as the page shows it", async () => {
+    const text = /^```json claude_desktop_config\.json\n([\s\S]*?)^```$/m.exec(readFileSync(join(ROOT, "docs/connect.mdx"), "utf8").replaceAll("\r\n", "\n"))![1]!;
+    const { command, args } = (JSON.parse(text) as { mcpServers: { caravanserai: { command: string; args: string[] } } }).mcpServers.caravanserai;
+    expect(command).toBe("node");
+    const dir = mkdtempSync(join(tmpdir(), "caravanserai-stdio-"));
+    const host = await BoardHost.start({ dir: join(dir, "boards"), wasm: readFileSync(WASM), policy: () => standalonePolicy({ edges: [] }), warn: () => {} });
+    const { board } = await host.create();
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: mcpHandler({ host, board, authenticate: (token) => (token === "token-of-alice" ? "alice" : undefined) }) });
+    const client = new Client({ name: "test", version: "1" });
+    try {
+      const file = join(dir, "alice.token");
+      writeFileSync(file, "token-of-alice\n", { mode: 0o600 });
+      // The page's arguments, for this clone, this board and this token file.
+      const here = args.map((arg) => {
+        if (arg === STDIO_SHOWN) return join(ROOT, arg.slice("/full/path/to/caravanserai/".length));
+        if (arg.startsWith("https:")) return `http://127.0.0.1:${server.port}/boards/${board}/mcp`;
+        return arg.startsWith("/full/path/to/") ? file : arg;
+      });
+      await client.connect(new StdioClientTransport({ command: NODE ?? process.execPath, args: here }));
+      expect((await client.callTool({ name: "inbox", arguments: { board } })).structuredContent).toMatchObject({ items: [] });
+    } finally {
+      await client.close();
+      await server.stop(true);
+      await host.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
 });
 
 /** The write the workflow page shows held for approval, and the reference it shows for it. */
