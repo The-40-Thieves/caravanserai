@@ -104,6 +104,31 @@ fn keys(tool: &str) -> (&'static [&'static str], &'static [&'static str]) {
     }
 }
 
+/// The refusal for the first of `args` that `tool` does not take, if any.
+pub(crate) fn unknown_argument(tool: &str, args: &Map<String, Value>) -> Option<Value> {
+    let (required, optional) = keys(tool);
+    let known = |k: &str| required.contains(&k) || optional.contains(&k);
+    let key = args.keys().find(|k| !known(k))?;
+    Some(json!({
+        "error": "bad_request",
+        "message": format!("unknown argument {key}"),
+        "details": {"path": key},
+    }))
+}
+
+/// A tool call's result. structuredContent is for clients that read it; the
+/// same JSON as text for those that do not.
+pub(crate) fn tool_result(structured: Value, is_error: bool) -> Value {
+    let mut result = json!({
+        "content": [{"type": "text", "text": structured.to_string()}],
+        "structuredContent": structured,
+    });
+    if is_error {
+        result["isError"] = json!(true);
+    }
+    result
+}
+
 const SCHEMA_FILES: [(&str, &str); 5] = [
     (
         "common.schema.json",
@@ -448,12 +473,10 @@ impl IrohMcp {
         let Some(args) = args.unwrap_or(&empty).as_object() else {
             return bad_request("", "tool arguments must be an object");
         };
-        let (required, optional) = keys(name);
-        for key in args.keys() {
-            if !required.contains(&key.as_str()) && !optional.contains(&key.as_str()) {
-                return bad_request(key, format!("unknown argument {key}"));
-            }
+        if let Some(refused) = unknown_argument(name, args) {
+            return Ok((refused, true));
         }
+        let (required, _) = keys(name);
         for key in required {
             if !args.contains_key(*key) {
                 return bad_request(key, format!("missing argument {key}"));
@@ -568,16 +591,7 @@ impl IrohMcp {
                     .call(name, args)
                     .await
                     .map_err(|e| (-32603, format!("board host failed: {e}")))?;
-                // structuredContent for clients that read it; the same JSON
-                // as text for those that do not.
-                let mut result = json!({
-                    "structuredContent": structured,
-                    "content": [{"type": "text", "text": structured.to_string()}],
-                });
-                if is_error {
-                    result["isError"] = json!(true);
-                }
-                Ok(result)
+                Ok(tool_result(structured, is_error))
             }
             _ => Err((-32601, format!("method not found: {method}"))),
         }

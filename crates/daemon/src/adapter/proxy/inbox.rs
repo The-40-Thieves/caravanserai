@@ -12,6 +12,10 @@
 //! The answer is read as strictly as an envelope is: one that another parser
 //! could read otherwise, such as one with a repeated member name, is refused,
 //! since the session is given the bytes and not what was read from them.
+//!
+//! A page is closed (spec section 15.1), so the answer to an argument that a
+//! later home offers could be a page this daemon refuses. A call with such an
+//! argument is refused before it is sent ([`unknown_argument`]).
 
 use std::sync::Arc;
 
@@ -23,11 +27,12 @@ use hyper::{Response, StatusCode, header};
 use serde_json::{Value, json};
 
 use super::{
-    BOM, Body, BoxError, ClaimLog, HOLD_LIMIT, Pending, Route, Scan, UNRECORDED, answer_headers,
-    end_lost_leases, json_response, plain, record, same_id,
+    BOM, Body, BoxError, ClaimLog, HOLD_LIMIT, Pending, Route, Scan, UNRECORDED, accepted,
+    answer_headers, end_lost_leases, json_response, plain, record, same_id,
 };
 use crate::adapter::log_text;
 use crate::api::{InboxPage, Refusal};
+use crate::federation::mcp;
 use crate::json;
 use crate::receipts::{check_page, noted};
 use crate::store::StoreError;
@@ -43,6 +48,48 @@ fn messages(v: &Value) -> &[Value] {
 /// Whether `m` is a request for the `inbox` tool.
 pub(super) fn is_call(m: &Value) -> bool {
     m["method"].as_str() == Some("tools/call") && m["params"]["name"].as_str() == Some("inbox")
+}
+
+/// The answer to a request in which an `inbox` call has an argument this
+/// daemon does not know: the refusal of a home that does not know it either.
+/// Nothing of the request is sent then, so the rest of a batch gets an error.
+/// `None` when there is no such call.
+pub(super) fn unknown_argument(asked: &Value) -> Option<Response<Body>> {
+    let refusal = |m: &Value| {
+        // Arguments that are no object are the home's to refuse.
+        let args = m["params"]["arguments"]
+            .as_object()
+            .filter(|_| is_call(m))?;
+        mcp::unknown_argument("inbox", args)
+    };
+    let all = messages(asked);
+    if !all.iter().any(|m| refusal(m).is_some()) {
+        return None;
+    }
+    let answers: Vec<Value> = all
+        .iter()
+        .filter(|m| m.get("method").is_some())
+        .filter_map(|m| {
+            let mut answer = json!({ "jsonrpc": "2.0", "id": m.get("id")? });
+            match refusal(m) {
+                Some(refused) => answer["result"] = mcp::tool_result(refused, true),
+                None => {
+                    answer["error"] = json!({
+                        "code": -32600,
+                        "message": "not sent: an inbox call in this batch has an unknown argument",
+                    });
+                }
+            }
+            Some(answer)
+        })
+        .collect();
+    Some(if answers.is_empty() {
+        accepted()
+    } else if asked.is_array() {
+        json_response(StatusCode::OK, &Value::Array(answers))
+    } else {
+        in_place(answers)
+    })
 }
 
 /// Check one answer that has a result: a refusal, or a page that passes
