@@ -23,7 +23,12 @@ Product details above come from each project's own site and repository as of Dec
 
 ## Embed the core
 
-A [Node host](/hosts/compare) is not planned, but a Node program can run boards itself. `Core` from `@caravanserai/core` loads the wasm module, and `Board` from `@caravanserai/core/board` runs a board on any store with the [two synchronous calls](#a-single-writer-with-synchronous-transactions) below. In Node, `node:sqlite` can be that store. The packages export TypeScript source, which Node does not run as it is, so bundle your program first, with `bun build --target=node` for example.
+A [Node host](/hosts/compare) is not planned, but a Node program can run boards itself. `Core` loads the wasm module, and `Board` runs a board on any store with the [two synchronous calls](#a-single-writer-with-synchronous-transactions) below. In Node, `node:sqlite` can be that store.
+
+The packages are not published yet. There are two ways to use them from a clone of the repository, and both need [the wasm build](/contributing#build):
+
+- **As npm packages.** `bun run pack` builds them into `dist/npm`, as JavaScript that Node runs without a bundler. Import `Core` from `@the-40-thieves/caravanserai-core` and `Board` from `@the-40-thieves/caravanserai-core/board`. The package holds the wasm module, and `wasmUrl` from `@the-40-thieves/caravanserai-core/wasm` is its address. It needs `@the-40-thieves/caravanserai-jcs` from the same build.
+- **As the source.** A program inside the clone imports the same from `@caravanserai/core` and `@caravanserai/core/board`. These names work only there, and they lead to TypeScript that Node does not run as it is. So bundle the program first, with `bun build --target=node` for example, and read the wasm module from `target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm`, as `wasmUrl` is wrong in a bundle.
 
 `Board` is the write path and the reads, not a host. `BoardHost`, the wake handler and the federation endpoint need Bun. What the next section asks for beyond the write path is up to your program.
 
