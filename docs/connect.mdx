@@ -42,35 +42,43 @@ $env:BOARD_TOKEN = (Get-Content "$HOME\.config\caravanserai\alice.token" -Raw).T
 ```
 </CodeGroup>
 
-Make every file that holds a token readable only by you, whether it is a token file or a client's config. Being inside your user profile is not enough on Windows: a file moved there can keep its old permissions, and other programs may have been given access to the folder. Create the file, then run this before you put the token in it:
+A file that holds a token, whether it is a token file or a client's config, belongs in a folder that only you can open. Protecting the file alone is not enough: some editors save by putting a new file in its place, and that one gets the folder's permissions. Being inside your user profile is not enough on Windows either, as other programs may have been given access there. Run this before you put the token in the file, with the folder the file is directly in, such as `.config/caravanserai` in your home folder. Use a folder that holds only such files or one client's settings, never your home folder itself:
 
 <CodeGroup>
 ```bash macOS
-file="<full path of the file>"
-chmod 600 "$file" && chmod -N "$file" && ls -le "$file"
+folder="<full path of the folder>"
+mkdir -p "$folder" && chmod 700 "$folder" && chmod -N "$folder" && ls -lde "$folder"
 ```
 
 ```bash Linux
-file="<full path of the file>"
-chmod 600 "$file" && ls -l "$file"
+folder="<full path of the folder>"
+mkdir -p "$folder" && chmod 700 "$folder" && ls -ld "$folder"
 ```
 
 ```powershell Windows
-$file = "<full path of the file>"
-$me = [Security.Principal.WindowsIdentity]::GetCurrent().User
-$acl = New-Object Security.AccessControl.FileSecurity
-$acl.SetAccessRuleProtection($true, $false)
-$acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($me, "FullControl", "Allow")))
-Set-Acl -LiteralPath $file -AclObject $acl
-icacls $file
+& {
+  $ErrorActionPreference = "Stop"
+  $folder = "<full path of the folder>"
+  New-Item -ItemType Directory -Force $folder | Out-Null
+  $me = [Security.Principal.WindowsIdentity]::GetCurrent().User
+  $acl = New-Object Security.AccessControl.DirectorySecurity
+  $acl.SetAccessRuleProtection($true, $false)
+  $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($me, "FullControl", "ContainerInherit, ObjectInherit", "None", "Allow")))
+  Set-Acl -LiteralPath $folder -AclObject $acl
+  icacls $folder
+  # A file that was there already may have permissions of its own.
+  Get-ChildItem -LiteralPath $folder -File -Force | ForEach-Object { icacls $_.FullName /reset /Q; icacls $_.FullName }
+}
 ```
 </CodeGroup>
 
-The last command shows who has access:
+Do not put the token in the file if a command fails, or if the output is not this:
 
-- On macOS the line starts with `-rw-------`, and no numbered entries follow it. `chmod -N` removes the file's access control list, which `chmod 600` leaves in place.
-- On Linux the line starts with `-rw-------`. A `+` after it is fine: `chmod 600` also blocks the entries of an access control list.
-- On Windows `icacls` names only you. The commands replace the whole list in one step, so nobody gains access on the way.
+- On macOS there is one line, which starts with `drwx------`, and no numbered entries follow it. `chmod -N` removes the folder's access control list, which `chmod 700` leaves in place.
+- On Linux the line starts with `drwx------`. A `+` after it is fine: `chmod 700` also blocks the entries of an access control list.
+- On Windows `icacls` names only you, for the folder and for each file in it.
+
+If a file already held a token while others could read it, replace that token.
 
 <Warning>
 Never put a token in a URL, a ticket or a file you commit. Commands that the agent runs may inherit the variable, so give the token only the edges the agent needs.
@@ -250,7 +258,7 @@ For Copilot CLI and the Antigravity CLI, see the next group.
     }
     ```
 
-    Devin's documentation does not say that its local agent fills in variables in `headers`, so the token itself goes in this file, which is yours and not the project's. Make the file [readable only by you](#keep-the-token-out-of-files). Never put the token in a workspace file, such as `.devin/mcp_config.json`.
+    Devin's documentation does not say that its local agent fills in variables in `headers`, so the token itself goes in this file, which is yours and not the project's. [Make its folder private](#keep-the-token-out-of-files) first. Never put the token in a workspace file, such as `.devin/mcp_config.json`.
 
     **Customize > MCPs**, under **This computer**, shows the server. [Devin documentation](https://docs.devin.ai/desktop/devin-local/customizations#mcp-servers).
   </Tab>
@@ -268,7 +276,7 @@ For Copilot CLI and the Antigravity CLI, see the next group.
     }
     ```
 
-    Antigravity's documentation does not say that it fills in variables in `headers`, so the token itself goes in this file, which is yours and not the project's. Make the file [readable only by you](#keep-the-token-out-of-files). Never put the token in a workspace file, such as `.agents/mcp_config.json`.
+    Antigravity's documentation does not say that it fills in variables in `headers`, so the token itself goes in this file, which is yours and not the project's. [Make its folder private](#keep-the-token-out-of-files) first. Never put the token in a workspace file, such as `.agents/mcp_config.json`.
 
     `/mcp` in the CLI shows whether it connected. [Antigravity documentation](https://antigravity.google/docs/mcp/).
   </Tab>
@@ -286,7 +294,7 @@ For Copilot CLI and the Antigravity CLI, see the next group.
     }
     ```
 
-    Zed does not fill in variables in `headers`, so the token itself goes in this file, which is yours and not the project's. Make the file [readable only by you](#keep-the-token-out-of-files). Never put the token in a workspace file, such as `.zed/settings.json`.
+    Zed does not fill in variables in `headers`, so the token itself goes in this file, which is yours and not the project's. [Make its folder private](#keep-the-token-out-of-files) first. Never put the token in a workspace file, such as `.zed/settings.json`.
 
     **Settings > AI > MCP Servers** shows whether it connected. [Zed documentation](https://zed.dev/docs/ai/mcp).
   </Tab>
