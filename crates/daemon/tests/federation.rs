@@ -916,6 +916,9 @@ async fn an_acp_session_reaches_an_iroh_home_through_the_proxy() {
     for args in [
         json!({"board": BOARD}),
         json!({"board": BOARD, "card_id": 7}),
+        json!({"board": BOARD, "card_id": "a b"}),
+        // Too long for a frame, which the home would drop unanswered.
+        json!({"board": BOARD, "card_id": "x".repeat(400_000)}),
         json!({"board": BOARD, "card_id": "T1", "limit": 1}),
     ] {
         let (_, bad) = rpc(&url, &auth, call(9, "get_card", args)).await;

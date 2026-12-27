@@ -19,6 +19,10 @@ pub const INBOX_BYTES: usize = 1_048_576;
 /// for a federation `answer` frame (section 12.5).
 pub const CARD_BYTES: usize = crate::federation::QUERY_INBOX_BYTES;
 
+/// More prerequisites than [`CARD_BYTES`] can hold, so `get_card` reads no
+/// more: the shortest is `{"card":"x","on_failure":"block"}` and its comma.
+const CARD_PREREQUISITES: i64 = CARD_BYTES as i64 / 34 + 1;
+
 /// The bytes one inbox item's wire form adds to its envelope and receipt.
 const ITEM_OVERHEAD: usize = 64;
 
@@ -97,7 +101,8 @@ pub fn ready_value(cards: &[ReadyCard]) -> Value {
 pub struct FullCard {
     /// The record. A passed lease is already released, as in `ready`.
     pub card: Card,
-    /// `(prerequisite, on_failure)`, by card ID as UTF-8 bytes.
+    /// `(prerequisite, on_failure)`, by card ID as UTF-8 bytes. Of a list
+    /// too long for an answer, only the first ones, still too many for it.
     pub prerequisites: Vec<(String, String)>,
 }
 
@@ -576,12 +581,12 @@ impl<S: Signer> Board<S> {
             || (card.state == "submitted"
                 && card.holder.is_none()
                 && host.edge(agent, BOARD, "card.claim")
-                && Card::unfinished_prerequisites(host, id)?.is_empty());
+                && Card::prerequisites_done(host, id)?);
         if !seen {
             return Err(unknown().into());
         }
         Ok(FullCard {
-            prerequisites: Card::prerequisites(host, id)?,
+            prerequisites: Card::first_prerequisites(host, id, CARD_PREREQUISITES)?,
             card,
         })
     }

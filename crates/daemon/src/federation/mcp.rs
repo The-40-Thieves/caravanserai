@@ -24,7 +24,7 @@
 use std::sync::OnceLock;
 
 use caravanserai_core::federation::QueryTool;
-use caravanserai_core::jcs;
+use caravanserai_core::{is_id, jcs};
 use serde_json::{Map, Value, json};
 
 use super::client::IrohBoardApi;
@@ -495,8 +495,10 @@ impl IrohMcp {
             "inbox" => self.inbox(pick(args, &["limit"])).await,
             "ready" => self.query(QueryTool::Ready, pick(args, &["limit"])).await,
             "get_card" => {
-                if !args["card_id"].is_string() {
-                    return bad_request("card_id", "card_id must be a string");
+                // Checked here too: the home drops a frame that is too long,
+                // and would leave this call without its bad_request.
+                if !args["card_id"].as_str().is_some_and(is_id) {
+                    return bad_request("card_id", "card_id is not a card ID");
                 }
                 self.query(QueryTool::GetCard, pick(args, &["card_id"]))
                     .await

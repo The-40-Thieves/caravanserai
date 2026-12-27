@@ -492,10 +492,12 @@ export default function (driver: () => HostDriver): void {
 
     // D waits on P: only its owner and its reviewer see it.
     for (const party of [alice, carol]) expect(ok(await read(party, "D"))).toEqual({ ...waiting, prerequisites });
+    expect(await readyIds(b, bob)).toEqual(["P"]);
     refused(await read(bob, "D"), "unknown_card", { card: "D" });
 
     // Once D is ready, bob, who may claim it, sees the same.
     await claimAnd(b, bob, "P", 1, "completed");
+    expect(await readyIds(b, bob)).toEqual(["D"]);
     const before = (await b.dump()).receipts.length;
     expect(ok(await read(bob, "D"))).toEqual({ ...waiting, prerequisites });
     expect((await b.dump()).receipts).toHaveLength(before);

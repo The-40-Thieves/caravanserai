@@ -96,7 +96,7 @@ Reads one whole card and changes nothing. `ready` shows only the `id`, `generati
 `reviewer`, `holder`, `lease_expires_at`, `awaiting` and `body` are there only when the card has them.
 
 - **Who may read a card.** Its owner, its reviewer, its holder, and any agent that `ready` lists it to. Anyone else gets `unknown_card`, the same as for a card that does not exist.
-- **Passed leases.** A card whose lease has passed is shown as released, as in `ready`.
+- **Passed leases.** A card whose lease has passed is shown as released, as in `ready`, whether or not the board has written the expiry yet.
 - **Size.** If a card has more prerequisites than fit in one answer, the list is cut and `more_prerequisites` is `true`.
 
 ## claim, heartbeat, transition, link

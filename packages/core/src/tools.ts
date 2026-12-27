@@ -229,6 +229,9 @@ function plain(res: Json): ToolResult {
   throw new HostFailure(typeof res.host_error === "string" ? res.host_error : `unexpected board response: ${JSON.stringify(res)}`);
 }
 
+/** A card ID (spec section 2), as the core's `is_id` checks it. */
+const CARD_ID = /^[A-Za-z0-9._:-]{1,128}$/;
+
 /** Copy only the members that were given: the spec never fills a default. */
 function pick(args: Json, names: string[]): Json {
   const out: Json = {};
@@ -286,7 +289,8 @@ async function runTool(host: ToolHost, agent: string, name: string, rawArgs: unk
     case "ready":
       return plain(await host.ready(board, agent, args.limit as number | undefined));
     case "get_card":
-      if (typeof args.card_id !== "string") return badRequest("card_id", "card_id must be a string");
+      // Checked before the host, so that a bad ID spends none of the agent's reads.
+      if (typeof args.card_id !== "string" || !CARD_ID.test(args.card_id)) return badRequest("card_id", "card_id is not a card ID");
       return plain(await host.getCard(board, agent, args.card_id));
     case "ack": {
       if (typeof args.epoch !== "string") return badRequest("epoch", "epoch must be a string");

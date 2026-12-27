@@ -200,7 +200,7 @@ describe.skipIf(!present)("MCP tools over HTTP", () => {
   test("bad inputs: bad_request for calls that never become an envelope, bad_envelope for ones that do", async () => {
     const alice = await client("tok-alice");
     expect(await alice.call("inbox", { board, limit: 0 })).toMatchObject({ error: true, out: { error: "bad_request", details: { path: "limit" } } });
-    for (const args of [{ board }, { board, card_id: 7 }, { board, card_id: "" }, { board, card_id: "a b" }]) {
+    for (const args of [{ board }, { board, card_id: 7 }, { board, card_id: "" }, { board, card_id: "a b" }, { board, card_id: "x".repeat(129) }, { board, card_id: "T1\n" }]) {
       expect(await alice.call("get_card", args)).toMatchObject({ error: true, out: { error: "bad_request", details: { path: "card_id" } } });
     }
     expect(await alice.call("inbox", { board, cursor: 3 })).toMatchObject({ error: true, out: { error: "bad_request", details: { path: "cursor" } } });
@@ -313,6 +313,20 @@ describe("tool layer", () => {
       { ...base, kind: "card.transition", card: { id: "C", generation: 3 }, payload: { to: "failed" } },
       { ...base, kind: "card.link", card: { id: "C", generation: 1 }, payload: { prerequisite: "D" } },
     ]);
+  });
+
+  test("get_card refuses a bad card ID without a call to the host, which would spend a read", async () => {
+    const asked: string[] = [];
+    const host: ToolHost = { ...recorder().host, getCard: async (_board, _agent, card) => (asked.push(card), { ok: {} }) };
+    for (const card_id of ["", "a b", "x".repeat(129), "T1\n", "\ud800", "\u00e9"]) {
+      expect(await callTool(host, "bob", "get_card", { board: "B", card_id })).toMatchObject({
+        isError: true,
+        structuredContent: { error: "bad_request", details: { path: "card_id" } },
+      });
+    }
+    expect(asked).toEqual([]);
+    for (const card_id of ["x".repeat(128), "a.b_c:d-1"]) await callTool(host, "bob", "get_card", { board: "B", card_id });
+    expect(asked).toEqual(["x".repeat(128), "a.b_c:d-1"]);
   });
 
   test("a host failure throws instead of posing as a refusal", async () => {

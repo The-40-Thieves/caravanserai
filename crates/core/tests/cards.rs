@@ -407,3 +407,36 @@ fn get_card_cuts_the_prerequisites_only_when_they_do_not_all_fit() {
     let (_, listed) = long_card(pad + 1, N);
     assert_eq!(listed, N - 2);
 }
+
+#[test]
+fn get_card_reads_no_more_prerequisites_than_an_answer_could_hold() {
+    let mut f = board();
+    create(&mut f, "T1", r#"{"title":"one"}"#);
+    // Far more than fit, with the shortest IDs and then with the longest.
+    for width in [5, 128] {
+        f.host
+            .db
+            .execute_batch(&format!(
+                "DELETE FROM card_edges;
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 40000)
+                 INSERT INTO card_edges (card, prerequisite, on_failure)
+                 SELECT 'T1', printf('%0{width}d', i), 'block' FROM n;
+                 INSERT OR REPLACE INTO cards (id, state, generation, owner, lease_epoch, title)
+                 SELECT prerequisite, 'completed', 1, 'alice', 0, 't' FROM card_edges;"
+            ))
+            .unwrap();
+        // The owner, and Bob, who may claim it: both checks are bounded.
+        for agent in [A, B] {
+            f.host.sql_bytes = 0;
+            let card = read(&mut f, agent, "T1").unwrap();
+            assert_eq!(get(&card, &["more_prerequisites"]), &Value::Bool(true));
+            let bytes = canonical(&card).len();
+            assert!(
+                (CARD_BYTES - 200..=CARD_BYTES).contains(&bytes),
+                "{bytes} bytes"
+            );
+            let read = f.host.sql_bytes;
+            assert!(read < 12_000 * (width + 5), "{read} bytes read");
+        }
+    }
+}
