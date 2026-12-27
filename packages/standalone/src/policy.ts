@@ -6,6 +6,7 @@
 import { Admission, DEFAULT_LIMITS, HOSTED_LIMITS, type Limits, type Rate } from "@caravanserai/core/admission";
 import type { Policy } from "@caravanserai/core/board";
 import { parse, PlainJsonError } from "@caravanserai/jcs";
+import { RESTRICTIONS } from "./restriction";
 import { boardRestricted, isAgentId, type TokenCheck, type Warn } from "./tokens";
 
 /** Kinds an agent sends to another agent (section 5.1). */
@@ -407,7 +408,8 @@ export interface PolicyOptions {
   /**
    * The board's token check, so a subject `*` row can be checked against it
    * (threat model F-05): such a row grants every token the check accepts,
-   * which is safe only when tokens are restricted to their board.
+   * which is safe only when tokens are restricted to their board. For
+   * liveTokens, its `check`, which also warns when a later list is not.
    */
   tokens?: TokenCheck;
   /**
@@ -432,6 +434,9 @@ const WARNED = new WeakMap<object, WeakMap<Warn, Set<string>>>();
 function wildcardWarning(c: StandaloneConfig, tokens: TokenCheck | undefined): string | undefined {
   const rows = c.edges.flatMap((e, i) => (e.subject === "*" ? [`edges[${i}]`] : []));
   if (rows.length === 0) return undefined;
+  // This is asked once, and a liveTokens list can change later: its check
+  // then warns by itself, now that it knows of the rows.
+  if (tokens !== undefined) RESTRICTIONS.get(tokens)?.wildcard?.();
   const restricted = tokens === undefined ? undefined : boardRestricted(tokens);
   if (restricted === true) return undefined;
   const why =
@@ -439,7 +444,7 @@ function wildcardWarning(c: StandaloneConfig, tokens: TokenCheck | undefined): s
       ? "the token check accepts tokens that are not restricted to one board"
       : tokens === undefined
         ? "no token check was given to standalonePolicy (pass `tokens`) to show its tokens are restricted to one board"
-        : "the token check was not built by staticTokens or jwtTokens, so whether its tokens are restricted to one board is unknown";
+        : "the token check was not built by staticTokens, liveTokens or jwtTokens, so whether its tokens are restricted to one board is unknown";
   return (
     `standalonePolicy: ${rows.join(", ")} has subject "*", which grants every token the check accepts, and ${why}. ` +
     'Use "*" only with board-restricted tokens: static tokens that all name `boards`, or jwtTokens without a fallback `audience` (threat model F-05).'

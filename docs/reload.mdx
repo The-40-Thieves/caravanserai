@@ -3,18 +3,20 @@ title: "When a change takes effect"
 description: "Which files are read again while Caravanserai runs, which need a restart or a redeploy, and how to revoke a token."
 ---
 
-Most settings are read once, when a program starts. Token files are the main exception: the daemon reads them again while it runs. This page says which is which, and what happens to connections that are already open.
+Most settings are read once, when a program starts. Tokens are the main exception: the daemon reads its token files again while it runs, and a Bun host can take a new token list. This page says which is which, and what happens to connections that are already open.
 
 ## Bun host
 
-This is for a server written as in [the guide](/hosts/bun#a-minimal-server), which reads its files once, at the start.
+This is for a server written as in [the guide](/hosts/bun#a-minimal-server). It reads its files at the start, and `tokens.json` again when you send it a signal.
 
 | What you change | Takes effect | Open connections |
 | -- | -- | -- |
-| The token list, `tokens.json` | On restart. | The restart ends them. A wake client reconnects with its last cursor, and a token that is no longer listed is refused with 4401. |
+| The token list, `tokens.json` | When you [send the server `SIGUSR2`](/hosts/bun#change-the-token-list), or on restart. A server that uses `staticTokens` in place of `liveTokens` takes it on restart only. | A wake stream whose token the new list does not accept closes with 4401. The others stay open. A tool call whose token was accepted before may finish. A restart ends every stream, and a wake client reconnects with its last cursor. |
 | The policy, `board.json`, with its `limits` and `peers` | On restart. | The restart ends the host's own wake streams. The new rules apply to every call after it. A machine you removed from `peers` may still get [wake events](/concepts#wake-events) from the home machine's daemon, without payloads, for up to 10 minutes after its last allowed read, or until its next read is refused. |
 | JWT signing keys, with `jwks` as a URL | Without a restart, when the host fetches the key set again (see below). | A wake stream stays open until its token's `exp`. |
 | JWT signing keys, with `jwks` as a key set in your code | On restart. | The restart ends them. |
+
+A static token with an [`expires_at`](/standalone#static-tokens) stops working at that time by itself, and its wake streams close with 4401.
 
 With `jwks` as a URL, the host keeps the key set it fetched for up to 10 minutes. The next token after that makes it fetch the set again before it checks any key. If the fetch fails, the host answers 503 to every JWT until one works, also when it knew the key. A wake client that connects then sees something else on this host: the WebSocket opens and closes at once with 1011. On the Durable Object host its upgrade request gets the 503. Within the 10 minutes:
 
@@ -41,7 +43,7 @@ These points are from Cloudflare's documentation, not from Caravanserai's code:
 - A deploy [does not reset a running object at once](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/). By default the object takes the new code when it hibernates, or after 5 minutes if it is still active. An object that is not running starts on the new code at its next request.
 - [WebSockets](https://developers.cloudflare.com/durable-objects/best-practices/websockets/) of the kind the board object uses stay connected when it takes new code after hibernating. An update that is forced on a running object disconnects them, and the client reconnects with its last cursor.
 
-A wake stream that stays open through a deploy goes on without a new token check. If its token is a JWT, it gets no wake events after the token's `exp`. The object closes it then, or a little later.
+A wake stream that stays open through a deploy goes on without a new token check. If its token expires (a JWT, or a static token with an [`expires_at`](/standalone#static-tokens)), it gets no wake events after that time. The object closes it then, or a little later. That is the expiry the token had when the stream opened: an `expires_at` that you add or change with the deploy counts for new streams only.
 
 ## Daemon
 
@@ -68,14 +70,15 @@ If the config takes the token from an environment variable, as in [these example
 
 ### On a Bun host
 
-- **A static token.** Remove its entry from `tokens.json` and restart the host. The restart closes every wake stream, and the token is refused from then on. To replace the token, put the new hash in the list before you restart.
+- **A static token.** Remove its entry from `tokens.json` and [send the server `SIGUSR2`](/hosts/bun#change-the-token-list). When the server logs that the new list is in force, the token is refused, and its open wake streams are closed with 4401. A call whose token was accepted before may still finish. If the server logs a mistake in the file instead, the old list is still in force, and so is the token. An agent can have several entries, each with its own token: remove every one you mean. To replace a token without a gap, first add an entry with the new hash and send the signal. Give the agent the new token, then remove the old entry and send the signal again. If your server uses `staticTokens`, or runs on Windows, restart it in place of the signal.
+- **Every static token.** Make the list `[]` and send the signal.
 - **A JWT.** Stop your issuer from issuing new ones for the agent. One that is already out is good until its `exp`: the check asks no revocation list. To refuse it sooner, [wrap the check](/standalone#combining-checks) so that it returns `undefined` for the agent, and restart the host.
 - **Every JWT signed with one key.** With `jwks` as a URL, remove the key at the issuer. The host refuses the tokens within 10 minutes, or at once if you also restart it. With `jwks` as a key set in your code, remove the key from that set and restart the host. Without a restart, an open wake stream goes on until its token's `exp`.
 - **A machine on an `iroh:` home.** It has no token. Remove every row that names it from `peers`, in the policy of each board it may no longer reach, and restart the host. A machine can have several rows, and any one that is left still counts. From then on the host refuses the machine's tool calls. The home machine's daemon may still send it wake events, without payloads, for up to 10 minutes. To stop those at once, restart that daemon too, after the host.
 
 ### On a Durable Object host
 
-- **A static token.** Remove its entry from the list in your code and redeploy. New requests with the token are refused once the deploy has rolled out. A wake stream it opened may stay open, as said above. The stream carries [wake events](/concepts#wake-events) only, without payloads. For streams that end at a set time, use JWTs with a short `exp`.
+- **A static token.** Remove its entry from the list in your code and redeploy. New requests with the token are refused once the deploy has rolled out. A wake stream it opened may stay open, as said above. The stream carries [wake events](/concepts#wake-events) only, without payloads. For streams that end at a set time, give the entry an [`expires_at`](/standalone#static-tokens) before the token is used, or use JWTs with a short `exp`.
 - **A JWT, or every JWT signed with one key.** The same as on a Bun host, with a redeploy in place of the restart. The redeploy counts for new requests once it has rolled out. An open wake stream may outlast it, but gets no wake events after the token's `exp`.
 
 After you replace an agent's token, put the new one in the daemon's `token_file` and in the agent's client.

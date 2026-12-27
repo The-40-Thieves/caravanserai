@@ -19,7 +19,7 @@
 import { canonicalize, type Value } from "@caravanserai/jcs";
 import { MAX_BODY_BYTES, readBody, type TokenResult, tooLarge, type Verified, verified } from "./request";
 
-export type { TokenResult, Verified } from "./request";
+export type { TokenResult, TokenStanding, Verified } from "./request";
 
 type Json = Record<string, unknown>;
 

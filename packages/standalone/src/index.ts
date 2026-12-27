@@ -3,7 +3,8 @@
 // integrates with Reliquary-TC replaces these (THE-1925).
 //
 //   Interface         Default
-//   token check       staticTokens (hashed key list, read by loadTokens) or jwtTokens
+//   token check       staticTokens (hashed key list, read by loadTokens), liveTokens
+//                     (the same, replaceable while the Bun host runs) or jwtTokens
 //                     (any OAuth issuer)
 //   edge-kind policy  a config file of AuthZEN-shaped rows (loadConfig, configEvaluator)
 //   admission         Admission with the threat model's limits (THE-2002)
@@ -17,12 +18,13 @@
 // Bun host:
 //
 //   const config = loadConfig(readFileSync("board.json", "utf8"));
-//   const tokens = staticTokens(loadTokens(readFileSync("tokens.json", "utf8")));
-//   // `tokens` lets the policy warn about subject "*" rows (F-05).
-//   const host = await BoardHost.start({ dir, wasm, policy: () => standalonePolicy(config, { tokens }) });
+//   const readTokens = () => loadTokens(readFileSync("tokens.json", "utf8"));
+//   const tokens = liveTokens(readTokens()); // tokens.replace(readTokens()) once the file has changed
+//   // The check lets the policy warn about subject "*" rows (F-05).
+//   const host = await BoardHost.start({ dir, wasm, policy: () => standalonePolicy(config, { tokens: tokens.check }) });
 //   // Every path names its board, so a token is checked against that
 //   // board's resource (`origin` is this server's).
-//   const check = (token, board) => authenticate(tokens, `${origin}/boards/${board}`)(token);
+//   const check = (token, board) => authenticate(tokens.check, `${origin}/boards/${board}`)(token);
 //   const home = homeHandler(host);                        // @caravanserai/core/home
 //   const wake = wakeHandler({ host, authenticate: check }); // @caravanserai/core/wake
 //   Bun.serve({
@@ -40,7 +42,7 @@
 //   });
 //
 //   A handler with no `board` serves every board of the host. It takes
-//   authenticate(tokens), which refuses a token restricted with `boards`,
+//   authenticate(tokens.check), which refuses a token restricted with `boards`,
 //   since it cannot say which board a request is for.
 //
 // Durable Object host:

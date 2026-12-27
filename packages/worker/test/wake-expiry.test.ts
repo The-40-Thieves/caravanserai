@@ -39,6 +39,14 @@ describe("live", () => {
   });
 });
 
+test("an expiry in seconds comes back as the whole milliseconds it was made from, and any other is rounded up", () => {
+  // 2190000000.004 * 1000 is 2190000000004.0002.
+  for (const ms of [2_190_000_000_004, 1_000_000_000_000, 1_798_987_470_123, 253_402_300_799_999]) expect(expiryMs(String(ms / 1_000)), String(ms)).toBe(ms);
+  for (let ms = 2_190_000_000_000; ms < 2_190_000_002_000; ms++) expect(expiryMs(String(ms / 1_000))).toBe(ms);
+  expect(expiryMs("1700000000.0004")).toBe(1_700_000_000_001);
+  expect(expiryMs("1700000000")).toBe(1_700_000_000_000);
+});
+
 test("nextExpiry is the earliest expiry of the open sockets", () => {
   expect(nextExpiry([])).toBeNull();
   expect(nextExpiry([new Fake()])).toBeNull();

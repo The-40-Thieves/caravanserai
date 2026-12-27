@@ -34,6 +34,7 @@ This is a [partyline](https://github.com/sagikazarmark/partyline) v1 WebSocket i
 - **Heartbeat.** The text `ping` is answered with `pong`.
 - **Refusals.** A refused stream is accepted, then closed: 4400 for a malformed request, 4401 for a missing, refused or expired token, 4403 for another agent's channel, an unknown board or a moved board, 4426 for another protocol version, and 1011 when the token check or the board fails. The checks run in the Durable Object host's order.
 - **Expiry.** An open stream closes with 4401 at the `expiresAt` its token check returned (a JWT's `exp`). The client reconnects with a new token, from its cursor. A token without an expiry keeps its stream open.
+- **Revocation.** A check that can change its mind returns a `standing` too. An open stream closes with 4401 as soon as `standing.current()` no longer accepts the token. The handler asks again when the stream opens, so a token revoked while it connects gets no stream. `liveTokens` in `@caravanserai/standalone` does this for a static list.
 - **Moves.** Moving a board closes its open wake sockets with 4403.
 
 One `Bun.serve` serves MCP, the home route, the A2A projection and the wake stream:
@@ -54,7 +55,7 @@ Bun.serve({
 });
 ```
 
-`wakeHandler`'s and `a2aHandler`'s `authenticate` are also given the board, so a deployment can check a token against that board's resource; so is `mcpHandler`'s when it has the `board` option, which makes it serve that board only. The check returns the agent id, or `{ agent, expiresAt?, boards? }`: a token with `boards` is refused on any other board, and an MCP call that names one gets `wrong_board`. Pass `a2aHandler` the same `locator` as the `BoardHost`, so each Agent Card names the board's public endpoint.
+`wakeHandler`'s and `a2aHandler`'s `authenticate` are also given the board, so a deployment can check a token against that board's resource; so is `mcpHandler`'s when it has the `board` option, which makes it serve that board only. The check returns the agent id, or `{ agent, expiresAt?, boards?, standing? }`: a token with `boards` is refused on any other board, and an MCP call that names one gets `wrong_board`. Pass `a2aHandler` the same `locator` as the `BoardHost`, so each Agent Card names the board's public endpoint.
 
 The MCP and A2A handlers read at most `MAX_BODY_BYTES` (4 MiB) of a request, and the MCP handler at most 512 KiB of one without a token; a larger body gets 413 `too_large`. Give `Bun.serve` twice that limit, as above: Bun refuses a body over its own limit before a handler runs, with an empty 413 or a closed connection. Failures on the host's side reach callers as fixed messages, with the details in each handler's `onError`.
 

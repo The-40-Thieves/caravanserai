@@ -90,7 +90,7 @@ Each threat lists what holds today (with code references), what is missing, and 
 **Gap.**
 
 - A bearer token is the whole credential. A stolen token sends new envelopes as that agent until it is revoked, and nothing in a request binds it to a machine or a channel.
-- Static tokens never expire, so a wake stream opened with one stays open until the connection ends. Revoking one means removing its entry and restarting the host; there is no revocation list for JWTs either, only `exp`.
+- Static tokens never expire, so a wake stream opened with one stays open until the connection ends. Revoking one means removing its entry and restarting the host; there is no revocation list for JWTs either, only `exp`. *Since closed for static tokens on the Bun host:* an entry may have an `expires_at`, and `liveTokens` (`tokens.ts`) takes a new list while the host runs and closes the wake streams of every token it no longer accepts. On the Durable Object host a static token can expire, but revoking one still needs a deploy.
 - The Worker accepts `?token=` on WebSocket upgrades, because browsers cannot set headers there (`packages/worker/src/worker.ts`, `boardWorker`). The Worker moves it into the header. The full URL has still passed through Cloudflare and any proxy in front, which may log it. The daemon always uses the header (`crates/daemon/src/wake.rs`, `BearerSocket::connect`).
 
 **Decision.**

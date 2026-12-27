@@ -22,10 +22,10 @@
 
 import type { ServerWebSocket, WebSocketHandler } from "bun";
 import type { WakeSocket } from "./host";
-import { CHANNEL, CLOSE, type Cursor, parseCursor } from "./hub";
-import { type TokenResult, type Verified, verified } from "./request";
+import { CHANNEL, CLOSE, type Cursor, expiryMs, parseCursor } from "./hub";
+import { type TokenResult, type TokenStanding, type Verified, verified } from "./request";
 
-export type { TokenResult, Verified } from "./request";
+export type { TokenResult, TokenStanding, Verified } from "./request";
 
 type Json = Record<string, unknown>;
 
@@ -55,13 +55,15 @@ export interface WakeOptions {
    * The token check (section 14): the agent id for a bearer token, or what
    * the check verified, or undefined to refuse; throw when the check itself
    * fails. The same check the MCP endpoint uses fits; this one is also told
-   * the board. A stream closes with 4401 at the `expiresAt` the check gives.
+   * the board. A stream closes with 4401 at the `expiresAt` the check gives,
+   * and as soon as the `standing` it gives says the token is no longer good.
    */
   authenticate: (token: string, board: string) => TokenResult | Promise<TokenResult>;
   /**
    * Called when the stream fails on the server side, and the socket closes
-   * with 1011 (or the request gets 503): `authenticate` throws (`during` is
-   * "token check") or the host fails to open the stream ("open").
+   * with 1011 (or the request gets 503): `authenticate` or the `standing` it
+   * gave throws (`during` is "token check") or the host fails to open the
+   * stream ("open").
    * Default: console.error.
    */
   onError?: (error: unknown, during: "token check" | "open") => void;
@@ -75,10 +77,18 @@ export type WakeData =
       agent: string;
       cursor: Cursor | undefined;
       closed: boolean;
+      /** What the host sends to: the socket, for as long as the token is good. */
+      socket?: WakeSocket;
       /** When the token expires, in seconds since the Unix epoch. */
       expiresAt?: number;
       /** Fires at `expiresAt`. */
       timer?: ReturnType<typeof setTimeout>;
+      /** Asked whether the token is still good, when the check can change its mind. */
+      standing?: TokenStanding;
+      /** The latest the stream may last, whatever `standing` says: an expiry a check set around it. */
+      until?: number;
+      /** Stops listening to `standing`. */
+      unwatch?: () => void;
     };
 
 /** What the handler needs from Bun's server: the upgrade. */
@@ -183,24 +193,93 @@ export function wakeHandler(options: WakeOptions): WakeHandler {
     const cursor = cursorText === null ? undefined : parseCursor(cursorText);
     if (cursorText !== null && !cursor) return accept({ refuse: { code: CLOSE.malformed, reason: "malformed cursor" } });
 
-    return accept({ board, agent: who.agent, cursor, closed: false, ...(who.expiresAt !== undefined && { expiresAt: who.expiresAt }) });
+    return accept({
+      board,
+      agent: who.agent,
+      cursor,
+      closed: false,
+      ...(who.expiresAt !== undefined && { expiresAt: who.expiresAt }),
+      ...(who.standing && { standing: who.standing }),
+      // Not the standing's own expiry, so set by a check around it, which may
+      // allow less. Compared with the one the standing was given out with:
+      // `current` may name another already.
+      ...(who.standing && who.expiresAt !== who.standing.expiresAt && { until: who.expiresAt }),
+    });
   }
+
+  type Stream = Exclude<WakeData, { refuse: unknown }>;
+
+  /** Let go of a stream: its place, its timer and its listener. The host sends it nothing more, and is told once. */
+  const forget = (data: Stream): void => {
+    if (data.closed) return;
+    data.closed = true;
+    clearTimeout(data.timer);
+    data.unwatch?.();
+    data.unwatch = undefined;
+    if (data.socket) host.closeWake(data.board, data.agent, data.socket);
+  };
+
+  /** Close a stream from this side. It is let go at once: its client may never finish the close. */
+  const end = (ws: ServerWebSocket<WakeData>, data: Stream, code: number, reason: string): void => {
+    forget(data);
+    ws.close(code, reason);
+  };
 
   /**
    * Close a stream whose token has expired, or come back when it does.
    * Whether it closed. The client connects again with a new token, from its
    * cursor.
    */
-  const expire = (ws: ServerWebSocket<WakeData>, data: Exclude<WakeData, { refuse: unknown }>): boolean => {
+  const expire = (ws: ServerWebSocket<WakeData>, data: Stream): boolean => {
+    clearTimeout(data.timer);
     if (data.expiresAt === undefined) return false;
-    const left = data.expiresAt * 1000 - Date.now();
+    const left = expiryMs(data.expiresAt) - Date.now();
     if (left > 0) {
       data.timer = setTimeout(() => expire(ws, data), Math.min(left, MAX_DELAY));
       return false;
     }
-    host.closeWake(data.board, data.agent, ws);
-    ws.close(CLOSE.unauthorized, "token expired");
+    end(ws, data, CLOSE.unauthorized, "token expired");
     return true;
+  };
+
+  /**
+   * Whether a frame may still go out. The timer can be late: a busy event
+   * loop runs a board's write before it, and a long replay leaves it no turn.
+   */
+  const good = (ws: ServerWebSocket<WakeData>, data: Stream): boolean =>
+    !data.closed && (data.expiresAt === undefined || expiryMs(data.expiresAt) > Date.now() || !expire(ws, data));
+
+  /**
+   * Close a stream whose token is no longer good, or take on its token's new
+   * expiry. The first call starts to listen, and only then asks: the token
+   * may have been revoked since the check accepted it, and no later change
+   * goes unheard.
+   */
+  const recheck = (ws: ServerWebSocket<WakeData>, data: Stream, standing: TokenStanding): void => {
+    if (data.closed) return;
+    let now: Verified | undefined;
+    try {
+      if (!data.unwatch) {
+        // It listens already if the listener is called while it is being added.
+        data.unwatch = () => {};
+        const unwatch = standing.onChange(() => recheck(ws, data, standing));
+        if (data.closed) return unwatch();
+        data.unwatch = unwatch;
+      }
+      now = verified(standing.current(), data.board);
+    } catch (e) {
+      // Whether the token is still good is unknown, so the stream does not go on.
+      report(e, "token check");
+      end(ws, data, 1011, "server error");
+      return;
+    }
+    if (now === undefined) {
+      if (!expire(ws, data)) end(ws, data, CLOSE.unauthorized, "token no longer accepted");
+      return;
+    }
+    const at = Math.min(data.until ?? Infinity, now.expiresAt ?? Infinity);
+    data.expiresAt = at === Infinity ? undefined : at;
+    expire(ws, data);
   };
 
   const websocket: WebSocketHandler<WakeData> = {
@@ -211,39 +290,45 @@ export function wakeHandler(options: WakeOptions): WakeHandler {
         ws.close(data.refuse.code, data.refuse.reason);
         return;
       }
-      if (expire(ws, data)) return;
+      const socket: WakeSocket = {
+        send: (frame) => (good(ws, data) ? ws.send(frame) : false),
+        close: (code, reason) => ws.close(code, reason),
+      };
+      data.socket = socket;
+      // The standing goes first: its token may have a later expiry by now.
+      if (data.standing) recheck(ws, data, data.standing);
+      else expire(ws, data);
+      if (data.closed) return;
       let refused: Awaited<ReturnType<WakeHost["openWake"]>>;
       try {
-        refused = await host.openWake(data.board, data.agent, ws, data.cursor);
+        refused = await host.openWake(data.board, data.agent, socket, data.cursor);
       } catch (e) {
         // A server error: the client retries with backoff.
         report(e, "open");
-        ws.close(1011, "server error");
+        end(ws, data, 1011, "server error");
         return;
       }
       if (refused) {
         // Too many streams for this agent: 1013, try again later.
         if (refused.error === "rate_limited") {
-          ws.close(1013, "too many wake streams");
+          end(ws, data, 1013, "too many wake streams");
           return;
         }
         // The board moved, or stopped serving, since the upgrade.
-        ws.close("error" in refused ? CLOSE.forbidden : 1011, "board unavailable");
+        end(ws, data, "error" in refused ? CLOSE.forbidden : 1011, "board unavailable");
         return;
       }
-      // Closed while the stream was opening: close() found nothing to forget.
-      if (data.closed) host.closeWake(data.board, data.agent, ws);
+      // Closed while the stream was opening: there was nothing to forget yet.
+      if (data.closed) host.closeWake(data.board, data.agent, socket);
     },
     message(ws, message) {
       // The only client message is partyline's heartbeat.
-      if (message === "ping") ws.send("pong");
+      if (message === "ping" && ("refuse" in ws.data || good(ws, ws.data))) ws.send("pong");
     },
     close(ws) {
       const data = ws.data;
       if ("refuse" in data) return;
-      data.closed = true;
-      clearTimeout(data.timer);
-      host.closeWake(data.board, data.agent, ws);
+      forget(data);
     },
   };
 
