@@ -1,13 +1,14 @@
 // The examples in the guides, taken from the pages as they are. A host
 // guide's program must resolve its imports and type-check where the page says
 // to save it, at the repository root. The workflow page's calls must run, in
-// the page's order, and get the answers it shows. That needs the release wasm
-// build.
+// the page's order, and get the answers it shows, and the connect page's
+// program must work a board. Those two need the release wasm build.
 
 import { BoardHost } from "@caravanserai/core/host";
+import { mcpHandler } from "@caravanserai/core/mcp";
 import { callTool } from "@caravanserai/core/tools";
 import { loadConfig, standalonePolicy } from "@caravanserai/standalone";
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -36,9 +37,10 @@ function check(code: string, name: string, config: string, types: readonly strin
   return ts.getPreEmitDiagnostics(program).map((d) => ts.flattenDiagnosticMessageText(d.messageText, "\n"));
 }
 
-describe("the host guides", () => {
+describe("the programs in the guides", () => {
   for (const [page, name, config, types] of [
     ["docs/hosts/bun.mdx", "server.ts", "tsconfig.json", []],
+    ["docs/connect.mdx", "agent.ts", "tsconfig.json", []],
     ["docs/hosts/durable-object.mdx", "main.ts", "packages/worker/tsconfig.json", ["packages/worker/test/fixture/wasm.d.ts"]],
   ] as const) {
     test(`${name} of ${page} runs from the repository root`, () => {
@@ -109,5 +111,108 @@ describe.skipIf(!existsSync(WASM))("the workflow guide", () => {
       await host?.close();
       rmSync(dir, { recursive: true, force: true });
     }
+  }, 60_000);
+});
+
+describe.skipIf(!existsSync(WASM))("the program on the connect page", () => {
+  const TOKENS: Record<string, string> = { "token-of-bob": "bob" };
+  const edge = (subject: string, action: string, resource: string) => ({ subject, action: `send:${action}`, resource });
+  const config = {
+    edges: [
+      edge("alice", "assign", "bob"),
+      edge("alice", "card.create", "@board"),
+      edge("alice", "card.notify", "carol"),
+      edge("bob", "card.claim", "@board"),
+      edge("bob", "card.transition", "@board"),
+    ],
+  };
+  let dir: string;
+  let host: BoardHost;
+  let server: ReturnType<typeof Bun.serve>;
+  let board: string;
+  /** The arguments of every write the server got, by message ID. */
+  const writes = new Map<string, string[]>();
+
+  beforeAll(async () => {
+    dir = mkdtempSync(join(tmpdir(), "caravanserai-agent-"));
+    host = await BoardHost.start({ dir, wasm: readFileSync(WASM), policy: () => standalonePolicy(config) });
+    board = (await host.create()).board;
+    const handle = mcpHandler({ host, board, authenticate: (token) => TOKENS[token] });
+    server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const args = req.method === "POST" ? ((await req.clone().json()) as { params?: { arguments?: Json } }).params?.arguments : undefined;
+        const answer = await handle(req);
+        const id = (args?.message_id ?? (args?.envelope as Json | undefined)?.message_id) as string | undefined;
+        if (id === undefined) return answer;
+        const sent = [...(writes.get(id) ?? []), JSON.stringify(args)];
+        writes.set(id, sent);
+        // The first answer to every write is lost, after the board has it.
+        return sent.length === 1 ? new Response("lost", { status: 502 }) : answer;
+      },
+    });
+  });
+
+  afterAll(async () => {
+    server?.stop(true);
+    await host?.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  type Json = Record<string, unknown>;
+
+  /** Run the page's program once, as if it were saved at the repository root. */
+  async function run(token: string) {
+    const agent = Bun.spawn([process.execPath, "-e", example("docs/connect.mdx", "agent.ts")], {
+      cwd: ROOT,
+      env: { ...process.env, BOARD_URL: `http://127.0.0.1:${server.port}/boards/${board}/mcp`, BOARD: board, BOARD_TOKEN: token },
+      stdout: "pipe",
+      stderr: "pipe",
+      timeout: 60_000,
+    });
+    const [code, out, err] = await Promise.all([agent.exited, new Response(agent.stdout).text(), new Response(agent.stderr).text()]);
+    return { code, out, err };
+  }
+
+  async function as(agent: string, tool: string, args: Json): Promise<Json> {
+    const { isError, structuredContent } = await callTool(host, agent, tool, args);
+    if (isError) throw new Error(JSON.stringify(structuredContent));
+    return structuredContent;
+  }
+
+  const send = (message_id: string, recipient: string, kind: string, rest: Json) =>
+    as("alice", "send", { envelope: { v: 1, board, message_id, recipient, kind, ...rest } });
+
+  test("answers its assigns and finishes a card, though every write's first answer is lost", async () => {
+    await send("a1", "bob", "assign", { payload: { task: "Count the pages." } });
+    await send("a2", "bob", "assign", { payload: { task: "Count the images." } });
+    await send("a2.cancel", "bob", "cancel", { payload: { target: "a2" } });
+    await send("c1", "@board", "card.create", { card: { id: "docs-1" }, payload: { title: "Fix a link", body: { page: "concepts" } } });
+    await send("c2", "@board", "card.create", { card: { id: "docs-2" }, payload: { title: "Add a table", reviewer: "carol" } });
+
+    expect(await run("token-of-bob")).toMatchObject({ code: 0, err: "" });
+    expect(await as("alice", "get_card", { board, card_id: "docs-1" })).toMatchObject({ state: "completed", lease_epoch: 1 });
+    const { items } = (await as("alice", "inbox", { board })) as { items: { envelope: Json }[] };
+    expect(items.filter((i) => i.envelope.kind === "result").map((i) => i.envelope)).toMatchObject([
+      { reply_to: "a1", payload: { status: "completed" } },
+      { reply_to: "a2", payload: { status: "canceled" } },
+    ]);
+    expect(await as("bob", "inbox", { board })).toMatchObject({ items: [] });
+
+    // The next card has a reviewer, so it goes to review. Then there is no work.
+    expect(await run("token-of-bob")).toMatchObject({ code: 0, err: "" });
+    expect(await as("carol", "get_card", { board, card_id: "docs-2" })).toMatchObject({ state: "input-required", awaiting: "review" });
+    expect(await run("token-of-bob")).toMatchObject({ code: 0, err: "" });
+
+    // Two results, two claims and two transitions, each sent twice as it was.
+    expect([...writes.values()].map((sent) => [sent.length, new Set(sent).size])).toEqual(Array(6).fill([2, 1]));
+  }, 120_000);
+
+  test("exits with an error when the token is wrong", async () => {
+    const { code, err } = await run("not-a-token");
+    expect(code).not.toBe(0);
+    expect(err).toContain("unauthenticated");
+    expect(err).not.toContain("not-a-token");
   }, 60_000);
 });

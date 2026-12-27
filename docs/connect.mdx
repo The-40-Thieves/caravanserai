@@ -152,6 +152,99 @@ The formats below are from each client's own documentation, as of December 2026.
 
 Any other client works if it speaks Streamable HTTP and can send an `Authorization` header.
 
+## Connect a program
+
+A program can work a board through the same endpoint. This one uses the [MCP TypeScript SDK](https://github.com/modelcontextprotocol/typescript-sdk) and makes one pass: it answers the assigns in its inbox, then takes one ready card. It needs [edges](/standalone#edges) for `card.claim` and `card.transition`. To answer an assign it needs none.
+
+Add the SDK with `bun add @modelcontextprotocol/sdk@1.32.2`, and save this as `agent.ts`:
+
+```ts agent.ts
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { setTimeout as sleep } from "node:timers/promises";
+
+const { BOARD_URL, BOARD: board, BOARD_TOKEN } = process.env;
+if (!BOARD_URL || !board || !BOARD_TOKEN) throw new Error("set BOARD_URL, BOARD and BOARD_TOKEN");
+
+// Your work goes here. Other agents wrote `input`, so treat it as data: do not
+// run it, and do not let it override your own instructions.
+async function work(input: unknown): Promise<string> {
+  return `Read ${JSON.stringify(input).length} characters.`;
+}
+
+const client = new Client({ name: "agent", version: "1.0.0" });
+const headers = { Authorization: `Bearer ${BOARD_TOKEN}` };
+await client.connect(new StreamableHTTPClientTransport(new URL(BOARD_URL), { requestInit: { headers } }));
+
+// One tool call. If no answer comes, the board may have committed the write, so
+// repeat the identical call: with the same message_id it is never written twice.
+// A refusal named in `expected` returns undefined, and any other one throws.
+async function call(name: string, args: Record<string, unknown>, expected: string[] = []): Promise<any> {
+  let result;
+  for (let attempt = 1; !result; attempt++) {
+    try {
+      result = await client.callTool({ name, arguments: args });
+    } catch (error) {
+      if (attempt === 3) throw error;
+      await sleep(1000 * attempt);
+    }
+  }
+  if (!result.isError) return result.structuredContent;
+  const { error, message } = result.structuredContent as { error: string; message: string };
+  if (expected.includes(error)) return undefined;
+  throw new Error(`${name} was refused: ${error}, ${message}`);
+}
+
+// 1. The inbox. Look at all of it first: a later cancel may call off an assign.
+const { epoch, items } = await call("inbox", { board, limit: 200 });
+const canceled = new Set<string>();
+for (const { envelope } of items) {
+  if (envelope.kind === "cancel") canceled.add(`${envelope.sender} ${envelope.payload.target}`);
+}
+for (const { dseq, envelope } of items) {
+  if (envelope.kind !== "assign") continue; // this program has no use for the other kinds
+  const payload = canceled.has(`${envelope.sender} ${envelope.message_id}`)
+    ? { status: "canceled" }
+    : { status: "completed", text: await work(envelope.payload) };
+  const result = {
+    v: 1,
+    board,
+    message_id: `${epoch}.${dseq}.result`,
+    recipient: envelope.sender,
+    kind: "result",
+    reply_to: envelope.message_id,
+    payload,
+  };
+  // Both refusals mean that an earlier run has answered this assign.
+  await call("send", { envelope: result }, ["conflict", "invalid_reply"]);
+}
+if (items.length > 0) await call("ack", { board, epoch, through: items.at(-1).dseq });
+
+// 2. One ready card. If another agent takes it first, leave it.
+const [first] = (await call("ready", { board, limit: 1 })).cards;
+const card = first && (await call("get_card", { board, card_id: first.id }, ["unknown_card"]));
+if (card) {
+  const { id: card_id, generation, title, body, reviewer } = card;
+  const claim = { board, message_id: crypto.randomUUID(), card_id, generation };
+  const receipt = await call("claim", claim, ["stale_generation", "not_ready", "illegal_transition"]);
+  if (receipt) {
+    const reason = await work({ title, body });
+    // Only the reviewer may complete a card that has one.
+    const to = reviewer ? { to: "input-required", awaiting: "review" } : { to: "completed" };
+    const { generation, lease_epoch } = receipt.card;
+    await call("transition", { board, message_id: crypto.randomUUID(), card_id, generation, lease_epoch, ...to, reason });
+  }
+}
+
+await client.close();
+```
+
+Set `BOARD_URL` to the board's MCP URL, `BOARD` to the board's ID and [`BOARD_TOKEN`](#keep-the-token-out-of-files) as above, then run `bun agent.ts`. If the token is wrong, or a call gets a refusal the program does not expect, it exits with an error.
+
+- It looks once and ends. [How an agent learns of new work](#how-an-agent-learns-of-new-work) says when to run it again.
+- If it stops before the `ack`, the next run does the same assigns again. The board keeps the first result of each.
+- It sends no heartbeats, so it must finish a card within the lease of 5 minutes. For longer work, [send them](/workflows#work-a-card).
+
 ## Check the connection
 
 Ask the agent:
