@@ -183,16 +183,16 @@ describe.skipIf(!existsSync(WASM))("the program on the connect page", () => {
       /** The envelopes an agent has not acked. */
       inbox: async (agent: string) => ((await as(agent, "inbox", { limit: 200 })) as { items: { envelope: Json }[] }).items.map((i) => i.envelope),
       /** Run the page's program once, as if it were saved at the repository root. */
-      async run(token = "token-of-bob") {
-        const agent = Bun.spawn([process.execPath, "-e", example("docs/connect.mdx", "agent.ts")], {
+      async run(token = "token-of-bob", code = example("docs/connect.mdx", "agent.ts")) {
+        const agent = Bun.spawn([process.execPath, "-e", code], {
           cwd: ROOT,
           env: { ...process.env, BOARD_URL: `http://127.0.0.1:${server.port}/boards/${board}/mcp`, BOARD: board, BOARD_TOKEN: token },
           stdout: "pipe",
           stderr: "pipe",
           timeout: 60_000,
         });
-        const [code, out, err] = await Promise.all([agent.exited, new Response(agent.stdout).text(), new Response(agent.stderr).text()]);
-        return { code, out, err };
+        const [exit, out, err] = await Promise.all([agent.exited, new Response(agent.stdout).text(), new Response(agent.stderr).text()]);
+        return { code: exit, out, err };
       },
       async close() {
         server.stop(true);
@@ -296,6 +296,18 @@ describe.skipIf(!existsSync(WASM))("the program on the connect page", () => {
     expect(Date.now() - first).toBeLessThan(33_000);
     expect(code).not.toBe(0);
     expect(err).toContain("inbox failed: no answer");
+  }, 120_000);
+
+  test("does not try again when its wait ends too late", async () => {
+    const b = await open({}, ({ tool }, answer) => (tool === "inbox" ? refuse(answer, "rate_limited", { retry_after_ms: 100, limit: "reads_per_agent" }) : answer));
+    // The clock is 29.5 seconds on after the wait, as if the computer was suspended.
+    const page = example("docs/connect.mdx", "agent.ts");
+    const late = page.replace("await sleep(wait);", "$& { const now = Date.now; Date.now = () => now() + 29_500; }");
+    expect(late).not.toBe(page);
+    const { code, err } = await b.run(undefined, late);
+    expect(b.refusals).toHaveLength(1);
+    expect(code).not.toBe(0);
+    expect(err).toContain("inbox failed: rate_limited");
   }, 120_000);
 
   test("exits at once when the server refuses a call after it connected", async () => {

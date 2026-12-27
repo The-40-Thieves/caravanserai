@@ -197,9 +197,12 @@ async function call(name: string, args: Record<string, unknown>, expected: strin
     if (expected.includes(error)) return undefined;
     // Only `rate_limited` and `home_unreachable` name a wait.
     const wait = details?.retry_after_ms;
+    const failed = new Error(`${name} failed: ${error}, ${message}`);
     // Leave the next try a second: a write with less may be committed unseen.
-    if (wait === undefined || Date.now() + wait + 1000 > end) throw new Error(`${name} failed: ${error}, ${message}`);
+    if (wait === undefined || Date.now() + wait + 1000 > end) throw failed;
     await sleep(wait);
+    // The wait can end late: the computer was suspended, say.
+    if (Date.now() + 1000 > end) throw failed;
   }
 }
 
