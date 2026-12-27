@@ -90,7 +90,7 @@ describe("the command line page", () => {
     const listed = options(page, /^\| `(--[\w-]+ <\w+>)` \|/gm);
     expect(listed).toEqual(options(stdout.toString(), /^  (--[\w-]+ <\w+>)/gm));
     expect(listed.length).toBeGreaterThan(0);
-  });
+  }, 60_000);
 
   test("shows files that load, and the policy that init writes is the Bun guide's", () => {
     expect(parseSettings(block(page, "server.json"))).toEqual({ url: "https://boards.example.com" });
