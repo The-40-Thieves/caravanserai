@@ -6,7 +6,7 @@
 // signed.
 
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { dirname, join } from "node:path";
 import type { BoardHost, HostOptions } from "@caravanserai/core/host";
 import { type StandaloneConfig, standalonePolicy, staticTokens } from "@caravanserai/standalone";
 import { isHomeAt, locatorOf, originOf, publicOrigin, ticketOf } from "../address";
@@ -118,34 +118,44 @@ export async function createSetup(dir: string, url: string | undefined, wasm: Ui
   }
 }
 
-/** The name of a new server.json until it takes the old one's place: one that no file of the user's has. */
-const stagedPath = (paths: SetupPaths) => `${paths.settings}.${crypto.randomUUID()}.new`;
-const STAGED = /^\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.new$/;
-
 /**
- * Remove each new server.json that an init left when it was killed. Only for
- * who holds the lock on the boards: one is made under that lock alone, so
- * none of them is still in use.
+ * A new server.json until it takes the old one's place, and the empty file in
+ * `boards` that says an init made it. `boards` is init's own directory. The
+ * one server.json is in is not, so a name there proves nothing.
  */
-function removeStaged(paths: SetupPaths): void {
-  const name = basename(paths.settings);
-  for (const left of readdirSync(paths.root)) {
-    if (!left.startsWith(name) || !STAGED.test(left.slice(name.length))) continue;
-    const path = join(paths.root, left);
-    try {
-      rmSync(path, { force: true });
-    } catch (e) {
-      say(`${path} is left from an init that was cut short, and cannot be removed: ${reason(e)}`);
-    }
+const stagedAs = (paths: SetupPaths, id: string) => ({ file: `${paths.settings}.${id}.new`, marker: join(paths.boards, `init.${id}.staged`) });
+const MARKER = /^init\.([0-9a-f-]{36})\.staged$/;
+
+/** Write a new server.json beside the old one. The marker goes first, so that a kill leaves no file without one. */
+function stage({ file, marker }: ReturnType<typeof stagedAs>, text: string): void {
+  closeSync(openSync(marker, "wx"));
+  const opened = openSync(file, "wx");
+  try {
+    writeFileSync(opened, text);
+  } finally {
+    closeSync(opened);
+  }
+}
+
+/** Remove a new server.json, and then its marker, or say why that cannot be done. */
+function unstage({ file, marker }: ReturnType<typeof stagedAs>): void {
+  let path = file;
+  try {
+    rmSync(path, { force: true });
+    path = marker;
+    rmSync(path, { force: true });
+  } catch (e) {
+    say(`${path} is left from an init that did not finish, and cannot be removed: ${reason(e)}`);
   }
 }
 
 /**
  * Give the boards of a setup without a public address `url`, and return their
- * tickets. The new server.json is written before any record is signed, so
- * that a full disk or a directory it cannot write to stops it in time. It
- * takes the old one's place after the records are signed: cut short in
- * between, the same command finishes it, and with another address is refused.
+ * tickets. The new server.json is written before any board is opened, so that
+ * a full disk or a directory it cannot write to stops it while nothing has
+ * changed. It takes the old one's place after the records are signed: cut
+ * short in between, the same command finishes it, and with another address is
+ * refused.
  *
  * Opening a board does what is due on it, such as expiring a lease or
  * settling an import that was cut short. So the boards are opened with the
@@ -159,11 +169,15 @@ async function giveAddress({ paths, config, tokens }: Setup, url: string, wasm: 
   // What is plain from the stores is refused before one is opened.
   for (const { board, record } of live()) if (record) checkHome(board, record.home);
 
-  const next = stagedPath(paths);
-  let staged = false;
+  const id = crypto.randomUUID();
+  const next = stagedAs(paths, id);
+  let made = false;
+  let signing = false;
   let host: BoardHost | undefined;
   try {
     const checked = staticTokens(tokens);
+    made = true;
+    stage(next, settingsText(url));
     host = await openHost(hostOptions(paths, wasm, url, () => standalonePolicy(config, { tokens: checked, warn: say })));
     checkBoards(paths.boards, host.boards(), checkHome);
     const [unopened] = host.unavailable();
@@ -171,30 +185,28 @@ async function giveAddress({ paths, config, tokens }: Setup, url: string, wasm: 
     // An address in server.json that no board has would only be in the way of the board that comes later.
     if (live().length === 0) throw new CliError(`there is no board in ${paths.boards} to give an address to`);
 
-    removeStaged(paths);
-    const file = openSync(next, "wx");
-    staged = true;
-    try {
-      writeFileSync(file, settingsText(url));
-    } finally {
-      closeSync(file);
+    // With the lock on the boards, any other marker is from an init that was
+    // killed, or from one that is about to be told that they are in use.
+    for (const name of readdirSync(paths.boards)) {
+      const other = MARKER.exec(name)?.[1];
+      if (other !== undefined && other !== id) unstage(stagedAs(paths, other));
     }
+    // Another init had the lock before this one, and took this file for a left one.
+    if (!existsSync(next.file) || !existsSync(next.marker)) {
+      unstage(next);
+      stage(next, settingsText(url));
+    }
+    signing = true;
     await signRecords(host, url);
-    renameSync(next, paths.settings);
+    renameSync(next.file, paths.settings);
+    unstage(next);
   } catch (e) {
-    let left = false;
-    if (staged) {
-      try {
-        rmSync(next, { force: true });
-      } catch {
-        left = true;
-      }
-    }
+    if (made) unstage(next);
     const signed = live().some(({ board, record }) => record !== undefined && isHomeAt(record.home, board, url));
     throw new CliError([
       `cannot give the board in ${paths.root} its address: ${reason(e)}${signed ? "" : ". Nothing was signed"}`,
-      ...(signed ? [`it is already signed for ${url} all the same, and that is permanent. To finish, run: ${commandLine("init", paths.root, "--url", url)}`] : []),
-      ...(left ? [`${next} is still there. Remove it`] : []),
+      // Before that, it is the reason that has to go first: the same command may only fail again.
+      ...(signing && signed ? [`it is already signed for ${url} all the same, and that is permanent. To finish, run: ${commandLine("init", paths.root, "--url", url)}`] : []),
     ]);
   } finally {
     await host?.close();

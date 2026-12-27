@@ -229,6 +229,32 @@ describe.skipIf(!built)("init", () => {
     expect(ticket((await run(["init", dir, "--url", "https://other.example.com"])).out).home).toStartWith("https://other.example.com/");
   });
 
+  test("changes nothing on a board when server.json cannot take the address", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    // Opening the boards would remove this import, as it does everything else that is due.
+    for (const suffix of ["sqlite", "importing"]) writeFileSync(join(dir, "boards", `01JF3Q2Z8X5V7W9Y0A1B2C3D4E.${suffix}`), "");
+    const before = filesIn(dir);
+    const refused = await run(["init", dir, "--url", URL_GIVEN], { failing: "write 1" });
+    expectLines(refused, 1);
+    expect(refused.err).toContain("ENOSPC");
+    expect(filesIn(dir)).toEqual(before);
+  });
+
+  // Windows has no such permission, and root is not bound by it.
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)("gives the address in a directory that it can write to and not list", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    chmodSync(dir, 0o300);
+    try {
+      const given = await run(["init", dir, "--url", URL_GIVEN]);
+      expect(given.code, given.err).toBe(0);
+    } finally {
+      chmodSync(dir, 0o700);
+    }
+    expect(readdirSync(dir).sort()).toEqual(["board.json", "boards", "server.json", "tokens.json"]);
+  });
+
   test("leaves a file of the user's alone, also one called server.json.new", async () => {
     const dir = scratch();
     await run(["init", dir]);
@@ -244,7 +270,9 @@ describe.skipIf(!built)("init", () => {
   test("removes the new server.json that a killed one left, and nothing that is the user's", async () => {
     const dir = scratch();
     await run(["init", dir]);
-    const mine = ["server.json.new", "server.json.1.new", "server.json.old.new", `other.json.${crypto.randomUUID()}.new`];
+    const clean = readdirSync(join(dir, "boards")).sort();
+    // The last one has the very form of a name that init gives.
+    const mine = ["server.json.new", "server.json.1.new", `other.json.${crypto.randomUUID()}.new`, `server.json.${crypto.randomUUID()}.new`];
     for (const name of mine) writeFileSync(join(dir, name), "mine");
     const left = () => readdirSync(dir).filter((name) => name.startsWith("server.json.") && !mine.includes(name));
     const before = new Set<string>();
@@ -254,11 +282,14 @@ describe.skipIf(!built)("init", () => {
       before.add(left()[0]!);
     }
     expect(before.size).toBe(2);
-    // While a server has the directory, an init has no lock, and removes nothing.
+    // While a server has the directory, an init has no lock, and removes only its own.
+    const [killed] = left();
     await withHost(dir, async () => expect((await run(["init", dir, "--url", URL_GIVEN])).err).toContain("is in use"));
-    expect(left()).toHaveLength(1);
+    expect(left()).toEqual([killed!]);
     expect((await run(["init", dir, "--url", URL_GIVEN])).code).toBe(0);
     expect(left()).toEqual([]);
+    expect(readdirSync(join(dir, "boards")).filter((name) => name.startsWith("init."))).toEqual([]);
+    expect(clean.filter((name) => !existsSync(join(dir, "boards", name)))).toEqual([]);
     for (const name of mine) expect(readFileSync(join(dir, name), "utf8")).toBe("mine");
   });
 
@@ -302,6 +333,31 @@ describe.skipIf(!built)("init", () => {
     const served = await run(["serve", dir, "--port", "0"]);
     expectLines(served, 1);
     expect(served.err).toContain(`board ${imported} is signed for ${other}`);
+  });
+
+  test("does not say that the same command finishes it when an import is signed for another address", async () => {
+    const dir = scratch();
+    // One that was cut short after the record was signed.
+    await run(["init", dir, "--url", URL_GIVEN]);
+    writeFileSync(join(dir, "server.json"), "{}\n");
+    const other = "https://other.example.com";
+    let imported = "";
+    await withHost(
+      dir,
+      async (host) => {
+        imported = (await host.create()).board;
+        await host.home(imported);
+        expect(await host.send("alice", message(imported, "m1").envelope)).toHaveProperty("ok");
+      },
+      (id) => `${other}/boards/${id}`,
+    );
+    writeFileSync(join(dir, "boards", `${imported}.importing`), "");
+    const refused = await run(["init", dir, "--url", URL_GIVEN]);
+    expectLines(refused, 1);
+    expect(refused.err).toContain(`board ${imported} is already signed for ${other}`);
+    expect(refused.err).not.toContain("run:");
+    // One is signed, only not by this command.
+    expect(refused.err).not.toContain("Nothing was signed");
   });
 
   test("gives no address to a directory with no board left in it", async () => {
