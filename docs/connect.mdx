@@ -46,17 +46,32 @@ A file that holds a token, whether it is a token file or a client's config, belo
 
 <CodeGroup>
 ```bash macOS
-file="<full path of the file>"
-folder="$(dirname "$file")"
-mkdir -p "$folder" && chmod 700 "$folder" && chmod -N "$folder" && touch "$file" && ls -lde "$folder"
-find "$folder" "$file" -maxdepth 0 \( -type l -o -type f -links +1 \)
+(
+  set -e
+  file="<full path of the file>"
+  folder="$(dirname "$file")"
+  links="$(find "$folder" "$file" -maxdepth 0 \( -type l -o -type f -links +1 \) 2>/dev/null || true)"
+  if [ -n "$links" ]; then echo "These are links: $links"; exit 1; fi
+  mkdir -p "$folder"
+  chmod 700 "$folder"
+  chmod -N "$folder"
+  [ -e "$file" ] || touch "$file"
+  ls -lde "$folder"
+)
 ```
 
 ```bash Linux
-file="<full path of the file>"
-folder="$(dirname "$file")"
-mkdir -p "$folder" && chmod 700 "$folder" && touch "$file" && ls -ld "$folder"
-find "$folder" "$file" -maxdepth 0 \( -type l -o -type f -links +1 \)
+(
+  set -e
+  file="<full path of the file>"
+  folder="$(dirname "$file")"
+  links="$(find "$folder" "$file" -maxdepth 0 \( -type l -o -type f -links +1 \) 2>/dev/null || true)"
+  if [ -n "$links" ]; then echo "These are links: $links"; exit 1; fi
+  mkdir -p "$folder"
+  chmod 700 "$folder"
+  [ -e "$file" ] || touch "$file"
+  ls -ld "$folder"
+)
 ```
 
 ```powershell Windows
@@ -64,11 +79,11 @@ find "$folder" "$file" -maxdepth 0 \( -type l -o -type f -links +1 \)
   $ErrorActionPreference = "Stop"
   $file = "<full path of the file>"
   $folder = Split-Path -Parent $file
+  # A token saved through a link would end up somewhere else.
+  $links = Get-Item -LiteralPath $folder, $file -Force -ErrorAction Ignore | Where-Object LinkType
+  if ($links) { throw "These are links: $($links.FullName -join ', ')" }
   New-Item -ItemType Directory -Force $folder | Out-Null
   if (-not (Test-Path -LiteralPath $file)) { New-Item -ItemType File $file | Out-Null }
-  # A token saved through a link would end up somewhere else.
-  $links = Get-Item -LiteralPath $folder, $file -Force | Where-Object LinkType
-  if ($links) { throw "These are links: $($links.FullName -join ', ')" }
   $me = [Security.Principal.WindowsIdentity]::GetCurrent().User
   $acl = New-Object Security.AccessControl.DirectorySecurity
   $acl.SetAccessRuleProtection($true, $false)
@@ -88,7 +103,7 @@ Do not put the token in the file if a command fails, or if the output is not thi
 - On Linux there is one line, which starts with `drwx------`. A `+` after it is fine: `chmod 700` also blocks the entries of an access control list.
 - On Windows `icacls` names only you, for the folder and for the file.
 
-A path that `find` prints, or that the Windows commands name in an error, is a link, as a config kept in a dotfiles repository often is. A token saved there would end up in the other place too. Put an ordinary file or folder there instead, and run the commands again.
+If the commands say `These are links`, they stopped before they changed anything. A config kept in a dotfiles repository is often a link, and a token saved there would end up in the other place too. Put an ordinary file or folder there instead, and run the commands again.
 
 If a file already held a token while others could read it, replace that token.
 
