@@ -90,8 +90,8 @@ const MAX_UNSAID = 64 * 1024;
 let unsaid = "";
 /** Resolves when every line is out on stderr. There is none when no write is under way. */
 let saying: Promise<void> | undefined;
-/** Whether the command is ending, and says nothing more. */
-let leaving = false;
+/** Aborted when the command is ending. It sends no more calls then, and says nothing more. */
+const leaving = new AbortController();
 
 /**
  * Write to stderr. On Windows a write to a full pipe blocks: with `write` it
@@ -113,18 +113,34 @@ async function speak(): Promise<void> {
 /** Write one line to stderr. */
 function say(line: string): void {
   const text = `caravanserai-stdio: ${line}\n`;
-  if (leaving || unsaid.length + text.length > MAX_UNSAID) return;
+  if (leaving.signal.aborted || unsaid.length + text.length > MAX_UNSAID) return;
   unsaid += text;
   saying ??= speak();
 }
 
-/** End the command. A client that does not read stderr does not keep it. */
+/** End the command, with the code of the first call. A client that does not read stderr does not keep it. */
 async function leave(code: number): Promise<void> {
-  leaving = true;
+  if (leaving.signal.aborted) return;
+  leaving.abort();
   await within(1_000, Promise.resolve(saying));
-  // Node would wait for the thread that a write to stderr still blocks.
-  if (WINDOWS && saying !== undefined) process.kill(process.pid, "SIGKILL");
+  // A lookup that is done still counts until its callback has returned.
+  await new Promise((done) => setImmediate(done));
+  // Node would wait for a thread that a write to stderr or the lookup of a name
+  // still blocks. To end by force has no exit code: Windows makes it 1.
+  const looking = process.getActiveResourcesInfo?.().includes("GetAddrInfoReqWrap");
+  if ((WINDOWS && saying !== undefined) || looking) process.kill(process.pid, "SIGKILL");
   process.exit(code);
+}
+
+/** What the client sends. A client that has gone away can also show as an error. */
+async function* input(): AsyncGenerator<Uint8Array> {
+  try {
+    yield* process.stdin as AsyncIterable<Uint8Array>;
+  } catch (e) {
+    const failed = (e as NodeJS.ErrnoException).code ?? "unknown";
+    if (failed !== "ECONNRESET" && failed !== "EPIPE") throw new Refused(`stdin cannot be read (${failed})`, 1);
+    await leave(0);
+  }
 }
 
 // The client may have closed stderr, and the bridge goes on without it. Without stdout there is nobody to answer.
@@ -145,7 +161,7 @@ try {
     } catch (e) {
       throw new Refused(reason(e), 1);
     }
-    await bridge({ ...args, bearer, input: process.stdin, output: process.stdout, log: say });
+    await bridge({ ...args, bearer, input: input(), output: process.stdout, log: say, signal: leaving.signal });
   }
 } catch (e) {
   if (e instanceof Refused) code = e.code;

@@ -32,19 +32,22 @@ export const MAX_QUEUED = 1024;
 export const MAX_QUEUED_BYTES = 32 * 1024 * 1024;
 /** The largest notification of a canceled call that goes to the board as it is. Of a larger one only the id does: the rest is a reason for people. */
 export const MAX_CANCEL_BYTES = 64 * 1024;
-/** The longest id of a request. It comes back in every message about the call. */
+/** The longest id of a request. It comes back in every message about the call, but not a longer one. */
 export const MAX_ID_BYTES = 1024;
 /**
  * How many bytes of errors the client may leave unread. They cost it nothing,
  * so one that makes them without end and does not read them would otherwise
- * fill the memory. To stop reading the input instead would hide its end.
+ * fill the memory. Beyond this the bridge reads no more input until the client
+ * has read some, and ends when it does not: the input may have ended too.
  */
 export const MAX_UNREAD_BYTES = 32 * 1024 * 1024;
-/** How much goes to the output in one write, unless a single message is larger. */
-const MAX_WRITE = 1024 * 1024;
+/** How many bytes go to the output in one write. The client is seen to read each time that one is done, so a larger message takes several. */
+const MAX_WRITE = 64 * 1024;
 /** How long the board may be silent during a call. Longer than clients wait themselves: 60 seconds is usual. */
 const IDLE_MS = 120_000;
-/** How long the calls under way have once the input has ended. */
+/** How long the client may take for one write, when it has left too many errors or the input has ended. */
+const STALL_MS = 10_000;
+/** How long the calls under way have once the input has ended. What they answered may take the client longer. */
 const DRAIN_MS = 10_000;
 
 const PARSE_ERROR = -32700;
@@ -52,7 +55,7 @@ const INVALID_REQUEST = -32600;
 /** What the hosts and the daemon answer when a board has failed. */
 const INTERNAL_ERROR = -32603;
 
-/** The client left more than `MAX_UNREAD_BYTES` of errors unread. */
+/** The client has stopped reading, with more than `MAX_UNREAD_BYTES` of errors or the last answers unread. */
 export class Unread extends Error {}
 
 type Id = string | number;
@@ -67,11 +70,15 @@ export interface BridgeOptions {
   output: Writable;
   /** Gets one line for each thing that went wrong. */
   log: (line: string) => void;
+  /** Ends the bridge at once: no message goes out any more, and the calls under way are dropped. */
+  signal?: AbortSignal;
   idleMs?: number;
+  stallMs?: number;
   drainMs?: number;
 }
 
 const isId = (value: unknown): value is Id => typeof value === "string" || typeof value === "number";
+const idBytes = (id: Id | undefined) => (typeof id === "string" ? Buffer.byteLength(id) : 0);
 const isRequest = (value: unknown): value is Json & { id: Id } => isObject(value) && typeof value.method === "string" && isId(value.id);
 
 function parsed(text: string): unknown {
@@ -142,16 +149,18 @@ async function* linesOf(input: AsyncIterable<Uint8Array>): AsyncGenerator<Uint8A
   if (size > 0) yield take();
 }
 
-/** Wait until `done`, but not longer than `ms`. */
-export async function within(ms: number, done: Promise<unknown>): Promise<void> {
+/** Wait until `done`, but not longer than `ms`. Resolves with whether it was in time. */
+export async function within(ms: number, done: Promise<unknown>): Promise<boolean> {
   let timer: ReturnType<typeof setTimeout> | undefined;
-  await Promise.race([done, new Promise((r) => (timer = setTimeout(r, ms)))]);
+  const late = new Promise<boolean>((r) => (timer = setTimeout(() => r(false), ms)));
+  const inTime = await Promise.race([done.then(() => true), late]);
   clearTimeout(timer);
+  return inTime;
 }
 
 /** Pass messages between `input` and `output`, and the board at `url`. Resolves once the input has ended and every request has its answer. Throws `Unread` when the client does not read. */
 export async function bridge(options: BridgeOptions): Promise<void> {
-  const { url, token, input, output, log, idleMs = IDLE_MS, drainMs = DRAIN_MS } = options;
+  const { url, token, input, output, log, signal, idleMs = IDLE_MS, stallMs = STALL_MS, drainMs = DRAIN_MS } = options;
   let { bearer } = options;
   /** The headers that the handshake adds to every later message. */
   let session: Record<string, string> = {};
@@ -171,6 +180,13 @@ export async function bridge(options: BridgeOptions): Promise<void> {
   /** The lines that wait, and whether the client is still taking the ones before them. */
   const lines: Line[] = [];
   let writing = false;
+  /** When the write under way began, or the last one. */
+  let since = 0;
+  /** Resolves when the next write is done, or there is another reason to look again. `moved` does that. */
+  let moved = () => {};
+  let written: Promise<void>;
+  const next = () => void (written = new Promise((done) => (moved = done)));
+  next();
   /** The bytes of errors that the client has not taken yet. */
   let unread = 0;
 
@@ -179,36 +195,53 @@ export async function bridge(options: BridgeOptions): Promise<void> {
    * a time, as Bun can say too early that a write is done when another one has
    * begun, and the end of the process then cuts it off.
    */
-  function flush(): void {
-    if (writing || lines.length === 0) return;
-    let count = 1;
-    for (let size = lines[0]!.text.length; count < lines.length; count++) {
-      size += lines[count]!.text.length;
-      if (size > MAX_WRITE) break;
-    }
-    const now = lines.splice(0, count);
+  async function flush(): Promise<void> {
+    if (writing) return;
     writing = true;
-    output.write(now.map((line) => line.text).join(""), () => {
-      writing = false;
+    while (lines.length > 0) {
+      let count = 1;
+      for (let size = lines[0]!.text.length; count < lines.length; count++) {
+        size += lines[count]!.text.length;
+        if (size > MAX_WRITE) break;
+      }
+      const now = lines.splice(0, count);
+      const bytes = Buffer.from(now.map((line) => line.text).join(""));
+      for (let start = 0; start < bytes.byteLength; start += MAX_WRITE) {
+        since = Date.now();
+        await new Promise<void>((done) => output.write(bytes.subarray(start, start + MAX_WRITE), () => done()));
+        const taken = moved;
+        next();
+        taken();
+      }
       for (const { done } of now) done();
-      flush();
-    });
+    }
+    writing = false;
   }
+  /** Wait for the next write to be done. Resolves with false if the client takes too long for it, but not before `least`. */
+  const reads = (least = 0) => within(Math.max(since + stallMs, least) - Date.now(), written);
   /** Write one message. Resolves when the client has taken it, so a call stays open until then and a slow client slows the calls down. */
   function write(text: string, stop?: AbortController): Promise<void> {
     return new Promise((done) => {
       lines.push({ text: `${text}\n`, stop, done });
-      flush();
+      void flush();
     });
   }
   /** Resolves when the client has taken everything written so far. */
   const taken = () => (writing ? new Promise<void>((done) => void lines.push({ text: "", done })) : Promise.resolve());
   /** Write an error, in place of an answer. Resolves when the client has taken it. */
   function refuse(id: Id | undefined, code: number, message: string, data?: Json, stop?: AbortController): Promise<void> {
-    const text = JSON.stringify({ jsonrpc: "2.0", id, error: { code, message, data } });
+    const text = JSON.stringify({ jsonrpc: "2.0", id: idBytes(id) > MAX_ID_BYTES ? undefined : id, error: { code, message, data } });
     const bytes = Buffer.byteLength(text) + 1;
     unread += bytes;
     return write(text, stop).then(() => void (unread -= bytes));
+  }
+  /** Wait until there is room for more errors, as long as the client reads. */
+  async function room(): Promise<void> {
+    while (unread > MAX_UNREAD_BYTES) {
+      const some = await reads();
+      if (signal?.aborted) return;
+      if (!some) throw new Unread(`the client left ${MAX_UNREAD_BYTES / 1024 / 1024} MiB of errors unread`);
+    }
   }
 
   /** Post `text`, and once more if the board refuses the token and the token file has another one by now. */
@@ -320,7 +353,7 @@ export async function bridge(options: BridgeOptions): Promise<void> {
 
   /** Send the messages that wait, in their order, as far as there is room. */
   function pump(): void {
-    while (queue.length > 0 && open.size < MAX_OPEN && !shaking) {
+    while (queue.length > 0 && open.size < MAX_OPEN && !shaking && !signal?.aborted) {
       const message = queue.shift()!;
       queuedBytes -= message.bytes;
       if (message.first) shaking = true;
@@ -351,7 +384,7 @@ export async function bridge(options: BridgeOptions): Promise<void> {
   }
 
   /** Take one line of the input. */
-  function take(line: Uint8Array | undefined): void {
+  async function take(line: Uint8Array | undefined): Promise<void> {
     if (line === undefined) return void refuse(undefined, INVALID_REQUEST, `the message is over ${MAX_LINE_BYTES} bytes, too long to look for its id`);
     let text: string;
     try {
@@ -367,7 +400,8 @@ export async function bridge(options: BridgeOptions): Promise<void> {
       const ids = message.filter(isRequest).map((m) => m.id);
       for (const id of ids.length > 0 ? ids : [undefined]) {
         void refuse(id, INVALID_REQUEST, "batches are not taken: send each message on a line of its own");
-        if (unread > MAX_UNREAD_BYTES) return;
+        await room();
+        if (signal?.aborted) return;
       }
       return;
     }
@@ -389,13 +423,12 @@ export async function bridge(options: BridgeOptions): Promise<void> {
       return pump();
     }
     const id = isRequest(message) ? message.id : undefined;
+    if (idBytes(id) > MAX_ID_BYTES) return void refuse(id, INVALID_REQUEST, `the id is ${idBytes(id)} bytes, and it can have at most ${MAX_ID_BYTES}`);
     if (line.byteLength > MAX_MESSAGE_BYTES) {
       if (id !== undefined) return void refuse(id, INVALID_REQUEST, `the message is ${line.byteLength} bytes, and a board takes at most ${MAX_MESSAGE_BYTES}. Send less in one call`, { error: "too_large", limit: MAX_MESSAGE_BYTES });
       log("a message that asks for no answer was dropped: it is too large for a board");
       return;
     }
-    const idBytes = typeof id === "string" ? Buffer.byteLength(id) : 0;
-    if (id !== undefined && idBytes > MAX_ID_BYTES) return void refuse(id, INVALID_REQUEST, `the id is ${idBytes} bytes, and it can have at most ${MAX_ID_BYTES}`);
     enqueue({ text, bytes: line.byteLength, id, first: id !== undefined && message.method === "initialize", stop: new AbortController() });
   }
 
@@ -429,22 +462,37 @@ export async function bridge(options: BridgeOptions): Promise<void> {
     await taken();
   }
 
-  for await (const line of linesOf(input)) {
-    take(line);
-    if (unread <= MAX_UNREAD_BYTES) continue;
+  /** Send nothing more, and drop the calls under way. */
+  function halt(): void {
     queue.length = 0;
     for (const { stop } of open.keys()) stop.abort();
-    throw new Unread(`the client left ${MAX_UNREAD_BYTES / 1024 / 1024} MiB of errors unread`);
   }
+  signal?.addEventListener("abort", () => (halt(), moved()), { once: true });
+  try {
+    for await (const line of linesOf(input)) {
+      if (signal?.aborted) return;
+      await take(line);
+      await room();
+    }
+  } catch (e) {
+    halt();
+    throw e;
+  }
+  if (signal?.aborted) return;
   await within(drainMs, settled());
   if (queue.length > 0) log(`the input ended before ${queue.length} messages could be sent`);
   const { message, data } = notSent("the input ended before its turn came");
   for (const { id } of queue.splice(0)) if (id !== undefined) void refuse(id, INTERNAL_ERROR, message, data);
   for (const { stop } of open.keys()) stop.abort(noAnswer("the input ended before the board answered"));
-  // A client that no longer reads does not keep the bridge, but for one case:
-  // on Windows a write to a full pipe blocks the process until the client
-  // reads or goes away.
-  await within(1_000, settled());
+  // The client gets the rest as long as it reads. One that no longer does
+  // so does not keep the bridge, but for one case: on Windows a write to a full
+  // pipe blocks the process until the client reads or goes away.
+  let done = false;
+  void settled().then(() => ((done = true), moved()));
+  const least = Date.now() + 1_000;
+  while (!done && !signal?.aborted) {
+    if (!(await reads(least))) throw new Unread("the client stopped reading before it had every answer");
+  }
 }
 
 /** `text` on one line. JSON has a newline only between its parts, where a space does as well. */

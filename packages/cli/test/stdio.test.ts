@@ -9,7 +9,7 @@ import { hashToken, liveTokens, standalonePolicy } from "@caravanserai/standalon
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { afterEach, describe, expect, spyOn, setDefaultTimeout, test } from "bun:test";
-import { chmodSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import type { IncomingMessage } from "node:http";
 import { createServer } from "node:net";
@@ -384,7 +384,13 @@ describe("messages", () => {
     await refused(JSON.stringify([request(5), { jsonrpc: "2.0", method: "x" }, request("six")]), -32600, 5, "six");
     await refused("[]", -32600, undefined);
     const long = `${"é".repeat(MAX_ID_BYTES / 2)}x`;
-    await refused(JSON.stringify(request(long)), -32600, long);
+    // An id that is too long does not come back, whatever else is wrong with its message.
+    await refused(JSON.stringify(request(long)), -32600, undefined);
+    await refused(JSON.stringify(request(long, "ping", "x".repeat(MAX_MESSAGE_BYTES))), -32600, undefined);
+    await refused(JSON.stringify(request("x".repeat(5 * MAX_MESSAGE_BYTES))), -32600, undefined);
+    await refused(JSON.stringify({ id: long }), -32600, undefined);
+    await refused(JSON.stringify([request(long), request(8)]), -32600, undefined, 8);
+    await refused(JSON.stringify({ id: long.slice(0, -1) }), -32600, long.slice(0, -1));
     // Too long to look for an id in.
     await refused("x".repeat(9 * MAX_MESSAGE_BYTES), -32600, undefined);
     await b.send(request(7));
@@ -627,48 +633,99 @@ describe("a client that does not read", () => {
     };
   }
 
-  test.each(["x", "語"])("ends the bridge when it leaves too many errors, with ids of %s", async (letter) => {
-    const line = Buffer.from(`${JSON.stringify({ id: letter.repeat((1024 * 1024) / Buffer.byteLength(letter)) })}\n`);
-    for (const reads of [false, true]) {
-      let taken = 0;
-      async function* input() {
-        for (; taken < 100; taken++) {
-          yield line;
-          await Bun.sleep(0);
-        }
-      }
-      const { output, read } = unread();
-      const lines = reads ? read() : undefined;
-      const over = bridge({ url: nowhere, bearer: TOKEN, token, input: input(), output, log: () => {} });
-      if (reads) {
-        await over;
-        await Bun.sleep(50);
-        expect(lines!()).toHaveLength(100);
-      } else {
-        expect(await over.catch((e) => e)).toBeInstanceOf(Unread);
-        expect(taken).toBeLessThan(40);
-      }
+  /** An output that takes one write in 20 only after `ms`. */
+  function slow(ms: number) {
+    let count = 0;
+    let writes = 0;
+    const output = new Writable({
+      write(chunk: Buffer, _, done) {
+        for (const byte of chunk) if (byte === 0x0a) count++;
+        if (ms > 0 && ++writes % 20 === 0) setTimeout(done, ms);
+        else done();
+      },
+    });
+    return { output, count: () => count };
+  }
+
+  // Both make over 1.5 times the errors that may wait.
+  const LINES = 50_000;
+  const BATCH = 400_000;
+  const inputs: [string, number, () => AsyncGenerator<Buffer>][] = [
+    ...["x", "語"].map((letter): [string, number, () => AsyncGenerator<Buffer>] => {
+      const line = `${JSON.stringify({ id: letter.repeat(Math.floor(MAX_ID_BYTES / Buffer.byteLength(letter))) })}\n`;
+      return [
+        `many lines with ids of ${letter}`,
+        LINES,
+        async function* () {
+          for (const _ of range(LINES / 50)) yield Buffer.from(line.repeat(50));
+        },
+      ];
+    }),
+    [
+      "one batch",
+      BATCH,
+      async function* () {
+        yield Buffer.from(`[${range(BATCH).map((id) => `{"method":"","id":${id}}`).join()}]\n`);
+      },
+    ],
+  ];
+
+  test.each(inputs)("ends the bridge when it leaves too many errors, of %s", async (_, count, input) => {
+    // Each refusal is made by one call.
+    const made = spyOn(JSON, "stringify");
+    const from = Date.now();
+    const over = await bridge({ url: nowhere, bearer: TOKEN, token, input: input(), output: unread().output, log: () => {}, stallMs: 300 }).catch((e) => e);
+    const calls = made.mock.calls.length;
+    const bytes = calls * Buffer.byteLength(JSON.stringify(made.mock.calls[0]![0]));
+    made.mockRestore();
+    expect(over).toBeInstanceOf(Unread);
+    expect(Date.now() - from).toBeGreaterThan(290);
+    expect(calls).toBeLessThan(count);
+    expect(bytes).toBeGreaterThan(MAX_UNREAD_BYTES / 2);
+    expect(bytes).toBeLessThan(MAX_UNREAD_BYTES * 1.1);
+  });
+
+  // The slow one needs far longer than `stallMs` for all of them.
+  test.each(inputs)("but not when it reads them, at once or slowly, of %s", async (_, count, input) => {
+    for (const ms of [0, 40]) {
+      const { output, count: lines } = slow(ms);
+      const from = Date.now();
+      await bridge({ url: nowhere, bearer: TOKEN, token, input: input(), output, log: () => {}, stallMs: 300, drainMs: 100 });
+      expect(lines()).toBe(count);
+      if (ms > 0) expect(Date.now() - from).toBeGreaterThan(1_000);
     }
   });
 
-  test("ends it with one large batch as well", async () => {
-    const batch = (count: number) => Buffer.from(`[${range(count).map((id) => `{"method":"","id":${id}}`).join()}]\n`);
-    async function* input(line: Buffer) {
-      yield line;
+  // Bun's stdout does that when the client has room for all of it.
+  test.each(inputs)("nor when a write is done before it returns, of %s", async (_, count, input) => {
+    let lines = 0;
+    const output = new (class extends PassThrough {
+      override write(...[chunk, done]: any[]): boolean {
+        // The others have to wait behind the first one.
+        if (lines === 0) setTimeout(done, 100);
+        else done();
+        for (const byte of chunk) if (byte === 0x0a) lines++;
+        return true;
+      }
+    })();
+    await bridge({ url: nowhere, bearer: TOKEN, token, input: input(), output, log: () => {}, stallMs: 1_000, drainMs: 100 });
+    expect(lines).toBe(count);
+  });
+
+  test("gets the answers that wait at the end of its input as long as it reads, also one large answer", async () => {
+    const { url } = fake((s) => ok(s, { text: "x".repeat(10_000_000) }));
+    async function* input() {
+      yield Buffer.from(range(4).map((id) => `${JSON.stringify(request(id))}\n`).join(""));
     }
-    // Each refusal is made by one call.
-    const made = spyOn(JSON, "stringify");
-    const over = await bridge({ url: nowhere, bearer: TOKEN, token, input: input(batch(400_000)), output: unread().output, log: () => {} }).catch((e) => e);
-    const bytes = made.mock.calls.length * JSON.stringify(made.mock.calls[0]![0]).length;
-    made.mockRestore();
-    expect(over).toBeInstanceOf(Unread);
-    expect(bytes).toBeGreaterThan(MAX_UNREAD_BYTES / 2);
-    expect(bytes).toBeLessThan(MAX_UNREAD_BYTES * 1.1);
-    const { output, read } = unread();
-    const lines = read();
-    await bridge({ url: nowhere, bearer: TOKEN, token, input: input(batch(100_000)), output, log: () => {} });
-    await Bun.sleep(50);
-    expect(lines()).toHaveLength(100_000);
+    const { output, count } = slow(40);
+    const from = Date.now();
+    // Each answer takes longer than `stallMs`, and all of them far longer than `drainMs` and what comes after it.
+    await bridge({ url: new URL(url), bearer: TOKEN, token, input: input(), output, log: () => {}, stallMs: 200, drainMs: 1_000 });
+    expect(count()).toBe(4);
+    expect(Date.now() - from).toBeGreaterThan(1_200);
+    // And one that does not read ends the bridge.
+    const over = bridge({ url: new URL(url), bearer: TOKEN, token, input: input(), output: unread().output, log: () => {}, stallMs: 200, drainMs: 200 });
+    expect((await over.catch((e) => e)).message).toBe("the client stopped reading before it had every answer");
   });
 
   test("leaves nothing behind of the calls it cancels", async () => {
@@ -732,7 +789,7 @@ describe("a client that does not read", () => {
 
   test("does not hide the end of its input, and gets every answer when it reads after all", async () => {
     // Almost all the errors that may wait, and then far more input than a pipe holds.
-    const refused = range(7).map((i) => ({ id: `${i}${"x".repeat(MAX_MESSAGE_BYTES)}` }));
+    const refused = range(25_000).map((i) => ({ id: `${i}-${"x".repeat(1_000)}` }));
     const calls = range(MAX_OPEN + 10).map((i) => request(i, "hang", "x".repeat(200_000)));
     async function* input() {
       for (const message of [...refused, ...calls]) yield Buffer.from(`${JSON.stringify(message)}\n`);
@@ -762,8 +819,8 @@ describe("a client that does not read", () => {
     let err = "";
     child.stderr.on("data", (chunk) => (err += chunk));
     child.stdin.on("error", () => {});
-    const line = `${JSON.stringify({ id: "x".repeat(1024 * 1024) })}\n`;
-    for (const _ of range(40)) child.stdin.write(line);
+    const lines = `${JSON.stringify({ id: "x".repeat(1000) })}\n`.repeat(1000);
+    for (const _ of range(50)) child.stdin.write(lines);
     expect(await new Promise((r) => child.on("exit", r))).toBe(1);
     expect(err).toBe("caravanserai-stdio: the client left 32 MiB of errors unread\n");
   });
@@ -784,7 +841,8 @@ describe("a client that does not read", () => {
         for (const from = Date.now(); answers < sent + 500; await Bun.sleep(5)) if (Date.now() - from > 15_000) throw new Error(`${answers} answers came for ${sent + 500} calls`);
       }
       child.stdin.end();
-      expect(await Promise.race([ended.then(() => "ended"), Bun.sleep(10_000)])).toBe("ended");
+      // On Windows the command can only end itself by force, and that is an exit with 1.
+      expect(await Promise.race([ended, Bun.sleep(10_000).then(() => "still there")])).toBe(process.platform === "win32" ? 1 : 0);
     });
   }
 });
@@ -1163,7 +1221,7 @@ test("a message is written only when the client has taken the one before", async
       most = Math.max(most, ++under);
       setTimeout(() => {
         under--;
-        for (const line of text.trimEnd().split("\n")) got.push(JSON.parse(line).id);
+        for (const line of String(text).trimEnd().split("\n")) got.push(JSON.parse(line).id);
         done();
       }, 5);
       return true;
@@ -1228,6 +1286,77 @@ describe("the end of the bridge", () => {
       expect(await b.ended()).toEqual({ code: 0, err: "" });
     });
   }
+
+  test("sends no call any more, and drops those under way", async () => {
+    let dropped = 0;
+    const { url, seen } = fake((_, req) => new Promise<Response>(() => void req.signal.addEventListener("abort", () => dropped++)));
+    const input = new PassThrough();
+    const send = (...messages: unknown[]) => void input.write(messages.map((m) => `${JSON.stringify(m)}\n`).join(""));
+    const output = new PassThrough();
+    const end = new AbortController();
+    const over = bridge({ url: new URL(url), bearer: TOKEN, token: { remedy: "", read: () => TOKEN, again: () => undefined }, input, output, log: () => {}, signal: end.signal });
+    send(...range(MAX_OPEN + 5).map((id) => request(id)));
+    while (seen.length < MAX_OPEN) await Bun.sleep(5);
+    end.abort();
+    send(request("late"), { jsonrpc: "2.0", method: "notifications/x" });
+    await over;
+    while (dropped < MAX_OPEN) await Bun.sleep(5);
+    await Bun.sleep(100);
+    expect(seen).toHaveLength(MAX_OPEN);
+    expect(output.read()).toBeNull();
+  });
+
+  // Windows has no signal to send another process: there `kill` ends it at once.
+  for (const [name, runtime] of RUNTIMES) {
+    test.skipIf(process.platform === "win32")(`sends no call after a signal, also while the client does not read stderr, run by ${name}`, async () => {
+      const { url, seen } = fake((s) => (s.message.method === "fail" ? new Response("", { status: 500 }) : new Promise<Response>(() => {})));
+      const child = spawn(runtime, [MAIN, url], { env: { ...process.env, BOARD_TOKEN: TOKEN }, stdio: ["pipe", "pipe", "pipe"] });
+      opened.push(() => child.kill("SIGKILL"));
+      child.stderr.pause();
+      child.stdin.on("error", () => {});
+      const send = (messages: unknown[]) => void child.stdin.write(messages.map((m) => `${JSON.stringify(m)}\n`).join(""));
+      let answers = 0;
+      child.stdout.on("data", (chunk: Buffer) => {
+        for (const byte of chunk) if (byte === 0x0a) answers++;
+      });
+      // Enough lines of the log that the pipe and what may wait are full.
+      const failing = 6_000;
+      for (let sent = 0; sent < failing; sent += 500) {
+        send(range(500).map((id) => request(sent + id, "fail")));
+        while (answers < sent + 500) await Bun.sleep(5);
+      }
+      send([request("hangs")]);
+      while (seen.length < failing + 1) await Bun.sleep(5);
+      const over = new Promise((r) => child.on("exit", (code) => r(code)));
+      const from = Date.now();
+      child.kill("SIGTERM");
+      // The signal has arrived by then, and the command still waits for stderr.
+      await Bun.sleep(200);
+      send([request("late")]);
+      expect(await over).toBe(0);
+      expect(Date.now() - from).toBeGreaterThan(900);
+      expect(seen.at(-1)!.message.id).toBe("hangs");
+    });
+  }
+
+  test("has exit code 0 right after a name that cannot be looked up", async () => {
+    for (const [, runtime] of RUNTIMES) {
+      const b = start("https://boards.invalid/mcp", { runtime });
+      await b.send(request(1));
+      const { code, rest } = await b.end();
+      expect(rest).toMatchObject([{ id: 1, error: { message: expect.stringContaining("cannot connect to https://boards.invalid") } }]);
+      expect(code).toBe(0);
+    }
+  });
+
+  // Windows cannot open a directory, and to Node one is an empty input.
+  test.skipIf(process.platform === "win32")("comes with one line when its input cannot be read", async () => {
+    const directory = openSync(scratch(), "r");
+    const child = Bun.spawn([process.execPath, MAIN, "http://127.0.0.1:1/mcp"], { env: { ...process.env, BOARD_TOKEN: TOKEN }, stdin: directory, stdout: "pipe", stderr: "pipe" });
+    closeSync(directory);
+    expect(await new Response(child.stderr).text()).toBe("caravanserai-stdio: stdin cannot be read (EISDIR)\n");
+    expect(await child.exited).toBe(1);
+  });
 
   // Windows has no signal to send another process: there `kill` ends it at once.
   test.skipIf(process.platform === "win32")("comes with SIGINT and SIGTERM, also while a call is under way", async () => {
