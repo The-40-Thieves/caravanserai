@@ -1,15 +1,20 @@
 // What the MCP and A2A endpoints read of a request before they know who sent
 // it: a bounded body, read once, with the `moved` answer still ahead of the
 // token check. And the federation endpoint's body, as bounded, whose bytes
-// must be the ones its request was signed for. No wasm: the hosts here are
-// fakes.
+// must be the ones its request was signed for. And a request with no URL that
+// parses, which every handler that looks at the path refuses. No wasm: the
+// hosts here are fakes.
 
 import { describe, expect, spyOn, test } from "bun:test";
 import { createHash, randomBytes } from "node:crypto";
+import { connect } from "node:net";
 import { a2aHandler } from "../src/a2a";
 import { FEDERATION_PATH, federationHandler, MAX_REQUEST_BYTES, requestMac, RESPONSE_MAC_HEADER, responseMac, serveFederation } from "../src/federation-endpoint";
+import { homeHandler } from "../src/home";
 import { MAX_BODY_BYTES, mcpHandler } from "../src/mcp";
+import { serveMetrics } from "../src/metrics-endpoint";
 import type { ToolHost } from "../src/tools";
+import { type WakeData, type WakeHost, wakeHandler } from "../src/wake";
 
 const LIVE = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
 const GONE = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
@@ -284,4 +289,47 @@ describe("federation request bodies", () => {
     expect((await send(chunked(encode(full), 65_536), full)).res.status).toBe(200);
     expect((await send(chunked(encode(`${full} `), 65_536), `${full} `)).res.status).toBe(413);
   });
+});
+
+describe("a request whose Host header makes no URL", () => {
+  /** The whole answer to a GET with `host` as its Host header, as `fetch` would not send it. */
+  const raw = (port: number, host: string) =>
+    new Promise<string>((resolve, reject) => {
+      const socket = connect(port, "127.0.0.1");
+      let answer = "";
+      socket.on("data", (bytes) => (answer += bytes));
+      socket.on("close", () => resolve(answer));
+      socket.on("error", reject);
+      socket.write(`GET /metrics HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`);
+    });
+
+  const never = () => {
+    throw new Error("the token of a request with no URL was checked");
+  };
+  const wake = wakeHandler({ host: host as unknown as WakeHost, authenticate: never });
+  const alone = (fetch: (req: Request, server: Bun.Server<WakeData>) => Promise<Response | null | undefined>) =>
+    Bun.serve<WakeData>({ hostname: "127.0.0.1", port: 0, development: false, websocket: wake.websocket, fetch: async (req, server) => (await fetch(req, server)) ?? new Response("no", { status: 404 }) });
+  const servers: Record<string, () => Bun.Server<any>> = {
+    serveMetrics: () => serveMetrics({ metrics: { metrics: () => "", contentType: "text/plain" }, bind: "127.0.0.1", port: 0 }),
+    serveFederation: () => serveFederation({ host: {} as never, secret: "s".repeat(40) }),
+    homeHandler: () => alone(homeHandler({ home: async () => "{}" })),
+    a2aHandler: () => alone(a2aHandler({ host, authenticate: never })),
+    wakeHandler: () => alone(wake.fetch),
+  };
+
+  for (const [name, serve] of Object.entries(servers)) {
+    test(`${name} answers it with a fixed 400`, async () => {
+      const server = serve();
+      try {
+        // Bun's own default is true, and then an error page shows source code.
+        expect(server.development).toBe(false);
+        for (const bad of ["a b", "[", "a:99999", ""]) {
+          const [head, body] = (await raw(server.port!, bad)).split("\r\n\r\n");
+          expect([bad, head!.split("\r\n")[0], body]).toEqual([bad, "HTTP/1.1 400 Bad Request", "bad request"]);
+        }
+      } finally {
+        server.stop(true);
+      }
+    });
+  }
 });

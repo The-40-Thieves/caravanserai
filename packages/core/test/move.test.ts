@@ -536,6 +536,7 @@ describe.skipIf(!present)("Bun host: moving boards", () => {
     expect(await b.import(board, resealed.export, at("b")(board), resealed.sealedSeed)).toHaveProperty("board", board);
     expect(existsSync(join(bDir, `${board}.import`))).toBe(false);
     expect(existsSync(join(bDir, `${board}.key`))).toBe(true);
+    if (process.platform !== "win32") expect(statSync(join(bDir, `${board}.sqlite`)).mode & 0o777).toBe(0o600);
   });
 
   test("the MCP endpoint answers a call to a moved board with 409 moved before the token check", async () => {

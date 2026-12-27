@@ -6,7 +6,7 @@ description: "Build Caravanserai from source, run the checks CI runs, and report
 ## What you need
 
 - Rust. `rust-toolchain.toml` pins the version, and `rustup` installs it with the wasm target on first use.
-- [Bun](https://bun.sh). CI uses 1.4.4.
+- [Bun](https://bun.sh) 1.4.4 or later. CI uses 1.4.4.
 - Node 22.19.0 or later, for the Durable Object host's tests. They start `wrangler dev` themselves, under Node, because wrangler does not forward requests when it runs under Bun.
 - Python 3.11 or later, as `python3`, for `bun run pack:check` only.
 

@@ -159,6 +159,7 @@ Apparitor's warning: when policy is keyed on one identifier and the attacker can
 **What holds.**
 
 - Federation is designed so that removing a machine key from peer policy takes effect at one point in board order (spec 12.5, design 0001 D7).
+- A machine that peer policy does not allow gets the same refusal whatever tool its `query` names, so it does not learn which tools the home has (`crates/core/src/federation.rs`, `Board::query`). Neither that refusal nor the one for an unknown tool writes a line to the home's log, and both calls count against the frame limits of section 6.
 - Writes forwarded before removal stay valid, since they are signed by the board key.
 - The daemon's store holds no message bodies. It holds cursors, home records, pickups, claims still open, the ends of leases, started wakes, and the hashes and numbers of receipts and deliveries it has seen (`crates/daemon/src/store.rs`, `SCHEMA`, `Store::init`; `sync.rs`, `sync`).
 
@@ -253,6 +254,7 @@ This is the most likely real attack. Any agent that can message another agent ca
   - `get_card` shows a whole card, `body` included, to its owner, reviewer and holder and to the agents that `ready` lists it to (`read.rs`, `Board::get_card`). Without an approval gate on `card.claim`, any of these agents could become the holder, so hiding the `body` until then would protect nothing. Reads do not run the approval gate: one that denies or holds claims does not hide the `body`, only taking away the `card.claim` edge does. Every other card, and one that does not exist, gets the same `unknown_card`. The A2A projection carries no `body`.
 - Telemetry spans and metrics leave out token, agent ID, message ID, card ID, payload and error text, and metric label sets are closed (`packages/core/src/telemetry.ts`, `SPAN_ATTR`; `metrics.ts`, `Metrics`).
 - The daemon stores no message bodies and its stdout adapter prints metadata only (`sync.rs`, `DispatchLine`).
+- The Bun host's stores hold every message. On Unix the host makes its directory with mode 0700 and its files in it with 0600, whatever the umask (`packages/core/src/host.ts`, `BoardHost.start`, `newDatabase`, `writeNew`). A directory or file that was there before keeps its mode, as an operator may have set it on purpose. The files SQLite keeps beside a store take the store's mode, and the WAL holds new messages, so an old store's stay as open as the store until the operator changes its mode; the upgrade guide gives the commands that make them private. On Windows they inherit the ACL of the directory they are in, and the docs say to keep it inside the user profile.
 
 **Gap.**
 

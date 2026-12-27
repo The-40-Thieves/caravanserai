@@ -4,7 +4,7 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import { generateKeyPairSync, sign } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Policy } from "../src/bun";
@@ -151,6 +151,63 @@ describe.skipIf(!present)("Bun host", () => {
 
     await expect(host.create(a)).rejects.toThrow(/already exists/);
     await expect(host.create("../escape")).rejects.toThrow(/not a ULID/);
+  });
+
+  /** The mode of every file in `dir`, by the end of its name. */
+  const modes = (dir: string) => Object.fromEntries(readdirSync(dir).map((name) => [name.replace(/^[0-9A-Z]{26}/, ""), statSync(join(dir, name)).mode & 0o777]));
+
+  // Windows has no such modes.
+  test.skipIf(process.platform === "win32")("what the host makes is for its owner only, whatever the umask", async () => {
+    const parent = join(tempDir(), "made");
+    const dir = join(parent, "boards");
+    const umask = process.umask(0);
+    try {
+      // The host asks for the policy in the middle of making a store.
+      const seen: Record<string, number>[] = [];
+      const host = await start(dir, fakeTime(), [], { policy: () => (seen.push(modes(dir)), policy(() => T0, EDGES)) });
+      const { board } = await host.create();
+      expect(await host.send("alice", env(board, "m1", "message", { recipient: "bob" }, {}))).toHaveProperty("ok");
+      seen.push(modes(dir));
+      expect(Object.keys(seen[0]!)).toContain(".sqlite");
+      expect(Object.keys(seen[1]!)).toEqual(expect.arrayContaining(["host.lock", ".key", ".sqlite", ".sqlite-wal", ".sqlite-shm"]));
+      for (const files of seen) expect(files).toEqual(Object.fromEntries(Object.keys(files).map((name) => [name, 0o600])));
+      expect([parent, dir].map((d) => statSync(d).mode & 0o777)).toEqual([0o700, 0o700]);
+    } finally {
+      process.umask(umask);
+    }
+  });
+
+  test.skipIf(process.platform === "win32")("a directory and files that were there keep their modes", async () => {
+    const dir = join(tempDir(), "boards");
+    mkdirSync(dir);
+    chmodSync(dir, 0o750);
+    const first = await start(dir);
+    const { board } = await first.create();
+    await stop(first);
+    const old = ["host.lock", `${board}.sqlite`].map((name) => join(dir, name));
+    // macOS has an SQLite that leaves -wal and -shm there, so the docs change their modes with the store's.
+    for (const name of readdirSync(dir)) if (/^host\.lock$|\.sqlite/.test(name)) chmodSync(join(dir, name), 0o640);
+
+    const second = await start(dir);
+    expect(second.unavailable().size).toBe(0);
+    expect([dir, ...old].map((path) => statSync(path).mode & 0o777)).toEqual([0o750, 0o640, 0o640]);
+    // SQLite gives the files it makes beside a store the store's mode.
+    expect(await second.send("alice", env(board, "m1", "message", { recipient: "bob" }, {}))).toHaveProperty("ok");
+    expect(["-wal", "-shm"].map((end) => statSync(`${old[1]}${end}`).mode & 0o777)).toEqual([0o640, 0o640]);
+  });
+
+  test("a store and a lock file that a crash left empty do not stop the next start", async () => {
+    const dir = tempDir();
+    const first = await start(dir);
+    const { board, key } = await first.create();
+    await stop(first);
+    for (const name of [`${board}.sqlite`, "host.lock"]) truncateSync(join(dir, name));
+
+    const second = await start(dir);
+    expect(second.unavailable().size).toBe(0);
+    expect(second.boards()).toEqual([board]);
+    const sent = (await second.send("alice", env(board, "m1", "message", { recipient: "bob" }, {}))) as { ok: { receipt: string } };
+    expect(JSON.parse(sent.ok.receipt)).toMatchObject({ seq: 1, key });
   });
 
   test("unknown or malformed boards are refused before any file is touched", async () => {

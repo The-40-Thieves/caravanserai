@@ -42,6 +42,9 @@
 //! * A write is read and recorded in a task of its own ([`outlive`]), so
 //!   that a session that hangs up on its answer does not cut it short.
 //!
+//! * An `inbox` call with an argument the daemon does not know is refused
+//!   here, since the page that came back could be one the daemon refuses.
+//!
 //! * An inbox page a session reads gets the checks the daemon's own pages
 //!   get (section 8.5) before it reaches the session. One that fails, or an
 //!   answer that cannot be checked, becomes a JSON-RPC error ([`inbox`]). One
@@ -1288,6 +1291,12 @@ async fn handle(
     let Ok(asked) = json::from_slice(&body) else {
         return Ok(parse_error());
     };
+    // Only a route with a claim log has its pages checked.
+    if route.claims.is_some()
+        && let Some(refused) = inbox::unknown_argument(&asked)
+    {
+        return Ok(refused);
+    }
     let pending = Pending::of(&asked, &route);
     let writes = pending.as_ref().is_some_and(Pending::writes);
     let answer = forward(
@@ -1527,6 +1536,17 @@ fn json_response(status: StatusCode, v: &serde_json::Value) -> Response<Body> {
     r
 }
 
+/// The answer to a request that asks for none.
+fn accepted() -> Response<Body> {
+    let mut r = Response::new(
+        Full::new(Bytes::new())
+            .map_err(|never| match never {})
+            .boxed(),
+    );
+    *r.status_mut() = StatusCode::ACCEPTED;
+    r
+}
+
 /// The answer to a request body that is not JSON.
 fn parse_error() -> Response<Body> {
     let error = serde_json::json!({
@@ -1619,15 +1639,7 @@ async fn answer_locally(
         return plain(StatusCode::INTERNAL_SERVER_ERROR, UNRECORDED);
     }
     match (answers.len(), batch) {
-        (0, _) => {
-            let mut r = Response::new(
-                Full::new(Bytes::new())
-                    .map_err(|never| match never {})
-                    .boxed(),
-            );
-            *r.status_mut() = StatusCode::ACCEPTED;
-            r
-        }
+        (0, _) => accepted(),
         (1, false) => json_response(StatusCode::OK, &answers[0]),
         _ => json_response(StatusCode::OK, &serde_json::Value::Array(answers)),
     }

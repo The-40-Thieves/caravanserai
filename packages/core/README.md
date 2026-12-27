@@ -47,6 +47,7 @@ const a2a = a2aHandler({ host, authenticate, locator });
 const mcp = mcpHandler({ host, authenticate });
 Bun.serve({
   maxRequestBodySize: 2 * MAX_BODY_BYTES, // from @caravanserai/core/mcp; Bun's default is 128 MiB
+  development: false, // an error page would show source code to whoever caused it
   websocket: wake.websocket,
   async fetch(req, server) {
     const r = await wake.fetch(req, server);
@@ -93,7 +94,7 @@ serveFederation({ host, secret, port: 7466 });
 | `op` | Members | Runs |
 | --- | --- | --- |
 | `forward` | `machine`, `agent`, `envelope` (the envelope's JSON text) | `host.forward`: the write path, with peer policy in place of the token check |
-| `query` | `board`, `machine`, `agent`, `tool` (`inbox`, `ack`, `ready` or `get_card`), `args`? | `host.query`: peer policy first, then the tool; every answer stays within the frame limit |
+| `query` | `board`, `machine`, `agent`, `tool` (`inbox`, `ack`, `ready` or `get_card`), `args`? | `host.query`: peer policy first, then the tool, or `bad_request` for any other; every answer stays within the frame limit |
 | `home` | `board` | `host.home`: the board's newest home record |
 
 Status 200 means the body is the board's answer (`{"ok"}`, `{"duplicate"}`, an error body or `{"host_error"}`) for the daemon's reply frame. A `host_error` has a fixed message; the details go to the `onError` option (default `console.error`). Any other status is the endpoint's own: 401 for a request that is not signed with the secret, 403 for a foreign Host header, 400 for a malformed request, 413 past the size limit.

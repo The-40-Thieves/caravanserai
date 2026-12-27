@@ -7,7 +7,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { parse } from "yaml";
-import { PACKAGES, publishedName } from "./pack";
+import { PACKAGES, publishedManifest, publishedName } from "./pack";
 
 type Step = { name?: string; uses?: string; run?: string; env?: Record<string, string>; with?: Record<string, unknown> };
 type Job = { uses?: string; needs?: string[]; environment?: string; permissions?: Record<string, string>; steps?: Step[] };
@@ -52,7 +52,7 @@ test("the build checks the tag is on main first, and the tarballs it uploads are
   expect(packed).toBeGreaterThan(1);
 });
 
-test("every action is pinned to a commit, and Bun to one version", () => {
+test("every action is pinned to a commit, and Bun to one version, the least that is asked for", () => {
   const steps = [release, workflow("canonical-json.yml")].flatMap((w) => Object.values(w.jobs as Record<string, Job>).flatMap((j) => j.steps ?? []));
   for (const s of steps) if (s.uses) expect(s.uses).toMatch(/@[0-9a-f]{40}$/);
   const bun = steps.filter((s) => s.uses?.startsWith("oven-sh/setup-bun@")).map((s) => s.with?.["bun-version"]);
@@ -60,6 +60,15 @@ test("every action is pinned to a commit, and Bun to one version", () => {
   for (const v of bun) {
     expect(v).toMatch(/^\d+\.\d+\.\d+$/);
     expect(v).toBe(bun[0]);
+  }
+  // The least version that the packages and the docs ask for is the one that is tested.
+  const source = { version: "0.1.0", license: "Apache-2.0", exports: "./src/index.ts" };
+  for (const pkg of ["core", "conformance"] as const) {
+    expect(publishedManifest(pkg, { ...source, name: `@caravanserai/${pkg}` }, {}).engines).toEqual({ bun: `>=${bun[0]}` });
+  }
+  for (const page of ["hosts/bun", "contributing", "upgrading"]) {
+    const named = [...readFileSync(new URL(`../docs/${page}.mdx`, import.meta.url), "utf8").matchAll(/\bBun\b.*? (\d+\.\d+\.\d+) or later/g)];
+    expect<unknown[]>([page, ...named.map((m) => m[1])]).toEqual([page, bun[0]]);
   }
 });
 

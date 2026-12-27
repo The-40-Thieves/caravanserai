@@ -60,7 +60,7 @@ pub enum FrameType {
     /// The home's receipt or error for a forward.
     Result,
     /// A tool call that is not an envelope: `inbox`, `ack`, `ready`,
-    /// `get_card`, `home`.
+    /// `get_card`, `home`, or a tool that a later version adds.
     Query,
     /// The reply to a query.
     Answer,
@@ -91,7 +91,7 @@ impl FrameType {
     }
 }
 
-/// A query's tool.
+/// A query's tool, of those this version has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueryTool {
     Inbox,
@@ -125,6 +125,24 @@ impl QueryTool {
     }
 }
 
+/// The tools of this version that write an envelope. They cross as a
+/// `forward`, never as a `query`.
+const FORWARDED_TOOLS: [&str; 5] = ["send", "claim", "heartbeat", "transition", "link"];
+
+/// The longest name a tool has.
+const MAX_TOOL_NAME: usize = 64;
+
+/// Whether `name` can be a tool that a later version adds: a query for it is
+/// answered, not dropped (section 12.5 check 1).
+fn is_later_tool(name: &str) -> bool {
+    (1..=MAX_TOOL_NAME).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_'))
+        && QueryTool::parse(name).is_none()
+        && !FORWARDED_TOOLS.contains(&name)
+}
+
 /// A frame that passed [`check_frame`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct Frame {
@@ -152,9 +170,14 @@ impl Frame {
         get(&self.body, "envelope")
     }
 
-    /// `body.tool`, for a `query`.
+    /// `body.tool`, for a `query` for a tool this version has.
     pub fn tool(&self) -> Option<QueryTool> {
-        get_str(&self.body, "tool").and_then(QueryTool::parse)
+        self.tool_name().and_then(QueryTool::parse)
+    }
+
+    /// `body.tool` as it came, for a `query`: maybe a later version's.
+    pub fn tool_name(&self) -> Option<&str> {
+        get_str(&self.body, "tool")
     }
 
     /// `body.args`, for a `query` that names an agent.
@@ -381,10 +404,12 @@ fn check_body(kind: FrameType, body: &Value) -> std::result::Result<(), Dropped>
         }
         FrameType::Answer => reply("result"),
         FrameType::Query => {
-            let tool = get_str(body, "tool")
-                .and_then(QueryTool::parse)
-                .ok_or_else(|| shape("tool is not inbox, ack, ready, get_card or home"))?;
-            if tool == QueryTool::Home {
+            let name = get_str(body, "tool").unwrap_or_default();
+            let tool = QueryTool::parse(name);
+            if tool.is_none() && !is_later_tool(name) {
+                return Err(shape("tool is not the name of a tool that reads"));
+            }
+            if tool == Some(QueryTool::Home) {
                 return if names == ["tool"] {
                     Ok(())
                 } else {
@@ -874,7 +899,8 @@ fn only(args: &Value, allowed: &[&str]) -> Result<()> {
 impl<S: Signer> Board<S> {
     /// Run a `query` that names an agent (section 12.5): `inbox`, `ack`,
     /// `ready` or `get_card` for `agent`, asked by machine `machine`. Peer policy runs
-    /// first. Returns what the tool returns (section 11), the `result` of
+    /// first, so only a machine it allows learns that this version does not
+    /// have `tool`. Returns what the tool returns (section 11), the `result` of
     /// the `answer`. An `inbox` stops early so the `answer` frame stays
     /// within the federation limit, and still returns one item when one
     /// waits. `ack` writes, so run it inside one host transaction.
@@ -883,11 +909,13 @@ impl<S: Signer> Board<S> {
         host: &mut dyn Host,
         machine: &str,
         agent: &str,
-        tool: QueryTool,
+        tool: &str,
         args: &Value,
     ) -> Result<Value> {
         self.not_moved(host)?;
         check_peer(host, machine, agent)?;
+        let tool = QueryTool::parse(tool)
+            .ok_or_else(|| bad_request("tool", "this home has no such tool to read with"))?;
         match tool {
             QueryTool::Inbox => {
                 only(args, &["limit"])?;

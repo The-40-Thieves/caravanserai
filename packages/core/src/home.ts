@@ -4,6 +4,7 @@
 // against the board key it already trusts, so serving it needs no auth.
 
 import { UnknownBoard } from "./host";
+import { badUrl } from "./request";
 
 /** What the route needs from a host. BoardHost implements it. */
 export interface HomeHost {
@@ -19,13 +20,16 @@ const PATH = /\/boards\/([^/]+)\/home$/;
  * composes with other handlers: `(await home(req)) ?? mcp(req)`.
  *
  * 200 with the record as application/json; 404 `wrong_board` for a board
- * this host does not have; 405 for other methods; 503 with a fixed message
- * when the host fails to produce a record. Why it failed goes to `onError`
- * only (default: console.error): anyone may call this route.
+ * this host does not have; 405 for other methods; 400 for a request whose URL
+ * does not parse, whatever its path; 503 with a fixed message when the host
+ * fails to produce a record. Why it failed goes to `onError` only (default:
+ * console.error): anyone may call this route.
  */
 export function homeHandler(host: HomeHost, options: { onError?: (error: unknown, board: string) => void } = {}): (req: Request) => Promise<Response | undefined> {
   return async (req) => {
-    const m = PATH.exec(new URL(req.url).pathname);
+    const url = URL.parse(req.url);
+    if (!url) return badUrl();
+    const m = PATH.exec(url.pathname);
     if (!m) return undefined;
     if (req.method !== "GET" && req.method !== "HEAD") {
       return Response.json(

@@ -82,6 +82,8 @@ struct BunHost {
     secret: PathBuf,
     board: String,
     key: String,
+    /// Another board of the host, which has moved away.
+    moved: String,
 }
 
 impl Drop for BunHost {
@@ -127,6 +129,7 @@ fn bun_host(home: &str, peers: &[(&str, &str)]) -> BunHost {
         secret: PathBuf::from(s("secret")),
         board: s("board"),
         key: s("key"),
+        moved: s("moved"),
         child,
     }
 }
@@ -617,6 +620,62 @@ async fn conformance_22_inbox_ack_ready_and_get_card_through_query_frames_end_to
         .unwrap();
     assert!(w.is_ok(), "{w:?}");
     assert_eq!(drain(&bob).await, ["late"]);
+}
+
+/// A home without a read tool says so, to a machine peer policy allows only
+/// (sections 12.5 and 15.2): anyone else gets what it gets for any tool.
+#[tokio::test]
+async fn conformance_22_a_tool_the_home_does_not_have_is_refused_end_to_end() {
+    if !ready() {
+        return;
+    }
+    let (log, _guard) = Log::capture();
+    let n = net().await;
+    let (home, board, moved) = (n.home.key_id(), &n.host.board, &n.host.moved);
+    let ask = async |machine: &Arc<Federation>, board: &str, tool: &str| {
+        let body = json!({"agent": "bob", "tool": tool, "args": {"limit": 1}});
+        let body = from_json(&body).unwrap();
+        let reply = machine
+            .request(home, board, FrameType::Query, body, &n.host.key)
+            .await
+            .unwrap();
+        to_json(reply.reply().expect("an answer").unwrap_err()).unwrap()
+    };
+
+    let refused = ask(&n.client, board, "whoami").await;
+    assert_eq!(refused["error"], "bad_request", "{refused}");
+    assert_eq!(refused["details"], json!({"path": "tool"}));
+    // As a known tool with a wrong argument, it makes the machine no reader.
+    assert!(n.service.readers(board, "bob").is_empty());
+
+    let denied = ask(&n.stranger, board, "whoami").await;
+    assert_eq!(denied["error"], "unauthenticated", "{denied}");
+    assert_eq!(denied, ask(&n.stranger, board, "inbox").await);
+
+    for machine in [&n.client, &n.stranger] {
+        let gone = ask(machine, moved, "whoami").await;
+        assert_eq!(gone["error"], "moved", "{gone}");
+        let next = format!("https://next.example/boards/{moved}");
+        assert_eq!(gone["details"]["home"], next);
+    }
+
+    // A reader stays one, whatever tool it asks for next.
+    n.api(&n.client, "bob").inbox(Some(1)).await.unwrap();
+    ask(&n.client, board, "whoami").await;
+    assert_eq!(n.service.readers(board, "bob"), [n.client.key_id()]);
+
+    // None of it is worth a line in the home's log.
+    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert!(!text.contains("WARN") && !text.contains("ERROR"), "{text}");
+
+    // A name no tool can have, and a tool that a query never runs.
+    let client = MachineKey::from_seed(&CLIENT);
+    for tool in ["Who am I?", "send"] {
+        let body = from_json(&json!({"agent": "bob", "tool": tool, "args": {}})).unwrap();
+        let text = signed(&client, home, board, FrameType::Query, body, now_ms());
+        log.dropped(&n.client, home, text.as_bytes(), "check 1: tool")
+            .await;
+    }
 }
 
 #[tokio::test]
