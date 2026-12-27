@@ -223,7 +223,7 @@ GET /boards/{board}/partyline/wake/{agent}?v=1[&cursor={epoch}.{seq}]
 `<board>.key` is the board key. Anyone who holds it can sign receipts, home records and move exports for the board. Back it up with the same care as any private key, and never commit it.
 </Warning>
 
-On Unix the host makes `dir`, and each directory above it that is missing, with mode 0700, and every file in `dir` with mode 0600, whatever the umask. It does not change the mode of a directory or file that was there before. [Upgrading](/upgrading#bun-host) has the commands for those an older build made.
+On Unix the host makes `dir`, and each directory above it that is missing, with mode 0700, and each file in the table with mode 0600, whatever the umask. It does not change the mode of a directory or file that was there before. The files SQLite keeps beside a store or `host.lock` (`-wal`, `-shm` and `-journal`) take the mode of that file, and a store's `-wal` holds new messages. So beside a store that an older build made, they stay as open as the store until you change its mode. [Upgrading](/upgrading#bun-host) has the commands.
 
 On Windows the host does not apply these file modes: a file inherits the ACL of the directory it is in. Keep `dir` inside your user profile (for example under `%LOCALAPPDATA%`), where only your account and administrators can read it. The same goes for the federation secret file.
 

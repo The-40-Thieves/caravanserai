@@ -12,8 +12,10 @@
 //                    or undone: a board next to it is never served, see
 //                    #recoverImport
 //   host.lock        held under an exclusive SQLite lock by the owning host
-// On Unix the host makes `dir` with mode 0700 and every file in it with mode
-// 0600. It does not change the mode of what was there before.
+// On Unix the host makes `dir` with mode 0700 and each of these files with
+// mode 0600. It does not change the mode of what was there before. The files
+// SQLite keeps beside a database (-wal, -shm, -journal) take the database's
+// mode, so beside an old store that others can read, new ones are as open.
 //
 // Transports sit on top of this: the MCP tool surface (mcp.ts, THE-1923)
 // calls send/inbox/ack/ready/getCard, the A2A projection (a2a.ts, THE-1930) calls

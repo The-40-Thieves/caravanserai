@@ -190,6 +190,9 @@ describe.skipIf(!present)("Bun host", () => {
     const second = await start(dir);
     expect(second.unavailable().size).toBe(0);
     expect([dir, ...old].map((path) => statSync(path).mode & 0o777)).toEqual([0o750, 0o640, 0o640]);
+    // SQLite gives the files it keeps beside a store the store's mode, so the docs say to change that.
+    expect(await second.send("alice", env(board, "m1", "message", { recipient: "bob" }, {}))).toHaveProperty("ok");
+    expect(["-wal", "-shm"].map((end) => statSync(`${old[1]}${end}`).mode & 0o777)).toEqual([0o640, 0o640]);
   });
 
   test("a store and a lock file that a crash left empty do not stop the next start", async () => {
