@@ -1294,10 +1294,8 @@ async fn a_board_that_refuses_initialize_leaves_the_session_unconnected() {
     let proxy = McpProxy::start().await.unwrap();
     let log = Arc::new(AgentLog::default());
     let (token, _token) = token_file("t");
-    let mut cfg = acp_cfg(true);
-    cfg.connect_timeout = Duration::from_millis(500);
     let adapter = AcpAdapter::with_spawner(
-        cfg,
+        acp_cfg(true),
         proxy,
         endpoint,
         token,

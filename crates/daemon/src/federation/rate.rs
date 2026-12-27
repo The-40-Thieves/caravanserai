@@ -90,6 +90,15 @@ impl FrameRate {
         }
     }
 
+    /// A frame [`FrameRate::allow`] admitted from `peer` did not come: it is
+    /// done with, and does not count.
+    pub fn give_back(&mut self, peer: &str) {
+        self.done(peer);
+        if let Some(b) = self.buckets.get_mut(peer) {
+            b.tokens = (b.tokens + 1.0).min(self.burst);
+        }
+    }
+
     /// `peer`'s open frames.
     pub fn open(&self, peer: &str) -> usize {
         self.buckets.get(peer).map_or(0, |b| b.open)
@@ -138,6 +147,30 @@ mod tests {
         // Idle time never saves up more than the burst.
         let t = t + Duration::from_secs(60);
         assert_eq!((0..500).filter(|_| rate.allow("a", t)).count(), 200);
+    }
+
+    #[test]
+    fn a_frame_given_back_does_not_count() {
+        let mut rate = FrameRate::new(1.0, 3.0, 1);
+        let t = Instant::now();
+        for _ in 0..10 {
+            assert!(rate.allow("a", t));
+            rate.give_back("a");
+        }
+        let mut one = || {
+            let more = rate.allow("a", t);
+            rate.done("a");
+            more
+        };
+        assert_eq!((0..10).filter(|_| one()).count(), 3);
+        // It never makes more than the burst, nor a bucket.
+        let t = t + Duration::from_secs(60);
+        assert!(rate.allow("a", t));
+        rate.give_back("a");
+        rate.give_back("a");
+        assert_eq!(rate.buckets["a"].tokens, 3.0);
+        rate.give_back("b");
+        assert_eq!(rate.len(), 1);
     }
 
     #[test]

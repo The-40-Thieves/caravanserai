@@ -185,6 +185,7 @@ describe.skipIf(!present)("admission limits on the Bun host", () => {
     expect(await next.send("carol", message("c3"))).toHaveProperty("ok");
   });
 
+  // Its writes, one by one until the board is full, take a slow disk some seconds.
   test("results and heartbeats on a full board stay within a tenth of the cap", async () => {
     const cap = 100_000;
     const { host, board, time, dir } = await start({ storedBytes: cap, writesPerSender: null, writesPerBoard: null });
@@ -237,7 +238,7 @@ describe.skipIf(!present)("admission limits on the Bun host", () => {
       cardEnv(board, id, "card.transition", { id: "T1", generation: 2, lease_epoch: 1 }, { to: "completed", reason });
     expect(await host.send("bob", end("t0", "x".repeat(5_000)))).toMatchObject(full);
     expect(await host.send("bob", end("t1", "x".repeat(3_000)))).toHaveProperty("ok");
-  });
+  }, 60_000);
 
   test("a recipient with too many unacknowledged deliveries gets no more messages", async () => {
     const { host, board } = await start({ waitingDeliveries: 2 });

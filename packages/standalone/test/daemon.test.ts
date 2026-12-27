@@ -275,7 +275,9 @@ describe.skipIf(!wasmPresent || !binaryPresent)("the daemon against a Bun host",
     writeFileSync(fresh, readFileSync(configPath, "utf8").replace(`state = "daemon.sqlite"`, `state = "fresh.sqlite"`));
     const late = spawn(["claim", "--config", fresh, "--board", board, "--agent", "bob", "--card", "THE-1", "--generation", "2", "--session", "sess-2"]);
     expect(await late.exited).not.toBe(0);
-    const db = new Database(join(dir, "fresh.sqlite"), { readonly: true });
+    // Not read-only: the daemon removed the WAL files when it closed the
+    // store, and the SQLite of macOS does not make them again for a reader.
+    const db = new Database(join(dir, "fresh.sqlite"), { readwrite: true });
     try {
       expect(db.query("SELECT home FROM homes WHERE board = ?").get(board)).toEqual({ home: `https://b.invalid/boards/${board}` });
     } finally {

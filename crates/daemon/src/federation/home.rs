@@ -29,6 +29,7 @@ use caravanserai_core::jcs;
 use serde_json::{Value, json};
 
 use super::outbox::{Event, Outbox};
+use super::rate::{FRAMES_PER_SECOND, FrameRate};
 use super::readers::Readers;
 use super::transport::Federation;
 use super::{from_json, link, read_private, to_json};
@@ -50,6 +51,14 @@ const HOST_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the event stream may go without a line that verifies. The host
 /// sends one about every 15 seconds.
 const STREAM_SILENT: Duration = Duration::from_secs(60);
+
+/// Events per second to one machine, and the most at once: half of what a
+/// machine takes from another, so the home's own calls to it fit as well. A
+/// machine drops what is over its limit, which would be the newest events.
+const EVENTS_PER_SECOND: f64 = FRAMES_PER_SECOND / 2.0;
+
+/// How often to look whether a machine may get more events.
+const PACE_EVERY: Duration = Duration::from_millis(10);
 
 /// How often frames may make the log say that the host does not answer.
 const WARN_EVERY: Duration = Duration::from_secs(60);
@@ -280,6 +289,8 @@ pub struct HomeService {
     /// the wall clock is set back.
     started: Instant,
     outbox: Outbox,
+    /// The events sent to each machine.
+    pace: Mutex<FrameRate>,
     warned: Throttle,
 }
 
@@ -298,6 +309,7 @@ impl HomeService {
             readers: Readers::default(),
             started: Instant::now(),
             outbox: Outbox::default(),
+            pace: Mutex::new(FrameRate::new(EVENTS_PER_SECOND, EVENTS_PER_SECOND, 1)),
             warned: Throttle::default(),
         }
     }
@@ -427,6 +439,7 @@ impl HomeService {
     /// Forget the readers whose time has passed.
     pub fn sweep(&self) {
         self.readers.sweep(self.elapsed_ms());
+        self.pace().sweep(Instant::now());
     }
 
     /// Read the host's wake events until `stop`, sending each to the
@@ -496,17 +509,39 @@ impl HomeService {
 
     /// Send `machine` what waits for it.
     async fn send_to(self: Arc<Self>, federation: Arc<Federation>, machine: String) {
-        while let Some(Event { board, agent, body }) = self.outbox.next(&machine) {
-            // It may have been refused while the event waited.
-            if !self.readers(&board, &agent).contains(&machine) {
-                continue;
+        loop {
+            // Until the machine may get one more, all of them wait in the
+            // outbox, where a newer one takes the place of an older one.
+            while !self.pace().allow(&machine, Instant::now()) {
+                tokio::time::sleep(PACE_EVERY).await;
             }
+            let next = self.outbox.next(&machine);
+            let done = next.is_none();
+            // It may have been refused while the event waited.
+            let next = next.filter(|e| self.readers(&e.board, &e.agent).contains(&machine));
+            let Some(Event {
+                board,
+                agent: _,
+                body,
+            }) = next
+            else {
+                self.pace().give_back(&machine);
+                if done {
+                    return;
+                }
+                continue;
+            };
             let body = Arc::unwrap_or_clone(body);
             if let Err(e) = federation.event(&machine, &board, body).await {
                 tracing::debug!(%machine, %board, error = %e, "could not send a wake event");
                 self.outbox.clear(&machine);
             }
+            self.pace().done(&machine);
         }
+    }
+
+    fn pace(&self) -> std::sync::MutexGuard<'_, FrameRate> {
+        self.pace.lock().expect("pace lock")
     }
 }
 
@@ -817,12 +852,14 @@ mod tests {
             Federation::bind(machine, off).await.unwrap()
         };
         let (home, live) = (bind(1).await, bind(2).await);
-        // It takes all the home sends.
         live.set_limits(super::super::admit::Limits {
             unknown_burst: 1e6,
             unknown_open: 1_000,
             ..Default::default()
         });
+        // It takes twice what the home sends, as by default. Both are low, so
+        // that a home which sends without a limit is over it on any system.
+        live.set_frame_rate(FrameRate::new(20.0, 20.0, 200));
         let got = Arc::new(Events::default());
         let _serve = live.serve(got.clone());
         home.learn(live.addr());
@@ -837,7 +874,9 @@ mod tests {
             home.learn(addr);
             readers.push(machine.key_id().to_owned());
         }
-        let service = Arc::new(HomeService::new(None));
+        let mut service = HomeService::new(None);
+        service.pace = Mutex::new(FrameRate::new(10.0, 10.0, 1));
+        let service = Arc::new(service);
         let agents = ["a", "b", "c", "d", "e"];
         for agent in agents {
             for machine in &readers {
@@ -891,9 +930,11 @@ mod tests {
                 agent: agent.into(),
                 body: Arc::new(body.unwrap()),
             };
-            assert!(service.outbox.push(live.key_id(), event));
-            let to = live.key_id().to_owned();
-            service.clone().send_to(home.clone(), to).await;
+            // The task from before may still be there, and sends it then.
+            if service.outbox.push(live.key_id(), event) {
+                let to = live.key_id().to_owned();
+                service.clone().send_to(home.clone(), to).await;
+            }
         }
         let has = |dseq| got.0.lock().unwrap().iter().any(|e| e["dseq"] == dseq);
         for _ in 0..500 {
@@ -903,6 +944,71 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(has(102) && !has(101));
+    }
+
+    #[tokio::test]
+    async fn a_machine_gets_no_more_events_at_once_than_the_burst() {
+        use super::super::Machine;
+        use super::super::transport::BindOptions;
+        const BOARD: &str = "01JF3Q2Z8X5V7W9Y0A1B2C3D4E";
+        let bind = async |seed: u8| {
+            let machine = Arc::new(Machine::from_seed([seed; 32]));
+            let off = BindOptions { relay: false };
+            Federation::bind(machine, off).await.unwrap()
+        };
+        let (home, live) = (bind(1).await, bind(2).await);
+        let got = Arc::new(Events::default());
+        let _serve = live.serve(got.clone());
+        home.learn(live.addr());
+        let mut service = HomeService::new(None);
+        // Three at once, and in effect none after that.
+        service.pace = Mutex::new(FrameRate::new(1e-6, 3.0, 1));
+        let service = Arc::new(service);
+        let send = |agent: &str, dseq: i64| {
+            let to = live.key_id();
+            service
+                .readers
+                .ask(BOARD, agent, to, service.elapsed_ms())
+                .allowed();
+            let event = json!({
+                "v": 1, "board": BOARD, "recipient": agent, "epoch": BOARD,
+                "dseq": dseq, "seq": dseq, "kind": "message"
+            });
+            service.send_event(&home, event.to_string().as_bytes());
+        };
+        let events = async |count: usize| {
+            for _ in 0..500 {
+                if got.0.lock().unwrap().len() >= count {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            // Any more would be here soon after.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let got = got.0.lock().unwrap();
+            let seen = got
+                .iter()
+                .map(|e| (e["recipient"].clone(), e["dseq"].clone()));
+            let mut seen: Vec<_> = seen.map(|(a, d)| format!("{a}{d}")).collect();
+            seen.sort();
+            seen.join(" ").replace('"', "")
+        };
+        // A task that finds nothing more to send does not use up the burst.
+        send("a", 1);
+        assert_eq!(events(1).await, "a1");
+        for agent in ["b", "c", "d", "e"] {
+            send(agent, 1);
+        }
+        assert_eq!(events(3).await, "a1 b1 c1");
+        // The others still wait, so a newer event takes the place of one.
+        send("d", 2);
+        *service.pace() = FrameRate::new(1e3, 1e3, 1);
+        assert_eq!(events(5).await, "a1 b1 c1 d2 e1");
+
+        // And once it is quiet, nothing is kept for the machine.
+        assert_eq!(service.pace().len(), 1);
+        service.sweep();
+        assert!(service.pace().is_empty());
     }
 
     #[tokio::test]

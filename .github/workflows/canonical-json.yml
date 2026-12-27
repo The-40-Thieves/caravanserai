@@ -11,7 +11,14 @@ permissions:
 
 jobs:
   rust:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    # macOS and Windows only report for now.
+    continue-on-error: ${{ matrix.os != 'ubuntu-latest' }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -19,13 +26,27 @@ jobs:
           toolchain: 1.100.1 # keep in step with rust-toolchain.toml
           components: rustfmt, clippy
           targets: wasm32-unknown-unknown
+      # Formatting and the wasm module do not depend on the system.
       - run: cargo fmt --check
+        if: runner.os == 'Linux'
+      # On every system: Unix and Windows each have code the other does not compile.
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo clippy --locked -p caravanserai-core-wasm --target wasm32-unknown-unknown -- -D warnings
+        if: runner.os == 'Linux'
+      # Some tests use a second loopback address, which macOS does not have.
+      - run: sudo ifconfig lo0 alias 127.0.0.2 up
+        if: runner.os == 'macOS'
       - run: cargo test --locked
 
   typescript:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    # macOS and Windows only report for now.
+    continue-on-error: ${{ matrix.os != 'ubuntu-latest' }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -49,6 +70,9 @@ jobs:
       - run: cargo test --locked -p caravanserai-daemon --test iroh_conformance
         env:
           CARAVANSERAI_IROH_E2E: "1"
+      # These two run on Linux only, where the packages are built for a release.
       - run: bun run vectors:check
+        if: runner.os == 'Linux'
       # The npm packages as a consumer installs them (THE-2023).
       - run: bun run pack:check
+        if: runner.os == 'Linux'
