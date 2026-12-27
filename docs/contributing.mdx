@@ -7,7 +7,7 @@ description: "Build Caravanserai from source, run the checks CI runs, and report
 
 - Rust. `rust-toolchain.toml` pins the version, and `rustup` installs it with the wasm target on first use.
 - [Bun](https://bun.sh). CI uses 1.4.4.
-- Node, for the Durable Object host's tests. They start `wrangler dev` themselves, under Node, because wrangler does not forward requests when it runs under Bun.
+- Node 22.19.0 or later, for the Durable Object host's tests. They start `wrangler dev` themselves, under Node, because wrangler does not forward requests when it runs under Bun.
 - Python 3.11 or later, as `python3`, for `bun run pack:check` only.
 
 ## Build
@@ -31,7 +31,12 @@ CARAVANSERAI_DAEMON_E2E=1 bun test
 CARAVANSERAI_IROH_E2E=1 cargo test --locked -p caravanserai-daemon --test iroh_conformance
 ```
 
-In PowerShell, set the variable first: `$env:CARAVANSERAI_DAEMON_E2E = "1"; bun test`.
+In PowerShell, set the variables first, in place of the last two lines:
+
+```powershell
+$env:CARAVANSERAI_DAEMON_E2E = "1"; bun test
+$env:CARAVANSERAI_IROH_E2E = "1"; cargo test --locked -p caravanserai-daemon --test iroh_conformance
+```
 
 - `bun test` runs the conformance suite against both hosts, among other tests. `bun test packages/core` runs one directory.
 - The daemon's end-to-end tests run the daemon against a real Bun host. When the daemon binary is missing they are skipped. `CARAVANSERAI_DAEMON_E2E=1` makes that a failure.
