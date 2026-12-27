@@ -200,7 +200,11 @@ describe.skipIf(!built)("a set-up", () => {
     socket.on("error", () => {});
     socket.write(`POST /boards/${server.boards[0]}/mcp HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\n{`);
     await Bun.sleep(300);
+    const asked = performance.now();
     await server.stop();
     await over;
+    // 2 seconds for the request and 2 for the last answers, and room for a slow machine.
+    expect(performance.now() - asked).toBeLessThan(15_000);
+    await expect(fetch(`${server.origin}/boards/${server.boards[0]}/home`)).rejects.toThrow();
   });
 });
