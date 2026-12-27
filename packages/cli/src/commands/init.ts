@@ -133,7 +133,8 @@ async function giveAddress(paths: SetupPaths, url: string, wasm: Uint8Array<Arra
   const host = await openHost(hostOptions(paths, wasm, url));
   const next = `${paths.settings}.new`;
   try {
-    for (const [board, why] of host.unavailable()) throw new CliError(`board ${board} cannot be opened: ${why}`);
+    const [unopened] = host.unavailable();
+    if (unopened) throw new CliError(`board ${unopened[0]} cannot be opened: ${unopened[1]}`);
     writeFileSync(next, settingsText(url));
     await signRecords(host, url);
     renameSync(next, paths.settings);

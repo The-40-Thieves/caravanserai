@@ -32,7 +32,7 @@ export function readPlaces(dir: string): { places: Place[]; failed: Map<string, 
     throw new CliError(`${dir} cannot be read (${errorCode(e) ?? reason(e)})`);
   }
   const boards = names.flatMap((name) => /^([0-9A-HJKMNP-TV-Z]{26})\.sqlite$/.exec(name)?.[1] ?? []);
-  for (const board of boards.sort()) {
+  for (const board of boards.sort((a, b) => (a < b ? -1 : 1))) {
     try {
       if (existsSync(join(dir, `${board}.importing`))) throw new Error("its import here is not finished");
       places.push(readPlace(dir, board));
