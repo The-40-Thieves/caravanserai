@@ -310,16 +310,29 @@ fn an_iroh_board_is_served_with_no_token() {
 fn an_iroh_board_takes_no_token_dial_or_command_wake() {
     let token = Config::parse(&iroh_board("token_env = \"T\""), Path::new(".")).unwrap_err();
     assert!(token.contains("takes no token"), "{token}");
-    // Command and A2A agents would need a token to reach the board; an ACP
-    // session reaches it through the daemon.
-    for wake in [
-        "adapter = \"command\"\ncommand = \"x\"",
-        "adapter = \"a2a\"\nurl = \"https://agent.example/\"",
-        "adapter = \"webhook\"\nurl = \"https://hooks.example/\"",
+    // Only an ACP session reaches the board, through the daemon. A command
+    // wake may come later; an A2A or webhook wake is not planned. Each error
+    // says which, and what to use instead, without the config's values.
+    for (wake, status) in [
+        (
+            "adapter = \"command\"\ncommand = \"agent-x\"",
+            "not built yet",
+        ),
+        (
+            "adapter = \"a2a\"\nurl = \"https://agent-x.example/\"",
+            "not planned",
+        ),
+        (
+            "adapter = \"webhook\"\nurl = \"https://agent-x.example/\"",
+            "not planned",
+        ),
     ] {
         let text = iroh_board(&format!("[boards.agents.wake]\n{wake}"));
         let err = Config::parse(&text, Path::new(".")).unwrap_err();
-        assert!(err.contains("stdout or over acp"), "{wake}: {err}");
+        assert!(err.contains("agents[0].wake"), "{wake}: {err}");
+        assert!(err.contains(status), "{wake}: {err}");
+        assert!(err.contains("use stdout or acp"), "{wake}: {err}");
+        assert!(!err.contains("agent-x"), "{wake}: {err}");
     }
     let acp =
         iroh_board("[boards.agents.wake]\nadapter = \"acp\"\ncommand = \"agent\"\ncwd = \"work\"");
