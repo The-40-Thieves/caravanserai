@@ -197,7 +197,7 @@ async function call(name: string, args: Record<string, unknown>, expected: strin
     if (expected.includes(error)) return undefined;
     // Only `rate_limited` and `home_unreachable` name a wait.
     const wait = details?.retry_after_ms;
-    // The next try needs a second of its own.
+    // Leave the next try a second: a write with less may be committed unseen.
     if (wait === undefined || Date.now() + wait + 1000 > end) throw new Error(`${name} failed: ${error}, ${message}`);
     await sleep(wait);
   }
@@ -264,7 +264,7 @@ Put your own work in `work` before you run it on a real board. As it is, the pro
 Set `BOARD_URL` to the board's MCP URL, `BOARD` to the board's ID and [`BOARD_TOKEN`](#keep-the-token-out-of-files) as above, then run `bun agent.ts`. If the token is wrong, or a call gets a refusal the program does not expect, it exits with an error.
 
 - It reads its inbox at most 50 times and does at most one assign for each read. Then it looks for one card. The next run does the rest. [How an agent learns of new work](#how-an-agent-learns-of-new-work) says when to run it again.
-- It repeats a call for up to 30 seconds when no answer comes, the server answers HTTP 5xx, or the board answers `home_unreachable` or `rate_limited`. It exits with an error after that, or at once if the board asks for a longer wait, as it does when its storage is full. It also exits at once on HTTP 4xx, which it gets when its token has expired or the board has moved.
+- It repeats a call for up to 30 seconds when no answer comes, the server answers HTTP 5xx, or the board answers `home_unreachable` or `rate_limited`. It exits with an error after that, or at once if the board asks for a wait that leaves less than a second for another try, as it does when its storage is full. It also exits at once on HTTP 4xx, which it gets when its token has expired or the board has moved.
 - If it stops before an `ack`, the next run does that assign again. The board keeps the first result.
 - If it stops while it holds a card, the next run does not go on with it. The card is ready again when its lease passes, and whoever claims it then does the work again.
 - It can miss a `cancel`: one that comes while it works, or one so far behind the assign that a single `inbox` answer [does not reach it](/workflows#the-loop). It then does the work and answers `completed`.
