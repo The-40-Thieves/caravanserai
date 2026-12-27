@@ -18,6 +18,31 @@ export interface Verified {
    * another is refused. Absent: every board of the host.
    */
   boards?: readonly string[];
+  /** Set by a check that can stop accepting the token before it expires. A wake stream closes then. */
+  standing?: TokenStanding;
+}
+
+/**
+ * What a check says of a token after it accepted it. A handle in place of
+ * the token: whoever holds a connection open asks this, so it need not keep
+ * the token to have it checked again.
+ */
+export interface TokenStanding {
+  /**
+   * What the check verifies for the token now, or undefined once it would
+   * refuse it or name another agent. Not a promise, so nothing changes
+   * between the answer and what its caller does next.
+   */
+  current(): Verified | undefined;
+  /** Call `listener` after each change that can alter `current`. Returns the unsubscribe function. */
+  onChange(listener: () => void): () => void;
+  /**
+   * The `expiresAt` of the answer this handle came with. A check that wraps
+   * another may answer with one of its own beside the inner check's handle:
+   * the two differ then, and the wrapper's limit holds whatever `current`
+   * says later. Without it, any `expiresAt` in the answer is such a limit.
+   */
+  expiresAt?: number;
 }
 
 /** A token check's answer: what it verified, the agent id alone, or undefined to refuse. */

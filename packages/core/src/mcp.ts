@@ -9,7 +9,7 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprot
 import { MAX_BODY_BYTES, readBody, type TokenResult, tooLarge, type Verified, verified } from "./request";
 import { callTool, envelopeBoard, onlyBoards, serverInstructions, TOOL_DEFINITIONS, type ToolHost } from "./tools";
 
-export { MAX_BODY_BYTES, type TokenResult, type Verified } from "./request";
+export { MAX_BODY_BYTES, type TokenResult, type TokenStanding, type Verified } from "./request";
 
 /**
  * The most bytes read of a request without a bearer token, which can only be

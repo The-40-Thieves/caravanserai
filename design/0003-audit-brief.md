@@ -62,7 +62,7 @@ These are open or accepted on purpose. The reviewer does not need to report them
 | Finding | Severity | What remains |
 | -- | -- | -- |
 | F-09 Run continues after the lease moves | Medium | A lease claimed outside the daemon, by an agent calling the board with its own token, has no pickup, so its run is not stopped. An agent that reads the board with its own token can acknowledge the end of its lease before the daemon reads it |
-| F-10 A home can drop the newest receipts | Medium | The daemon sees only its own agents' receipts, so it cannot notice. Co-signing is planned (THE-1925) |
+| F-10 A home can drop the newest receipts | Medium | The daemon sees only its own agents' receipts, so it cannot notice, and nothing else detects it today. Co-signatures are only a [draft](../spec/drafts/co-signatures.md) (THE-1925) |
 | F-11 Two homes hold the board key after a move | Medium | Until the operator calls `releaseKey()` on the old home; the old home logs a warning |
 | F-15 Same-user agents read each other's tokens | Medium | Documented: one OS user per agent |
 
