@@ -1,9 +1,15 @@
-// The complete examples in the host guides, taken from the pages as they
-// are: each must resolve its imports and type-check where the page says to
-// save it, at the repository root.
+// The examples in the guides, taken from the pages as they are. A host
+// guide's program must resolve its imports and type-check where the page says
+// to save it, at the repository root. The workflow page's calls must run, in
+// the page's order, and get the answers it shows. That needs the release wasm
+// build.
 
+import { BoardHost } from "@caravanserai/core/host";
+import { callTool } from "@caravanserai/core/tools";
+import { loadConfig, standalonePolicy } from "@caravanserai/standalone";
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import ts from "typescript";
 
@@ -43,4 +49,49 @@ describe("the host guides", () => {
       expect(check(code, name, config, types)).toEqual([]);
     }, 120_000);
   }
+});
+
+const WASM = join(ROOT, "target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm");
+if (!existsSync(WASM) && process.env.CI) throw new Error(`wasm module missing at ${WASM}`);
+
+describe.skipIf(!existsSync(WASM))("the workflow guide", () => {
+  test("every call runs and gets the answer the page shows", async () => {
+    const page = readFileSync(join(ROOT, "docs/workflows.mdx"), "utf8").replaceAll("\r\n", "\n");
+    const blocks = [...page.matchAll(/^```json (.+)\n([\s\S]*?)^```$/gm)].map((m) => ({ title: m[1]!, json: m[2]! }));
+    // A block with no title, or another language, would be skipped unseen.
+    expect(blocks).toHaveLength(page.match(/^```\w/gm)!.length);
+
+    let now = Date.now();
+    const config = loadConfig(blocks.shift()!.json);
+    const dir = mkdtempSync(join(tmpdir(), "caravanserai-guide-"));
+    let host: BoardHost | undefined;
+    try {
+      // The page's own policy, under the default limits.
+      host = await BoardHost.start({ dir, wasm: readFileSync(WASM), policy: () => standalonePolicy(config, { now: () => now }) });
+      // What the page writes for the board and an epoch, and what they are here.
+      const actual: Record<string, string> = { "01JF3Q2Z8X5V7W9Y0A1B2C3D4E": (await host.create()).board };
+      const parse = (json: string) => JSON.parse(json.replace(/[0-9A-HJKMNP-TV-Z]{26}/g, (id) => actual[id] ?? id));
+      let calls = 0;
+      while (blocks.length > 0) {
+        const { title, json } = blocks.shift()!;
+        const [, agent, tool] = /^(\w+) calls (\w+)$/.exec(title) ?? [];
+        if (!agent || !tool) throw new Error(`"${title}" is not a call`);
+        now += tool === "heartbeat" ? 200_000 : 1000; // the page says to wait a third of the lease
+        const result = await callTool(host, agent, tool, parse(json));
+        const shown = ["Answer", "Refused"].includes(blocks[0]?.title ?? "") ? blocks.shift()! : undefined;
+        const at = `${title} (${JSON.parse(json).message_id ?? JSON.parse(json).envelope?.message_id ?? "read"})`;
+        expect([at, result.isError === true, result.structuredContent]).toEqual([at, shown?.title === "Refused", expect.anything()]);
+        if (shown) {
+          const { epoch } = JSON.parse(shown.json);
+          if (epoch) actual[epoch] = (result.structuredContent as { epoch: string }).epoch;
+          expect(result.structuredContent as object).toMatchObject(parse(shown.json));
+        }
+        calls++;
+      }
+      expect(calls).toBeGreaterThan(20);
+    } finally {
+      await host?.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
 });

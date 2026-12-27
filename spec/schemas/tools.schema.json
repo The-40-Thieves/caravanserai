@@ -12,7 +12,8 @@
       ],
       "properties": {
         "envelope": {
-          "$ref": "envelope.schema.json"
+          "$ref": "envelope.schema.json",
+          "description": "The envelope. `v` is 1. Leave out `sender`: the board fills it in."
         }
       }
     },
@@ -27,9 +28,11 @@
       ],
       "properties": {
         "board": {
-          "$ref": "common.schema.json#/$defs/board_id"
+          "$ref": "common.schema.json#/$defs/board_id",
+          "description": "The board's ID. The server's instructions give it when this endpoint serves one board."
         },
         "limit": {
+          "description": "The most to return. Left out, it is 50.",
           "type": "integer",
           "minimum": 1,
           "maximum": 200
@@ -86,13 +89,16 @@
       ],
       "properties": {
         "board": {
-          "$ref": "common.schema.json#/$defs/board_id"
+          "$ref": "common.schema.json#/$defs/board_id",
+          "description": "The board's ID. The server's instructions give it when this endpoint serves one board."
         },
         "epoch": {
-          "$ref": "common.schema.json#/$defs/ulid"
+          "$ref": "common.schema.json#/$defs/ulid",
+          "description": "The `epoch` that `inbox` returned."
         },
         "through": {
-          "$ref": "common.schema.json#/$defs/counter"
+          "$ref": "common.schema.json#/$defs/counter",
+          "description": "Everything up to this `dseq` counts as handled, so stop before the first delivery you have not finished."
         }
       }
     },
@@ -120,9 +126,11 @@
       ],
       "properties": {
         "board": {
-          "$ref": "common.schema.json#/$defs/board_id"
+          "$ref": "common.schema.json#/$defs/board_id",
+          "description": "The board's ID. The server's instructions give it when this endpoint serves one board."
         },
         "limit": {
+          "description": "The most to return. Left out, it is 50.",
           "type": "integer",
           "minimum": 1,
           "maximum": 200
@@ -176,19 +184,24 @@
       ],
       "properties": {
         "board": {
-          "$ref": "common.schema.json#/$defs/board_id"
+          "$ref": "common.schema.json#/$defs/board_id",
+          "description": "The board's ID. The server's instructions give it when this endpoint serves one board."
         },
         "message_id": {
-          "$ref": "common.schema.json#/$defs/agent_message_id"
+          "$ref": "common.schema.json#/$defs/agent_message_id",
+          "description": "Your permanent ID for this write: 1 to 128 characters from A-Z a-z 0-9 . _ : -, not starting with `board.`. New for each new write; the same one only to repeat the identical call."
         },
         "card_id": {
-          "$ref": "common.schema.json#/$defs/card_id"
+          "$ref": "common.schema.json#/$defs/card_id",
+          "description": "The card's ID, from `ready`."
         },
         "generation": {
-          "$ref": "common.schema.json#/$defs/seq"
+          "$ref": "common.schema.json#/$defs/seq",
+          "description": "The card's `generation`, from `ready`."
         },
         "lease_ms": {
-          "$ref": "common.schema.json#/$defs/lease_ms"
+          "$ref": "common.schema.json#/$defs/lease_ms",
+          "description": "How long the lease lasts, in milliseconds. Left out, it is 300000. A board may allow less than the maximum: `rate_limited` with `details.limit` `lease_ms` means ask for a shorter lease."
         }
       }
     },
@@ -206,19 +219,24 @@
       ],
       "properties": {
         "board": {
-          "$ref": "common.schema.json#/$defs/board_id"
+          "$ref": "common.schema.json#/$defs/board_id",
+          "description": "The board's ID. The server's instructions give it when this endpoint serves one board."
         },
         "message_id": {
-          "$ref": "common.schema.json#/$defs/agent_message_id"
+          "$ref": "common.schema.json#/$defs/agent_message_id",
+          "description": "Your permanent ID for this write: 1 to 128 characters from A-Z a-z 0-9 . _ : -, not starting with `board.`. New for each new write; the same one only to repeat the identical call."
         },
         "card_id": {
-          "$ref": "common.schema.json#/$defs/card_id"
+          "$ref": "common.schema.json#/$defs/card_id",
+          "description": "The card you hold."
         },
         "lease_epoch": {
-          "$ref": "common.schema.json#/$defs/counter"
+          "$ref": "common.schema.json#/$defs/counter",
+          "description": "Your lease epoch, from the receipt of your `claim`."
         },
         "lease_ms": {
-          "$ref": "common.schema.json#/$defs/lease_ms"
+          "$ref": "common.schema.json#/$defs/lease_ms",
+          "description": "How long the lease lasts, in milliseconds. Left out, it is 300000. A board may allow less than the maximum: `rate_limited` with `details.limit` `lease_ms` means ask for a shorter lease."
         }
       }
     },
@@ -237,30 +255,38 @@
       ],
       "properties": {
         "board": {
-          "$ref": "common.schema.json#/$defs/board_id"
+          "$ref": "common.schema.json#/$defs/board_id",
+          "description": "The board's ID. The server's instructions give it when this endpoint serves one board."
         },
         "message_id": {
-          "$ref": "common.schema.json#/$defs/agent_message_id"
+          "$ref": "common.schema.json#/$defs/agent_message_id",
+          "description": "Your permanent ID for this write: 1 to 128 characters from A-Z a-z 0-9 . _ : -, not starting with `board.`. New for each new write; the same one only to repeat the identical call."
         },
         "card_id": {
-          "$ref": "common.schema.json#/$defs/card_id"
+          "$ref": "common.schema.json#/$defs/card_id",
+          "description": "The card's ID."
         },
         "generation": {
-          "$ref": "common.schema.json#/$defs/seq"
+          "$ref": "common.schema.json#/$defs/seq",
+          "description": "The card's current generation, from `ready` or the newest receipt or delivery about the card."
         },
         "lease_epoch": {
-          "$ref": "common.schema.json#/$defs/counter"
+          "$ref": "common.schema.json#/$defs/counter",
+          "description": "Your lease epoch, from the receipt of your `claim`. Required if you hold the card."
         },
         "to": {
-          "$ref": "common.schema.json#/$defs/card_state"
+          "$ref": "common.schema.json#/$defs/card_state",
+          "description": "The state to move the card to."
         },
         "awaiting": {
+          "description": "What the card waits for. Required with `input-required`, and only then.",
           "enum": [
             "input",
             "review"
           ]
         },
         "reason": {
+          "description": "Why, for the people and agents who read the card's history.",
           "type": "string"
         }
       }
@@ -280,22 +306,28 @@
       ],
       "properties": {
         "board": {
-          "$ref": "common.schema.json#/$defs/board_id"
+          "$ref": "common.schema.json#/$defs/board_id",
+          "description": "The board's ID. The server's instructions give it when this endpoint serves one board."
         },
         "message_id": {
-          "$ref": "common.schema.json#/$defs/agent_message_id"
+          "$ref": "common.schema.json#/$defs/agent_message_id",
+          "description": "Your permanent ID for this write: 1 to 128 characters from A-Z a-z 0-9 . _ : -, not starting with `board.`. New for each new write; the same one only to repeat the identical call."
         },
         "card_id": {
-          "$ref": "common.schema.json#/$defs/card_id"
+          "$ref": "common.schema.json#/$defs/card_id",
+          "description": "The card that waits. You must own it."
         },
         "generation": {
-          "$ref": "common.schema.json#/$defs/seq"
+          "$ref": "common.schema.json#/$defs/seq",
+          "description": "The card's current generation, from `ready` or the newest receipt or delivery about the card."
         },
         "prerequisite": {
-          "$ref": "common.schema.json#/$defs/card_id"
+          "$ref": "common.schema.json#/$defs/card_id",
+          "description": "The card it waits for."
         },
         "on_failure": {
-          "$ref": "common.schema.json#/$defs/on_failure"
+          "$ref": "common.schema.json#/$defs/on_failure",
+          "description": "What happens to the waiting card if the other one fails, is canceled or is rejected. `block`, also when left out: it is never ready. `cancel`: the board cancels it."
         }
       }
     },

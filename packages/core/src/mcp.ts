@@ -7,7 +7,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { MAX_BODY_BYTES, readBody, type TokenResult, tooLarge, type Verified, verified } from "./request";
-import { callTool, envelopeBoard, onlyBoards, TOOL_DEFINITIONS, type ToolHost } from "./tools";
+import { callTool, envelopeBoard, onlyBoards, serverInstructions, TOOL_DEFINITIONS, type ToolHost } from "./tools";
 
 export { MAX_BODY_BYTES, type TokenResult, type Verified } from "./request";
 
@@ -63,15 +63,17 @@ function unauthenticated(message: string): Response {
  * The MCP server for one authenticated agent. The tools are registered as raw
  * handlers so their JSON Schemas are the spec's own, not converted from zod.
  * `onError` gets every host failure; the client gets a fixed message, as the
- * failure's text can carry internals (paths, SQL).
+ * failure's text can carry internals (paths, SQL). `board` is the one board
+ * the server is for, if there is only one: its instructions then name it.
  */
 export function toolServer(
   host: ToolHost,
   agent: string,
   info: { name: string; version: string } = DEFAULT_INFO,
   onError: (error: unknown) => void = (e) => console.error("MCP tool call failed", e),
+  board?: string,
 ): McpServer {
-  const mcp = new McpServer(info, { capabilities: { tools: {} } });
+  const mcp = new McpServer(info, { capabilities: { tools: {} }, instructions: serverInstructions(agent, board) });
   const server = mcp.server;
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [...TOOL_DEFINITIONS] }));
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
@@ -200,7 +202,7 @@ export function mcpHandler(options: McpOptions): (req: Request) => Promise<Respo
     if (who === undefined) return unauthenticated("token refused");
 
     const boards = board !== undefined ? [board] : who.boards;
-    const server = toolServer(boards ? onlyBoards(host, boards) : host, who.agent, info, (e) => report(e, "call"));
+    const server = toolServer(boards ? onlyBoards(host, boards) : host, who.agent, info, (e) => report(e, "call"), boards?.length === 1 ? boards[0] : undefined);
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       // Answer with plain JSON: no call streams progress.
