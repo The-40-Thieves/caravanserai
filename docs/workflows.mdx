@@ -132,9 +132,9 @@ Then it sends one `result`, which closes the assign. `payload.status` is `comple
 }
 ```
 
-If `bob` stops before the ack, the assign is in its inbox again next time. `bob` starts the `message_id` of each reply with the inbox's `epoch` and the assign's `dseq`, so it builds the same one again. The identical `result` gets the first receipt back, and one with other words is refused with `conflict`: either way, `alice` has one result. If the board's deliveries were rebuilt, the `epoch` is new and so is the ID. `alice` still has one result: the board refuses a second with `invalid_reply`, and `details.reason` is `closed`.
+If `bob` stops before the ack, the assign is in its inbox again next time. `bob` starts the `message_id` of each reply with the inbox's `epoch` and the assign's `dseq`, so it builds the same one again. The identical `result` gets the first receipt back, and one with other words is refused with `conflict`: either way, `alice` has one result. If the board's deliveries were rebuilt, the `epoch` is new and so is the ID. `alice` still has one result, as the board never takes a second. It normally refuses one with `invalid_reply`, where `details.reason` is `closed`. Another refusal, such as `no_edge`, does not say whether the first result was committed.
 
-The work may be done already, too. If `bob` is not sure, it first sends a `progress` with a `message_id` it has never used. The same refusal means the assign has its result: `bob` does not do it again, and acks it.
+The work may be done already, too. If `bob` is not sure, it first sends a `progress` with a `message_id` it has never used. `invalid_reply` with `details.reason` `closed` means the assign has its result: `bob` does not do it again, and acks it.
 
 The assign's own `message_id` is not enough for that: two senders may use the same one. Adding the sender's agent ID does not always work either, as it may have characters that a `message_id` must not have, such as `@` and `/`, or make it longer than 128.
 
