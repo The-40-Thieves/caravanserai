@@ -14,7 +14,7 @@ import { join } from "node:path";
 import { Admission } from "../src/admission";
 import type { Policy } from "../src/bun";
 import { homeHandler } from "../src/home";
-import { BoardHost } from "../src/host";
+import { BoardHost, type WakeSocket } from "../src/host";
 import { mcpHandler } from "../src/mcp";
 import { type TokenResult, type TokenStanding, type Verified, type WakeData, type WakeHost, wakeHandler } from "../src/wake";
 
@@ -397,8 +397,12 @@ describe.skipIf(!present)("Bun host: partyline wake stream", () => {
           await opened.promise;
           return host.openWake(...args);
         },
-        closeWake: (...args) => host.closeWake(...args),
+        closeWake: (...args) => {
+          forgotten.push(args[2]);
+          host.closeWake(...args);
+        },
       };
+      const forgotten: WakeSocket[] = [];
       const wake = wakeHandler({
         host: slow,
         onError,
@@ -425,6 +429,10 @@ describe.skipIf(!present)("Bun host: partyline wake stream", () => {
       return {
         closes,
         sent,
+        /** The sockets the host was told to forget, once for each time. */
+        forgotten,
+        /** The connection ends: the client closed it, or finished a close. */
+        end: () => void wake.websocket.close!(ws, 1000, ""),
         async check() {
           checked.resolve();
           expect(await fetched).toBeNull();
@@ -487,6 +495,46 @@ describe.skipIf(!present)("Bun host: partyline wake stream", () => {
       token.change({ agent: "bob", boards: ["01ARZ3NDEKTSV4RRFFQ69G5FAV"] });
       expect(s.closes).toEqual([GONE]);
       expect(await s.free()).toBe(true);
+    });
+
+    test("the host is told once that a stream has closed, whichever side closes it", async () => {
+      for (const side of ["server", "client"]) {
+        const token = changeable();
+        const s = await steps(token);
+        await s.check();
+        s.register();
+        await s.open();
+        if (side === "server") {
+          token.change(undefined);
+          expect(s.closes).toEqual([GONE]);
+          expect(s.forgotten).toHaveLength(1);
+        }
+        s.end();
+        expect(s.forgotten).toHaveLength(1);
+        expect(await s.free()).toBe(true);
+      }
+    });
+
+    test("a listener that is called while it is being added does not outlive the stream", async () => {
+      const token = changeable();
+      const { standing } = token.answer()!;
+      const eager: TokenStanding = {
+        ...standing!,
+        onChange(listener) {
+          const unwatch = standing!.onChange(listener);
+          token.change(undefined);
+          return unwatch;
+        },
+      };
+      const s = await steps({ ...token, answer: () => ({ agent: "bob", standing: eager }) });
+      await s.check();
+      s.register();
+      await s.open();
+      expect(s.closes).toEqual([GONE]);
+      // At once, though the client has not finished the close.
+      expect(await s.free()).toBe(true);
+      s.end();
+      expect(s.forgotten).toHaveLength(1);
     });
 
     /** Stop the clock: from here on only the test moves it, however long the set-up takes. The time, in seconds. */

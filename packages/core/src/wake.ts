@@ -209,8 +209,9 @@ export function wakeHandler(options: WakeOptions): WakeHandler {
 
   type Stream = Exclude<WakeData, { refuse: unknown }>;
 
-  /** Let go of a stream: its place, its timer and its listener. The host sends it nothing more. */
+  /** Let go of a stream: its place, its timer and its listener. The host sends it nothing more, and is told once. */
   const forget = (data: Stream): void => {
+    if (data.closed) return;
     data.closed = true;
     clearTimeout(data.timer);
     data.unwatch?.();
@@ -258,7 +259,13 @@ export function wakeHandler(options: WakeOptions): WakeHandler {
     if (data.closed) return;
     let now: Verified | undefined;
     try {
-      data.unwatch ??= standing.onChange(() => recheck(ws, data, standing));
+      if (!data.unwatch) {
+        // It listens already if the listener is called while it is being added.
+        data.unwatch = () => {};
+        const unwatch = standing.onChange(() => recheck(ws, data, standing));
+        if (data.closed) return unwatch();
+        data.unwatch = unwatch;
+      }
       now = verified(standing.current(), data.board);
     } catch (e) {
       // Whether the token is still good is unknown, so the stream does not go on.
