@@ -1,0 +1,773 @@
+// The stdio bridge as an MCP client runs it: a child process with pipes,
+// against a real board or a server that misbehaves. The tests with a real
+// board need the release wasm build.
+
+import { BoardHost } from "@caravanserai/core/host";
+import { MAX_BODY_BYTES, mcpHandler } from "@caravanserai/core/mcp";
+import { wasmUrl } from "@caravanserai/core/wasm";
+import { hashToken, liveTokens, standalonePolicy } from "@caravanserai/standalone";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { chmodSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { join } from "node:path";
+import { PassThrough } from "node:stream";
+import ts from "typescript";
+import { bridge, MAX_MESSAGE_BYTES } from "../src/stdio/bridge";
+import { boardUrl } from "../src/stdio/target";
+import { built, cleanUp, NODE, scratch } from "./run";
+
+// Each test starts a process or two, which takes seconds on a busy machine.
+setDefaultTimeout(120_000);
+
+const ROOT = join(import.meta.dir, "../../..");
+const SOURCE = join(import.meta.dir, "..", "src", "stdio");
+const MAIN = join(SOURCE, "main.ts");
+const TOKEN = "made-up-token-of-alice";
+const BOB = "made-up-token-of-bob";
+
+type Json = Record<string, any>;
+
+/** What the running test has to stop. */
+const opened: (() => unknown)[] = [];
+afterEach(async () => {
+  for (const close of opened.splice(0).reverse()) await close();
+  await cleanUp();
+});
+
+const RUNTIMES: [string, string][] = [["bun", process.execPath], ...(NODE ? [["node", NODE] as [string, string]] : [])];
+
+interface Options {
+  args?: string[];
+  env?: Record<string, string>;
+  runtime?: string;
+}
+
+/** A bridge to `url` with its pipes in the test's hands. */
+function start(url: string, { args = [], env = { BOARD_TOKEN: TOKEN }, runtime = process.execPath }: Options = {}) {
+  const child = Bun.spawn([runtime, MAIN, url, ...args], { stdin: "pipe", stdout: "pipe", stderr: "pipe", env: { ...process.env, BOARD_TOKEN: undefined, ...env } });
+  opened.push(async () => {
+    child.kill("SIGKILL");
+    await child.exited;
+  });
+  const err = new Response(child.stderr).text();
+  const reader = child.stdout.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  /** The next line it writes to stdout, or undefined at the end. */
+  const line = async (): Promise<string | undefined> => {
+    for (;;) {
+      const end = text.indexOf("\n");
+      if (end >= 0) {
+        const found = text.slice(0, end);
+        text = text.slice(end + 1);
+        return found;
+      }
+      const { done, value } = await reader.read();
+      if (done) return text === "" ? undefined : text;
+      text += decoder.decode(value, { stream: true });
+    }
+  };
+  return {
+    child,
+    line,
+    /** Write bytes or text to its stdin, just as they are. */
+    async write(data: string | Uint8Array) {
+      child.stdin.write(data);
+      await child.stdin.flush();
+    },
+    async send(...messages: unknown[]) {
+      await this.write(messages.map((m) => `${JSON.stringify(m)}\n`).join(""));
+    },
+    /** The next message it writes. */
+    async next(): Promise<Json> {
+      const found = await line();
+      if (found === undefined) throw new Error(`the bridge ended: ${await err}`);
+      return JSON.parse(found) as Json;
+    },
+    /** Stop reading its stdout, as a client does that has gone away. */
+    closeOutput: () => reader.cancel(),
+    /** Close its stdin, and wait for its end. `rest` is every message it still wrote. */
+    async end() {
+      await child.stdin.end();
+      const rest: Json[] = [];
+      for (let l = await line(); l !== undefined; l = await line()) rest.push(JSON.parse(l) as Json);
+      return { code: await child.exited, rest, err: await err };
+    },
+    /** Wait for its end without closing its stdin. */
+    ended: async () => ({ code: await child.exited, err: await err }),
+  };
+}
+
+/** Run the bridge to its end with nothing on stdin. */
+async function run(args: string[], env: Record<string, string> = {}) {
+  const child = Bun.spawn([process.execPath, MAIN, ...args], { stdin: "ignore", stdout: "pipe", stderr: "pipe", env: { ...process.env, BOARD_TOKEN: undefined, ...env } });
+  const [code, out, err] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+  return { code, out, err };
+}
+
+interface Seen {
+  headers: Headers;
+  text: string;
+  message: Json;
+}
+
+/** A server that answers as `answer` says, and keeps what it was sent. */
+function fake(answer: (seen: Seen, req: Request) => Response | Promise<Response>) {
+  const seen: Seen[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    idleTimeout: 0,
+    maxRequestBodySize: 2 * MAX_BODY_BYTES,
+    async fetch(req) {
+      const text = await req.text();
+      const one = { headers: req.headers, text, message: JSON.parse(text) as Json };
+      seen.push(one);
+      return answer(one, req);
+    },
+  });
+  opened.push(() => server.stop(true));
+  return { url: `http://127.0.0.1:${server.port}/mcp`, seen };
+}
+
+const ok = ({ message }: Seen, result: unknown = {}) => Response.json({ jsonrpc: "2.0", id: message.id, result });
+const request = (id: string | number, method = "ping", params?: unknown) => ({ jsonrpc: "2.0", id, method, params });
+const initialize = (id: string | number) => request(id, "initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "1" } });
+
+/** Write a token file as its owner would. */
+function tokenFile(token: string, path = join(scratch(), "alice.token")): string {
+  writeFileSync(path, `${token}\n`, { mode: 0o600 });
+  return path;
+}
+
+/** A real board that alice and bob have tokens for, served over HTTP. */
+async function realBoard() {
+  const edge = (subject: string, resource: string) => ({ subject, action: "send:assign", resource });
+  const policy = () => standalonePolicy({ edges: [edge("alice", "bob"), edge("bob", "alice")] });
+  const host = await BoardHost.start({ dir: join(scratch(), "boards"), wasm: readFileSync(wasmUrl), policy, warn: () => {} });
+  opened.push(() => host.close());
+  const { board } = await host.create();
+  const list = async (alice: string) => [
+    { agent: "alice", sha256: await hashToken(alice) },
+    { agent: "bob", sha256: await hashToken(BOB) },
+  ];
+  const tokens = liveTokens(await list(TOKEN));
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, maxRequestBodySize: 2 * MAX_BODY_BYTES, fetch: mcpHandler({ host, board, authenticate: (token) => tokens.check(token) }) });
+  opened.push(() => server.stop(true));
+  return {
+    board,
+    url: `http://127.0.0.1:${server.port}/boards/${board}/mcp`,
+    /** Replace alice's token on the board. */
+    rotate: async (token: string) => tokens.replace(await list(token)),
+    assign: (id: string, recipient: string, task: string) => ({ envelope: { v: 1, board, message_id: id, recipient, kind: "assign", payload: { task } } }),
+  };
+}
+
+describe.skipIf(!built)("the bridge to a real board", () => {
+  /** An official client that starts the bridge itself. */
+  async function connect(url: string, token: string, runtime = process.execPath) {
+    const transport = new StdioClientTransport({ command: runtime, args: [MAIN, url], env: { BOARD_TOKEN: token }, stderr: "pipe" });
+    let err = "";
+    transport.stderr!.on("data", (chunk) => (err += chunk));
+    const client = new Client({ name: "test", version: "1" });
+    const errors: Error[] = [];
+    client.onerror = (e) => errors.push(e);
+    opened.push(() => client.close());
+    await client.connect(transport);
+    return { client, errors, err: () => err };
+  }
+
+  for (const [name, runtime] of RUNTIMES) {
+    test(`lists the tools and makes a write for an official client, run by ${name}`, async () => {
+      const { url, board, assign } = await realBoard();
+      const { client, errors, err } = await connect(url, TOKEN, runtime);
+      expect(client.getInstructions()).toContain("alice");
+      expect((await client.listTools()).tools.map((t) => t.name)).toContain("send");
+      const sent = await client.callTool({ name: "send", arguments: assign("m1", "bob", "Count the pages.") });
+      expect(sent.structuredContent).toMatchObject({ board, seq: 1, sender: "alice" });
+      await client.close();
+      expect(errors).toEqual([]);
+      expect(err()).toBe("");
+    });
+  }
+
+  test("runs twice on one board, for two agents", async () => {
+    const { url, board, assign } = await realBoard();
+    const [alice, bob] = await Promise.all([connect(url, TOKEN), connect(url, BOB)]);
+    const [a, b] = await Promise.all([
+      alice.client.callTool({ name: "send", arguments: assign("a1", "bob", "Zähle die Seiten. 数える") }),
+      bob.client.callTool({ name: "send", arguments: assign("b1", "alice", "Count the images.") }),
+    ]);
+    expect([a, b].map((r) => (r.structuredContent as Json).seq).sort()).toEqual([1, 2]);
+    const inbox = await bob.client.callTool({ name: "inbox", arguments: { board } });
+    expect(inbox.structuredContent).toMatchObject({ items: [{ envelope: { sender: "alice", payload: { task: "Zähle die Seiten. 数える" } } }] });
+  });
+
+  test("says what to do when the board stops taking its token, and goes on when the token file has a new one", async () => {
+    const { url, rotate } = await realBoard();
+    const file = tokenFile(TOKEN);
+    const b = start(url, { args: ["--token-file", file], env: {} });
+    await b.send(initialize(0), request(1));
+    expect(await b.next()).toMatchObject({ id: 0, result: { serverInfo: { name: "caravanserai" } } });
+    expect(await b.next()).toEqual({ jsonrpc: "2.0", id: 1, result: {} });
+
+    const fresh = "made-up-second-token";
+    await rotate(fresh);
+    await b.send(request(2));
+    const refused = await b.next();
+    expect(refused).toMatchObject({ id: 2, error: { code: -32603, data: { error: "unauthenticated", status: 401 } } });
+    expect(refused.error.message).toContain("token file");
+
+    tokenFile(fresh, file);
+    await b.send(request(3));
+    expect(await b.next()).toEqual({ jsonrpc: "2.0", id: 3, result: {} });
+    const { code, err } = await b.end();
+    expect(code).toBe(0);
+    expect(err.trimEnd().split("\n")).toHaveLength(1);
+    expect(err + JSON.stringify(refused)).not.toMatch(/made-up/);
+  });
+
+  test("passes a write just under the limit on whole, and refuses a larger message itself", async () => {
+    const { url, board, assign } = await realBoard();
+    const b = start(url);
+    await b.send(initialize(0));
+    await b.next();
+    // The board has a limit of its own for an envelope, and refuses this one as it should.
+    const call = (id: number, bytes: number) => {
+      const make = (n: number) => JSON.stringify(request(id, "tools/call", { name: "send", arguments: assign("m1", "bob", "é".repeat(n)) }));
+      const room = bytes - Buffer.byteLength(make(0));
+      return make(room >> 1) + " ".repeat(room % 2);
+    };
+    const largest = call(1, MAX_BODY_BYTES);
+    expect(Buffer.byteLength(largest)).toBe(MAX_BODY_BYTES);
+    await b.write(`${largest}\n`);
+    expect(await b.next()).toMatchObject({ id: 1, result: { isError: true } });
+    await b.write(`${call(2, MAX_BODY_BYTES + 1)}\n`);
+    expect(await b.next()).toMatchObject({ id: 2, error: { code: -32600, data: { error: "too_large", limit: MAX_BODY_BYTES } } });
+    await b.send(request(3, "tools/call", { name: "inbox", arguments: { board } }));
+    expect(await b.next()).toMatchObject({ id: 3, result: { structuredContent: { items: [] } } });
+    expect((await b.end()).code).toBe(0);
+  });
+});
+
+test("the limit on a message is the endpoint's", () => {
+  expect(MAX_MESSAGE_BYTES).toBe(MAX_BODY_BYTES);
+});
+
+describe("messages", () => {
+  test("are taken from lines however they arrive, and answered one to a line", async () => {
+    const { url, seen } = fake((s) => ok(s, { text: "one\nß" }));
+    const b = start(url);
+    // Two in one chunk, with CRLF and an empty line, then one in three parts, cut inside a character.
+    await b.write(`${JSON.stringify(request(1))}\r\n\r\n${JSON.stringify(request("two"))}\n`);
+    expect([(await b.next()).id, (await b.next()).id].sort()).toEqual([1, "two"]);
+    const bytes = Buffer.from(`${JSON.stringify(request(3, "ping", { text: "ß数" }))}\n`);
+    const cut = bytes.indexOf(Buffer.from("数")) + 1;
+    for (const part of [bytes.subarray(0, 5), bytes.subarray(5, cut), bytes.subarray(cut)]) {
+      await b.write(part);
+      await Bun.sleep(30);
+    }
+    expect(await b.next()).toEqual({ jsonrpc: "2.0", id: 3, result: { text: "one\nß" } });
+    expect(seen.at(-1)!.message.params).toEqual({ text: "ß数" });
+    // The last line may end with the input.
+    await b.write(JSON.stringify(request(4)));
+    expect(await b.end()).toMatchObject({ code: 0, rest: [{ id: 4 }], err: "" });
+  });
+
+  test("reach the board as they are, with the headers of the transport", async () => {
+    const { url, seen } = fake((s) => ok(s));
+    const b = start(url);
+    const text = '{"id":1, "jsonrpc":"2.0","method":"ping","params":{"n":1.0,"big":12345678901234567890}}';
+    await b.write(`${text}\n`);
+    await b.next();
+    expect(seen[0]!.text).toBe(text);
+    const { headers } = seen[0]!;
+    expect(headers.get("authorization")).toBe(`Bearer ${TOKEN}`);
+    expect(headers.get("content-type")).toBe("application/json");
+    expect(headers.get("accept")).toBe("application/json, text/event-stream");
+    expect(headers.get("mcp-protocol-version")).toBeNull();
+  });
+
+  test("after initialize carry the version and the session the server gave, also when they were sent early", async () => {
+    const { url, seen } = fake(async (s) => {
+      if (s.message.method !== "initialize") return s.message.id === undefined ? new Response(null, { status: 202 }) : ok(s);
+      await Bun.sleep(200);
+      return Response.json({ jsonrpc: "2.0", id: s.message.id, result: { protocolVersion: "2025-06-18", capabilities: {} } }, { headers: { "Mcp-Session-Id": "session-1" } });
+    });
+    const b = start(url);
+    await b.send(initialize(0), { jsonrpc: "2.0", method: "notifications/initialized" }, request(1));
+    expect((await b.next()).id).toBe(0);
+    expect((await b.next()).id).toBe(1);
+    await b.send(initialize(2));
+    expect((await b.next()).id).toBe(2);
+    const sent = seen.map((s) => [s.message.method, s.headers.get("mcp-protocol-version"), s.headers.get("mcp-session-id")]);
+    expect(sent[0]).toEqual(["initialize", null, null]);
+    expect(sent.slice(1, 3).sort()).toEqual([
+      ["notifications/initialized", "2025-06-18", "session-1"],
+      ["ping", "2025-06-18", "session-1"],
+    ]);
+    // A new handshake starts from nothing.
+    expect(sent[3]).toEqual(["initialize", null, null]);
+  });
+
+  test("run at the same time, and each answer goes out when it comes", async () => {
+    let second = () => {};
+    const answered = new Promise<void>((r) => (second = r));
+    const { url } = fake(async (s) => {
+      if (s.message.id === 1) await answered;
+      return ok(s);
+    });
+    const b = start(url);
+    await b.send(request(1), request(2));
+    expect((await b.next()).id).toBe(2);
+    second();
+    expect((await b.next()).id).toBe(1);
+  });
+
+  for (const [name, runtime] of RUNTIMES) {
+    test(`get one whole line each, and wait for a client that is slow to read, run by ${name}`, async () => {
+      const { url, seen } = fake((s) => ok(s, { text: String(s.message.id).repeat(300_000) }));
+      const b = start(url, { runtime });
+      const ids = Array.from({ length: 100 }, (_, i) => 100 + i);
+      const sending = b.send(...ids.map((id) => request(id)));
+      await Bun.sleep(500);
+      // Nobody has read an answer, so no more calls went out than may be under way.
+      expect(seen.length).toBeLessThanOrEqual(64);
+      const got: number[] = [];
+      for (const _ of ids) {
+        const { id, result } = await b.next();
+        expect(result.text.length).toBe(900_000);
+        got.push(id);
+      }
+      await sending;
+      expect(got.sort()).toEqual(ids);
+      expect(await b.end()).toEqual({ code: 0, rest: [], err: "" });
+    });
+  }
+
+  test("that are no requests get no answer", async () => {
+    const { url, seen } = fake((s) => (s.message.method === "ping" ? ok(s) : s.message.id === 7 ? new Response("no", { status: 500 }) : new Response(null, { status: 202 })));
+    const b = start(url);
+    await b.send({ jsonrpc: "2.0", method: "notifications/initialized" }, { jsonrpc: "2.0", id: 7, result: {} }, request(1));
+    expect(await b.next()).toEqual({ jsonrpc: "2.0", id: 1, result: {} });
+    const { code, rest, err } = await b.end();
+    expect([code, rest]).toEqual([0, []]);
+    expect(seen).toHaveLength(3);
+    // The one that failed is a line on stderr.
+    expect(err).toMatch(/^caravanserai-stdio: .*HTTP 500.*\n$/);
+  });
+
+  test("that are not MCP are refused by the bridge, by id where they have one", async () => {
+    const { url, seen } = fake((s) => ok(s));
+    const b = start(url);
+    const refused = async (line: string | Uint8Array, code: number, ...ids: unknown[]) => {
+      await b.write(line);
+      await b.write("\n");
+      for (const id of ids) {
+        const answer = await b.next();
+        expect([line, answer.id, answer.error.code]).toEqual([line, id, code]);
+      }
+    };
+    await refused('{"jsonrpc":"2.0","id":1,', -32700, undefined);
+    await refused(new Uint8Array([0x22, 0xff, 0x22]), -32700, undefined);
+    await refused("3", -32600, undefined);
+    await refused('{"jsonrpc":"2.0","id":null,"method":"ping"}', -32600, undefined);
+    await refused('{"jsonrpc":"2.0","id":4}', -32600, 4);
+    await refused(JSON.stringify([request(5), { jsonrpc: "2.0", method: "x" }, request("six")]), -32600, 5, "six");
+    await refused("[]", -32600, undefined);
+    // Too long to look for an id in.
+    await refused("x".repeat(9 * MAX_MESSAGE_BYTES), -32600, undefined);
+    await b.send(request(7));
+    expect((await b.next()).id).toBe(7);
+    expect(seen).toHaveLength(1);
+    expect((await b.end()).code).toBe(0);
+  });
+
+  test("that the client cancels are dropped without an answer, and the board is told", async () => {
+    let dropped = () => {};
+    const gone = new Promise<void>((r) => (dropped = r));
+    const { url, seen } = fake((s, req) => {
+      if (s.message.id === 1) {
+        req.signal.addEventListener("abort", dropped);
+        return new Promise<Response>(() => {});
+      }
+      return s.message.id === undefined ? new Response(null, { status: 202 }) : ok(s);
+    });
+    const b = start(url);
+    await b.send(request(1));
+    while (seen.length === 0) await Bun.sleep(10);
+    await b.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 1 } });
+    await gone;
+    await b.send(request(2));
+    expect((await b.next()).id).toBe(2);
+    expect(await b.end()).toEqual({ code: 0, rest: [], err: "" });
+    expect(seen.map((s) => s.message.method)).toContain("notifications/cancelled");
+  });
+});
+
+describe("an answer that comes as an event stream", () => {
+  const stream = (...parts: string[]) => {
+    const body = new ReadableStream({
+      async start(c) {
+        for (const part of parts) {
+          c.enqueue(new TextEncoder().encode(part));
+          await Bun.sleep(20);
+        }
+        c.close();
+      },
+    });
+    return new Response(body, { headers: { "content-type": "text/event-stream; charset=utf-8" } });
+  };
+  const progress = { jsonrpc: "2.0", method: "notifications/progress", params: { progress: 1 } };
+
+  test("is read event by event, with what the server sends before it", async () => {
+    const answer = '{"jsonrpc":"2.0","id":1,\ndata: "result":{"text":"ß"}}';
+    const { url } = fake(() => stream("id: 1\ndata:\n\n: comment\r\n\r\nevent: mess", `age\ndata: ${JSON.stringify(progress)}\r\n\r`, `\ndata: ${answer}\n`, "\n"));
+    const b = start(url);
+    await b.send(request(1));
+    expect(await b.next()).toEqual(progress);
+    expect(await b.next()).toEqual({ jsonrpc: "2.0", id: 1, result: { text: "ß" } });
+    expect(await b.end()).toEqual({ code: 0, rest: [], err: "" });
+  });
+
+  test("and ends without the answer is an error", async () => {
+    const { url, seen } = fake(() => stream(`data: ${JSON.stringify(progress)}\n\n`, 'data: {"jsonrpc":"2.0","id":1,"result":{}}'));
+    const b = start(url);
+    await b.send(request(1));
+    expect(await b.next()).toEqual(progress);
+    const { error } = await b.next();
+    expect(error.message).toContain("same message_id");
+    expect((await b.end()).rest).toEqual([]);
+    expect(seen).toHaveLength(1);
+  });
+});
+
+describe("what goes wrong becomes an error that says what to do", () => {
+  /** The bridge's answer to one request, the lines it logged, and how often the server was asked. */
+  async function failure(answer: (seen: Seen) => Response | Promise<Response>, options?: Options) {
+    const { url, seen } = fake(answer);
+    const b = start(url, options);
+    await b.send(request("call"));
+    const reply = await b.next();
+    const { code, rest, err } = await b.end();
+    expect(reply).toMatchObject({ jsonrpc: "2.0", id: "call", error: { code: -32603 } });
+    expect([code, rest]).toEqual([0, []]);
+    expect(err).toMatch(/^caravanserai-stdio: .+\n$/);
+    expect(err + JSON.stringify(reply)).not.toContain(TOKEN);
+    return { message: reply.error.message as string, data: reply.error.data as Json, err, asked: seen.length };
+  }
+
+  test("a board that has moved, with the new home", async () => {
+    const home = "https://new.example.com/boards/01JF3Q2Z8X5V7W9Y0A1B2C3D4E";
+    const moved = mcpHandler({ host: { moved: () => home } as never, board: "01JF3Q2Z8X5V7W9Y0A1B2C3D4E", authenticate: () => "alice" });
+    const { message, data, asked } = await failure((s) => moved(new Request("http://x/mcp", { method: "POST", body: s.text })));
+    expect(message).toContain(home);
+    expect(data).toEqual({ error: "moved", status: 409, home });
+    expect(asked).toBe(1);
+  });
+
+  test("a redirect, which the token never follows", async () => {
+    const other = fake((s) => ok(s));
+    for (const status of [301, 302, 307, 308]) {
+      const { message, asked } = await failure(() => new Response(null, { status, headers: { location: other.url } }));
+      expect(message).toContain("redirect");
+      expect(asked).toBe(1);
+    }
+    expect(other.seen).toEqual([]);
+  });
+
+  test("a refused token, which is tried again only when the file has another one", async () => {
+    const refuse = () => Response.json({ error: "unauthenticated" }, { status: 401 });
+    const byVariable = await failure(refuse, { args: ["--token-env", "BOARD_AUTH"], env: { BOARD_AUTH: TOKEN } });
+    expect(byVariable.asked).toBe(1);
+    expect(byVariable.message).toContain("BOARD_AUTH");
+    const file = tokenFile(TOKEN);
+    const args = ["--token-file", file];
+    expect((await failure(refuse, { args, env: {} })).asked).toBe(1);
+    // The file changes while the board is refusing, to one that it refuses too.
+    let tries = 0;
+    const { asked } = await failure(
+      () => {
+        tokenFile(`${TOKEN}-${++tries}`, file);
+        return refuse();
+      },
+      { args, env: {} },
+    );
+    expect(asked).toBe(2);
+  });
+
+  test("an HTTP error, with what the server said about the message", async () => {
+    for (const [status, body, says] of [
+      [404, "Not Found", "URL"],
+      [413, JSON.stringify({ error: "too_large" }), "large"],
+      [503, "", "same message_id"],
+      [400, JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32000, message: "Unsupported protocol version" } }), "Unsupported protocol version"],
+    ] as const) {
+      const { message, data, asked } = await failure(() => new Response(body, { status }));
+      expect(message).toContain(`HTTP ${status}`);
+      expect(message).toContain(says);
+      expect(data.status).toBe(status);
+      expect(asked).toBe(1);
+    }
+  });
+
+  test("an answer that is none", async () => {
+    const json = (body: unknown) => Response.json(body);
+    for (const answer of [
+      () => new Response("<h1>Sign in</h1>", { headers: { "content-type": "text/html" } }),
+      () => new Response("{", { headers: { "content-type": "application/json" } }),
+      () => new Response(null, { status: 202 }),
+      () => json({ jsonrpc: "2.0", id: "other", result: {} }),
+      () => json({ jsonrpc: "2.0", result: {} }),
+      () => json({ jsonrpc: "2.0", id: "call" }),
+      () => json([{ jsonrpc: "2.0", id: "call", result: {} }]),
+      () => json(null),
+    ]) {
+      expect((await failure(answer)).asked).toBe(1);
+    }
+  });
+
+  test("an answer that is an error of the server's own goes through as it is", async () => {
+    const error = { code: -32601, message: "Method not found" };
+    for (const status of [200, 400]) {
+      const { url } = fake((s) => Response.json({ jsonrpc: "2.0", id: s.message.id, error }, { status }));
+      const b = start(url);
+      await b.send(request(1, "nothing"));
+      expect(await b.next()).toEqual({ jsonrpc: "2.0", id: 1, error });
+    }
+  });
+
+  test("a connection that breaks after the call was sent, which is not sent again", async () => {
+    for (const [reply, runtime] of ["", "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 500\r\n\r\n{"].flatMap((r) => RUNTIMES.map(([, path]) => [r, path] as const))) {
+      let calls = 0;
+      const server = createServer((socket) => {
+        let got = "";
+        socket.on("error", () => {});
+        socket.on("data", (chunk) => {
+          got += chunk;
+          if (!got.includes('"ping"')) return;
+          calls++;
+          socket.end(reply);
+        });
+      });
+      await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+      opened.push(() => server.close());
+      const b = start(`http://127.0.0.1:${(server.address() as { port: number }).port}/mcp`, { runtime });
+      await b.send(request(1));
+      const { id, error } = await b.next();
+      expect(id).toBe(1);
+      expect(error.message).toContain("same message_id");
+      expect((await b.end()).code).toBe(0);
+      expect(calls).toBe(1);
+    }
+  });
+
+  test("a server that is not there", async () => {
+    const { url } = fake(() => new Response());
+    await opened.pop()!();
+    const b = start(url);
+    await b.send(request(1));
+    const { error } = await b.next();
+    expect(error.message).toContain("Nothing was sent");
+    expect(error.message).toContain(new URL(url).origin);
+    expect(error.data).toEqual({ error: "unreachable" });
+    expect((await b.end()).code).toBe(0);
+  });
+
+  test("no answer in time, and an input that ends before the answer", async () => {
+    const { url } = fake(() => new Promise<Response>(() => {}));
+    const token = { remedy: "", read: () => TOKEN, again: () => undefined };
+    for (const limits of [{ idleMs: 200, drainMs: 60_000 }, { idleMs: 60_000, drainMs: 200 }]) {
+      const input = new PassThrough();
+      const output = new PassThrough();
+      const log: string[] = [];
+      input.end(`${JSON.stringify(request(1))}\n`);
+      await bridge({ url: new URL(url), bearer: TOKEN, token, input, output, log: (line) => log.push(line), ...limits });
+      const lines = String(output.read()).trimEnd().split("\n");
+      expect(lines).toHaveLength(1);
+      expect(JSON.parse(lines[0]!)).toMatchObject({ id: 1, error: { code: -32603, message: expect.stringContaining("same message_id") } });
+      expect(log).toHaveLength(1);
+    }
+  });
+});
+
+test("the proxy the environment names is for an https board on another machine only", async () => {
+  const { url, seen } = fake((s) => ok(s));
+  const proxied: string[] = [];
+  const proxy = createServer((socket) => {
+    socket.on("error", () => {});
+    socket.on("data", (chunk) => {
+      proxied.push(String(chunk).split("\r\n")[0]!);
+      socket.end("HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\n\r\n");
+    });
+  });
+  await new Promise<void>((r) => proxy.listen(0, "127.0.0.1", r));
+  opened.push(() => proxy.close());
+  const at = `http://127.0.0.1:${(proxy.address() as { port: number }).port}`;
+  for (const [, runtime] of RUNTIMES) {
+    const env = { BOARD_TOKEN: TOKEN, HTTP_PROXY: at, http_proxy: at, HTTPS_PROXY: at, https_proxy: at, NO_PROXY: "", no_proxy: "", NODE_USE_ENV_PROXY: "1" };
+    const b = start(url, { runtime, env });
+    await b.send(request(1));
+    expect(await b.next()).toMatchObject({ id: 1, result: {} });
+    // This port has no TLS, so the call fails, but not at the proxy.
+    const secure = start(url.replace("http:", "https:"), { runtime, env });
+    await secure.send(request(1));
+    expect(await secure.next()).toMatchObject({ id: 1, error: {} });
+    expect(proxied).toEqual([]);
+
+    const away = start("https://boards.example.com/mcp", { runtime, env });
+    await away.send(request(1));
+    expect((await away.next()).error.message).toContain("Nothing was sent");
+    expect(proxied.splice(0)).toEqual(["CONNECT boards.example.com:443 HTTP/1.1"]);
+  }
+  expect(seen).toHaveLength(RUNTIMES.length);
+});
+
+describe("the end of the bridge", () => {
+  for (const [name, runtime] of RUNTIMES) {
+    test(`comes with the end of its input, after the answers under way, run by ${name}`, async () => {
+      const { url } = fake(async (s) => {
+        await Bun.sleep(300);
+        return ok(s, { text: "x".repeat(3_000_000) });
+      });
+      const b = start(url, { runtime });
+      await b.send(request(1), request(2));
+      const { code, rest, err } = await b.end();
+      expect([code, err]).toEqual([0, ""]);
+      expect(rest.map((m) => [m.id, m.result.text.length]).sort()).toEqual([
+        [1, 3_000_000],
+        [2, 3_000_000],
+      ]);
+    });
+
+    test(`is quiet when the client closes its output, run by ${name}`, async () => {
+      const { url } = fake((s) => ok(s, { text: "x".repeat(1_000_000) }));
+      const b = start(url, { runtime });
+      await b.send(request(1));
+      await b.next();
+      await b.closeOutput();
+      await b.send(request(2)).catch(() => {});
+      expect(await b.ended()).toEqual({ code: 0, err: "" });
+    });
+  }
+
+  // Windows has no signal to send another process: there `kill` ends it at once.
+  test.skipIf(process.platform === "win32")("comes with SIGINT and SIGTERM, also while a call is under way", async () => {
+    for (const signal of ["SIGINT", "SIGTERM"] as const) {
+      const { url, seen } = fake(() => new Promise<Response>(() => {}));
+      const b = start(url);
+      await b.send(request(1));
+      while (seen.length === 0) await Bun.sleep(10);
+      b.child.kill(signal);
+      expect(await b.ended()).toEqual({ code: 0, err: "" });
+    }
+  });
+});
+
+describe("the command line of the bridge", () => {
+  const URL_GIVEN = "https://boards.example.com/boards/01JF3Q2Z8X5V7W9Y0A1B2C3D4E/mcp";
+
+  test("has help on stdout", async () => {
+    for (const flag of ["--help", "-h"]) {
+      const { code, out, err } = await run([flag]);
+      expect([code, err]).toEqual([0, ""]);
+      for (const part of ["caravanserai-stdio <url>", "--token-file", "--token-env", "BOARD_TOKEN"]) expect(out).toContain(part);
+    }
+  });
+
+  test("is refused with exit code 2 when it is wrong, and nothing given is repeated", async () => {
+    const secret = "made-up-value";
+    for (const args of [
+      [],
+      [URL_GIVEN, secret],
+      [URL_GIVEN, "--token", secret],
+      [URL_GIVEN, `--token=${secret}`],
+      [URL_GIVEN, `--${secret}`],
+      [URL_GIVEN, `-${secret}`],
+      [URL_GIVEN, "--token-file"],
+      [URL_GIVEN, "--token-file="],
+      [URL_GIVEN, "--token-file", "a", "--token-file", secret],
+      [URL_GIVEN, "--token-file", secret, "--token-env", "BOARD_TOKEN"],
+      [URL_GIVEN, "--token-env", "made-up.value"],
+      [`http://${secret}.example.com/mcp`],
+      [`https://alice:${secret}@boards.example.com/mcp`],
+    ]) {
+      const { code, out, err } = await run(args, { BOARD_TOKEN: TOKEN });
+      expect([args, code, out]).toEqual([args, 2, ""]);
+      expect(err).toMatch(/^caravanserai-stdio: .+\n$/);
+      expect(err).not.toContain("made-up");
+    }
+    expect((await run([URL_GIVEN, "--token", secret])).err).toContain("--token-file");
+  });
+
+  test("with a token that cannot be read exits with 1 and says which", async () => {
+    const dir = scratch();
+    const file = (name: string, text: string) => tokenFile(text, join(dir, name));
+    for (const [args, env, says] of [
+      [[], {}, "BOARD_TOKEN"],
+      [[], { BOARD_TOKEN: " " }, "BOARD_TOKEN"],
+      [["--token-env", "BOARD_AUTH"], { BOARD_TOKEN: TOKEN }, "BOARD_AUTH"],
+      [["--token-file", join(dir, "none")], { BOARD_TOKEN: TOKEN }, "ENOENT"],
+      [["--token-file", file("empty", "")], {}, "empty"],
+      [["--token-file", file("two", "Bearer made-up")], {}, "more than one"],
+      [["--token-file", file("odd", "made-up-ß")], {}, "characters"],
+    ] as [string[], Record<string, string>, string][]) {
+      const { code, out, err } = await run([URL_GIVEN, ...args], env);
+      expect([args, code, out]).toEqual([args, 1, ""]);
+      expect(err).toMatch(/^caravanserai-stdio: .+\n$/);
+      expect(err).toContain(says);
+      expect(err).not.toContain("made-up");
+    }
+  });
+
+  // Windows has no such modes.
+  test.skipIf(process.platform === "win32")("refuses a token file that other users can open", async () => {
+    const file = tokenFile(TOKEN);
+    for (const mode of [0o644, 0o640, 0o604]) {
+      chmodSync(file, mode);
+      const { code, err } = await run([URL_GIVEN, "--token-file", file]);
+      expect(code).toBe(1);
+      expect(err).toContain(`chmod 600 ${file}`);
+    }
+    chmodSync(file, 0o600);
+    expect((await run([URL_GIVEN, "--token-file", file])).code).toBe(0);
+  });
+
+  test("takes a board's URL over https, or over http on this machine", () => {
+    for (const url of [URL_GIVEN, "https://127.0.0.1:8443/mcp", "http://127.0.0.1:8787/mcp", "http://[::1]:8787/mcp", "http://localhost/mcp", "HTTP://LOCALHOST/mcp"]) {
+      expect(boardUrl(url).href).toBe(new URL(url).href);
+    }
+    for (const url of [
+      "",
+      "boards.example.com/mcp",
+      "http://boards.example.com/mcp",
+      "http://127.0.0.1.example.com/mcp",
+      "http://localhost.example.com/mcp",
+      "http://127.0.0.1@boards.example.com/mcp",
+      "http://0.0.0.0/mcp",
+      "ws://localhost/mcp",
+      "file:///mcp",
+      "https://alice@boards.example.com/mcp",
+      "https://:secret@boards.example.com/mcp",
+      "caravanserai:1/01JF3Q2Z8X5V7W9Y0A1B2C3D4E",
+    ]) {
+      expect(() => boardUrl(url), url).toThrow();
+    }
+  });
+});
+
+test("the source needs nothing but Node: its own modules, no Bun, and syntax that Node can strip", () => {
+  const files = readdirSync(SOURCE).map((name) => join(SOURCE, name));
+  expect(files).toContain(MAIN);
+  for (const file of files) {
+    const text = readFileSync(file, "utf8");
+    const imports = ts.preProcessFile(text).importedFiles.map((i) => i.fileName);
+    expect(imports.filter((path) => !/^(node:[a-z_/]+|\.\/\w+\.ts)$/.test(path))).toEqual([]);
+    expect(text).not.toMatch(/\bBun\.|\bimport\.meta\b|\brequire\(/);
+  }
+  const { options } = ts.convertCompilerOptionsFromJson(ts.readConfigFile(join(ROOT, "tsconfig.json"), ts.sys.readFile).config.compilerOptions, ROOT);
+  const program = ts.createProgram(files, { ...options, erasableSyntaxOnly: true, verbatimModuleSyntax: true });
+  expect(ts.getPreEmitDiagnostics(program).map((d) => ts.flattenDiagnosticMessageText(d.messageText, "\n"))).toEqual([]);
+});

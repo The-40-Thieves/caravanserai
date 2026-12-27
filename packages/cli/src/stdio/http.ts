@@ -1,0 +1,73 @@
+// One POST to the board, and what its answer holds.
+//
+// node:http and not fetch: fetch sends a loopback request, token included, to
+// the proxy that the environment names, and it has to be told not to follow a
+// redirect. Each request gets a connection of its own. A board can close one
+// that is kept open just as a call goes out on it, and then nobody knows
+// whether the board has the call.
+
+import { Agent as HttpAgent, type IncomingMessage, request as httpRequest } from "node:http";
+import { Agent as HttpsAgent, request as httpsRequest } from "node:https";
+import { isLoopback } from "./target.ts";
+
+/** The most characters read of an answer, far more than any answer of a board. */
+const MAX_ANSWER = 32 * 1024 * 1024;
+
+const direct = { http: new HttpAgent({ keepAlive: false }), https: new HttpsAgent({ keepAlive: false }) };
+/** An https call to another machine may use a proxy, which sees only the host name, as the daemon's may. */
+const proxied = new HttpsAgent({ keepAlive: false, proxyEnv: process.env });
+
+/** Post `body`. Resolves with the answer as soon as its headers are there. `signal` ends the call at any time, also while the answer is read. */
+export function post(url: URL, headers: Record<string, string>, body: string, signal: AbortSignal): Promise<IncomingMessage> {
+  return new Promise((resolve, reject) => {
+    const bytes = Buffer.from(body);
+    const options = { method: "POST", headers: { ...headers, "content-length": String(bytes.byteLength) }, signal };
+    const call =
+      url.protocol === "https:"
+        ? httpsRequest(url, { ...options, agent: isLoopback(url) ? direct.https : proxied }, resolve)
+        : httpRequest(url, { ...options, agent: direct.http }, resolve);
+    call.on("error", reject);
+    call.end(bytes);
+  });
+}
+
+/** The text of an answer, piece by piece. `alive` is called for each. Throws when there is too much. */
+async function* pieces(answer: IncomingMessage, alive: () => void): AsyncGenerator<string> {
+  answer.setEncoding("utf8");
+  let size = 0;
+  for await (const piece of answer as AsyncIterable<string>) {
+    alive();
+    size += piece.length;
+    if (size > MAX_ANSWER) throw new Error("the answer is too large");
+    yield piece;
+  }
+}
+
+/** The whole text of an answer. */
+export async function textOf(answer: IncomingMessage, alive: () => void): Promise<string> {
+  let text = "";
+  for await (const piece of pieces(answer, alive)) text += piece;
+  return text;
+}
+
+/** The data of each event in a text/event-stream answer. One that the stream ends in the middle of does not count. */
+export async function* eventsOf(answer: IncomingMessage, alive: () => void): AsyncGenerator<string> {
+  let text = "";
+  let data: string[] = [];
+  for await (const piece of pieces(answer, alive)) {
+    text += piece;
+    if (!/[\r\n]/.test(piece)) continue;
+    // A line ends with CRLF, LF or CR. A CR at the very end may be half of a CRLF.
+    const found = text.split(/\r\n|\n|\r(?!$)/);
+    text = found.pop()!;
+    for (const line of found) {
+      if (line === "") {
+        const event = data.join("\n");
+        data = [];
+        if (event !== "") yield event;
+      } else if (/^data(:|$)/.test(line)) {
+        data.push(line.slice(5).replace(/^ /, ""));
+      }
+    }
+  }
+}
