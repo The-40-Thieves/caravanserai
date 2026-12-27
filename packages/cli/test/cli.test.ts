@@ -234,11 +234,13 @@ describe.skipIf(!built)("init", () => {
     await run(["init", dir]);
     // Opening the boards would remove this import, as it does everything else that is due.
     for (const suffix of ["sqlite", "importing"]) writeFileSync(join(dir, "boards", `01JF3Q2Z8X5V7W9Y0A1B2C3D4E.${suffix}`), "");
-    const before = filesIn(dir);
+    // Without the index of a log: SQLite may make that anew for whoever only reads the store.
+    const stored = () => Object.fromEntries(Object.entries(filesIn(dir)).filter(([name]) => !name.endsWith("-shm")));
+    const before = stored();
     const refused = await run(["init", dir, "--url", URL_GIVEN], { failing: "write 1" });
     expectLines(refused, 1);
     expect(refused.err).toContain("ENOSPC");
-    expect(filesIn(dir)).toEqual(before);
+    expect(stored()).toEqual(before);
   });
 
   // Windows has no such permission, and root is not bound by it.
