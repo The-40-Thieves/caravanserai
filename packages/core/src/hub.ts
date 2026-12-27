@@ -31,9 +31,20 @@ export const CLOSE = {
   version: 4426,
 } as const;
 
+/**
+ * The first whole millisecond at which a token that expires at `seconds` is
+ * no longer good. Seconds made from whole milliseconds give those back:
+ * times 1000 alone, they can land just beside them.
+ */
+export function expiryMs(seconds: number): number {
+  const near = Math.round(seconds * 1_000);
+  return near / 1_000 === seconds ? near : Math.ceil(seconds * 1_000);
+}
+
 /** What the hub needs from a socket. */
 export interface HubSocket {
-  send(message: string): void;
+  /** Exactly `false` says the frame was held back, and then it does not count as delivered. */
+  send(message: string): unknown;
 }
 
 export interface Cursor {
@@ -162,8 +173,7 @@ export class Hub {
     observe(this.#metrics, (m) => m.wakePublished.inc({}));
     for (const socket of this.#sockets(channel)) {
       try {
-        socket.send(frame);
-        observe(this.#metrics, (m) => m.wakeDelivered.inc({}));
+        if (socket.send(frame) !== false) observe(this.#metrics, (m) => m.wakeDelivered.inc({}));
       } catch (e) {
         // A socket that is closing cannot take the frame; its client
         // reconnects from its cursor and gets the event by replay.
@@ -188,8 +198,7 @@ export class Hub {
       return;
     }
     for (const [seq, text] of backlog) {
-      socket.send(`{"t":"event","seq":${seq},"event":${text}}`);
-      observe(this.#metrics, (m) => m.wakeDelivered.inc({}));
+      if (socket.send(`{"t":"event","seq":${seq},"event":${text}}`) !== false) observe(this.#metrics, (m) => m.wakeDelivered.inc({}));
     }
   }
 

@@ -22,7 +22,7 @@
 
 import type { ServerWebSocket, WebSocketHandler } from "bun";
 import type { WakeSocket } from "./host";
-import { CHANNEL, CLOSE, type Cursor, parseCursor } from "./hub";
+import { CHANNEL, CLOSE, type Cursor, expiryMs, parseCursor } from "./hub";
 import { type TokenResult, type TokenStanding, type Verified, verified } from "./request";
 
 export type { TokenResult, TokenStanding, Verified } from "./request";
@@ -77,6 +77,8 @@ export type WakeData =
       agent: string;
       cursor: Cursor | undefined;
       closed: boolean;
+      /** What the host sends to: the socket, for as long as the token is good. */
+      socket?: WakeSocket;
       /** When the token expires, in seconds since the Unix epoch. */
       expiresAt?: number;
       /** Fires at `expiresAt`. */
@@ -208,17 +210,17 @@ export function wakeHandler(options: WakeOptions): WakeHandler {
   type Stream = Exclude<WakeData, { refuse: unknown }>;
 
   /** Let go of a stream: its place, its timer and its listener. The host sends it nothing more. */
-  const forget = (ws: ServerWebSocket<WakeData>, data: Stream): void => {
+  const forget = (data: Stream): void => {
     data.closed = true;
     clearTimeout(data.timer);
     data.unwatch?.();
     data.unwatch = undefined;
-    host.closeWake(data.board, data.agent, ws);
+    if (data.socket) host.closeWake(data.board, data.agent, data.socket);
   };
 
   /** Close a stream from this side. It is let go at once: its client may never finish the close. */
   const end = (ws: ServerWebSocket<WakeData>, data: Stream, code: number, reason: string): void => {
-    forget(ws, data);
+    forget(data);
     ws.close(code, reason);
   };
 
@@ -230,7 +232,7 @@ export function wakeHandler(options: WakeOptions): WakeHandler {
   const expire = (ws: ServerWebSocket<WakeData>, data: Stream): boolean => {
     clearTimeout(data.timer);
     if (data.expiresAt === undefined) return false;
-    const left = data.expiresAt * 1000 - Date.now();
+    const left = expiryMs(data.expiresAt) - Date.now();
     if (left > 0) {
       data.timer = setTimeout(() => expire(ws, data), Math.min(left, MAX_DELAY));
       return false;
@@ -238,6 +240,13 @@ export function wakeHandler(options: WakeOptions): WakeHandler {
     end(ws, data, CLOSE.unauthorized, "token expired");
     return true;
   };
+
+  /**
+   * Whether a frame may still go out. The timer can be late: a busy event
+   * loop runs a board's write before it, and a long replay leaves it no turn.
+   */
+  const good = (ws: ServerWebSocket<WakeData>, data: Stream): boolean =>
+    !data.closed && (data.expiresAt === undefined || expiryMs(data.expiresAt) > Date.now() || !expire(ws, data));
 
   /**
    * Close a stream whose token is no longer good, or take on its token's new
@@ -274,13 +283,18 @@ export function wakeHandler(options: WakeOptions): WakeHandler {
         ws.close(data.refuse.code, data.refuse.reason);
         return;
       }
+      const socket: WakeSocket = {
+        send: (frame) => (good(ws, data) ? ws.send(frame) : false),
+        close: (code, reason) => ws.close(code, reason),
+      };
+      data.socket = socket;
       // The standing goes first: its token may have a later expiry by now.
       if (data.standing) recheck(ws, data, data.standing);
       else expire(ws, data);
       if (data.closed) return;
       let refused: Awaited<ReturnType<WakeHost["openWake"]>>;
       try {
-        refused = await host.openWake(data.board, data.agent, ws, data.cursor);
+        refused = await host.openWake(data.board, data.agent, socket, data.cursor);
       } catch (e) {
         // A server error: the client retries with backoff.
         report(e, "open");
@@ -298,16 +312,16 @@ export function wakeHandler(options: WakeOptions): WakeHandler {
         return;
       }
       // Closed while the stream was opening: there was nothing to forget yet.
-      if (data.closed) host.closeWake(data.board, data.agent, ws);
+      if (data.closed) host.closeWake(data.board, data.agent, socket);
     },
     message(ws, message) {
       // The only client message is partyline's heartbeat.
-      if (message === "ping") ws.send("pong");
+      if (message === "ping" && ("refuse" in ws.data || good(ws, ws.data))) ws.send("pong");
     },
     close(ws) {
       const data = ws.data;
       if ("refuse" in data) return;
-      forget(ws, data);
+      forget(data);
     },
   };
 

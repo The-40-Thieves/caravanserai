@@ -6,7 +6,7 @@
 import { Database } from "bun:sqlite";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
 import { createSealKey } from "../src/seal";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -75,6 +75,7 @@ const message = (board: string, id: string, kind = "message") => ({ v: 1, board,
 
 const cleanup: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
+  jest.useRealTimers();
   for (const fn of cleanup.splice(0).reverse()) await fn();
 });
 
@@ -430,6 +431,7 @@ describe.skipIf(!present)("Bun host: partyline wake stream", () => {
         },
         open: () => wake.websocket.open!(ws) as Promise<void>,
         register: () => opened.resolve(),
+        ping: () => void wake.websocket.message!(ws, "ping"),
         /** Whether the stream left the agent's one place free, with nothing listening for it. */
         async free() {
           const place = { send() {}, close() {} };
@@ -487,26 +489,33 @@ describe.skipIf(!present)("Bun host: partyline wake stream", () => {
       expect(await s.free()).toBe(true);
     });
 
+    /** Stop the clock: from here on only the test moves it, however long the set-up takes. The time, in seconds. */
+    function stopClock(): number {
+      const ms = Math.ceil(Date.now() / 1_000) * 1_000;
+      jest.useFakeTimers({ now: ms });
+      return ms / 1_000;
+    }
+
     test("a changed expiry moves the close, but never past one the check set itself", async () => {
-      const now = Date.now() / 1000;
+      const now = stopClock();
       // The list's own expiry, now a later one.
-      const later = changeable({ agent: "bob", expiresAt: now + 0.3 });
+      const later = changeable({ agent: "bob", expiresAt: now + 30 });
       const a = await steps(later);
       await a.check();
       a.register();
       await a.open();
-      later.change({ agent: "bob", expiresAt: now + 60 });
+      later.change({ agent: "bob", expiresAt: now + 90 });
       // A check that wraps the list and allows less than the list does.
       const list = changeable({ agent: "bob", expiresAt: now + 60 });
-      const b = await steps({ ...list, answer: () => ({ ...list.answer()!, expiresAt: now + 0.3 }) });
+      const b = await steps({ ...list, answer: () => ({ ...list.answer()!, expiresAt: now + 30 }) });
       await b.check();
       b.register();
       await b.open();
       list.change({ agent: "bob" });
-      const end = Date.now() + 5_000;
-      while (b.closes.length === 0 && Date.now() < end) await Bun.sleep(5);
+      jest.advanceTimersByTime(29_999);
+      expect(b.closes).toEqual([]);
+      jest.advanceTimersByTime(1);
       expect(b.closes).toEqual([[4401, "token expired"]]);
-      expect(Date.now() / 1000).toBeGreaterThanOrEqual(now + 0.3);
       expect(a.closes).toEqual([]);
       later.change({ agent: "bob", expiresAt: now });
       expect(a.closes).toEqual([[4401, "token expired"]]);
@@ -516,17 +525,17 @@ describe.skipIf(!present)("Bun host: partyline wake stream", () => {
       for (const [what, next] of [["later", 60], ["no", undefined]] as const) {
         for (const passed of [false, true]) {
           test(`${point}: ${what} expiry replaces the first one${passed ? ", which has passed at the open" : ""}`, async () => {
-            const at = Date.now() / 1000 + 0.15;
+            const at = stopClock() + 30;
             const token = changeable({ agent: "bob", expiresAt: at });
             const s = await steps(token);
             const change = () => token.change({ agent: "bob", ...(next && { expiresAt: at + next }) });
             if (point === "during the token check") change();
             await s.check();
             if (point === "between the upgrade and the open") change();
-            if (passed) await Bun.sleep(200);
+            if (passed) jest.advanceTimersByTime(31_000);
             s.register();
             await s.open();
-            if (!passed) await Bun.sleep(200);
+            if (!passed) jest.advanceTimersByTime(31_000);
             expect(s.closes).toEqual([]);
             expect(await s.event("m1")).toHaveProperty("ok");
             expect(s.sent).toHaveLength(2); // Hello and the event
@@ -535,7 +544,7 @@ describe.skipIf(!present)("Bun host: partyline wake stream", () => {
       }
 
       test(`${point}: a later expiry does not lift the shorter one of a check around the list`, async () => {
-        const at = Date.now() / 1000 + 0.15;
+        const at = stopClock() + 30;
         const list = changeable({ agent: "bob", expiresAt: at + 30 });
         const s = await steps({ ...list, answer: () => ({ ...list.answer()!, expiresAt: at }) });
         const change = () => list.change({ agent: "bob", expiresAt: at + 60 });
@@ -544,22 +553,70 @@ describe.skipIf(!present)("Bun host: partyline wake stream", () => {
         if (point === "between the upgrade and the open") change();
         s.register();
         await s.open();
-        const end = Date.now() + 5_000;
-        while (s.closes.length === 0 && Date.now() < end) await Bun.sleep(5);
+        jest.advanceTimersByTime(29_999);
+        expect(s.closes).toEqual([]);
+        jest.advanceTimersByTime(1);
         expect(s.closes).toEqual([[4401, "token expired"]]);
       });
     }
 
     test("a token that expires between the upgrade and the open closes as expired", async () => {
-      const token = changeable({ agent: "bob", expiresAt: Date.now() / 1000 + 0.05 });
+      const token = changeable({ agent: "bob", expiresAt: stopClock() + 30 });
       const s = await steps(token);
       await s.check();
-      await Bun.sleep(60);
+      jest.advanceTimersByTime(30_000);
       token.change(undefined);
       s.register();
       await s.open();
       expect(s.closes).toEqual([[4401, "token expired"]]);
       expect(await s.free()).toBe(true);
+    });
+
+    // setSystemTime moves the clock and runs no timer, as when the event loop is busy.
+    test("a token past its expiry gets no frame, also when the timer that closes the stream is late", async () => {
+      const now = stopClock();
+      const token = changeable({ agent: "bob", expiresAt: now + 30 });
+      const s = await steps(token);
+      await s.check();
+      s.register();
+      await s.open();
+      jest.setSystemTime(now * 1_000 + 29_999);
+      expect(await s.event("m1")).toHaveProperty("ok");
+      expect(s.sent).toHaveLength(2); // Hello and the event
+      jest.setSystemTime(now * 1_000 + 30_000);
+      expect(await s.event("m2")).toHaveProperty("ok");
+      expect(s.sent).toHaveLength(2);
+      expect(s.closes).toEqual([[4401, "token expired"]]);
+      expect(await s.free()).toBe(true);
+    });
+
+    test("a token that expires while the board opens the stream gets no Hello", async () => {
+      const now = stopClock();
+      const token = changeable({ agent: "bob", expiresAt: now + 30 });
+      const s = await steps(token);
+      await s.check();
+      const open = s.open();
+      jest.setSystemTime(now * 1_000 + 30_000);
+      s.register();
+      await open;
+      expect(s.sent).toEqual([]);
+      expect(s.closes).toEqual([[4401, "token expired"]]);
+      expect(await s.free()).toBe(true);
+    });
+
+    test("a token that has expired gets no pong", async () => {
+      const now = stopClock();
+      const token = changeable({ agent: "bob", expiresAt: now + 30 });
+      const s = await steps(token);
+      await s.check();
+      s.register();
+      await s.open();
+      s.ping();
+      expect(s.sent).toHaveLength(2); // Hello and the pong
+      jest.setSystemTime(now * 1_000 + 30_000);
+      s.ping();
+      expect(s.sent).toHaveLength(2);
+      expect(s.closes).toEqual([[4401, "token expired"]]);
     });
 
     test("a standing that fails closes the stream with 1011 and reports it", async () => {

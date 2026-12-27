@@ -2,7 +2,7 @@
 // keeps its token's expiry as its attachment, which survives hibernation. No
 // Workers imports, so it runs (and is tested) anywhere.
 
-import { CLOSE } from "@caravanserai/core/hub";
+import { CLOSE, expiryMs as wholeMs } from "@caravanserai/core/hub";
 
 /** What this needs of a WebSocket. */
 export interface ExpiringSocket {
@@ -17,7 +17,7 @@ const OPEN = 1;
 
 /** A token expiry in seconds, as the Worker sends it, in whole milliseconds; undefined if it is no number. */
 export function expiryMs(seconds: string): number | undefined {
-  const ms = seconds.trim() === "" ? Number.NaN : Math.ceil(Number(seconds) * 1_000);
+  const ms = seconds.trim() === "" ? Number.NaN : wholeMs(Number(seconds));
   return Number.isFinite(ms) ? ms : undefined;
 }
 
