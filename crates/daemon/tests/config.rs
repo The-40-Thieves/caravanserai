@@ -117,10 +117,14 @@ fn a_config_error_says_where_and_why_without_the_value() {
             wake("adapter = \"command\"\ntimeout_s = -86753"),
             vec!["line 9, column 13: ", "invalid value: integer, expected"],
         ),
-        // A key that is not one: the key is named, its value is not.
+        // A key that is not one. It may be the secret itself.
         (
             wake("adapter = \"webhook\"\ntoken_value = \"SECRET\""),
-            vec!["line 9, column 1: ", "unknown field `token_value`"],
+            vec!["line 9, column 1: ", "unknown field, expected one of"],
+        ),
+        (
+            wake("adapter = \"webhook\"\nsk-live-SECRET = \"\""),
+            vec!["line 9, column 1: ", "unknown field, expected one of"],
         ),
         // The token, or a whole assignment, where a variable's name goes.
         (
@@ -140,6 +144,13 @@ fn a_config_error_says_where_and_why_without_the_value() {
                 "adapter = \"command\"\ncommand = \"x\"\nenv = { \"CARAVANSERAI_K=SECRET\" = \"\" }",
             ),
             vec!["agents[0].wake.env: ", "is not a variable name"],
+        ),
+        // More than a name, under the prefix kept for the daemon.
+        (
+            wake(
+                "adapter = \"command\"\ncommand = \"x\"\nenv = { \"CARAVANSERAI_K SECRET\\nSECRET\" = \"\" }",
+            ),
+            vec!["agents[0].wake.env: ", "starting with CARAVANSERAI_"],
         ),
         // A whole assignment as a key, outside `env`.
         (
@@ -178,6 +189,23 @@ fn a_config_error_says_where_and_why_without_the_value() {
             "{err}"
         );
         assert!(!err.contains('\n'), "more than one line: {err:?}");
+    }
+}
+
+/// A name the daemon sets is refused by its own spelling, not the config's.
+/// Only Windows ignores the case of a variable's name.
+#[cfg(windows)]
+#[test]
+fn a_reserved_token_env_is_named_as_the_daemon_writes_it() {
+    for agent in [
+        "id = \"codex@cave\"\ntoken_env = \"caravanserai_Board\"",
+        "id = \"codex@cave\"\ntoken_env = \"T\"\n[boards.agents.wake]\nadapter = \"webhook\"\nurl = \"https://h\"\ntoken_env = \"caravanserai_Board\"",
+    ] {
+        let err = Config::parse(&one_agent(agent), Path::new(".")).unwrap_err();
+        assert!(
+            err.contains("token_env: CARAVANSERAI_BOARD is set by the daemon"),
+            "{err}"
+        );
     }
 }
 
@@ -395,6 +423,8 @@ fn a_token_given_as_a_variable_name_is_not_shown() {
             err.contains("token_env") && err.contains("is not set"),
             "{err}"
         );
+        // Not only case hides a name: one of these has no small letter.
+        assert!(!err.contains("capitals"), "{err}");
     }
     let err = unset("CARAVANSERAI_TEST_NEVER_SET_1");
     assert!(
@@ -675,7 +705,12 @@ fn variable_names_the_daemon_keeps_for_wakes_are_refused() {
     };
     for name in ["CARAVANSERAI_CARD", "CARAVANSERAI_ANYTHING"] {
         let e = env(name).unwrap_err();
-        assert!(e.contains(name), "{e}");
+        // The prefix is enough to find it by: the rest may be more than a name.
+        assert!(
+            e.contains("names starting with CARAVANSERAI_ are kept"),
+            "{e}"
+        );
+        assert!(!e.contains(name), "{e}");
     }
     env("CARAVANSERAIS").unwrap();
     // Windows reads variable names in any case; elsewhere this is another
@@ -802,7 +837,7 @@ fn agent_graph_defaults_to_the_program_on_path() {
     for (bad, want) in [
         ("bin = \" \"", "agent_graph.bin: must name a program"),
         ("timeout_ms = 0", "agent_graph.timeout_ms: must be above 0"),
-        ("roots = \"x\"", "unknown field `roots`"),
+        ("roots = \"x\"", "unknown field, expected `bin` or"),
     ] {
         let err = with(bad).unwrap_err();
         assert!(err.contains(want), "{bad}: {err}");
@@ -842,7 +877,7 @@ fn the_event_log_is_off_unless_its_section_is_given() {
     for (bad, want) in [
         ("max_bytes = 0", "event_log.max_bytes: must be above 0"),
         ("path = \" \"", "event_log.path: must name a file"),
-        ("level = \"info\"", "unknown field `level`"),
+        ("level = \"info\"", "unknown field, expected one of `path`"),
     ] {
         let t = text.replace("[event_log]\n", &format!("[event_log]\n{bad}\n"));
         let t = if bad.starts_with("max_bytes") {

@@ -97,7 +97,7 @@ The directory that holds `state` must be private to the daemon's user. By defaul
 - On Windows the directory inherits its parent's ACL. Keep it inside your user profile (for example under `%LOCALAPPDATA%`), where only your account and administrators can read it.
 
 <Warning>
-Never write a token in the config, in a ticket, or in a URL. Use `token_file` with a file only the agent's user can read, or `token_env`. The daemon reads the token again on every connect and every new MCP client, so a rotated token file is picked up without a restart. It never logs token values. An error in the config gives the line and column or the key, and leaves out the value, in case it is a secret. For the same reason a `token_env` name is shown only when it is in capitals.
+Never write a token in the config, in a ticket, or in a URL. Use `token_file` with a file only the agent's user can read, or `token_env`. The daemon reads the token again on every connect and every new MCP client, so a rotated token file is picked up without a restart. It never logs token values. An error in the config gives the line and column or the setting, and leaves out what was written there, in case it is a secret. For the same reason a `token_env` name is shown only when it is made of capitals, digits and underscores and does not start with a digit.
 </Warning>
 
 ### dial

@@ -348,8 +348,8 @@ impl TokenSource {
     }
 
     /// A description for logs: the file or variable name. A name not written
-    /// the usual way, in capitals, is left out: it may be a token given as
-    /// `token_env` by mistake.
+    /// the usual way is left out: it may be a token given as `token_env` by
+    /// mistake.
     pub fn describe(&self) -> String {
         match self {
             TokenSource::File(path) => format!("token file {}", path.display()),
@@ -357,7 +357,7 @@ impl TokenSource {
                 format!("environment variable {name}")
             }
             TokenSource::Env(_) => {
-                "the environment variable token_env names (not shown: it is not in capitals)".into()
+                "the environment variable token_env names (not shown, in case it is a token)".into()
             }
             TokenSource::None => "no token (an iroh home)".into(),
         }
@@ -528,8 +528,9 @@ fn parse_wake(raw: RawWake, base: &Path, at: &str) -> Result<WakeConfig, String>
                 return Err(format!("{at}.env: a key is not a variable name: {why}"));
             }
             if env_key(name).starts_with(ENV_PREFIX) {
+                // Not repeated: more than a name may follow the prefix.
                 return Err(format!(
-                    "{at}.env: {name} is set by the daemon: names starting with {ENV_PREFIX} are kept for it"
+                    "{at}.env: a key is set by the daemon: names starting with {ENV_PREFIX} are kept for it"
                 ));
             }
         }
@@ -631,11 +632,10 @@ fn parse_wake(raw: RawWake, base: &Path, at: &str) -> Result<WakeConfig, String>
 /// Why a TOML error happened, without any value from the config. What was
 /// expected comes last in a message and never quotes the config.
 fn toml_reason(message: &str) -> String {
-    // "unknown field `the key`, expected one of ...". The key is worth naming,
-    // unless it needed quotes: then it may be a whole `NAME=value`.
+    // "unknown field `the key`, expected one of ...". The key may be the
+    // secret, and the line and column already lead to it.
     if let Some(rest) = message.strip_prefix("unknown field `")
-        && let Some((key, expected)) = rest.rsplit_once("`, expected ")
-        && !key.bytes().all(is_bare_key_byte)
+        && let Some((_, expected)) = rest.rsplit_once("`, expected ")
     {
         return format!("unknown field, expected {expected}");
     }
@@ -671,11 +671,6 @@ fn toml_error(text: &str, error: &toml::de::Error) -> String {
     format!("config: line {line}, column {column}: {reason}")
 }
 
-/// A byte TOML allows in a key without quotes.
-fn is_bare_key_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
-}
-
 /// True for a variable name written the usual way: capitals, digits and
 /// underscores, not starting with a digit.
 fn is_usual_env_name(name: &str) -> bool {
@@ -701,8 +696,9 @@ fn token_env_name(name: &str) -> Result<(), String> {
                 .into(),
         );
     }
-    if WAKE_ENV.contains(&env_key(name).as_str()) {
-        return Err(format!("{name} is set by the daemon for each wake"));
+    // Named as the daemon writes it, not as the config does.
+    if let Some(reserved) = WAKE_ENV.iter().find(|w| **w == env_key(name)) {
+        return Err(format!("{reserved} is set by the daemon for each wake"));
     }
     Ok(())
 }
@@ -768,8 +764,7 @@ impl Config {
             let iroh = ticket.home.starts_with("iroh:");
             if iroh && crate::federation::iroh_home(&ticket.home).is_none() {
                 return Err(format!(
-                    "{at}.ticket: {} is not an iroh:<key_id> home",
-                    ticket.home
+                    "{at}.ticket: the home is not an iroh:<key_id> home"
                 ));
             }
             let mut agents: Vec<AgentConfig> = Vec::new();
