@@ -84,10 +84,10 @@ export interface BridgeOptions {
   drainMs?: number;
 }
 
-/** Whether `value` is an id, as MCP has them: a string or a whole number. `fromClient` leaves no other number that looks like one. */
+/** Whether `value` is an id, as MCP has them: a string or a whole number. */
 const isId = (value: unknown): value is Id => typeof value === "string" || Number.isSafeInteger(value);
 const idBytes = (id: Id | Raw | undefined) => (typeof id === "string" ? Buffer.byteLength(id) : isRawJSON(id) ? id.rawJSON.length : 0);
-/** What an error repeats of a message's id: also a number that is no id, so the client knows which call was refused. */
+/** The id of a message that is refused, also if it is a number that is no id. */
 const echo = (id: unknown): Id | Raw | undefined => (isId(id) || isRawJSON(id) ? id : undefined);
 const isRequest = (value: unknown): value is Json & { id: Id } => isObject(value) && typeof value.method === "string" && isId(value.id);
 
@@ -111,22 +111,25 @@ function isWhole(value: number, source: string): boolean {
   return end === 0 || Number(exponent) - fraction.length + digits.length - end >= 0;
 }
 
-/** A member whose value is a number that parsing may change: one with 16 digits or more, a point or an exponent. */
-const INEXACT = /"\s*:\s*-?(?:\d{16}|\d+[.eE])/;
+/**
+ * An id that is a number which parsing may change: one with 16 digits or more,
+ * a point or an exponent. The name can have escapes: `requestId` has at most 54
+ * characters then.
+ */
+const INEXACT = /"(?:id|requestId|\w{0,8}\\u[\w\\]{4,52})"\s*:\s*-?(?:\d{16}|\d+[.eE])/;
 
 /**
- * A message of the client, or undefined if `text` is not JSON. Different
- * numbers can be the same once they are parsed, and an answer or a
- * cancellation would then go to the wrong call. So a number that is no id
- * stays as it was written where an id belongs.
+ * `message`, which is `text` once parsed, but with each number that is no id
+ * as it was written where an id belongs. Different numbers can be the same once
+ * they are parsed, and an answer or a cancellation would then go to the wrong
+ * call. Undefined if `text` is nested thousands of levels deep, as there is no
+ * stack left to look then.
  */
-function fromClient(text: string): unknown {
-  const message = parsed(text);
-  if (message === undefined || !INEXACT.test(text)) return message;
-  const exact = (key: string, value: unknown, { source }: { source?: string } = {}) =>
-    (key === "id" || key === "requestId") && typeof value === "number" && source !== undefined && !isWhole(value, source) ? rawJSON(source) : value;
-  // Thousands of levels deep there is no stack left for this, but there is for the parsing before it.
-  return parsed(text, exact) ?? message;
+function exactly(message: unknown, text: string): unknown {
+  if (!INEXACT.test(text)) return message;
+  return parsed(text, (key, value, { source } = {}) =>
+    (key === "id" || key === "requestId") && typeof value === "number" && source !== undefined && !isWhole(value, source) ? rawJSON(source) : value,
+  );
 }
 
 /** A message for the board, with the id if it is a request. */
@@ -271,9 +274,16 @@ export async function bridge(options: BridgeOptions): Promise<void> {
   }
   /** Resolves when the client has taken everything written so far. */
   const taken = () => (writing ? new Promise<void>((done) => void lines.push({ text: "", bytes: 0, done })) : Promise.resolve());
-  /** Write an error, in place of an answer. Resolves when the client has taken it. */
+  /**
+   * Write an error, in place of an answer. Resolves when the client has taken
+   * it. It repeats the id, also a number that is no id, so the client knows
+   * which call was refused. But a client may read 1.00000000000000001 as 1, and
+   * end that call. So a number like this goes in the data instead.
+   */
   function refuse(id: Id | Raw | undefined, code: number, message: string, data?: Json, stop?: AbortController): Promise<void> {
-    const text = JSON.stringify({ jsonrpc: "2.0", id: idBytes(id) > MAX_ECHO_BYTES ? undefined : id, error: { code, message, data } });
+    if (idBytes(id) > MAX_ECHO_BYTES) id = undefined;
+    if (isRawJSON(id) && Number.isSafeInteger(Number(id.rawJSON))) [id, data] = [undefined, { ...data, id: id.rawJSON }];
+    const text = JSON.stringify({ jsonrpc: "2.0", id, error: { code, message, data } });
     const bytes = Buffer.byteLength(text) + 1;
     unread += bytes;
     return write(text, stop).then(() => void (unread -= bytes));
@@ -436,8 +446,10 @@ export async function bridge(options: BridgeOptions): Promise<void> {
       return void refuse(undefined, PARSE_ERROR, "the line is not UTF-8 text");
     }
     if (text.trim() === "") return;
-    const message = fromClient(text);
-    if (message === undefined) return void refuse(undefined, PARSE_ERROR, "the line is not JSON: each message goes on a line of its own");
+    const json = parsed(text);
+    if (json === undefined) return void refuse(undefined, PARSE_ERROR, "the line is not JSON: each message goes on a line of its own");
+    const message = exactly(json, text);
+    if (message === undefined) return void refuse(isObject(json) && typeof json.id === "string" ? json.id : undefined, INVALID_REQUEST, "the message is nested too deep to check the numbers in it that are ids. Write them as whole numbers, without a point or an exponent");
     if (Array.isArray(message)) {
       // MCP has none since revision 2025-06-18.
       const ids = message.filter((m) => isObject(m) && typeof m.method === "string" && m.id !== undefined).map((m) => echo(m.id));
@@ -450,7 +462,7 @@ export async function bridge(options: BridgeOptions): Promise<void> {
     }
     if (!isObject(message) || (typeof message.method !== "string" && message.result === undefined && message.error === undefined) || (message.id !== undefined && !isId(message.id))) {
       const id = isObject(message) ? echo(message.id) : undefined;
-      const problem = isObject(message) && (typeof message.id === "number" || isRawJSON(message.id)) && !isId(message.id) ? `the id is not a whole number from -${Number.MAX_SAFE_INTEGER} to ${Number.MAX_SAFE_INTEGER}` : "the line is not a JSON-RPC request, notification or response";
+      const problem = isRawJSON(id) ? `the id is not a whole number from -${Number.MAX_SAFE_INTEGER} to ${Number.MAX_SAFE_INTEGER}` : "the line is not a JSON-RPC request, notification or response";
       return void refuse(id, INVALID_REQUEST, problem);
     }
     const cancels = message.method === "notifications/cancelled" && message.jsonrpc === "2.0" && message.id === undefined;

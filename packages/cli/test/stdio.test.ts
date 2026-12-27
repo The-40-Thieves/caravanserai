@@ -331,8 +331,16 @@ describe("messages", () => {
     for (const id of ["9007199254740992", "9007199254740993", "-9007199254740992", "1.5", "1e300", "1e-7", "1.00000000000000001", "9007199254740991.1"]) {
       await b.write(`{"jsonrpc":"2.0","id":${id},"method":"ping"}\n`);
       const refused = (await b.line())!;
-      expect(JSON.parse(refused).error).toMatchObject({ code: -32600, message: expect.stringContaining(`the id is not a whole number from -${last} to ${last}`) });
-      expect(refused).toContain(`"id":${id},`);
+      const { id: read, error } = JSON.parse(refused);
+      expect(error).toMatchObject({ code: -32600, message: expect.stringContaining(`the id is not a whole number from -${last} to ${last}`) });
+      if (Number.isSafeInteger(Number(id))) {
+        // A client would read it as the id of another call, which may be a good one.
+        expect(read).toBeUndefined();
+        expect(error.data).toEqual({ id });
+      } else {
+        expect(refused).toContain(`"id":${id},`);
+        expect(error.data).toBeUndefined();
+      }
     }
     // This one is `last` once it is parsed.
     await b.write('{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":9007199254740991.1}}\n');
@@ -363,13 +371,45 @@ describe("messages", () => {
     expect(await b.end()).toMatchObject({ code: 0, rest: [] });
   }, 20_000);
 
+  test("with an id that can be mistaken for another one are refused however deep they are nested", async () => {
+    let answer = () => {};
+    const released = new Promise<void>((r) => (answer = r));
+    const { url, seen } = fake(async (s) => {
+      if (s.message.id === undefined) return new Response(null, { status: 202 });
+      if (s.message.id === 1) await released;
+      return ok(s);
+    });
+    const b = start(url);
+    const deep = `${"[".repeat(20_000)}${"]".repeat(20_000)}`;
+    await b.send(request(1));
+    while (seen.length < 1) await Bun.sleep(5);
+    // The second one has the name of the member written with an escape.
+    for (const name of ["id", "i\\u0064"]) {
+      await b.write(`{"jsonrpc":"2.0","${name}":1.00000000000000001,"method":"ping","params":{"deep":${deep}}}\n`);
+      const refused = await b.next();
+      expect(refused.error).toMatchObject({ code: -32600 });
+      expect(refused.id).toBeUndefined();
+    }
+    await b.write(`{"jsonrpc":"2.0","id":"named","method":"ping","params":{"id":1.5,"deep":${deep}}}\n`);
+    expect((await b.next()).id).toBe("named");
+    await b.write(`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1.00000000000000001,"_meta":{"deep":${deep}}}}\n`);
+    await b.send(request(2));
+    while (!seen.some((s) => s.message.id === 2)) await Bun.sleep(5);
+    answer();
+    const { code, rest } = await b.end();
+    expect(code).toBe(0);
+    expect(rest.filter((m) => m.id !== undefined).map((m) => m.id).sort()).toEqual([1, 2]);
+    expect(seen.filter((s) => s.message.id === 1)).toHaveLength(1);
+  }, 20_000);
+
   test("in a batch are refused one by one, also when the id is none", async () => {
     const { url, seen } = fake((s) => ok(s));
     const b = start(url);
-    const ids = ["1", "9007199254740993", "null", '"two"'];
+    const ids = ["1", "9007199254740993", "null", '"two"', "1.00000000000000001"];
     await b.write(`[{"jsonrpc":"2.0","method":"note"},${ids.map((id) => `{"jsonrpc":"2.0","id":${id},"method":"ping"}`).join()}]\n`);
-    const refused = [await b.line(), await b.line(), await b.line(), await b.line()];
-    expect(refused.map((line) => /"id":([^,]*),/.exec(line!)?.[1])).toEqual(["1", "9007199254740993", undefined, '"two"']);
+    const refused = [await b.line(), await b.line(), await b.line(), await b.line(), await b.line()];
+    expect(refused.map((line) => /^{"jsonrpc":"2.0","id":([^,]*),/.exec(line!)?.[1])).toEqual(["1", "9007199254740993", undefined, '"two"', undefined]);
+    expect(JSON.parse(refused[4]!).error.data).toEqual({ id: "1.00000000000000001" });
     for (const line of refused) expect(JSON.parse(line!).error).toMatchObject({ code: -32600, message: expect.stringContaining("batches are not taken") });
     expect(await b.end()).toMatchObject({ code: 0, rest: [] });
     expect(seen).toEqual([]);
