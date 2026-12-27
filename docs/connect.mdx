@@ -46,8 +46,8 @@ Make every file that holds a token readable only by you, whether it is a token f
 
 <CodeGroup>
 ```bash macOS and Linux
-chmod 600 <file>
-ls -l <file>
+file="<full path of the file>"
+chmod 600 "$file" && ls -l "$file"
 ```
 
 ```powershell Windows
