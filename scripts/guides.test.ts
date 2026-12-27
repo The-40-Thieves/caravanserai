@@ -67,15 +67,15 @@ describe("the client setups on the connect page", () => {
     typeof value === "string" ? [value] : value && typeof value === "object" ? Object.values(value).flatMap(strings) : [];
 
   const URL_SHOWN = /^https:\/\/boards\.example\.com\/boards\/[0-9A-HJKMNP-TV-Z]{26}\/mcp$/;
-  // A variable in the syntax of some client, or its bare name.
-  const TOKEN = /^(Bearer \$\{(env:)?BOARD_(TOKEN|AUTH)\}|BOARD_TOKEN)$/;
+  // A variable in the syntax of some client, the placeholder, or a bare variable name.
+  const TOKEN = /^(Bearer (\$\{(env:)?BOARD_(TOKEN|AUTH)\}|\{env:BOARD_TOKEN\}|REPLACE-WITH-TOKEN)|BOARD_TOKEN)$/;
   // The other strings the clients' formats need. Anything else may be a token.
-  const OTHER = ["http", "*"];
+  const OTHER = ["http", "remote", "*", "https://opencode.ai/config.json"];
 
   test("are all in a language this test reads", () => {
     expect(blocks).toHaveLength(page.match(/^ *```\S/gm)!.length);
     expect(blocks.map(([language]) => language).filter((l) => !(l in PARSE) && !["bash", "powershell", "text", "ts"].includes(l))).toEqual([]);
-    expect(configs.length).toBeGreaterThan(4);
+    expect(configs.length).toBeGreaterThan(10);
   });
 
   for (const [language, title, text] of configs) {

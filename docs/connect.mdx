@@ -1,6 +1,6 @@
 ---
 title: "Connect an agent"
-description: "Give Claude Code, Codex, Claude, Grok Build (formerly Cursor), VS Code or Gemini CLI the tools of a board."
+description: "Give Claude Code, Codex, Gemini CLI, Claude, VS Code, Grok Build (formerly Cursor), Zed and other MCP clients the tools of a board."
 ---
 
 An agent joins a board through one remote MCP server: the board's own endpoint. This page is for the person who sets that up. [Agent workflows](/workflows) shows what the agent does next.
@@ -30,7 +30,7 @@ Payloads, card titles and card bodies are untrusted text, like a web page. Let a
 
 ## Keep the token out of files
 
-The examples read the token from an environment variable, `BOARD_TOKEN`, so the config holds no secret and can be shared. Set the variable from a file that only you can read, in the shell that starts the client:
+Most examples read the token from an environment variable, `BOARD_TOKEN`, so the config holds no secret and can be shared. Devin Desktop, Antigravity and Zed keep the token in a file of yours instead: their tabs say how to protect it. Set the variable from a file that only you can read, in the shell that starts the client:
 
 <CodeGroup>
 ```bash macOS and Linux
@@ -49,6 +49,8 @@ Never put a token in a URL, a ticket or a file you commit. Commands that the age
 ## Set up the client
 
 The formats below are from each client's own documentation, as of December 2026. [What was tested](#what-was-tested) lists the ones that were run against a board. If one does not work, check the client's documentation first.
+
+### In a terminal
 
 <Tabs>
   <Tab title="Claude Code">
@@ -85,6 +87,76 @@ The formats below are from each client's own documentation, as of December 2026.
 
     `/mcp` in a session shows whether it connected. [Codex documentation](https://learn.chatgpt.com/docs/extend/mcp).
   </Tab>
+  <Tab title="Gemini CLI">
+    Add to `~/.gemini/settings.json`, or to `.gemini/settings.json` in the project:
+
+    ```json settings.json
+    {
+      "mcpServers": {
+        "caravanserai": {
+          "httpUrl": "https://boards.example.com/boards/01JF3Q2Z8X5V7W9Y0A1B2C3D4E/mcp",
+          "headers": { "Authorization": "Bearer ${BOARD_TOKEN}" }
+        }
+      }
+    }
+    ```
+
+    Use `httpUrl`, which is Streamable HTTP. In this file `url` means SSE.
+
+    `gemini mcp list` shows whether it connected. In a folder you have not trusted, Gemini CLI turns off every MCP server. [Gemini CLI documentation](https://geminicli.com/docs/tools/mcp-server/).
+  </Tab>
+  <Tab title="Grok CLI">
+    Add to `~/.grok/config.toml`:
+
+    ```toml ~/.grok/config.toml
+    [mcp_servers.caravanserai]
+    url = "https://boards.example.com/boards/01JF3Q2Z8X5V7W9Y0A1B2C3D4E/mcp"
+    headers = { "Authorization" = "Bearer ${BOARD_TOKEN}" }
+    ```
+
+    `grok mcp doctor caravanserai` shows whether it connected, and `grok mcp list-tools caravanserai` lists the tools. [Grok CLI documentation](https://docs.grok.com/build/features/mcp-servers).
+  </Tab>
+  <Tab title="OpenCode">
+    This is the format of OpenCode 2. Save as `opencode.json` in the project, or as `~/.config/opencode/opencode.json` for every project:
+
+    ```json opencode.json
+    {
+      "$schema": "https://opencode.ai/config.json",
+      "mcp": {
+        "servers": {
+          "caravanserai": {
+            "type": "remote",
+            "url": "https://boards.example.com/boards/01JF3Q2Z8X5V7W9Y0A1B2C3D4E/mcp",
+            "oauth": false,
+            "headers": { "Authorization": "Bearer {env:BOARD_TOKEN}" }
+          }
+        }
+      }
+    }
+    ```
+
+    `opencode mcp list` shows whether it connected. [OpenCode documentation](https://opencode.ai/docs/mcp-servers/).
+  </Tab>
+  <Tab title="Hermes">
+    Add to `~/.hermes/config.yaml`, or on Windows to `%LOCALAPPDATA%\hermes\config.yaml`:
+
+    ```yaml config.yaml
+    mcp_servers:
+      caravanserai:
+        url: "https://boards.example.com/boards/01JF3Q2Z8X5V7W9Y0A1B2C3D4E/mcp"
+        headers:
+          Authorization: "Bearer ${BOARD_TOKEN}"
+    ```
+
+    `hermes mcp test caravanserai` shows whether it connects. [Hermes documentation](https://hermesagent.com/docs/user-guide/features/mcp).
+  </Tab>
+</Tabs>
+
+For Copilot CLI and the Antigravity CLI, see the next group.
+
+### In an editor or app
+
+<Tabs>
   <Tab title="Claude">
     For claude.ai, Claude Desktop, the mobile apps and Cowork, add the board as a [custom connector](https://claude.com/docs/connectors/custom/add-unlisted):
 
@@ -114,7 +186,7 @@ The formats below are from each client's own documentation, as of December 2026.
 
     The app must see the variable, so set it where the app gets its environment. **Customize > MCPs** shows the server. [Grok Build documentation](https://docs.grok.com/build/agents-window/mcp).
   </Tab>
-  <Tab title="VS Code">
+  <Tab title="VS Code and Copilot CLI">
     For Copilot in VS Code and Copilot CLI, save as `~/.copilot/mcp-config.json`, or as `.mcp.json` at the workspace root:
 
     ```json ~/.copilot/mcp-config.json
@@ -134,23 +206,59 @@ The formats below are from each client's own documentation, as of December 2026.
 
     **MCP: List Servers** in VS Code, or `/mcp` in Copilot CLI, shows the server. [VS Code documentation](https://code.visualstudio.com/docs/agents/reference/mcp-configuration).
   </Tab>
-  <Tab title="Gemini CLI">
-    Add to `~/.gemini/settings.json`, or to `.gemini/settings.json` in the project:
+  <Tab title="Devin Desktop (Windsurf)">
+    Devin Desktop is the new name of Windsurf. Add to `~/.config/devin/mcp_config.json`, or on Windows to `%APPDATA%\devin\mcp_config.json`:
 
-    ```json settings.json
+    ```json ~/.config/devin/mcp_config.json
     {
       "mcpServers": {
         "caravanserai": {
-          "httpUrl": "https://boards.example.com/boards/01JF3Q2Z8X5V7W9Y0A1B2C3D4E/mcp",
-          "headers": { "Authorization": "Bearer ${BOARD_TOKEN}" }
+          "url": "https://boards.example.com/boards/01JF3Q2Z8X5V7W9Y0A1B2C3D4E/mcp",
+          "headers": { "Authorization": "Bearer REPLACE-WITH-TOKEN" }
         }
       }
     }
     ```
 
-    Use `httpUrl`, which is Streamable HTTP. In this file `url` means SSE.
+    Devin's documentation does not say that its local agent fills in variables in `headers`, so the token itself goes in this file, which is yours and not the project's. Make the file readable only by you. Never put the token in a workspace file, such as `.devin/mcp_config.json`.
 
-    `gemini mcp list` shows whether it connected. In a folder you have not trusted, Gemini CLI turns off every MCP server. [Gemini CLI documentation](https://geminicli.com/docs/tools/mcp-server/).
+    **Customize > MCPs**, under **This computer**, shows the server. [Devin documentation](https://docs.devin.ai/desktop/devin-local/customizations#mcp-servers).
+  </Tab>
+  <Tab title="Antigravity">
+    The Antigravity app, its IDE and its CLI read the same file. Add to `~/.gemini/config/mcp_config.json`:
+
+    ```json ~/.gemini/config/mcp_config.json
+    {
+      "mcpServers": {
+        "caravanserai": {
+          "serverUrl": "https://boards.example.com/boards/01JF3Q2Z8X5V7W9Y0A1B2C3D4E/mcp",
+          "headers": { "Authorization": "Bearer REPLACE-WITH-TOKEN" }
+        }
+      }
+    }
+    ```
+
+    Antigravity's documentation does not say that it fills in variables in `headers`, so the token itself goes in this file, which is yours and not the project's. Make the file readable only by you. Never put the token in a workspace file, such as `.agents/mcp_config.json`.
+
+    `/mcp` in the CLI shows whether it connected. [Antigravity documentation](https://antigravity.google/docs/mcp/).
+  </Tab>
+  <Tab title="Zed">
+    Run `zed: open settings file` from the command palette, and add to your user settings:
+
+    ```json Zed settings.json
+    {
+      "context_servers": {
+        "caravanserai": {
+          "url": "https://boards.example.com/boards/01JF3Q2Z8X5V7W9Y0A1B2C3D4E/mcp",
+          "headers": { "Authorization": "Bearer REPLACE-WITH-TOKEN" }
+        }
+      }
+    }
+    ```
+
+    Zed does not fill in variables in `headers`, so the token itself goes in this file, which is yours and not the project's. Make the file readable only by you. Never put the token in a workspace file, such as `.zed/settings.json`.
+
+    **Settings > AI > MCP Servers** shows whether it connected. [Zed documentation](https://zed.dev/docs/ai/mcp).
   </Tab>
 </Tabs>
 
@@ -166,9 +274,15 @@ Each client that was run used the setup above, with a board on the same machine,
 | Codex | 0.180.0 | 2026-12-27 | Connected and listed the tools |
 | Copilot CLI | 1.0.129 | 2026-12-27 | Connected and listed the tools |
 | Gemini CLI | 0.74.1 | 2026-12-27 | Connected and listed the tools |
+| Grok CLI | 1.0.116 | 2026-12-27 | Connected and listed the tools |
+| OpenCode | | | not run |
+| Hermes | | | not run |
 | Claude | | | not run |
 | Grok Build (Cursor) | | | not run |
 | VS Code | | | not run |
+| Devin Desktop (Windsurf) | | | not run |
+| Antigravity | | | not run |
+| Zed | | | not run |
 
 ## Connect a program
 
