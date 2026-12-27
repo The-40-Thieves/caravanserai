@@ -332,7 +332,7 @@ impl TokenSource {
             TokenSource::File(path) => std::fs::read_to_string(path)
                 .map_err(|e| format!("cannot read token file {}: {e}", path.display()))?,
             TokenSource::Env(name) => std::env::var(name)
-                .map_err(|_| format!("environment variable {name} is not set or not UTF-8"))?,
+                .map_err(|_| format!("{} is not set or not UTF-8", self.describe()))?,
             TokenSource::None => {
                 return Err("this agent's board has an iroh home, where it has no token".into());
             }
@@ -347,11 +347,18 @@ impl TokenSource {
         Ok(Token(token.to_owned()))
     }
 
-    /// A description for logs: the file or variable name.
+    /// A description for logs: the file or variable name. A name not written
+    /// the usual way, in capitals, is left out: it may be a token given as
+    /// `token_env` by mistake.
     pub fn describe(&self) -> String {
         match self {
             TokenSource::File(path) => format!("token file {}", path.display()),
-            TokenSource::Env(name) => format!("environment variable {name}"),
+            TokenSource::Env(name) if is_usual_env_name(name) => {
+                format!("environment variable {name}")
+            }
+            TokenSource::Env(_) => {
+                "the environment variable token_env names (not shown: it is not in capitals)".into()
+            }
             TokenSource::None => "no token (an iroh home)".into(),
         }
     }
@@ -488,9 +495,9 @@ fn parse_wake(raw: RawWake, base: &Path, at: &str) -> Result<WakeConfig, String>
             "mcp_check",
         ],
         "a2a" | "webhook" => &["url", "token_file", "token_env", "timeout_s"],
-        other => {
+        _ => {
             return Err(format!(
-                "{at}.adapter: {other:?} is not an adapter (stdout, command, acp, a2a or webhook)"
+                "{at}.adapter: this is not an adapter (stdout, command, acp, a2a or webhook)"
             ));
         }
     };
@@ -509,13 +516,21 @@ fn parse_wake(raw: RawWake, base: &Path, at: &str) -> Result<WakeConfig, String>
     let env = |env: Option<std::collections::BTreeMap<String, String>>| -> Result<Vec<(String, String)>, String> {
         let env = env.unwrap_or_default();
         for name in env.keys() {
+            // Not repeated: it may be a whole `NAME=value`.
+            if !is_env_name(name) {
+                let why = if name.is_empty() {
+                    "it is empty"
+                } else if name.contains('=') {
+                    "it has a = in it"
+                } else {
+                    "it has a NUL in it"
+                };
+                return Err(format!("{at}.env: a key is not a variable name: {why}"));
+            }
             if env_key(name).starts_with(ENV_PREFIX) {
                 return Err(format!(
                     "{at}.env: {name} is set by the daemon: names starting with {ENV_PREFIX} are kept for it"
                 ));
-            }
-            if !is_env_name(name) {
-                return Err(format!("{at}.env: {name:?} is not a variable name"));
             }
         }
         Ok(env.into_iter().collect())
@@ -558,8 +573,8 @@ fn parse_wake(raw: RawWake, base: &Path, at: &str) -> Result<WakeConfig, String>
             let permission = match raw.permission.as_deref() {
                 None | Some("reject") => Permission::Reject,
                 Some("allow") => Permission::Allow,
-                Some(other) => {
-                    return Err(format!("{at}.permission: {other:?} is not reject or allow"));
+                Some(_) => {
+                    return Err(format!("{at}.permission: this is not reject or allow"));
                 }
             };
             Ok(WakeConfig::Acp(AcpWake {
@@ -613,6 +628,63 @@ fn parse_wake(raw: RawWake, base: &Path, at: &str) -> Result<WakeConfig, String>
     }
 }
 
+/// Why a TOML error happened, without any value from the config. What was
+/// expected comes last in a message and never quotes the config.
+fn toml_reason(message: &str) -> String {
+    // "unknown field `the key`, expected one of ...". The key is worth naming,
+    // unless it needed quotes: then it may be a whole `NAME=value`.
+    if let Some(rest) = message.strip_prefix("unknown field `")
+        && let Some((key, expected)) = rest.rsplit_once("`, expected ")
+        && !key.bytes().all(is_bare_key_byte)
+    {
+        return format!("unknown field, expected {expected}");
+    }
+    // `invalid type: string "the value", expected a map`.
+    if (message.starts_with("invalid type: ") || message.starts_with("invalid value: "))
+        && let Some((found, expected)) = message.rsplit_once(", expected ")
+        && let Some((kind, _)) = found.split_once(['"', '`'])
+    {
+        return format!("{}, expected {expected}", kind.trim_end());
+    }
+    message.to_owned()
+}
+
+/// A TOML error as one line: the place and the reason. The error's own text
+/// quotes the line it is about, and serde's reason quotes a value of the
+/// wrong type. Either may hold a secret, and these errors reach logs and
+/// terminals.
+fn toml_error(text: &str, error: &toml::de::Error) -> String {
+    let reason = toml_reason(error.message());
+    let Some(span) = error.span() else {
+        return format!("config: {reason}");
+    };
+    let before = &text.as_bytes()[..span.start.min(text.len())];
+    let line_start = before
+        .iter()
+        .rposition(|b| *b == b'\n')
+        .map_or(0, |i| i + 1);
+    let line = before.iter().filter(|b| **b == b'\n').count() + 1;
+    let column = String::from_utf8_lossy(&before[line_start..])
+        .chars()
+        .count()
+        + 1;
+    format!("config: line {line}, column {column}: {reason}")
+}
+
+/// A byte TOML allows in a key without quotes.
+fn is_bare_key_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
+}
+
+/// True for a variable name written the usual way: capitals, digits and
+/// underscores, not starting with a digit.
+fn is_usual_env_name(name: &str) -> bool {
+    !name.starts_with(|c: char| c.is_ascii_digit())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
 /// True when `name` can name an environment variable.
 fn is_env_name(name: &str) -> bool {
     !name.is_empty() && !name.contains(['=', '\0'])
@@ -623,7 +695,11 @@ fn is_env_name(name: &str) -> bool {
 /// remove that wake variable too.
 fn token_env_name(name: &str) -> Result<(), String> {
     if !is_env_name(name) {
-        return Err(format!("{name:?} is not a variable name"));
+        // Not repeated: it may be the token itself.
+        return Err(
+            "this is not a variable name; give the name of the variable that holds the token"
+                .into(),
+        );
     }
     if WAKE_ENV.contains(&env_key(name).as_str()) {
         return Err(format!("{name} is set by the daemon for each wake"));
@@ -675,7 +751,7 @@ impl Config {
 
     /// Parse config text. Relative paths are resolved against `base`.
     pub fn parse(text: &str, base: &Path) -> Result<Loaded, String> {
-        let raw: RawConfig = toml::from_str(text).map_err(|e| format!("config: {e}"))?;
+        let raw: RawConfig = toml::from_str(text).map_err(|e| toml_error(text, &e))?;
         if raw.state.trim().is_empty() {
             return Err("config: state must name a file".into());
         }
@@ -705,7 +781,7 @@ impl Config {
                     ));
                 }
                 if !is_agent_id(&a.id) {
-                    return Err(format!("{at}.id: {:?} is not an agent id", a.id));
+                    return Err(format!("{at}.id: this is not an agent id"));
                 }
                 if agents.iter().any(|x| x.id == a.id) {
                     return Err(format!("{at}: agent {} is listed twice", a.id));
@@ -893,9 +969,7 @@ pub fn dial_origin(text: &str) -> Result<String, String> {
         }
     }
     if !matches!(host, "127.0.0.1" | "::1" | "localhost") {
-        return Err(format!(
-            "{host:?} is not a loopback host (127.0.0.1, [::1] or localhost); a token must not cross the network in plain text"
-        ));
+        return Err("this is not a loopback host (127.0.0.1, [::1] or localhost); a token must not cross the network in plain text".into());
     }
     Ok(origin.to_owned())
 }

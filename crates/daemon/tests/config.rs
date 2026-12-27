@@ -81,6 +81,123 @@ fn an_inline_token_is_refused_without_echoing_it() {
     assert!(!err.contains("s3cret-value"), "{err}");
 }
 
+/// Errors reach terminals and logs, so none may repeat a value: a slip on a
+/// line that holds a secret must not print it.
+#[test]
+fn a_config_error_says_where_and_why_without_the_value() {
+    let agent = "id = \"codex@cave\"\ntoken_env = \"T\"";
+    let wake = |keys: &str| one_agent(&format!("{agent}\n[boards.agents.wake]\n{keys}"));
+    for (text, want) in [
+        // Not TOML: no closing quote, no quotes, a key twice.
+        (
+            wake("adapter = \"webhook\"\nurl = \"https://h/SECRET"),
+            vec!["line 9, column 24: ", "invalid basic string"],
+        ),
+        (
+            wake("adapter = \"webhook\"\nurl = SECRET"),
+            vec!["line 9, column 7: "],
+        ),
+        (
+            wake("adapter = \"command\"\nenv = { K = \"a\", K = \"SECRET\" }"),
+            vec!["line 9, column 18: ", "duplicate key"],
+        ),
+        // The wrong type, also when the value looks like the message.
+        (
+            wake("adapter = \"command\"\nenv = \"K=SECRET\""),
+            vec!["line 9, column 7: ", "invalid type: string, expected a map"],
+        ),
+        (
+            wake("adapter = \"command\"\nargs = \"--key SECRET, expected SECRET\""),
+            vec![
+                "line 9, column 8: ",
+                "invalid type: string, expected a sequence",
+            ],
+        ),
+        (
+            wake("adapter = \"command\"\ntimeout_s = -86753"),
+            vec!["line 9, column 13: ", "invalid value: integer, expected"],
+        ),
+        // A key that is not one: the key is named, its value is not.
+        (
+            wake("adapter = \"webhook\"\ntoken_value = \"SECRET\""),
+            vec!["line 9, column 1: ", "unknown field `token_value`"],
+        ),
+        // The token, or a whole assignment, where a variable's name goes.
+        (
+            one_agent("id = \"codex@cave\"\ntoken_env = \"SECRET==\""),
+            vec!["boards[0].agents[0].token_env: ", "is not a variable name"],
+        ),
+        (
+            wake("adapter = \"webhook\"\nurl = \"https://h\"\ntoken_env = \"K=SECRET\""),
+            vec!["agents[0].wake.token_env: ", "is not a variable name"],
+        ),
+        (
+            wake("adapter = \"command\"\ncommand = \"x\"\nenv = { \"K=SECRET\" = \"\" }"),
+            vec!["agents[0].wake.env: ", "is not a variable name"],
+        ),
+        (
+            wake(
+                "adapter = \"command\"\ncommand = \"x\"\nenv = { \"CARAVANSERAI_K=SECRET\" = \"\" }",
+            ),
+            vec!["agents[0].wake.env: ", "is not a variable name"],
+        ),
+        // A whole assignment as a key, outside `env`.
+        (
+            wake("adapter = \"webhook\"\n\"K=SECRET\" = \"\""),
+            vec![
+                "line 9, column 1: ",
+                "unknown field, expected one of `adapter`",
+            ],
+        ),
+        // A value on the wrong line.
+        (
+            wake("adapter = \"https://h/SECRET\""),
+            vec!["wake.adapter: ", "is not an adapter"],
+        ),
+        (
+            wake("adapter = \"acp\"\ncommand = \"x\"\ncwd = \"/\"\npermission = \"SECRET\""),
+            vec!["wake.permission: ", "is not reject or allow"],
+        ),
+        (
+            one_agent("id = \"SECRET==\"\ntoken_env = \"T\""),
+            vec!["agents[0].id: ", "is not an agent id"],
+        ),
+        // Some services put the secret in the host.
+        (
+            wake("adapter = \"webhook\"\nurl = \"http://SECRET.example/\""),
+            vec!["wake.url: ", "loopback host"],
+        ),
+    ] {
+        let err = Config::parse(&text, Path::new(".")).unwrap_err();
+        for want in want {
+            assert!(err.contains(want), "no {want:?} in {err:?}");
+        }
+        let shown = err.to_uppercase();
+        assert!(
+            !shown.contains("SECRET") && !shown.contains("86753"),
+            "{err}"
+        );
+        assert!(!err.contains('\n'), "more than one line: {err:?}");
+    }
+}
+
+/// The column counts characters, and a file that ends too soon has a place.
+#[test]
+fn a_config_error_counts_lines_and_characters() {
+    for (text, at) in [
+        (
+            "state = \"s\"\n\"\u{e9}\u{e9}\" = 1 2\n",
+            "config: line 2, column 8: ",
+        ),
+        ("state = \"s\"\r\nx = \r\n", "config: line 2, column 5: "),
+        ("state = [", "config: line 1, column 10: "),
+        ("", "config: line 1, column 1: missing field `state`"),
+    ] {
+        let err = Config::parse(text, Path::new(".")).unwrap_err();
+        assert!(err.starts_with(at), "{text:?}: {err}");
+    }
+}
+
 #[test]
 fn bad_tickets_agents_and_fields_are_refused() {
     let bad_ticket = "state = \"s\"\n[[boards]]\nticket = \"caravanserai:1/nope\"\n";
@@ -257,6 +374,32 @@ fn a_token_is_read_fresh_and_never_shown() {
         ))
         .read()
         .is_err()
+    );
+}
+
+/// A token pasted into `token_env` parses as a name. The errors that follow
+/// must not print it, and still name a variable written the usual way.
+#[test]
+fn a_token_given_as_a_variable_name_is_not_shown() {
+    let unset = |name: &str| TokenSource::Env(name.into()).read().unwrap_err();
+    for pasted in [
+        "sk-live-5f3a9c",
+        "ghp_5f3a9cAbCdEf",
+        "5f3a9c0d1e2b",
+        "5F3A9C0D1E2B",
+        "0b9f7c1e-5f3a-4a52-9c0d-1e2b3c4d5e6f",
+    ] {
+        let err = unset(pasted);
+        assert!(!err.contains(pasted), "{err}");
+        assert!(
+            err.contains("token_env") && err.contains("is not set"),
+            "{err}"
+        );
+    }
+    let err = unset("CARAVANSERAI_TEST_NEVER_SET_1");
+    assert!(
+        err.contains("environment variable CARAVANSERAI_TEST_NEVER_SET_1 is not set"),
+        "{err}"
     );
 }
 
