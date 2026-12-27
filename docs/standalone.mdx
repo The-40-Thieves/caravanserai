@@ -37,10 +37,10 @@ Load it and build the policy:
 
 ```ts
 import { readFileSync } from "node:fs";
-import { loadConfig, standalonePolicy, staticTokens } from "@caravanserai/standalone";
+import { loadConfig, loadTokens, standalonePolicy, staticTokens } from "@caravanserai/standalone";
 
 const config = loadConfig(readFileSync("board.json", "utf8"));
-const tokens = staticTokens(JSON.parse(readFileSync("tokens.json", "utf8"))); // see Static tokens
+const tokens = staticTokens(loadTokens(readFileSync("tokens.json", "utf8"))); // see Static tokens
 const policy = standalonePolicy(config, { tokens }); // pass as `policy: () => policy` to a host
 ```
 
@@ -186,7 +186,17 @@ printf '%s' 'REPLACE-WITH-TOKEN' | sha256sum
 Never put the tokens themselves in `tokens.json`, a config file, a ticket or a URL. Generate long random tokens, hand each agent its own through a secret store or a file only it can read, and keep only the hashes on the host.
 </Warning>
 
-`staticTokens` throws on a malformed list: an agent outside the grammar, a malformed or duplicate hash, or a bad board ID. It compares a presented token's hash with every entry in constant time.
+Read the file with `loadTokens(text)` and pass the result to `staticTokens`, as in [Policy file](#policy-file). Both throw on:
+
+- a list that is not an array, or an entry that is not an object;
+- a member other than the three above. A misspelt `boards` would otherwise leave the token valid on every board. The file can hold no comments;
+- an agent outside the grammar, a malformed or duplicate hash, or a bad board ID.
+
+`loadTokens` also refuses text that is not JSON, and an object that has the same member name twice. `JSON.parse` keeps the last of the two and says nothing, so do not use it for this file. The error gives the line of a mistake in the JSON, or the number of the bad entry, counted from 0. It never quotes the file, in case someone pasted a token there.
+
+`parseTokens(value)` makes the checks of `staticTokens` on a list you already have, and returns a copy.
+
+`staticTokens` compares a presented token's hash with every entry in constant time.
 
 A token with `boards` is refused when the host cannot say which board a request is for. A [Bun host](/hosts/bun#tokens) MCP endpoint that serves every board is such a case; one that serves a single board, the Bun host's wake stream and the Durable Object host are not. A tool call that names a board the token is not valid for is refused with `wrong_board`.
 

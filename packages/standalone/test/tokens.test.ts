@@ -1,6 +1,18 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { exportJWK, generateKeyPair, type JSONWebKeySet, type JWTPayload, SignJWT, UnsecuredJWT } from "jose";
-import { authenticate, boardRestricted, hashToken, isAgentId, jwtTokens, resourceValidator, staticTokens, type TokenCheck } from "../src/tokens";
+import {
+  authenticate,
+  boardRestricted,
+  hashToken,
+  isAgentId,
+  jwtTokens,
+  loadTokens,
+  parseTokens,
+  resourceValidator,
+  type StaticToken,
+  staticTokens,
+  type TokenCheck,
+} from "../src/tokens";
 
 const BOARD_A = "01JABCDEFGHJKMNPQRSTVWXYZ0";
 const BOARD_B = "01JZZZZZZZZZZZZZZZZZZZZZZZ";
@@ -58,6 +70,282 @@ describe("staticTokens", () => {
     expect(() => staticTokens([{ agent: "alice", sha256: h }, { agent: "bob", sha256: h }])).toThrow(/duplicate/);
     expect(() => staticTokens([{ agent: "alice", sha256: h, boards: ["nope"] }])).toThrow(/board/);
   });
+});
+
+/** Hashes in the right form, of no token. */
+const H1 = "1".repeat(64);
+const H2 = "2".repeat(64);
+
+const thrown = (f: () => unknown): Error => {
+  try {
+    f();
+  } catch (e) {
+    return e as Error;
+  }
+  throw new Error("did not throw");
+};
+
+describe("a strict token list", () => {
+  /** Every way in: a list built in code or by JSON.parse, and a file's text. */
+  const ways: [string, (text: string) => unknown][] = [
+    ["staticTokens", (text) => staticTokens(JSON.parse(text))],
+    ["parseTokens", (text) => parseTokens(JSON.parse(text))],
+    ["loadTokens", (text) => loadTokens(text)],
+  ];
+
+  for (const [name, read] of ways) {
+    test(`${name} refuses a member that is not agent, sha256 or boards`, () => {
+      for (const member of ["board", "Boards", "boards ", "__proto__", "constructor", "toString", "comment", "Agent", ""]) {
+        const text = `[{"agent":"bob","sha256":"${H1}"},{"agent":"alice","sha256":"${H2}",${JSON.stringify(member)}:["${BOARD_A}"]}]`;
+        const e = thrown(() => read(text));
+        expect([member, e.constructor]).toEqual([member, TypeError]);
+        expect(e.message).toBe("static token 1: unknown member; an entry has only agent, sha256 and boards");
+      }
+    });
+
+    test(`${name} refuses a list or an entry of the wrong type`, () => {
+      const entry = `{"agent":"alice","sha256":"${H1}"}`;
+      for (const text of ["null", "{}", entry, '"x"', "7", "true"]) {
+        expect(() => read(text)).toThrow(new TypeError("static token list: must be an array"));
+      }
+      for (const bad of ["null", `[${entry}]`, "[]", '"x"', "7", "true"]) {
+        expect(() => read(`[${entry},${bad}]`)).toThrow(new TypeError("static token 1: must be an object"));
+      }
+    });
+
+    test(`${name} refuses a bad member, with the same words as ever`, () => {
+      const bad: [string, string][] = [
+        [`{"sha256":"${H1}"}`, "agent is not an agent_id"],
+        [`{"agent":"@board","sha256":"${H1}"}`, "agent is not an agent_id"],
+        [`{"agent":7,"sha256":"${H1}"}`, "agent is not an agent_id"],
+        [`{"agent":"alice"}`, "sha256 must be 64 lowercase hex digits"],
+        [`{"agent":"alice","sha256":"${"A".repeat(64)}"}`, "sha256 must be 64 lowercase hex digits"],
+        [`{"agent":"alice","sha256":["${H1}"]}`, "sha256 must be 64 lowercase hex digits"],
+        [`{"agent":"alice","sha256":"${H1}","boards":null}`, "boards must be an array"],
+        [`{"agent":"alice","sha256":"${H1}","boards":"${BOARD_A}"}`, "boards must be an array"],
+        [`{"agent":"alice","sha256":"${H1}","boards":["${BOARD_A}","nope"]}`, "bad board id"],
+        [`{"agent":"alice","sha256":"${H1}","boards":[["${BOARD_A}"]]}`, "bad board id"],
+        [`{"agent":"alice","sha256":"${H2}"}`, "duplicate sha256"],
+      ];
+      for (const [entry, reason] of bad) {
+        expect(() => read(`[{"agent":"bob","sha256":"${H2}"},${entry}]`)).toThrow(new TypeError(`static token 1: ${reason}`));
+      }
+    });
+
+    test(`${name} takes an empty list, no boards at all, and one agent twice`, () => {
+      read("[]");
+      read(`[{"agent":"alice","sha256":"${H1}","boards":[]}]`);
+      read(`[{"agent":"alice","sha256":"${H1}"},{"agent":"alice","sha256":"${H2}"}]`);
+    });
+  }
+
+  test("a list built in code is held to the same rules", () => {
+    const refuse = (list: unknown, message: string) => {
+      expect(() => parseTokens(list)).toThrow(new TypeError(message));
+      expect(() => staticTokens(list as StaticToken[])).toThrow(new TypeError(message));
+    };
+    const entry = { agent: "alice", sha256: H1 };
+    refuse(undefined, "static token list: must be an array");
+    refuse(new Set([entry]), "static token list: must be an array");
+    refuse({ length: 1, 0: entry }, "static token list: must be an array");
+    // Holes, in the list and in boards.
+    const holes: unknown[] = [entry];
+    holes.length = 2;
+    refuse(holes, "static token 1: must be an object");
+    refuse([{ ...entry, boards: new Array(1) }], "static token 0: bad board id");
+    // Only JSON-style objects: a class instance, or an object with another
+    // prototype, can hold a member that is not its own.
+    class Entry {
+      agent = "alice";
+      sha256 = H1;
+    }
+    refuse([new Entry()], "static token 0: must be an object");
+    refuse([new Map(Object.entries(entry))], "static token 0: must be an object");
+    refuse([Object.assign(Object.create({ board: [BOARD_A] }), entry)], "static token 0: must be an object");
+    refuse([() => entry], "static token 0: must be an object");
+    // Members that Object.keys leaves out.
+    const unknown = "static token 0: unknown member; an entry has only agent, sha256 and boards";
+    refuse([{ ...entry, [Symbol("board")]: [BOARD_A] }], unknown);
+    refuse([Object.defineProperty({ ...entry }, "board", { value: [BOARD_A], enumerable: false })], unknown);
+    refuse([{ ...entry, board: undefined }], unknown);
+    // An object without a prototype is as plain as one with Object's.
+    expect(parseTokens([Object.assign(Object.create(null), entry)])).toEqual([entry]);
+  });
+
+  test("boards left undefined in code means no restriction", async () => {
+    const list = [{ agent: "alice", sha256: await hashToken("t"), boards: undefined }];
+    expect(Object.keys(parseTokens(list)[0]!)).toEqual(["agent", "sha256"]);
+    expect(await staticTokens(list)("t", RES_B)).toEqual({ agent: "alice" });
+  });
+
+  test("the copy shares nothing with the input", async () => {
+    const list: StaticToken[] = [{ agent: "alice", sha256: await hashToken("t"), boards: [BOARD_A] }];
+    const before = structuredClone(list);
+    const copy = parseTokens(list);
+    const check = staticTokens(list);
+    expect(copy).toEqual(before);
+    list[0]!.agent = "mallory";
+    list[0]!.boards!.push(BOARD_B);
+    delete list[0]!.boards;
+    list.push({ agent: "mallory", sha256: await hashToken("u") });
+    expect(copy).toEqual(before);
+    expect(await check("t", RES_A)).toEqual({ agent: "alice" });
+    expect(await check("t", RES_B)).toBeUndefined();
+    expect(await check("u", RES_A)).toBeUndefined();
+  });
+
+  test("each member is read once, so what was checked is what is used", async () => {
+    let reads = 0;
+    const entry = {
+      agent: "alice",
+      sha256: await hashToken("t"),
+      get boards() {
+        return reads++ === 0 ? [BOARD_A] : undefined;
+      },
+    };
+    const check = staticTokens([entry]);
+    expect(reads).toBe(1);
+    expect(await check("t", RES_B)).toBeUndefined();
+  });
+});
+
+describe("loadTokens", () => {
+  test("a list from a file's text works end to end", async () => {
+    const list: StaticToken[] = [
+      { agent: "alice", sha256: await hashToken("tok-alice") },
+      { agent: "bob", sha256: await hashToken("tok-bob"), boards: [BOARD_A] },
+      { agent: "bob", sha256: await hashToken("tok-none"), boards: [] },
+    ];
+    const text = JSON.stringify(list, null, 2);
+    expect(loadTokens(text)).toEqual(list);
+    expect(loadTokens(text.replaceAll("\n", "\r\n"))).toEqual(list);
+    const check = staticTokens(loadTokens(text));
+    expect(await check("tok-alice", RES_B)).toEqual({ agent: "alice" });
+    expect(await check("tok-alice")).toEqual({ agent: "alice" });
+    expect(await check("tok-bob", RES_A)).toEqual({ agent: "bob" });
+    expect(await check("tok-bob", RES_B)).toBeUndefined();
+    expect(await check("tok-bob")).toBeUndefined();
+    expect(await check("tok-none", RES_A)).toBeUndefined();
+    expect(await check("tok-carol", RES_A)).toBeUndefined();
+    expect(boardRestricted(staticTokens(loadTokens(JSON.stringify(list.slice(1)))))).toBe(true);
+    expect(boardRestricted(check)).toBe(false);
+  });
+
+  test("a repeated member name is refused, however it is spelled", () => {
+    const twice = "static token list: a member name appears twice in one object, line 1";
+    const boards = `"boards":["${BOARD_A}"]`;
+    const lists = [
+      `[{"agent":"alice","agent":"alice","sha256":"${H1}"}]`,
+      `[{"agent":"alice","sha256":"${H1}","sha256":"${H1}"}]`,
+      `[{"agent":"alice","sha256":"${H1}",${boards},"boards":["${BOARD_B}"]}]`,
+      `[{"agent":"alice","sha256":"${H1}",${boards},"bo\\u0061rds":["${BOARD_B}"]}]`,
+      `[{"agent":"alice","sha256":"${H1}","bo\\u0061rds":["${BOARD_A}"],"bo\\u0061rds":["${BOARD_B}"]}]`,
+      `[{"agent":"alice","sha256":"${H1}","comment":1,"comment":2}]`,
+    ];
+    for (const text of lists) {
+      // JSON.parse keeps the last one and says nothing.
+      expect(JSON.parse(text)).toHaveLength(1);
+      const e = thrown(() => loadTokens(text));
+      expect(e).toBeInstanceOf(SyntaxError);
+      expect(e.message).toBe(twice);
+    }
+    // The entry that matters most: the last `boards` would win.
+    expect(() => staticTokens(JSON.parse(lists[2]!))).not.toThrow();
+  });
+
+  test("text that does not parse gives the reason and the line", () => {
+    const entry = `{ "agent": "alice", "sha256": "${H1}" }`;
+    const syntax: [string, number][] = [
+      ["", 1],
+      ["[", 1],
+      ["nope", 1],
+      [`[\n  ${entry},\n]`, 3], // trailing comma
+      [`[\n  ${entry}\n  ${entry}\n]`, 3], // missing comma
+      [`[\n  // a comment\n  ${entry}\n]`, 2],
+      [`[\n  ${entry}\n] x`, 3], // text after the list, on the last line
+      [`[\n  ${entry}`, 2], // ends early, on the last line
+      [`[\n  {\n    "agent": "alice,\n    "sha256": "${H1}"\n  }\n]`, 3], // unclosed string
+      [`[\n  {\n    "agent": "alice\\\n    "sha256": "${H1}"\n  }\n]`, 3], // the same after a backslash
+    ];
+    for (const [text, line] of syntax) {
+      for (const t of [text, text.replaceAll("\n", "\r\n")]) {
+        const e = thrown(() => loadTokens(t));
+        expect(e).toBeInstanceOf(SyntaxError);
+        expect([t, e.message]).toEqual([t, `static token list: not valid JSON, line ${line}`]);
+      }
+    }
+    const others: [string, string][] = [
+      [`[\n{ "agent": "a",\n  "sha256": "${H1}",\n  "agent": "b" }]`, "a member name appears twice in one object, line 4"],
+      ['[\n"\\ud800"]', "a string has half of a surrogate pair, line 2"],
+      // Found before the parser starts, so without a line.
+      ['[\n"\ud800"]', "a string has half of a surrogate pair"],
+      ["[\n1e999]", "a number is too large, line 2"],
+      ["\n" + "[".repeat(33), "arrays and objects are nested too deep, line 2"],
+    ];
+    for (const [text, reason] of others) {
+      expect(() => loadTokens(text)).toThrow(new SyntaxError(`static token list: ${reason}`));
+    }
+  });
+});
+
+describe("a refused token list says nothing that is in it", () => {
+  // A person may have pasted the token itself, in any place.
+  const SECRET = "FAKE-raw-token-5f0c";
+  const AGENT = "agent-name-9b2e";
+  const ok = `"agent":"${AGENT}","sha256":"${H1}"`;
+
+  /** Everything an error can carry to a log. */
+  function said(e: unknown): string {
+    if (!(e instanceof Error)) return String(e);
+    const own = Reflect.ownKeys(e).map((k) => `${String(k)}: ${said((e as unknown as Record<PropertyKey, unknown>)[k])}`);
+    return [String(e), e.name, e.message, e.stack, said(e.cause ?? ""), ...own].join("\n");
+  }
+
+  const refused: [string, () => unknown][] = [];
+  const lists: Record<string, string> = {
+    "the whole list": `"${SECRET}"`,
+    "a member of an object in place of the list": `{"${SECRET}":"${SECRET}"}`,
+    "an entry": `["${SECRET}"]`,
+    "a nested entry": `[["${SECRET}"]]`,
+    "an unknown member's name": `[{${ok},"${SECRET}":1}]`,
+    "an unknown member's value": `[{${ok},"token":"${SECRET}"}]`,
+    "the agent": `[{"agent":"${SECRET} ","sha256":"${H1}"}]`,
+    "the sha256": `[{"agent":"${AGENT}","sha256":"${SECRET}"}]`,
+    "the boards": `[{${ok},"boards":"${SECRET}"}]`,
+    "a board id": `[{${ok},"boards":["${SECRET}"]}]`,
+    "a repeated hash": `[{${ok}},{${ok}}]`,
+    "the entry before a bad one": `[{"agent":"${SECRET}","sha256":"${H1}"},{"agent":"${SECRET}","sha256":"x"}]`,
+  };
+  for (const [where, text] of Object.entries(lists)) {
+    refused.push([`staticTokens: ${where}`, () => staticTokens(JSON.parse(text))]);
+    refused.push([`parseTokens: ${where}`, () => parseTokens(JSON.parse(text))]);
+    refused.push([`loadTokens: ${where}`, () => loadTokens(text)]);
+  }
+  const texts: Record<string, string> = {
+    "no JSON at all": SECRET,
+    "a value without quotes": `[{"agent":${SECRET}}]`,
+    "a name without quotes": `[{${SECRET}:1}]`,
+    "just before the mistake": `["${SECRET}" x]`,
+    "just after the mistake": `[,"${SECRET}"]`,
+    "an unclosed string": `[{"agent":"${SECRET}`,
+    "a line break in the string": `[{"agent":"${SECRET}\n"}]`,
+    "a bad escape in the string": `[{"agent":"\\x${SECRET}"}]`,
+    "after the list": `[] ${SECRET}`,
+    "a repeated name": `[{"${SECRET}":1,"${SECRET}":2}]`,
+    "the value of a repeated name": `[{"agent":"${SECRET}","agent":"${SECRET}"}]`,
+    "beside half of a surrogate pair": `["${SECRET}\ud800"]`,
+  };
+  for (const [where, text] of Object.entries(texts)) refused.push([`loadTokens: ${where}`, () => loadTokens(text)]);
+
+  for (const [name, f] of refused) {
+    test(name, () => {
+      const e = thrown(f);
+      expect(e.message).toStartWith("static token");
+      expect(e.cause).toBeUndefined();
+      const all = said(e);
+      for (const secret of [SECRET, "5f0c", AGENT, H1]) expect(all).not.toContain(secret);
+    });
+  }
 });
 
 const ISSUER = "https://issuer.test";
