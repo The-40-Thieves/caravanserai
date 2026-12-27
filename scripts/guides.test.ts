@@ -166,11 +166,20 @@ describe.skipIf(!existsSync(WASM))("the server on the Bun host page", () => {
           seen.push([await call("token-of-alice"), await call("token-of-bob")]);
         }
         console.log("seen " + JSON.stringify(seen));
+        console.log("development " + server.development);
+        const { connect } = await import("node:net");
+        const socket = connect(server.port!, "127.0.0.1");
+        let answer = "";
+        socket.on("data", (bytes) => (answer += bytes));
+        const over = new Promise((done) => socket.on("close", done));
+        socket.write("GET / HTTP/1.1\\r\\nHost: a b\\r\\nConnection: close\\r\\n\\r\\n");
+        await over;
+        console.log("malformed Host " + answer.split(" ")[1]);
         server.stop(true);
         await host.close();
         process.exit(0);
       `;
-      const server = Bun.spawn([process.execPath, "-e", code], { cwd: ROOT, stdout: "pipe", stderr: "pipe", timeout: 60_000 });
+      const server = Bun.spawn([process.execPath, "-e", code], { cwd: ROOT, stdout: "pipe", stderr: "pipe", timeout: 60_000, env: { ...process.env, NODE_ENV: undefined } });
       const [exit, out, err] = await Promise.all([server.exited, new Response(server.stdout).text(), new Response(server.stderr).text()]);
       expect(err.trim()).toBe("tokens.json: not loaded, the last good list stays in force: static token list: not valid JSON, line 1");
       expect(exit).toBe(0);
@@ -182,6 +191,9 @@ describe.skipIf(!existsSync(WASM))("the server on the Bun host page", () => {
         [200, 401],
       ]);
       expect(out.match(/the new list is in force/g)).toHaveLength(3);
+      // Bun's own default is true, and then an error page shows source code.
+      expect(out).toMatch(/^development false\r?$/m);
+      expect(out).toMatch(/^malformed Host 400\r?$/m);
       // The number the page tells the reader to signal.
       expect(out).toMatch(new RegExp(`^process ID ${server.pid}\\r?$`, "m"));
     } finally {

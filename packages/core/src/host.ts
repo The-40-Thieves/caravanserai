@@ -12,6 +12,10 @@
 //                    or undone: a board next to it is never served, see
 //                    #recoverImport
 //   host.lock        held under an exclusive SQLite lock by the owning host
+// On Unix the host makes `dir` with mode 0700 and each of these files with
+// mode 0600. It does not change the mode of what was there before. The files
+// SQLite keeps beside a database (-wal, -shm, -journal) take the database's
+// mode, so beside an old store that others can read, new ones are as open.
 //
 // Transports sit on top of this: the MCP tool surface (mcp.ts, THE-1923)
 // calls send/inbox/ack/ready/getCard, the A2A projection (a2a.ts, THE-1930) calls
@@ -292,6 +296,16 @@ function writeNew(dir: string, name: string, text: string): void {
   syncDir(dir);
 }
 
+/**
+ * Make the empty file of a new database, mode 0600: left to SQLite, it would
+ * be readable by whoever the umask lets in. SQLite takes an empty file for a
+ * new database, and gives the files it keeps beside one the same mode.
+ * Refuses an existing file.
+ */
+function newDatabase(path: string): void {
+  closeSync(openSync(path, "wx", 0o600));
+}
+
 /** The default key store: one `<board>.key` file per board, mode 0600. */
 export function fileKeys(dir: string): KeyStore {
   const path = (board: string) => join(dir, `${board}.key`);
@@ -326,7 +340,13 @@ const held = new Set<string>();
 function lock(dir: string): { path: string; db: Database } {
   const path = resolve(dir, "host.lock");
   if (held.has(path)) throw new Error(`${dir} is in use by another host in this process`);
-  const db = new Database(path, { create: true, readwrite: true });
+  try {
+    newDatabase(path);
+  } catch (e) {
+    // An earlier host's, or that of one starting now: SQLite says who has the lock.
+    if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+  }
+  const db = new Database(path, { readwrite: true });
   try {
     db.run("PRAGMA busy_timeout = 0");
     db.run("PRAGMA locking_mode = EXCLUSIVE");
@@ -415,7 +435,8 @@ export class BoardHost {
    * `unavailable()`, and refused with a host error; the others still start.
    */
   static async start(options: HostOptions): Promise<BoardHost> {
-    mkdirSync(options.dir, { recursive: true });
+    // The mode goes for the parents it makes too, as for the command line's init.
+    mkdirSync(options.dir, { recursive: true, mode: 0o700 });
     const module =
       options.wasm instanceof WebAssembly.Module ? options.wasm : await WebAssembly.compile(options.wasm);
     const host = new BoardHost(options, module, lock(options.dir));
@@ -1199,7 +1220,8 @@ export class BoardHost {
       if (!seed) throw new Error(`board ${board} has no signing key`);
       key = { seed: hex(seed) };
     }
-    const db = new Database(this.#path(board), { create: fresh, readwrite: true });
+    if (fresh) newDatabase(this.#path(board));
+    const db = new Database(this.#path(board), { readwrite: true });
     try {
       db.run("PRAGMA journal_mode = WAL");
       // Receipts promise the write is stored: never trade that for speed.

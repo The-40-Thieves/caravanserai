@@ -36,7 +36,7 @@ import { closeSync, fchmodSync, fstatSync, openSync, readFileSync, rmSync, write
 import { parse, PlainJsonError } from "@caravanserai/jcs";
 import { BoardRefused, UnknownBoard, type BoardHost } from "./host";
 import { hostName, isLoopback } from "./metrics-endpoint";
-import { readBytes } from "./request";
+import { badUrl, readBytes } from "./request";
 import { HostFailure } from "./tools";
 
 type Json = Record<string, unknown>;
@@ -341,7 +341,8 @@ export function federationHandler(options: FederationEndpointOptions, now: () =>
     }
   };
   return async (req) => {
-    const url = new URL(req.url);
+    const url = URL.parse(req.url);
+    if (!url) return badUrl();
     const events = url.pathname === EVENTS_PATH;
     if (url.pathname !== FEDERATION_PATH && !events) return new Response("not found", { status: 404 });
     const method = events ? "GET" : "POST";
@@ -402,7 +403,8 @@ function eventStream(host: FederationEndpointOptions["host"], secret: string, no
 export function serveFederation(options: FederationEndpointOptions): ReturnType<typeof Bun.serve> {
   const fetch = federationHandler(options);
   // No idle timeout: the event stream stays open while the daemon reads it.
-  return Bun.serve({ hostname: options.bind ?? "127.0.0.1", port: options.port ?? 0, fetch, maxRequestBodySize: 2 * MAX_REQUEST_BYTES, idleTimeout: 0 });
+  // An error page would show source code to whoever caused it.
+  return Bun.serve({ hostname: options.bind ?? "127.0.0.1", port: options.port ?? 0, fetch, maxRequestBodySize: 2 * MAX_REQUEST_BYTES, idleTimeout: 0, development: false });
 }
 
 /**
