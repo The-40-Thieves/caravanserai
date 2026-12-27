@@ -1,0 +1,163 @@
+// The spec and the design documents, against themselves and the code: every
+// link between them must resolve, the frame protocol the spec names must be the
+// one the daemon speaks, and the schemas must be closed and open where
+// spec/v1.md section 15 says.
+
+import { describe, expect, test } from "bun:test";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+
+const ROOT = resolve(import.meta.dir, "..");
+const read = (file: string) => readFileSync(join(ROOT, file), "utf8").replaceAll("\r\n", "\n");
+
+type Schema = { [name: string]: unknown };
+const schema = (name: string) => JSON.parse(read(`spec/schemas/${name}.schema.json`)) as Schema;
+
+/** The anchors GitHub gives the headings of a page. */
+function anchors(page: string): Set<string> {
+  const prose = page.replace(/^```[\s\S]*?^```$/gm, "");
+  return new Set(
+    [...prose.matchAll(/^#+ (.+)$/gm)].map(([, heading]) =>
+      heading!
+        .toLowerCase()
+        .replace(/[^\p{L}\p{N}_ -]/gu, "")
+        .replaceAll(" ", "-"),
+    ),
+  );
+}
+
+/** The text of a section of the spec, from its heading to the next one. */
+function section(number: string): string {
+  const text = new RegExp(`^#+ ${number.replaceAll(".", "\\.")}\\.? [\\s\\S]*?(?=^#+ )`, "m").exec(read("spec/v1.md"))?.[0];
+  if (text === undefined) throw new Error(`the spec has no section ${number}`);
+  return text;
+}
+
+const PAGES = [
+  "spec/v1.md",
+  "spec/vectors/README.md",
+  ...["spec/drafts", "design"].flatMap((dir) =>
+    existsSync(join(ROOT, dir)) ? readdirSync(join(ROOT, dir)).filter((f) => f.endsWith(".md")).map((f) => `${dir}/${f}`) : [],
+  ),
+];
+
+describe("links", () => {
+  for (const page of PAGES) {
+    test(`every relative link in ${page} resolves`, () => {
+      const broken = [...read(page).matchAll(/\]\(([^)\s]+)\)/g)]
+        .map(([, target]) => target!)
+        .filter((target) => !/^[a-z]+:/.test(target))
+        .filter((target) => {
+          const [path = "", anchor] = target.split("#");
+          const file = path === "" ? page : join(dirname(page), path);
+          return !existsSync(join(ROOT, file)) || (anchor !== undefined && !anchors(read(file)).has(anchor));
+        });
+      expect(broken).toEqual([]);
+    });
+  }
+});
+
+test("section 12.5 names the protocol the daemon speaks over iroh", () => {
+  const alpn = /pub const ALPN: &\[u8\] = b"([^"]+)";/.exec(read("crates/daemon/src/federation/mod.rs"))?.[1];
+  expect(alpn).toBeDefined();
+  expect(section("12.5")).toContain(`(ALPN) \`${alpn}\``);
+});
+
+/** The first cell of each row of the table in a section of the spec. */
+function firstCells(number: string): string[] {
+  const [, , ...rows] = section(number).match(/^\|.*\|$/gm) ?? [];
+  return rows.map((row) => row.split("|")[1]!.trim());
+}
+
+/**
+ * The paths of the objects in `s` that take a member it does not name. A `$ref`
+ * is not followed: what it names is looked at where it is defined.
+ */
+function openObjects(s: Schema, path: string): string[] {
+  const below = Object.entries((s.properties ?? {}) as Record<string, Schema>).flatMap(([name, p]) => openObjects(p, `${path}/${name}`));
+  if (s.items !== undefined) below.push(...openObjects(s.items as Schema, `${path}[]`));
+  if (s.type !== "object" || s.additionalProperties === false) return below;
+  const variants = (s.oneOf ?? s.anyOf) as Schema[] | undefined;
+  if (variants !== undefined) return [...below, ...variants.flatMap((v) => openObjects(v, path))];
+  return [path, ...below];
+}
+
+describe("the schemas follow section 15", () => {
+  const inbox = (schema("tools").$defs as Record<string, Schema>).inbox_output!;
+  const envelopes = schema("envelope").oneOf as { properties: { kind: { const?: string; enum?: string[] } } }[];
+  const bodies = (schema("federation").allOf as { if: any; then: any }[]).map((c) => ({
+    type: c.if.properties.type.const as string,
+    body: c.then.properties.body as Schema,
+  }));
+
+  /** Each row of 15.1, and the objects in its schemas that are not closed. */
+  const closed: Record<string, () => string[]> = {
+    Envelope: () => envelopes.flatMap((v) => openObjects(v as Schema, v.properties.kind.const ?? "agent kinds")),
+    Receipt: () => openObjects(schema("receipt"), "receipt"),
+    "Home record": () => openObjects(schema("home-record"), "home record"),
+    // It has no schema: the test below reads the code.
+    "Move export": () => [],
+    Frame: () => [
+      ...openObjects(schema("federation"), "frame"),
+      ...bodies.flatMap(({ type, body }) => openObjects(body, `${type} body`)),
+    ],
+    "Wake event": () => openObjects(schema("wake-event"), "wake event"),
+    "A page of `inbox`": () => openObjects(inbox, "inbox"),
+    "Error codes": () => openObjects(schema("error"), "error"),
+  };
+  /**
+   * Free-form JSON (section 3.4), `details` (15.2), a body whose shape its
+   * frame's `type` decides, and what the home checks and answers, where a
+   * frame that is dropped would get no answer (section 12.5 check 1).
+   */
+  const free: Record<string, string[]> = {
+    Envelope: ["agent kinds/payload", "card.create/payload/body"],
+    Frame: ["frame/body", "forward body/envelope", "query body/args"],
+    "Error codes": ["error/details"],
+  };
+
+  test("15.1 lists what the tests here hold closed, and nothing else", () => {
+    const names = Object.keys(closed);
+    expect(firstCells("15.1").map((cell) => names.find((name) => cell.startsWith(name)) ?? cell)).toEqual(names);
+  });
+
+  for (const [name, objects] of Object.entries(closed)) {
+    test(`no object in the schema takes another member: ${name}`, () => {
+      expect(objects()).toEqual(free[name] ?? []);
+    });
+  }
+
+  test("every type of frame has a closed body", () => {
+    const types = (schema("federation").properties as { type: { enum: string[] } }).type.enum;
+    expect(bodies.map((b) => b.type).sort()).toEqual([...types].sort());
+  });
+
+  test("a query frame takes an argument the schema does not know, but none that is nested", () => {
+    const [agent] = bodies.find((b) => b.type === "query")!.body.oneOf as { properties: { args: Schema } }[];
+    expect(agent!.properties.args.additionalProperties).toEqual({ not: { type: ["object", "array"] } });
+  });
+
+  test("a move export has the members section 12.4 signs, and `sig`", () => {
+    const members = /const EXPORT_MEMBERS: \[&str; \d+\] = \[([^\]]+)\];/.exec(read("crates/core/src/home.rs"))?.[1];
+    expect(members).toBeDefined();
+    const signed = /`"caravanserai\/1 export\\n"` followed by the canonical bytes of `\{ ([^}]+) \}`/.exec(section("12.4"))?.[1];
+    expect(`${signed}, "sig"`).toBe(members!);
+  });
+
+  test("the error codes are the ones in the core", () => {
+    const { error } = schema("error").properties as { error: { enum: string[] } };
+    const table = /pub const CODES: [^=]+= \[([\s\S]*?)\n\];/.exec(read("crates/core/src/error.rs"))?.[1] ?? "";
+    expect([...error.enum].sort()).toEqual([...table.matchAll(/\("(\w+)", \d+\)/g)].map((m) => m[1]!).sort());
+  });
+
+  test("15.2 lists what may be added", () => {
+    const open = firstCells("15.2");
+    const rows = [/tool that only reads/, /optional argument/, /output of `ready`, `get_card` or `ack`/, /error's `details`/, /board ticket/];
+    expect(open).toHaveLength(rows.length);
+    rows.forEach((row, i) => expect(open[i]).toMatch(row));
+  });
+
+  test("version 1 has no co-signature schema", () => {
+    expect(readdirSync(join(ROOT, "spec/schemas")).filter((f) => f.includes("cosig"))).toEqual([]);
+  });
+});

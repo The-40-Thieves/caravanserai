@@ -1730,6 +1730,68 @@ async fn a_receipt_for_another_envelope_is_not_this_writes_receipt() {
     }
 }
 
+/// A home of a later version: what it does with a call depends on the agent.
+struct NewerHome;
+
+impl Handler for NewerHome {
+    fn request(&self, frame: Frame) -> BoxFut<'_, Option<jcs::Value>> {
+        Box::pin(async move {
+            let page = json!({"epoch": EPOCH, "cursor": 0, "items": [], "extra": 1});
+            let body = match frame.agent()? {
+                "code" => json!({"error": {"error": "new_code", "message": "m"}}),
+                "error" => json!({"error": {"error": "no_edge", "message": "m", "extra": 1}}),
+                "page" => json!({"result": page}),
+                "details" => {
+                    json!({"error": {"error": "no_edge", "message": "m", "details": {"extra": 1}}})
+                }
+                _ => return None,
+            };
+            let mut body = body;
+            body["re"] = json!(frame.id);
+            from_json(&body)
+        })
+    }
+    fn event(&self, _: Frame) -> BoxFut<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// What an agent is told in each case of spec section 15.1, rows Frame,
+/// Inbox page and Error codes, and of an open member in `details` (15.2).
+#[tokio::test]
+async fn a_dropped_request_is_unreachable_and_a_dropped_reply_is_an_internal_error() {
+    use caravanserai_daemon::federation::mcp::{IrohMcp, LocalMcp};
+    let (a, b) = pair().await;
+    let _serve = b.serve(Arc::new(NewerHome));
+    let ask = async |agent: &str, tool: &str, args: Value| {
+        let key = common::test_key();
+        let mcp = IrohMcp::new(IrohBoardApi::new(a.clone(), b.key_id(), BOARD, &key, agent));
+        mcp.message(call(1, tool, args)).await.unwrap()
+    };
+    let claim = json!({"board": BOARD, "message_id": "m1", "card_id": "T1", "generation": 1});
+    let inbox = json!({"board": BOARD});
+
+    for (tool, args) in [("claim", &claim), ("inbox", &inbox)] {
+        // The home drops the request.
+        let said = ask("silent", tool, args.clone()).await;
+        let refusal = &said["result"]["structuredContent"];
+        assert_eq!(refusal["error"], "home_unreachable", "{tool}: {said}");
+        // This machine drops the reply.
+        for agent in ["code", "error"] {
+            let said = ask(agent, tool, args.clone()).await;
+            assert_eq!(said["error"]["code"], -32603, "{tool}, {agent}: {said}");
+            assert!(said.get("result").is_none(), "{tool}, {agent}: {said}");
+        }
+        // An open member is passed on.
+        let said = ask("details", tool, args.clone()).await;
+        let refusal = &said["result"]["structuredContent"];
+        assert_eq!(refusal["error"], "no_edge", "{tool}: {said}");
+        assert_eq!(refusal["details"]["extra"], 1, "{tool}: {said}");
+    }
+    let said = ask("page", "inbox", inbox).await;
+    assert_eq!(said["error"]["code"], -32603, "{said}");
+}
+
 /// [`OneReceipt`], counting the frames it answers.
 #[derive(Default)]
 struct Counting(AtomicI64);
