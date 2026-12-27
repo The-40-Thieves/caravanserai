@@ -83,7 +83,8 @@ describe("the client setups on the connect page", () => {
       const found = strings(PARSE[language]!(text));
       expect(found.filter((s) => URL_SHOWN.test(s))).toHaveLength(1);
       expect(found.filter((s) => TOKEN.test(s))).toHaveLength(1);
-      expect(found.filter((s) => !URL_SHOWN.test(s) && !TOKEN.test(s) && !OTHER.includes(s))).toEqual([]);
+      // Only the number, as a failure prints what it is given and that may be a token.
+      expect(found.filter((s) => !URL_SHOWN.test(s) && !TOKEN.test(s) && !OTHER.includes(s)).length).toBe(0);
     });
   }
 });

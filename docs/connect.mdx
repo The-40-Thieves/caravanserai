@@ -42,22 +42,35 @@ $env:BOARD_TOKEN = (Get-Content "$HOME\.config\caravanserai\alice.token" -Raw).T
 ```
 </CodeGroup>
 
-Make every file that holds a token readable only by you, whether it is a token file or a client's config. Being inside your user profile is not enough on Windows: a file moved there can keep its old permissions, and other programs may have been given access to the folder. The last command lists who has access, and should name only you:
+Make every file that holds a token readable only by you, whether it is a token file or a client's config. Being inside your user profile is not enough on Windows: a file moved there can keep its old permissions, and other programs may have been given access to the folder. Create the file, then run this before you put the token in it:
 
 <CodeGroup>
-```bash macOS and Linux
+```bash macOS
+file="<full path of the file>"
+chmod 600 "$file" && chmod -N "$file" && ls -le "$file"
+```
+
+```bash Linux
 file="<full path of the file>"
 chmod 600 "$file" && ls -l "$file"
 ```
 
 ```powershell Windows
 $file = "<full path of the file>"
-icacls $file /inheritance:r /grant:r "${env:USERNAME}:F"
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().User
+$acl = New-Object Security.AccessControl.FileSecurity
+$acl.SetAccessRuleProtection($true, $false)
+$acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($me, "FullControl", "Allow")))
+Set-Acl -LiteralPath $file -AclObject $acl
 icacls $file
 ```
 </CodeGroup>
 
-If `icacls` still names anyone else, remove each with `icacls $file /remove "<name>"`, and list the file again.
+The last command shows who has access:
+
+- On macOS the line starts with `-rw-------`, and no numbered entries follow it. `chmod -N` removes the file's access control list, which `chmod 600` leaves in place.
+- On Linux the line starts with `-rw-------`. A `+` after it is fine: `chmod 600` also blocks the entries of an access control list.
+- On Windows `icacls` names only you. The commands replace the whole list in one step, so nobody gains access on the way.
 
 <Warning>
 Never put a token in a URL, a ticket or a file you commit. Commands that the agent runs may inherit the variable, so give the token only the edges the agent needs.
