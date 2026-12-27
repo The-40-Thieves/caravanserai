@@ -18,7 +18,7 @@ This is for a server written as in [the guide](/hosts/bun#a-minimal-server), whi
 
 With `jwks` as a URL, the host keeps the key set it fetched for up to 10 minutes:
 
-- **A new key with a new `kid`.** The first token signed with it makes the host fetch the set again, unless the last fetch was less than 30 seconds ago. Until those 30 seconds are over, the token is refused.
+- **A new key with a new `kid`.** If the set the host keeps already has the key, its tokens are good at once. If not, the first token signed with it makes the host fetch the set again, unless the last fetch was less than 30 seconds ago. Until those 30 seconds are over, the token is refused.
 - **A new key with a `kid` you used before, or tokens without a `kid`.** The host may go on checking with the old key, and refuse the new tokens, until the set is 10 minutes old.
 - **A removed key.** Its tokens are good until the host fetches the set again, 10 minutes at most.
 
