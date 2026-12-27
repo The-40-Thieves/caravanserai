@@ -61,12 +61,13 @@ describe.skipIf(!existsSync(WASM))("the workflow guide", () => {
     // A block with no title, or another language, would be skipped unseen.
     expect(blocks).toHaveLength(page.match(/^```\w/gm)!.length);
 
-    const dir = mkdtempSync(join(tmpdir(), "caravanserai-guide-"));
     let now = Date.now();
     const config = loadConfig(blocks.shift()!.json);
-    // The page's own policy, under the default limits.
-    const host = await BoardHost.start({ dir, wasm: readFileSync(WASM), policy: () => standalonePolicy(config, { now: () => now }) });
+    const dir = mkdtempSync(join(tmpdir(), "caravanserai-guide-"));
+    let host: BoardHost | undefined;
     try {
+      // The page's own policy, under the default limits.
+      host = await BoardHost.start({ dir, wasm: readFileSync(WASM), policy: () => standalonePolicy(config, { now: () => now }) });
       // What the page writes for the board and an epoch, and what they are here.
       const actual: Record<string, string> = { "01JF3Q2Z8X5V7W9Y0A1B2C3D4E": (await host.create()).board };
       const parse = (json: string) => JSON.parse(json.replace(/[0-9A-HJKMNP-TV-Z]{26}/g, (id) => actual[id] ?? id));
@@ -89,7 +90,7 @@ describe.skipIf(!existsSync(WASM))("the workflow guide", () => {
       }
       expect(calls).toBeGreaterThan(20);
     } finally {
-      await host.close();
+      await host?.close();
       rmSync(dir, { recursive: true, force: true });
     }
   }, 60_000);
