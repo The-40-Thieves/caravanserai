@@ -10,11 +10,11 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { afterEach, describe, expect, spyOn, setDefaultTimeout, test } from "bun:test";
 import { chmodSync, closeSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import type { IncomingMessage } from "node:http";
 import { createServer } from "node:net";
 import { join } from "node:path";
-import { PassThrough, Writable } from "node:stream";
+import { PassThrough, type Readable, Writable } from "node:stream";
 import ts from "typescript";
 import { bridge, MAX_CANCEL_BYTES, MAX_ECHO_BYTES, MAX_ID_BYTES, MAX_MESSAGE_BYTES, MAX_OPEN, MAX_QUEUED, MAX_QUEUED_BYTES, MAX_UNREAD_BYTES, Unread } from "../src/stdio/bridge";
 import { eventsOf } from "../src/stdio/http";
@@ -46,6 +46,27 @@ interface Options {
   args?: string[];
   env?: Record<string, string>;
   runtime?: string;
+}
+
+/** The command with a stderr that nobody reads. */
+function unheard(runtime: string, url: string): ChildProcess & { stdin: Writable; stdout: Readable } {
+  const env = { ...process.env, BOARD_TOKEN: TOKEN };
+  if (process.platform === "win32") {
+    const child = spawn(runtime, [MAIN, url], { env, stdio: ["pipe", "pipe", "pipe"] });
+    opened.push(() => child.kill("SIGKILL"));
+    child.stderr.pause();
+    return child;
+  }
+  // A pipe of the system's own size: on macOS one of Bun's holds 512 KiB, more
+  // than these tests write. Open for both, it waits for no reader and never
+  // closes.
+  const path = join(scratch(), "stderr");
+  expect(Bun.spawnSync(["mkfifo", path]).exitCode).toBe(0);
+  const pipe = openSync(path, "r+");
+  const child = spawn(runtime, [MAIN, url], { env, stdio: ["pipe", "pipe", pipe] }) as ReturnType<typeof unheard>;
+  closeSync(pipe);
+  opened.push(() => child.kill("SIGKILL"));
+  return child;
 }
 
 /** A bridge to `url` with its pipes in the test's hands. */
@@ -865,9 +886,7 @@ describe("a client that does not read", () => {
   for (const [name, runtime] of RUNTIMES) {
     test(`of stderr still gets every answer, and the command ends, run by ${name}`, async () => {
       const { url } = fake(() => new Response("", { status: 500 }));
-      const child = spawn(runtime, [MAIN, url], { env: { ...process.env, BOARD_TOKEN: TOKEN }, stdio: ["pipe", "pipe", "pipe"] });
-      opened.push(() => child.kill("SIGKILL"));
-      child.stderr.pause();
+      const child = unheard(runtime, url);
       let answers = 0;
       child.stdout.on("data", (chunk: Buffer) => {
         for (const byte of chunk) if (byte === 0x0a) answers++;
@@ -1347,9 +1366,7 @@ describe("the end of the bridge", () => {
   for (const [name, runtime] of RUNTIMES) {
     test.skipIf(process.platform === "win32")(`sends no call after a signal, also while the client does not read stderr, run by ${name}`, async () => {
       const { url, seen } = fake((s) => (s.message.method === "fail" ? new Response("", { status: 500 }) : new Promise<Response>(() => {})));
-      const child = spawn(runtime, [MAIN, url], { env: { ...process.env, BOARD_TOKEN: TOKEN }, stdio: ["pipe", "pipe", "pipe"] });
-      opened.push(() => child.kill("SIGKILL"));
-      child.stderr.pause();
+      const child = unheard(runtime, url);
       child.stdin.on("error", () => {});
       const send = (messages: unknown[]) => void child.stdin.write(messages.map((m) => `${JSON.stringify(m)}\n`).join(""));
       let answers = 0;
