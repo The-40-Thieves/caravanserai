@@ -242,11 +242,16 @@ impl ProcessGroup {
         // The program is reaped.
         let mut group = group_after(sent, true);
         let deadline = std::time::Instant::now() + UNREACHED_WAIT;
-        while group == Ok(Group::Unreached) && std::time::Instant::now() < deadline {
+        while group == Ok(Group::Unreached) {
+            // The last look starts at the deadline or later, so a group that
+            // goes while this sleeps is still seen gone.
+            let last = std::time::Instant::now() >= deadline;
             // Only Gone is good news now: SIGKILL did not reach whatever a
             // later look can reach.
             if signal(None) == Err(Errno::ESRCH) {
                 group = Ok(Group::Gone);
+            } else if last {
+                break;
             } else {
                 tokio::time::sleep(GROUP_POLL).await;
             }
@@ -331,14 +336,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn ending_a_group_that_already_exited_is_not_an_error() {
-        let mut child = tokio::process::Command::new("true")
-            .process_group(0)
-            .spawn()
-            .unwrap();
+        // As a run dropped right after the program ended would find it.
+        let mut child = exited().await;
         let pid = child.id().unwrap();
-        // Let it exit without reaping it, as a run dropped right after the
-        // program ended would.
-        tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(end_group_briefly(pid, &mut child), Ok(()));
     }
 
@@ -379,13 +379,37 @@ mod tests {
         }
     }
 
+    /// Wait until `child` has exited, without reaping it: `ps` then shows a
+    /// zombie. `waitid` with `WNOWAIT` would do, but nix does not have it on
+    /// macOS, and calling libc needs unsafe code, which this crate forbids.
+    async fn wait_for_exit(child: &tokio::process::Child) {
+        let pid = child.id().unwrap().to_string();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let ps = tokio::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid])
+                .output()
+                .await
+                .unwrap();
+            let stat = String::from_utf8_lossy(&ps.stdout);
+            if stat.trim_start().starts_with('Z') {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the program did not exit, its state is {stat:?}"
+            );
+            tokio::time::sleep(GROUP_POLL).await;
+        }
+    }
+
     /// A program that has exited and is not reaped.
     async fn exited() -> tokio::process::Child {
         let child = tokio::process::Command::new("true")
             .process_group(0)
             .spawn()
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        wait_for_exit(&child).await;
         child
     }
 
@@ -434,6 +458,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_killed_group_is_looked_at_once_more_after_the_wait() {
+        let killpg = Killpg::answering(&[EPERM, EPERM, ESRCH]);
+        let mut group = ProcessGroup::new(exited().await);
+        let ended = group
+            .kill_group(|s| {
+                // The first look takes the whole wait.
+                if s.is_none() && killpg.answers.borrow().len() == 2 {
+                    std::thread::sleep(UNREACHED_WAIT);
+                }
+                killpg.signal(s)
+            })
+            .await;
+        assert_eq!(ended, Ok(()));
+    }
+
+    #[tokio::test]
     async fn killing_a_group_that_stays_unreachable_is_an_error() {
         let killpg = Killpg::answering(&[EPERM]);
         let mut group = ProcessGroup::new(running());
@@ -460,7 +500,7 @@ mod tests {
         let mut up = [0; 3];
         out.read_exact(&mut up).await.unwrap();
         assert_eq!(&up, b"up\n");
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        wait_for_exit(&child).await;
         (child, out)
     }
 
