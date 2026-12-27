@@ -29,6 +29,7 @@
 //   const wake = wakeHandler({ host, authenticate: check }); // @caravanserai/core/wake
 //   Bun.serve({
 //     maxRequestBodySize: 2 * MAX_BODY_BYTES,              // @caravanserai/core/mcp
+//     development: false, // an error page would show source code to whoever caused it
 //     websocket: wake.websocket,
 //     async fetch(req, server) {
 //       const r = await wake.fetch(req, server); // the partyline wake stream

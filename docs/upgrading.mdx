@@ -40,6 +40,7 @@ The new [`get_card`](/reference/tools#get_card) tool shows a card's `body` to it
 - `BoardHost.move()` on a host with a `signer` needs `to`, the new home's import key, or `maxExportBytes`, a number or `null`.
 - `a2aHandler` needs a `locator` when it has a `cardSigner`.
 - The MCP and A2A handlers read at most 4 MiB of a request body, and the MCP handler at most 512 KiB of one sent without a token. Set `Bun.serve`'s `maxRequestBodySize` to `2 * MAX_BODY_BYTES`, so that a client gets the `too_large` answer.
+- Set `development: false` in `Bun.serve` too, as the [guide's server](/hosts/bun#a-minimal-server) does. Bun's default error page shows source code.
 - Give each `KeyStore` one host only.
 - On Unix the host now makes its `dir` with mode `0700` and new files in it with mode `0600`. A directory and files that an older build made keep the modes they have, and with a usual umask every user of the machine can read them. To make them private, run this with your `dir` in place of `boards`:
 

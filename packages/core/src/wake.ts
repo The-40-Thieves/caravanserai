@@ -12,6 +12,7 @@
 //
 //   const wake = wakeHandler({ host, authenticate });
 //   Bun.serve({
+//     development: false, // an error page would show source code to whoever caused it
 //     websocket: wake.websocket,
 //     async fetch(req, server) {
 //       const r = await wake.fetch(req, server);

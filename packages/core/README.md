@@ -47,6 +47,7 @@ const a2a = a2aHandler({ host, authenticate, locator });
 const mcp = mcpHandler({ host, authenticate });
 Bun.serve({
   maxRequestBodySize: 2 * MAX_BODY_BYTES, // from @caravanserai/core/mcp; Bun's default is 128 MiB
+  development: false, // an error page would show source code to whoever caused it
   websocket: wake.websocket,
   async fetch(req, server) {
     const r = await wake.fetch(req, server);

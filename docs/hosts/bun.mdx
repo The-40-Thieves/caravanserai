@@ -126,6 +126,7 @@ Bun.serve({
   hostname: "127.0.0.1",
   port: 8787,
   maxRequestBodySize: 2 * MAX_BODY_BYTES, // Bun's default is 128 MiB
+  development: false, // an error page would show source code to whoever caused it
   websocket: wake.websocket,
   async fetch(req, server) {
     const r = await wake.fetch(req, server); // the partyline wake stream
