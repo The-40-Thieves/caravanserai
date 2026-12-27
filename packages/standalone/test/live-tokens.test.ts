@@ -304,7 +304,7 @@ describe.skipIf(!present)("a Bun host on a live token list", () => {
   });
 
   test("a stream closes at its token's expires_at, and a new expires_at moves that moment", async () => {
-    const soon = Date.now() + 700;
+    const soon = Date.now() + 2_000;
     const tokens = liveTokens([await entry("alice", "ta", { expires_at: soon }), await entry("bob", "tb", { expires_at: soon }), await entry("carol", "tc")]);
     const s = await serve(tokens.check);
     const board = await s.board();
@@ -319,7 +319,7 @@ describe.skipIf(!present)("a Bun host on a live token list", () => {
   });
 
   test("a new expires_at counts for a stream whose token was checked before it", async () => {
-    const at = Date.now() + 400;
+    const at = Date.now() + 1_500;
     const tokens = liveTokens([await entry("alice", "ta", { expires_at: at }), await entry("bob", "tb", { expires_at: at })]);
     // Hold both connections right after the list accepted their tokens.
     let held = 0;

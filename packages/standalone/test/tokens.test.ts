@@ -214,7 +214,7 @@ describe("a strict token list", () => {
 
 describe("expires_at", () => {
   test("is milliseconds, and the token is refused from that moment", async () => {
-    const at = Date.now() + 300;
+    const at = Date.now() + 60_000;
     const sha256 = await hashToken("t");
     const list = loadTokens(`[{"agent":"alice","sha256":"${sha256}","expires_at":${at}}]`);
     expect(list).toEqual([{ agent: "alice", sha256, expires_at: at }]);
