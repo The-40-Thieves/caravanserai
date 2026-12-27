@@ -13,7 +13,8 @@ import { isLoopback } from "./target.ts";
 /** The most characters read of an answer, far more than any answer of a board. */
 const MAX_ANSWER = 32 * 1024 * 1024;
 
-const direct = { http: new HttpAgent({ keepAlive: false }), https: new HttpsAgent({ keepAlive: false }) };
+/** With no proxy to use: newer versions of Node give the environment's to an agent that says nothing about it. */
+const direct = { http: new HttpAgent({ keepAlive: false, proxyEnv: {} }), https: new HttpsAgent({ keepAlive: false, proxyEnv: {} }) };
 /** An https call to another machine may use a proxy, which sees only the host name, as the daemon's may. */
 const proxied = new HttpsAgent({ keepAlive: false, proxyEnv: process.env });
 

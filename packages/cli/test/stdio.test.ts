@@ -18,7 +18,8 @@ import ts from "typescript";
 import { bridge, MAX_MESSAGE_BYTES, MAX_OPEN, MAX_QUEUED, MAX_QUEUED_BYTES } from "../src/stdio/bridge";
 import { eventsOf } from "../src/stdio/http";
 import { boardUrl } from "../src/stdio/target";
-import { built, cleanUp, NODE, scratch } from "./run";
+import { NODE, NODE_PROXIES } from "./node";
+import { built, cleanUp, scratch } from "./run";
 
 // Each test starts a process or two, which takes seconds on a busy machine.
 setDefaultTimeout(120_000);
@@ -499,6 +500,36 @@ describe("while as many calls are under way as may be", () => {
     });
   }
 
+  test("the board hears of a call that is canceled, also when no more messages can wait", async () => {
+    const { url, seen } = hanging();
+    const b = here(url);
+    b.send(...hung);
+    await until(() => seen.length === MAX_OPEN);
+    b.send(...range(1000, 1000 + MAX_QUEUED).map((id) => request(id)), cancelled(0), cancelled(1));
+    await until(() => b.got.length === MAX_QUEUED);
+    const told = seen.flatMap((s, at) => (s.message.method === "notifications/cancelled" ? [[s.message.params.requestId, at < MAX_OPEN + 4]] : []));
+    expect(told.sort()).toEqual([
+      [0, true],
+      [1, true],
+    ]);
+    expect(b.log).toEqual([]);
+    await b.end();
+  });
+
+  test("only a notification cancels a call", async () => {
+    const { url, seen } = hanging();
+    const b = here(url);
+    b.send(...hung);
+    await until(() => seen.length === MAX_OPEN);
+    b.send(request("waits"), { ...cancelled("waits"), id: "asks" }, { ...cancelled("waits"), jsonrpc: "1.0" }, { ...cancelled(1), id: "asks too" }, cancelled(0));
+    await until(() => b.got.length === 3);
+    expect(ids(b.got).sort()).toEqual(["asks", "asks too", "waits"]);
+    expect(seen.filter((s) => s.message.method === "notifications/cancelled")).toHaveLength(4);
+    await b.end();
+    expect(ids(b.got)).toContain(1);
+    expect(ids(b.got)).not.toContain(0);
+  });
+
   test("the others go out in the order they came in", async () => {
     const { url, seen, release } = hanging();
     const b = here(url);
@@ -579,6 +610,26 @@ test("a client that reads no refusals is not read from without end either", asyn
   expect(lines).toBe(100);
 });
 
+test("the refusal of one large batch waits for the client as well", async () => {
+  const output = new PassThrough();
+  const count = 400_000;
+  const line = Buffer.from(`[${Array.from({ length: count }, (_, id) => `{"method":"","id":${id}}`).join()}]\n`);
+  async function* input() {
+    yield line;
+  }
+  const token = { remedy: "", read: () => TOKEN, again: () => undefined };
+  const over = bridge({ url: new URL("http://127.0.0.1:1/mcp"), bearer: TOKEN, token, input: input(), output, log: () => {} });
+  await Bun.sleep(1_000);
+  expect(output.writableLength).toBeGreaterThan(MAX_QUEUED_BYTES / 2);
+  expect(output.writableLength).toBeLessThan(MAX_QUEUED_BYTES * 1.1);
+  let lines = 0;
+  output.on("data", (chunk: Buffer) => {
+    for (const byte of chunk) if (byte === 0x0a) lines++;
+  });
+  await over;
+  expect(lines).toBe(count);
+});
+
 describe("an answer that comes as an event stream", () => {
   const stream = (...parts: string[]) => {
     const body = new ReadableStream({
@@ -629,6 +680,60 @@ describe("an answer that comes as an event stream", () => {
     expect(await b.next()).toEqual(answer);
     expect(await b.end()).toEqual({ code: 0, rest: [], err: "" });
   }, 20_000);
+
+  /** The bridge in this process, with a client that reads only when told to. */
+  function unread(answer: () => Response, idleMs?: number) {
+    const { url, seen } = fake((s) => (s.message.id === undefined ? new Response(null, { status: 202 }) : answer()));
+    const input = new PassThrough();
+    const output = new PassThrough({ highWaterMark: 1 });
+    const token = { remedy: "", read: () => TOKEN, again: () => undefined };
+    const over = bridge({ url: new URL(url), bearer: TOKEN, token, input, output, log: () => {}, idleMs });
+    return {
+      send: (message: unknown) => void input.write(`${JSON.stringify(message)}\n`),
+      async sent(count: number) {
+        while (seen.length < count) await Bun.sleep(10);
+        await Bun.sleep(800);
+      },
+      async read() {
+        let text = "";
+        output.on("data", (chunk) => (text += chunk));
+        const all = new Promise((r) => output.on("end", r));
+        input.end();
+        await over;
+        output.end();
+        await all;
+        return text.trimEnd().split("\n").map((l) => JSON.parse(l) as Json);
+      },
+    };
+  }
+  const before = `data: ${JSON.stringify(progress)}\n\n`;
+  const last = `data: ${JSON.stringify({ jsonrpc: "2.0", id: 1, result: {} })}\n\n`;
+
+  test("does not go to a client that canceled the call while it was slow to read", async () => {
+    const b = unread(() => stream(before + last));
+    b.send(request(1));
+    await b.sent(1);
+    b.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 1 } });
+    await b.sent(2);
+    expect(await b.read()).toEqual([progress]);
+  });
+
+  test("still goes to a client that was slow to read for longer than the board may be silent", async () => {
+    const b = unread(() => {
+      const body = new ReadableStream({
+        async start(c) {
+          c.enqueue(new TextEncoder().encode(before));
+          await Bun.sleep(500);
+          c.enqueue(new TextEncoder().encode(last));
+          c.close();
+        },
+      });
+      return new Response(body, { headers: { "content-type": "text/event-stream" } });
+    }, 200);
+    b.send(request(1));
+    await b.sent(1);
+    expect(await b.read()).toEqual([progress, { jsonrpc: "2.0", id: 1, result: {} }]);
+  });
 
   test("and ends without the answer is an error", async () => {
     const { url, seen } = fake(() => stream(`data: ${JSON.stringify(progress)}\n\n`, 'data: {"jsonrpc":"2.0","id":1,"result":{}}'));
@@ -751,6 +856,8 @@ describe("what goes wrong becomes an error that says what to do", () => {
       () => json({ jsonrpc: "2.0", id: "other", result: {} }),
       () => json({ jsonrpc: "2.0", result: {} }),
       () => json({ jsonrpc: "2.0", id: "call" }),
+      () => json({ jsonrpc: "2.0", id: "call", result: null }),
+      () => json({ jsonrpc: "2.0", id: "call", result: "done" }),
       () => json([{ jsonrpc: "2.0", id: "call", result: {} }]),
       () => json(null),
     ]) {
@@ -846,6 +953,8 @@ test("the proxy the environment names is for an https board on another machine o
     expect(await secure.next()).toMatchObject({ id: 1, error: {} });
     expect(proxied).toEqual([]);
 
+    // An older Node would go to the network.
+    if (runtime === NODE && !NODE_PROXIES) continue;
     const away = start("https://boards.example.com/mcp", { runtime, env });
     await away.send(request(1));
     expect((await away.next()).error.message).toContain("Nothing was sent");
@@ -869,6 +978,15 @@ describe("the end of the bridge", () => {
         [1, 3_000_000],
         [2, 3_000_000],
       ]);
+    });
+
+    test(`comes after every line for stderr, run by ${name}`, async () => {
+      const { url } = fake(() => new Response("", { status: 500 }));
+      const b = start(url, { runtime });
+      await b.send(...Array.from({ length: 200 }, (_, id) => request(id)));
+      const { code, rest, err } = await b.end();
+      expect([code, rest.length]).toEqual([0, 200]);
+      expect(err.trimEnd().split("\n")).toHaveLength(200);
     });
 
     test(`is quiet when the client closes its output, run by ${name}`, async () => {

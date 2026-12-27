@@ -336,7 +336,7 @@ Any other client works if it speaks Streamable HTTP and can send an `Authorizati
 
 Some clients take only a command to start on this machine. Claude Desktop's config file is one example, and it reaches a board on a loopback address or a private network, which a custom connector does not. Give such a client [`caravanserai-stdio`](/cli#caravanserai-stdio), which passes its messages on to the board. Where one of the setups above works, use that in its place.
 
-The command is not published yet and runs from a clone of the repository, with [Node](https://nodejs.org) 22.18 or newer. For Claude Desktop, open **Settings > Developer > Edit Config**, add this, then quit the app and start it again:
+The command is not published yet and runs from a clone of the repository, with [Node](https://nodejs.org) 22.18 or newer (in version 23, from 23.6). For Claude Desktop, open **Settings > Developer > Edit Config**, add this, then quit the app and start it again:
 
 ```json claude_desktop_config.json
 {

@@ -5,11 +5,12 @@ type Json = Record<string, unknown>;
 
 export const isObject = (value: unknown): value is Json => value !== null && typeof value === "object" && !Array.isArray(value);
 
-/** For every call that the board may have. */
-const REPEAT = "If the call was a write, the board may have made it all the same. Repeat it just as it is, with the same message_id, and it is never made twice";
+/** For every call that the board may have. An ack is the one write without a message_id, and is refused once another ack has gone further. */
+const REPEAT =
+  "If the call was a write, the board may have made it all the same. Repeat it just as it is, with the same message_id if it has one, and it is never made twice. If a repeated ack is refused, read the inbox again";
 
 export class Failure extends Error {
-  /** What went wrong, in words of the bridge's own: the log gets it, so nothing a server sent may be in it. */
+  /** What went wrong, in words of the bridge's own: the log gets it and not the message, so nothing a server sent may be in it. */
   readonly summary: string;
   /** The `data` of the JSON-RPC error. */
   readonly data: Json;

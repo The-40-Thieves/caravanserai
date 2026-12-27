@@ -23,7 +23,7 @@ import { parse as parseArgs } from "../packages/cli/src/args";
 import { STARTER_POLICY } from "../packages/cli/src/commands/init";
 import { COMMANDS } from "../packages/cli/src/main";
 import { parseSettings } from "../packages/cli/src/setup";
-import { NODE } from "../packages/cli/test/run";
+import { NODE } from "../packages/cli/test/node";
 
 const ROOT = resolve(import.meta.dir, "..");
 

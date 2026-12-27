@@ -3,12 +3,13 @@
 // the connection to a board that is served elsewhere. It opens no board, so
 // any number of them can run against one.
 //
-// stdout has protocol messages only, and everything else goes to stderr. The
-// exit codes are those of the caravanserai command. It imports node: modules
-// and its own files alone, and runs on Bun and on Node 22.18 or newer.
+// While it serves a client, stdout has protocol messages only, and everything
+// else goes to stderr. The exit codes are those of the caravanserai command. It
+// imports node: modules and its own files alone, and runs on Bun and on Node
+// 22.18 or newer, but not on Node 23 before 23.6.
 
 import { parseArgs } from "node:util";
-import { bridge } from "./bridge.ts";
+import { bridge, within } from "./bridge.ts";
 import { boardUrl, fromEnv, fromFile, type TokenSource } from "./target.ts";
 
 const DEFAULT_ENV = "BOARD_TOKEN";
@@ -81,8 +82,10 @@ function read(argv: string[]): { url: URL; token: TokenSource } | "help" {
   return { url, token: file === undefined ? fromEnv(env ?? DEFAULT_ENV) : fromFile(file) };
 }
 
-/** Write one line to stderr. Resolves when it is out. */
-const say = (line: string) => new Promise<void>((done) => process.stderr.write(`caravanserai-stdio: ${line}\n`, () => done()));
+/** Resolves when every line so far is out on stderr. */
+let said = Promise.resolve();
+/** Write one line to stderr. */
+const say = (line: string) => void (said = new Promise((done) => process.stderr.write(`caravanserai-stdio: ${line}\n`, () => done())));
 
 // The client may have closed stderr, and the bridge goes on without it. Without stdout there is nobody to answer.
 process.stderr.on("error", () => {});
@@ -102,11 +105,13 @@ try {
     } catch (e) {
       throw new Refused(reason(e), 1);
     }
-    await bridge({ ...args, bearer, input: process.stdin, output: process.stdout, log: (line) => void say(line) });
+    await bridge({ ...args, bearer, input: process.stdin, output: process.stdout, log: say });
   }
 } catch (e) {
   if (!(e instanceof Refused)) throw e;
   code = e.code;
-  await say(e.message);
+  say(e.message);
 }
+// A client that does not read stderr does not keep the command.
+await within(1_000, said);
 process.exit(code);

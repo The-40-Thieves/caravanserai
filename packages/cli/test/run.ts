@@ -11,14 +11,6 @@ const MAIN = join(import.meta.dir, "..", "src", "main.ts");
 export const built = existsSync(wasmUrl);
 if (!built && process.env.CI) throw new Error(`wasm module missing at ${wasmUrl.pathname}`);
 
-/** Node, when there is one here that runs TypeScript source. */
-export const NODE = (() => {
-  const path = Bun.which("node");
-  if (!path) return undefined;
-  const [major, minor] = Bun.spawnSync([path, "--version"]).stdout.toString().slice(1).split(".").map(Number);
-  return major! > 22 || (major === 22 && minor! >= 18) ? path : undefined;
-})();
-
 /** How long one start of the command may take on a busy machine. */
 const START_MS = 60_000;
 
