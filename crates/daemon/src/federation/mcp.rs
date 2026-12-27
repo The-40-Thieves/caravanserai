@@ -467,6 +467,12 @@ impl IrohMcp {
         {
             return bad_request("limit", "limit must be an integer from 1 to 200");
         }
+        // Checked here too: the home drops a frame that is too long, and would
+        // leave this call without its bad_request. Before the board, as the
+        // HTTP tools do it.
+        if name == "get_card" && !args["card_id"].as_str().is_some_and(is_id) {
+            return bad_request("card_id", "card_id is not a card ID");
+        }
         let board = args.get("board").and_then(Value::as_str).unwrap_or("");
         if name != "send" && board != self.api.board() {
             return self.wrong_board(board);
@@ -495,11 +501,6 @@ impl IrohMcp {
             "inbox" => self.inbox(pick(args, &["limit"])).await,
             "ready" => self.query(QueryTool::Ready, pick(args, &["limit"])).await,
             "get_card" => {
-                // Checked here too: the home drops a frame that is too long,
-                // and would leave this call without its bad_request.
-                if !args["card_id"].as_str().is_some_and(is_id) {
-                    return bad_request("card_id", "card_id is not a card ID");
-                }
                 self.query(QueryTool::GetCard, pick(args, &["card_id"]))
                     .await
             }

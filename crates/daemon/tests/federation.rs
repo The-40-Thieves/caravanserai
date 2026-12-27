@@ -933,6 +933,14 @@ async fn an_acp_session_reaches_an_iroh_home_through_the_proxy() {
     let result = &wrong.unwrap()["result"];
     assert_eq!(result["isError"], true);
     assert_eq!(result["structuredContent"]["error"], "wrong_board");
+    // A bad card ID comes before the board, as it does at the HTTP tools.
+    for (card_id, error) in [("a b", "bad_request"), ("T1", "wrong_board")] {
+        let args = json!({"board": other, "card_id": card_id});
+        let (_, refused) = rpc(&url, &auth, call(10, "get_card", args)).await;
+        let result = &refused.unwrap()["result"];
+        assert_eq!(result["isError"], true);
+        assert_eq!(result["structuredContent"]["error"], error);
+    }
     // A missing argument is a bad_request with its path.
     let (_, bad) = rpc(
         &url,

@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { BoardHost } from "../src/host";
 import text from "../../../spec/tool-text.json";
 import { mcpHandler } from "../src/mcp";
-import { callTool, serverInstructions, TOOL_DEFINITIONS, TOOL_NAMES, type ToolHost } from "../src/tools";
+import { callTool, onlyBoards, serverInstructions, TOOL_DEFINITIONS, TOOL_NAMES, type ToolHost } from "../src/tools";
 
 const WASM = new URL(
   "../../../target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm",
@@ -327,6 +327,14 @@ describe("tool layer", () => {
     expect(asked).toEqual([]);
     for (const card_id of ["x".repeat(128), "a.b_c:d-1"]) await callTool(host, "bob", "get_card", { board: "B", card_id });
     expect(asked).toEqual(["x".repeat(128), "a.b_c:d-1"]);
+    // A bad ID comes before a board this handler does not serve, as at the daemon.
+    for (const [card_id, error] of [["a b", "bad_request"], ["T1", "wrong_board"]]) {
+      expect(await callTool(onlyBoards(host, ["A"]), "bob", "get_card", { board: "B", card_id })).toMatchObject({
+        isError: true,
+        structuredContent: { error },
+      });
+    }
+    expect(asked).toHaveLength(2);
   });
 
   test("a host failure throws instead of posing as a refusal", async () => {
