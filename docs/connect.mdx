@@ -42,21 +42,22 @@ $env:BOARD_TOKEN = (Get-Content "$HOME\.config\caravanserai\alice.token" -Raw).T
 ```
 </CodeGroup>
 
-Make every file that holds a token readable only by you. Being inside your user profile is not enough on Windows: a file moved there can keep its old permissions, and other programs may have been given access to the folder. The last command lists who has access, and should name only you:
+Make every file that holds a token readable only by you, whether it is a token file or a client's config. Being inside your user profile is not enough on Windows: a file moved there can keep its old permissions, and other programs may have been given access to the folder. The last command lists who has access, and should name only you:
 
 <CodeGroup>
 ```bash macOS and Linux
-chmod 600 ~/.config/caravanserai/alice.token
-ls -l ~/.config/caravanserai/alice.token
+chmod 600 <file>
+ls -l <file>
 ```
 
 ```powershell Windows
-$file = "$HOME\.config\caravanserai\alice.token"
-icacls $file /reset
+$file = "<full path of the file>"
 icacls $file /inheritance:r /grant:r "${env:USERNAME}:F"
 icacls $file
 ```
 </CodeGroup>
+
+If `icacls` still names anyone else, remove each with `icacls $file /remove "<name>"`, and list the file again.
 
 <Warning>
 Never put a token in a URL, a ticket or a file you commit. Commands that the agent runs may inherit the variable, so give the token only the edges the agent needs.
