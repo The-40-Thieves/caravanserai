@@ -47,9 +47,11 @@ describe.skipIf(!present)("conformance: bun host", () => {
     };
   });
 
+  // Every case leaves a board or more, and a Windows runner on CI can take over
+  // the usual 5 seconds to close the stores of them all.
   afterAll(async () => {
     for (const h of [a, b]) await h?.close();
-  });
+  }, 30_000);
 
   // The suite reports a case whose hook is missing as skipped, for drivers
   // that cannot offer it. This one can: nothing here may go unchecked.

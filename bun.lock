@@ -19,6 +19,7 @@
       "version": "0.1.0",
       "bin": {
         "caravanserai": "./src/main.ts",
+        "caravanserai-stdio": "./src/stdio/main.ts",
       },
       "dependencies": {
         "@caravanserai/core": "workspace:*",
