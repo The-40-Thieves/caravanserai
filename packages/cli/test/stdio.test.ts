@@ -327,20 +327,52 @@ describe("messages", () => {
     const b = start(url);
     const last = Number.MAX_SAFE_INTEGER;
     await b.send(request(last), request(-last));
-    // As text, as JavaScript has no number for the second one.
-    for (const id of ["9007199254740992", "9007199254740993", "-9007199254740992", "1.5", "1e300"]) {
+    // As text, as JavaScript has no number for some of them.
+    for (const id of ["9007199254740992", "9007199254740993", "-9007199254740992", "1.5", "1e300", "1e-7", "1.00000000000000001", "9007199254740991.1"]) {
       await b.write(`{"jsonrpc":"2.0","id":${id},"method":"ping"}\n`);
-      const refused = await b.next();
-      expect(refused.error).toMatchObject({ code: -32600, message: expect.stringContaining(`the id is not a whole number from -${last} to ${last}`) });
-      // The one that was read is not always the one that was sent.
-      expect(refused.id ?? null).toBeNull();
+      const refused = (await b.line())!;
+      expect(JSON.parse(refused).error).toMatchObject({ code: -32600, message: expect.stringContaining(`the id is not a whole number from -${last} to ${last}`) });
+      expect(refused).toContain(`"id":${id},`);
     }
-    await b.write('{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":9007199254740993}}\n');
+    // This one is `last` once it is parsed.
+    await b.write('{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":9007199254740991.1}}\n');
     while (seen.length < 3) await Bun.sleep(5);
     answer();
     expect([(await b.next()).id, (await b.next()).id].sort((x, y) => x - y)).toEqual([-last, last]);
     expect(seen.filter((s) => s.message.id !== undefined)).toHaveLength(2);
     expect(await b.end()).toMatchObject({ code: 0, rest: [] });
+  }, 20_000);
+
+  test("may have a whole number as id however it is written", async () => {
+    const { url } = fake((s) => ok(s));
+    const b = start(url);
+    for (const [text, id] of [["5.0", 5], ["6e0", 6], ["70.00e-1", 7], ["0.8E+1", 8], ["-0.0", 0], ["9007199254740991.0", Number.MAX_SAFE_INTEGER]] as const) {
+      await b.write(`{"jsonrpc":"2.0","id":${text},"method":"ping"}\n`);
+      expect(await b.next()).toEqual({ jsonrpc: "2.0", id, result: {} });
+    }
+    expect(await b.end()).toMatchObject({ code: 0, rest: [] });
+  }, 20_000);
+
+  test("reach the board however deep they are nested", async () => {
+    const { url, seen } = fake((s) => ok(s));
+    const b = start(url);
+    const text = `{"jsonrpc":"2.0","id":1,"method":"ping","params":{"n":1.5,"deep":${"[".repeat(20_000)}${"]".repeat(20_000)}}}`;
+    await b.write(`${text}\n`);
+    expect(await b.next()).toEqual({ jsonrpc: "2.0", id: 1, result: {} });
+    expect(seen[0]!.text === text).toBe(true);
+    expect(await b.end()).toMatchObject({ code: 0, rest: [] });
+  }, 20_000);
+
+  test("in a batch are refused one by one, also when the id is none", async () => {
+    const { url, seen } = fake((s) => ok(s));
+    const b = start(url);
+    const ids = ["1", "9007199254740993", "null", '"two"'];
+    await b.write(`[{"jsonrpc":"2.0","method":"note"},${ids.map((id) => `{"jsonrpc":"2.0","id":${id},"method":"ping"}`).join()}]\n`);
+    const refused = [await b.line(), await b.line(), await b.line(), await b.line()];
+    expect(refused.map((line) => /"id":([^,]*),/.exec(line!)?.[1])).toEqual(["1", "9007199254740993", undefined, '"two"']);
+    for (const line of refused) expect(JSON.parse(line!).error).toMatchObject({ code: -32600, message: expect.stringContaining("batches are not taken") });
+    expect(await b.end()).toMatchObject({ code: 0, rest: [] });
+    expect(seen).toEqual([]);
   }, 20_000);
 
   test("after initialize carry the version and the session the server gave, also when they were sent early", async () => {
