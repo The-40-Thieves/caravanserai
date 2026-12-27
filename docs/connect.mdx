@@ -30,7 +30,7 @@ Payloads, card titles and card bodies are untrusted text, like a web page. Let a
 
 ## Keep the token out of files
 
-Most examples read the token from an environment variable, `BOARD_TOKEN`, so the config holds no secret and can be shared. Devin Desktop, Antigravity and Zed keep the token in a file of yours instead: their tabs say how to protect it. Set the variable from a file that only you can read, in the shell that starts the client:
+Most examples read the token from an environment variable, `BOARD_TOKEN`, so the config holds no secret and can be shared. Devin Desktop, Antigravity and Zed keep the token in a file of yours instead: their tabs say which. Set the variable from a file that only you can read, in the shell that starts the client:
 
 <CodeGroup>
 ```bash macOS and Linux
@@ -41,6 +41,8 @@ export BOARD_TOKEN="$(cat ~/.config/caravanserai/alice.token)"
 $env:BOARD_TOKEN = (Get-Content "$HOME\.config\caravanserai\alice.token" -Raw).Trim()
 ```
 </CodeGroup>
+
+To make a file with a token readable only by you, run `chmod 600 <file>` on macOS and Linux. On Windows a file inherits the ACL of its directory: keep it inside your user profile, where only your account and administrators can read it.
 
 <Warning>
 Never put a token in a URL, a ticket or a file you commit. Commands that the agent runs may inherit the variable, so give the token only the edges the agent needs.
@@ -220,7 +222,7 @@ For Copilot CLI and the Antigravity CLI, see the next group.
     }
     ```
 
-    Devin's documentation does not say that its local agent fills in variables in `headers`, so the token itself goes in this file, which is yours and not the project's. Make the file readable only by you. Never put the token in a workspace file, such as `.devin/mcp_config.json`.
+    Devin's documentation does not say that its local agent fills in variables in `headers`, so the token itself goes in this file, which is yours and not the project's. Make the file [readable only by you](#keep-the-token-out-of-files). Never put the token in a workspace file, such as `.devin/mcp_config.json`.
 
     **Customize > MCPs**, under **This computer**, shows the server. [Devin documentation](https://docs.devin.ai/desktop/devin-local/customizations#mcp-servers).
   </Tab>
@@ -238,7 +240,7 @@ For Copilot CLI and the Antigravity CLI, see the next group.
     }
     ```
 
-    Antigravity's documentation does not say that it fills in variables in `headers`, so the token itself goes in this file, which is yours and not the project's. Make the file readable only by you. Never put the token in a workspace file, such as `.agents/mcp_config.json`.
+    Antigravity's documentation does not say that it fills in variables in `headers`, so the token itself goes in this file, which is yours and not the project's. Make the file [readable only by you](#keep-the-token-out-of-files). Never put the token in a workspace file, such as `.agents/mcp_config.json`.
 
     `/mcp` in the CLI shows whether it connected. [Antigravity documentation](https://antigravity.google/docs/mcp/).
   </Tab>
@@ -256,7 +258,7 @@ For Copilot CLI and the Antigravity CLI, see the next group.
     }
     ```
 
-    Zed does not fill in variables in `headers`, so the token itself goes in this file, which is yours and not the project's. Make the file readable only by you. Never put the token in a workspace file, such as `.zed/settings.json`.
+    Zed does not fill in variables in `headers`, so the token itself goes in this file, which is yours and not the project's. Make the file [readable only by you](#keep-the-token-out-of-files). Never put the token in a workspace file, such as `.zed/settings.json`.
 
     **Settings > AI > MCP Servers** shows whether it connected. [Zed documentation](https://zed.dev/docs/ai/mcp).
   </Tab>
