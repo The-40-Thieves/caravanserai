@@ -2,7 +2,8 @@
 // guide's program must resolve its imports and type-check where the page says
 // to save it, at the repository root. The workflow page's calls must run, in
 // the page's order, and get the answers it shows, and the connect page's
-// program must work a board. Those two need the release wasm build.
+// program must work a board. Those two need the release wasm build. The connect
+// page's client configs must parse, and none may hold a token.
 
 import { BoardHost } from "@caravanserai/core/host";
 import { mcpHandler } from "@caravanserai/core/mcp";
@@ -13,6 +14,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import ts from "typescript";
+import { parse as parseYaml } from "yaml";
 
 const ROOT = resolve(import.meta.dir, "..");
 
@@ -50,6 +52,40 @@ describe("the programs in the guides", () => {
       }
       expect(check(code, name, config, types)).toEqual([]);
     }, 120_000);
+  }
+});
+
+describe("the client setups on the connect page", () => {
+  const PARSE: Record<string, (text: string) => unknown> = { json: JSON.parse, toml: Bun.TOML.parse, yaml: parseYaml };
+  const page = readFileSync(join(ROOT, "docs/connect.mdx"), "utf8").replaceAll("\r\n", "\n");
+  // Every block of the page, indented or not, as [language, title, text].
+  const blocks = [...page.matchAll(/^( *)```(\S+)(.*)\n([\s\S]*?)^\1```$/gm)].map((m) => [m[2]!, m[3]!.trim(), m[4]!] as const);
+  const configs = blocks.filter(([language]) => language in PARSE);
+
+  /** Every string in `value` that is not a key. */
+  const strings = (value: unknown): string[] =>
+    typeof value === "string" ? [value] : value && typeof value === "object" ? Object.values(value).flatMap(strings) : [];
+
+  const URL_SHOWN = /^https:\/\/boards\.example\.com\/boards\/[0-9A-HJKMNP-TV-Z]{26}\/mcp$/;
+  // A variable in the syntax of some client, the placeholder, or a bare variable name.
+  const TOKEN = /^(Bearer (\$\{(env:)?BOARD_(TOKEN|AUTH)\}|\{env:BOARD_TOKEN\}|REPLACE-WITH-TOKEN)|BOARD_TOKEN)$/;
+  // The other strings the clients' formats need. Anything else may be a token.
+  const OTHER = ["http", "remote", "*", "https://opencode.ai/config.json"];
+
+  test("are all in a language this test reads", () => {
+    expect(blocks).toHaveLength(page.match(/^ *```\S/gm)!.length);
+    expect(blocks.map(([language]) => language).filter((l) => !(l in PARSE) && !["bash", "powershell", "text", "ts"].includes(l))).toEqual([]);
+    expect(configs.length).toBeGreaterThan(10);
+  });
+
+  for (const [language, title, text] of configs) {
+    test(`${title} (${language}) parses, names a board's MCP endpoint and holds no token`, () => {
+      const found = strings(PARSE[language]!(text));
+      expect(found.filter((s) => URL_SHOWN.test(s))).toHaveLength(1);
+      expect(found.filter((s) => TOKEN.test(s))).toHaveLength(1);
+      // Only the number, as a failure prints what it is given and that may be a token.
+      expect(found.filter((s) => !URL_SHOWN.test(s) && !TOKEN.test(s) && !OTHER.includes(s)).length).toBe(0);
+    });
   }
 });
 
