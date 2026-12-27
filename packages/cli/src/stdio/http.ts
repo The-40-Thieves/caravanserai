@@ -21,6 +21,7 @@ const proxied = new HttpsAgent({ keepAlive: false, proxyEnv: process.env });
 /** Post `body`. Resolves with the answer as soon as its headers are there. `signal` ends the call at any time, also while the answer is read. */
 export function post(url: URL, headers: Record<string, string>, body: string, signal: AbortSignal): Promise<IncomingMessage> {
   return new Promise((resolve, reject) => {
+    signal.throwIfAborted();
     const bytes = Buffer.from(body);
     const options = { method: "POST", headers: { ...headers, "content-length": String(bytes.byteLength) }, signal };
     const call =
@@ -28,6 +29,8 @@ export function post(url: URL, headers: Record<string, string>, body: string, si
         ? httpsRequest(url, { ...options, agent: isLoopback(url) ? direct.https : proxied }, resolve)
         : httpRequest(url, { ...options, agent: direct.http }, resolve);
     call.on("error", reject);
+    // While a proxy has not opened its tunnel, the call itself says nothing of the signal.
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
     call.end(bytes);
   });
 }

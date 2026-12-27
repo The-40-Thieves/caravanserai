@@ -12,7 +12,8 @@
 // - The log never gets a message, a header or anything else a server sent.
 
 import type { IncomingMessage } from "node:http";
-import type { Writable } from "node:stream";
+import { once } from "node:events";
+import { PassThrough, type Writable } from "node:stream";
 import { connectionFailure, Failure, httpFailure, isObject, noAnswer, notAnAnswer, notSent } from "./failure.ts";
 import { eventsOf, post, textOf } from "./http.ts";
 import { NoToken, type TokenSource } from "./target.ts";
@@ -30,8 +31,10 @@ export const MAX_OPEN = 64;
  */
 export const MAX_QUEUED = 1024;
 export const MAX_QUEUED_BYTES = 32 * 1024 * 1024;
-/** The largest notification of a canceled call that still goes out when no more messages can wait. It holds an id, and maybe a reason. */
+/** The largest notification of a canceled call that goes to the board as it is. Of a larger one only the id does: the rest is a reason for people. */
 export const MAX_CANCEL_BYTES = 64 * 1024;
+/** How much of the input is read ahead of what the bridge takes. */
+const READ_AHEAD = 1024 * 1024;
 /** How long the board may be silent during a call. Longer than clients wait themselves: 60 seconds is usual. */
 const IDLE_MS = 120_000;
 /** How long the calls under way have once the input has ended. */
@@ -120,6 +123,18 @@ async function* linesOf(input: AsyncIterable<Uint8Array>): AsyncGenerator<Uint8A
   if (size > 0) yield take();
 }
 
+/** `input`, read ahead by about `READ_AHEAD`, so that its end is seen, and `ended` called, also while nobody takes the last of it. */
+function ahead(input: AsyncIterable<Uint8Array>, ended: () => void): AsyncIterable<Uint8Array> {
+  const held = new PassThrough({ readableHighWaterMark: READ_AHEAD });
+  const read = async () => {
+    for await (const chunk of input) if (!held.write(chunk)) await once(held, "drain");
+    ended();
+    held.end();
+  };
+  read().catch((e) => held.destroy(e));
+  return held;
+}
+
 /** Wait until `done`, but not longer than `ms`. */
 export async function within(ms: number, done: Promise<unknown>): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -148,23 +163,35 @@ export async function bridge(options: BridgeOptions): Promise<void> {
   const calls = new Map<Id, Message>();
   /** Resolves when the client has taken everything written so far. */
   let written: Promise<void> = Promise.resolve();
-  /** The size of what the client has not taken yet and no open call waits for: refusals, and what canceled calls left. */
+  /** The bytes that the client has not taken yet and no open call waits for: refusals, and what canceled calls left. */
   let left = 0;
+  /** Whether the time after the end of the input is over, and what resolves then. */
+  let late = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let close = () => {};
+  const closing = new Promise<void>((done) => (close = done));
 
-  /** Write one message. Resolves when the client has taken it, so a call stays open until then and a slow client slows the calls down. */
-  const write = (text: string): Promise<void> => (written = new Promise((done) => output.write(`${text}\n`, () => done())));
+  /**
+   * Write one message, once the ones before it are taken. Resolves when the
+   * client has taken it, so a call stays open until then and a slow client
+   * slows the calls down. One at a time, as Bun can say too early that a write
+   * is done when another one has begun, and the end of the process then cuts
+   * it off.
+   */
+  const write = (text: string): Promise<void> => (written = written.then(() => new Promise((done) => output.write(`${text}\n`, () => done()))));
   /** Count `text` until the client has taken it. */
   function leave(text: string, taken: Promise<void>): void {
-    left += text.length;
-    void taken.then(() => (left -= text.length));
+    const bytes = Buffer.byteLength(text) + 1;
+    left += bytes;
+    void taken.then(() => (left -= bytes));
   }
   function refuse(id: Id | undefined, code: number, message: string, data?: Json): void {
     const text = JSON.stringify({ jsonrpc: "2.0", id, error: { code, message, data } });
     leave(text, write(text));
   }
-  /** A refusal or a canceled call costs a client nothing, so one that does not read has to wait at some point. */
+  /** A refusal or a canceled call costs a client nothing, so one that does not read has to wait at some point. But the bridge ends all the same once the input has. */
   const room = async () => {
-    if (left > MAX_QUEUED_BYTES) await written;
+    if (left > MAX_QUEUED_BYTES) await Promise.race([written, closing]);
   };
 
   /** Post `text`, and once more if the board refuses the token and the token file has another one by now. */
@@ -331,6 +358,7 @@ export async function bridge(options: BridgeOptions): Promise<void> {
       for (const id of ids.length > 0 ? ids : [undefined]) {
         refuse(id, INVALID_REQUEST, "batches are not taken: send each message on a line of its own");
         await room();
+        if (late) return;
       }
       return;
     }
@@ -338,23 +366,26 @@ export async function bridge(options: BridgeOptions): Promise<void> {
       const id = isObject(message) && isId(message.id) ? message.id : undefined;
       return refuse(id, INVALID_REQUEST, "the line is not a JSON-RPC request, notification or response");
     }
+    const cancels = message.method === "notifications/cancelled" && message.jsonrpc === "2.0" && message.id === undefined;
+    const call = cancels ? cancel(message.params) : undefined;
+    if (call !== undefined) {
+      if (!call.sent) return;
+      // The board has to hear of it, however many messages wait. So it goes
+      // first, in the place that the call leaves. There are never more of
+      // these than open calls.
+      const told = line.byteLength > MAX_CANCEL_BYTES ? JSON.stringify({ jsonrpc: "2.0", method: message.method, params: { requestId: call.id } }) : text;
+      const bytes = Buffer.byteLength(told);
+      queue.unshift({ text: told, bytes, id: undefined, first: false, stop: new AbortController() });
+      queuedBytes += bytes;
+      return pump();
+    }
     const id = isRequest(message) ? message.id : undefined;
     if (line.byteLength > MAX_MESSAGE_BYTES) {
       if (id !== undefined) return refuse(id, INVALID_REQUEST, `the message is ${line.byteLength} bytes, and a board takes at most ${MAX_MESSAGE_BYTES}. Send less in one call`, { error: "too_large", limit: MAX_MESSAGE_BYTES });
       log("a message that asks for no answer was dropped: it is too large for a board");
       return;
     }
-    const next = { text, bytes: line.byteLength, id, first: id !== undefined && message.method === "initialize", stop: new AbortController() };
-    const cancels = message.method === "notifications/cancelled" && message.jsonrpc === "2.0" && message.id === undefined;
-    const call = cancels ? cancel(message.params) : undefined;
-    if (call === "waited") return;
-    if (call !== "sent" || next.bytes > MAX_CANCEL_BYTES) return enqueue(next);
-    // The board has to hear of it, however many messages wait. So it goes
-    // first, in the place that the call leaves. There are never more of these
-    // than open calls.
-    queue.unshift(next);
-    queuedBytes += next.bytes;
-    pump();
+    enqueue({ text, bytes: line.byteLength, id, first: id !== undefined && message.method === "initialize", stop: new AbortController() });
   }
 
   /**
@@ -362,20 +393,21 @@ export async function bridge(options: BridgeOptions): Promise<void> {
    * it would only take up room. A write that the board has is made all the
    * same, and the board gets the notification too, as a closed connection
    * cancels nothing in MCP. A call that still waited never goes out, and the
-   * board does not hear of it. Returns which of the two the call was.
+   * board does not hear of it. Returns the call's id, and whether the call was
+   * sent.
    */
-  function cancel(params: unknown): "sent" | "waited" | undefined {
+  function cancel(params: unknown): { id: Id; sent: boolean } | undefined {
     const call = isObject(params) && isId(params.requestId) ? calls.get(params.requestId) : undefined;
     if (call?.id === undefined) return undefined;
     calls.delete(call.id);
     const at = queue.indexOf(call);
     if (at < 0) {
       call.stop.abort();
-      return "sent";
+      return { id: call.id, sent: true };
     }
     queue.splice(at, 1);
     queuedBytes -= call.bytes;
-    return "waited";
+    return { id: call.id, sent: false };
   }
 
   /** Wait until no message is under way, and the client has taken every answer. */
@@ -384,11 +416,22 @@ export async function bridge(options: BridgeOptions): Promise<void> {
     await written;
   }
 
-  for await (const line of linesOf(input)) {
+  const ended = () => {
+    timer = setTimeout(() => {
+      late = true;
+      close();
+    }, drainMs);
+  };
+  for await (const line of linesOf(ahead(input, ended))) {
+    if (late) {
+      log("the client did not read what it was sent, so the last of the input was not taken");
+      break;
+    }
     await take(line);
     await room();
   }
-  await within(drainMs, settled());
+  await Promise.race([settled(), closing]);
+  clearTimeout(timer);
   if (queue.length > 0) log(`the input ended before ${queue.length} messages could be sent`);
   const { message, data } = notSent("the input ended before its turn came");
   for (const { id } of queue.splice(0)) if (id !== undefined) refuse(id, INTERNAL_ERROR, message, data);

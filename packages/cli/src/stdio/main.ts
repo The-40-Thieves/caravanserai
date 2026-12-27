@@ -82,10 +82,21 @@ function read(argv: string[]): { url: URL; token: TokenSource } | "help" {
   return { url, token: file === undefined ? fromEnv(env ?? DEFAULT_ENV) : fromFile(file) };
 }
 
+/**
+ * How many bytes still go to stderr. A client need not read it, and a write to
+ * a full pipe, which holds 64 KiB, can block the whole command.
+ */
+let left = 48 * 1024;
 /** Resolves when every line so far is out on stderr. */
 let said = Promise.resolve();
 /** Write one line to stderr. */
-const say = (line: string) => void (said = new Promise((done) => process.stderr.write(`caravanserai-stdio: ${line}\n`, () => done())));
+function say(line: string): void {
+  if (left <= 0) return;
+  let text = `caravanserai-stdio: ${line}\n`;
+  left -= Buffer.byteLength(text);
+  if (left <= 0) text += "caravanserai-stdio: this was the last line, as a client that does not read them would block the command\n";
+  said = said.then(() => new Promise((done) => process.stderr.write(text, () => done())));
+}
 
 // The client may have closed stderr, and the bridge goes on without it. Without stdout there is nobody to answer.
 process.stderr.on("error", () => {});
