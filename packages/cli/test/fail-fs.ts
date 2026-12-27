@@ -2,7 +2,7 @@
 // a file fail as they do on a full disk. FAIL_FS names them, with commas in
 // between: `write 2` is the second file written, which is created and stays
 // empty, `mkdir 1` the first directory made, `rename 1` the first file renamed
-// and `rm 1` the first one removed.
+// and `rm 1` the first one removed. `kill 1` ends the program at the first rename.
 
 const fs = require("node:fs") as typeof import("node:fs");
 
@@ -29,6 +29,8 @@ fs.mkdirSync = ((path, options) => {
   return mkdirSync(path, options);
 }) as typeof mkdirSync;
 fs.renameSync = (from, to) => {
+  // No catch and no finally runs after this.
+  if (due("kill")) process.exit(137);
   if (due("rename")) throw full("rename");
   renameSync(from, to);
 };

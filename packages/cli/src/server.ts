@@ -58,13 +58,15 @@ function checkHome(board: string, home: string, url: string): void {
  * Look at the boards in `dir` before any of them signs a home record, which
  * is permanent. `check` gets each board that has one, with its home, and
  * throws to refuse it. A store that cannot be read may name another address,
- * so while there is one no board gets a first record.
+ * so while there is one no board gets a first record. `opened` is what the
+ * host on `dir` has: only those can sign. Ask it first, because its start
+ * also settles an import that was cut short.
  */
-export function checkBoards(dir: string, check: (board: string, home: string) => void): void {
+export function checkBoards(dir: string, opened: readonly string[], check: (board: string, home: string) => void): void {
   const { places, failed } = readPlaces(dir);
   const live = places.filter(({ movedTo }) => movedTo === undefined);
   for (const { board, record } of live) if (record) check(board, record.home);
-  const unsigned = live.find(({ record }) => record === undefined);
+  const unsigned = live.find(({ board, record }) => record === undefined && opened.includes(board));
   const [unread] = failed;
   if (unsigned && unread) {
     throw new CliError(`board ${unread[0]} cannot be read, so nobody can tell which address it is signed for: ${unread[1]}. Board ${unsigned.board} would be signed for good, so repair or remove the other one first`);
@@ -105,7 +107,9 @@ export async function startServer(options: ServerOptions): Promise<Running> {
       // Why a board failed to open has gone to the log.
       throw new CliError(host.unavailable().size > 0 ? `no board in ${paths.boards} can be served` : `there is no board in ${paths.boards}`);
     }
-    if (url !== undefined) checkBoards(paths.boards, (board, home) => checkHome(board, home, url));
+    // Again, for an import that the start of the host has finished.
+    if (url === undefined) checkNoAddress(options);
+    else checkBoards(paths.boards, host.boards(), (board, home) => checkHome(board, home, url));
 
     // A static token is checked against the board in the resource's path. The
     // host in it is not looked at, so a board with no address has one too.

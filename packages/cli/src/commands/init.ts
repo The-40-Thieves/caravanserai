@@ -5,8 +5,8 @@
 // address comes from --url and nowhere else, and without it no record is
 // signed.
 
-import { closeSync, existsSync, mkdirSync, openSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import type { BoardHost, HostOptions } from "@caravanserai/core/host";
 import { type StandaloneConfig, standalonePolicy, staticTokens } from "@caravanserai/standalone";
 import { isHomeAt, locatorOf, originOf, publicOrigin, ticketOf } from "../address";
@@ -118,32 +118,60 @@ export async function createSetup(dir: string, url: string | undefined, wasm: Ui
   }
 }
 
+/** The name of a new server.json until it takes the old one's place: one that no file of the user's has. */
+const stagedPath = (paths: SetupPaths) => `${paths.settings}.${crypto.randomUUID()}.new`;
+const STAGED = /^\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.new$/;
+
+/**
+ * Remove each new server.json that an init left when it was killed. Only for
+ * who holds the lock on the boards: one is made under that lock alone, so
+ * none of them is still in use.
+ */
+function removeStaged(paths: SetupPaths): void {
+  const name = basename(paths.settings);
+  for (const left of readdirSync(paths.root)) {
+    if (!left.startsWith(name) || !STAGED.test(left.slice(name.length))) continue;
+    const path = join(paths.root, left);
+    try {
+      rmSync(path, { force: true });
+    } catch (e) {
+      say(`${path} is left from an init that was cut short, and cannot be removed: ${reason(e)}`);
+    }
+  }
+}
+
 /**
  * Give the boards of a setup without a public address `url`, and return their
- * tickets. The new server.json is written first, so that a full disk or a
- * directory it cannot write to stops it before any board is opened. It takes
- * the old one's place after the records are signed: cut short in between, the
- * same command finishes it, and with another address is refused.
+ * tickets. The new server.json is written before any record is signed, so
+ * that a full disk or a directory it cannot write to stops it in time. It
+ * takes the old one's place after the records are signed: cut short in
+ * between, the same command finishes it, and with another address is refused.
  *
- * Opening a board does what is due on it, such as expiring a lease. So the
- * boards are opened with the policy in board.json, as `serve` opens them.
+ * Opening a board does what is due on it, such as expiring a lease or
+ * settling an import that was cut short. So the boards are opened with the
+ * policy in board.json, as `serve` opens them.
  */
 async function giveAddress({ paths, config, tokens }: Setup, url: string, wasm: Uint8Array<ArrayBuffer>): Promise<string[]> {
   const live = () => readPlaces(paths.boards).places.filter((place) => place.movedTo === undefined);
-  checkBoards(paths.boards, (board, home) => {
+  const checkHome = (board: string, home: string) => {
     if (!isHomeAt(home, board, url)) throw new CliError(`board ${board} is already signed for ${originOf(home, board) ?? home}, and keeps that address`);
-  });
-  // An address in server.json that no board has would only be in the way of the board that comes later.
-  if (live().length === 0) {
-    const [unread] = readPlaces(paths.boards).failed;
-    throw new CliError(unread ? `board ${unread[0]} cannot be read: ${unread[1]}` : `there is no board in ${paths.boards} to give an address to`);
-  }
+  };
+  // What is plain from the stores is refused before one is opened.
+  for (const { board, record } of live()) if (record) checkHome(board, record.home);
 
-  // A name nobody has, so that no file of the user's is written over or removed.
-  const next = `${paths.settings}.${crypto.randomUUID()}.new`;
+  const next = stagedPath(paths);
   let staged = false;
   let host: BoardHost | undefined;
   try {
+    const checked = staticTokens(tokens);
+    host = await openHost(hostOptions(paths, wasm, url, () => standalonePolicy(config, { tokens: checked, warn: say })));
+    checkBoards(paths.boards, host.boards(), checkHome);
+    const [unopened] = host.unavailable();
+    if (unopened) throw new CliError(`board ${unopened[0]} cannot be opened: ${unopened[1]}`);
+    // An address in server.json that no board has would only be in the way of the board that comes later.
+    if (live().length === 0) throw new CliError(`there is no board in ${paths.boards} to give an address to`);
+
+    removeStaged(paths);
     const file = openSync(next, "wx");
     staged = true;
     try {
@@ -151,10 +179,6 @@ async function giveAddress({ paths, config, tokens }: Setup, url: string, wasm: 
     } finally {
       closeSync(file);
     }
-    const checked = staticTokens(tokens);
-    host = await openHost(hostOptions(paths, wasm, url, () => standalonePolicy(config, { tokens: checked, warn: say })));
-    const [unopened] = host.unavailable();
-    if (unopened) throw new CliError(`board ${unopened[0]} cannot be opened: ${unopened[1]}`);
     await signRecords(host, url);
     renameSync(next, paths.settings);
   } catch (e) {
@@ -166,7 +190,7 @@ async function giveAddress({ paths, config, tokens }: Setup, url: string, wasm: 
         left = true;
       }
     }
-    const signed = live().some(({ record }) => record !== undefined);
+    const signed = live().some(({ board, record }) => record !== undefined && isHomeAt(record.home, board, url));
     throw new CliError([
       `cannot give the board in ${paths.root} its address: ${reason(e)}${signed ? "" : ". Nothing was signed"}`,
       ...(signed ? [`it is already signed for ${url} all the same, and that is permanent. To finish, run: ${commandLine("init", paths.root, "--url", url)}`] : []),

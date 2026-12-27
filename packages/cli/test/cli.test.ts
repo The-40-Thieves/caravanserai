@@ -10,6 +10,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { STARTER_POLICY } from "../src/commands/init";
 import { PROGRAM } from "../src/output";
 import { built, cleanUp, type Result, run, scratch, serve, shown } from "./run";
 
@@ -33,7 +34,7 @@ const listTokens = async (dir: string) => writeFileSync(join(dir, "tokens.json")
 
 /** Do something with the boards of a setup, as a program with a host of its own. */
 async function withHost(dir: string, task: (host: BoardHost) => Promise<unknown>, locator?: (board: string) => string) {
-  const host = await BoardHost.start({ dir: join(dir, "boards"), wasm: readFileSync(wasmUrl), policy: () => standalonePolicy({ edges: [] }), warn: () => {}, ...(locator && { locator }) });
+  const host = await BoardHost.start({ dir: join(dir, "boards"), wasm: readFileSync(wasmUrl), policy: () => standalonePolicy(STARTER_POLICY), warn: () => {}, ...(locator && { locator }) });
   try {
     await task(host);
   } finally {
@@ -238,6 +239,69 @@ describe.skipIf(!built)("init", () => {
       expect(readFileSync(mine, "utf8")).toBe("mine");
       expect(readdirSync(dir).sort()).toEqual(["board.json", "boards", "server.json", "server.json.new", "tokens.json"]);
     }
+  });
+
+  test("removes the new server.json that a killed one left, and nothing that is the user's", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    const mine = ["server.json.new", "server.json.1.new", "server.json.old.new", `other.json.${crypto.randomUUID()}.new`];
+    for (const name of mine) writeFileSync(join(dir, name), "mine");
+    const left = () => readdirSync(dir).filter((name) => name.startsWith("server.json.") && !mine.includes(name));
+    const before = new Set<string>();
+    for (let i = 0; i < 2; i++) {
+      expect((await run(["init", dir, "--url", URL_GIVEN], { failing: "kill 1" })).code).toBe(137);
+      expect(left()).toHaveLength(1);
+      before.add(left()[0]!);
+    }
+    expect(before.size).toBe(2);
+    // While a server has the directory, an init has no lock, and removes nothing.
+    await withHost(dir, async () => expect((await run(["init", dir, "--url", URL_GIVEN])).err).toContain("is in use"));
+    expect(left()).toHaveLength(1);
+    expect((await run(["init", dir, "--url", URL_GIVEN])).code).toBe(0);
+    expect(left()).toEqual([]);
+    for (const name of mine) expect(readFileSync(join(dir, name), "utf8")).toBe("mine");
+  });
+
+  test("gives the address also when an import was cut short, which opening the boards settles", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    const board = boardIn(dir);
+    const cut = "01JF3Q2Z8X5V7W9Y0A1B2C3D4E";
+    for (const suffix of ["sqlite", "importing"]) writeFileSync(join(dir, "boards", `${cut}.${suffix}`), "");
+    const given = await run(["init", dir, "--url", URL_GIVEN]);
+    expect(given.code, given.err).toBe(0);
+    expect(ticket(given.out).board).toBe(board);
+    expect(readdirSync(join(dir, "boards")).filter((name) => name.startsWith(cut))).toEqual([]);
+  });
+
+  test("signs nothing when an import that opening the boards finishes is signed for another address", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    const board = boardIn(dir);
+    const other = "https://other.example.com";
+    let imported = "";
+    await withHost(
+      dir,
+      async (host) => {
+        imported = (await host.create()).board;
+        await host.home(imported);
+        // Any receipt says that the import committed.
+        expect(await host.send("alice", message(imported, "m1").envelope)).toHaveProperty("ok");
+      },
+      (id) => `${other}/boards/${id}`,
+    );
+    writeFileSync(join(dir, "boards", `${imported}.importing`), "");
+    const refused = await run(["init", dir, "--url", URL_GIVEN]);
+    expectLines(refused, 1);
+    expect(refused.err).toContain(`board ${imported} is already signed for ${other}`);
+    expect(refused.err).toContain("Nothing was signed");
+    expect((await run(["ticket", dir])).err).toContain(`board ${board} has signed no home record`);
+    expect(JSON.parse(readFileSync(join(dir, "server.json"), "utf8"))).toEqual({});
+    // Nor does the server run without an address on it.
+    writeFileSync(join(dir, "boards", `${imported}.importing`), "");
+    const served = await run(["serve", dir, "--port", "0"]);
+    expectLines(served, 1);
+    expect(served.err).toContain(`board ${imported} is signed for ${other}`);
   });
 
   test("gives no address to a directory with no board left in it", async () => {
@@ -524,6 +588,20 @@ describe.skipIf(!built)("serve", () => {
     await (await serve(dir)).end();
     writeFileSync(store, "not a database, but as long as this line of text is".repeat(100));
     expect((await serve(dir)).err()).toContain(`board ${unsigned} is at`);
+  });
+
+  test("serves the signed boards when neither of the other two can be opened, so none of them would sign", async () => {
+    const dir = scratch();
+    const { board } = ticket((await run(["init", dir, "--url", URL_GIVEN])).out);
+    let keyless = "";
+    await withHost(dir, async (host) => (keyless = (await host.create()).board));
+    rmSync(join(dir, "boards", `${keyless}.key`));
+    const broken = "01JF3Q2Z8X5V7W9Y0A1B2C3D4E";
+    writeFileSync(join(dir, "boards", `${broken}.sqlite`), "not a database, but as long as this line of text is".repeat(100));
+    const server = await serve(dir);
+    expect((await fetch(`${server.origin}/boards/${board}/home`)).status).toBe(200);
+    for (const id of [keyless, broken]) expect(server.err()).toContain(`board ${id}: open failed`);
+    expect((await run(["ticket", dir])).err).toContain(`board ${keyless} has signed no home record`);
   });
 
   test("takes a home record that spells the same address another way, and leaves it as it is", async () => {
