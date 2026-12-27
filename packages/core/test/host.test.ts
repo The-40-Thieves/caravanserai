@@ -185,12 +185,13 @@ describe.skipIf(!present)("Bun host", () => {
     const { board } = await first.create();
     await stop(first);
     const old = ["host.lock", `${board}.sqlite`].map((name) => join(dir, name));
-    for (const path of old) chmodSync(path, 0o640);
+    // macOS has an SQLite that leaves -wal and -shm there, so the docs change their modes with the store's.
+    for (const name of readdirSync(dir)) if (/^host\.lock$|\.sqlite/.test(name)) chmodSync(join(dir, name), 0o640);
 
     const second = await start(dir);
     expect(second.unavailable().size).toBe(0);
     expect([dir, ...old].map((path) => statSync(path).mode & 0o777)).toEqual([0o750, 0o640, 0o640]);
-    // SQLite gives the files it keeps beside a store the store's mode, so the docs say to change that.
+    // SQLite gives the files it makes beside a store the store's mode.
     expect(await second.send("alice", env(board, "m1", "message", { recipient: "bob" }, {}))).toHaveProperty("ok");
     expect(["-wal", "-shm"].map((end) => statSync(`${old[1]}${end}`).mode & 0o777)).toEqual([0o640, 0o640]);
   });

@@ -43,7 +43,7 @@ The new [`get_card`](/reference/tools#get_card) tool shows a card's `body` to it
 - Set `development: false` in `Bun.serve` too, as the [guide's server](/hosts/bun#a-minimal-server) does. Bun's default error page shows source code.
 - Give each `KeyStore` one host only.
 - Run the host on Bun 1.4.4 or later. Its tests fail on older versions.
-- On Unix the host now makes its `dir` with mode `0700` and new files in it with mode `0600`. A directory and files that an older build made keep the modes they have, and with a usual umask every user of the machine can read them. The files SQLite makes beside an old store at each start (`-wal`, which holds new messages, and `-shm`) take the store's mode, so they stay as open as the store until you change it. To make them all private, run this with your `dir` in place of `boards`:
+- On Unix the host now makes its `dir` with mode `0700` and new files in it with mode `0600`. A directory and files that an older build made keep the modes they have, and with a usual umask every user of the machine can read them. The files SQLite makes beside an old store (`-wal`, which holds new messages, and `-shm`) take the store's mode, and on macOS they are still there after the host stops. So they stay as open as the store until you change the modes of both. To make them all private, stop the host and run this with your `dir` in place of `boards`:
 
   ```bash
   chmod 700 boards

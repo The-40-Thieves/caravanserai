@@ -197,6 +197,7 @@ describe.skipIf(!built)("a set-up", () => {
     const socket = connect(Number(new URL(server.origin).port), "127.0.0.1");
     let answer = "";
     socket.on("data", (bytes) => (answer += bytes));
+    socket.on("error", () => {});
     const over = new Promise((done) => socket.on("close", done));
     socket.write(`GET /boards/${server.boards[0]}/home HTTP/1.1\r\nHost: a b\r\nConnection: close\r\n\r\n`);
     await over;
