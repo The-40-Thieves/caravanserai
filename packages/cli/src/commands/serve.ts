@@ -46,8 +46,9 @@ export const serve: Command = {
   most: 1,
   summary: "Serve the boards of a directory that init made",
   about: `Serves the MCP tools at /boards/<board>/mcp, and the home record, the wake
-stream and the A2A projection beside it, until Ctrl-C or SIGTERM. "dir" is the
-current directory by default. One server at a time can use it.
+stream and the A2A projection beside it, until Ctrl-C, or SIGTERM on Linux and
+macOS. "dir" is the current directory by default. One server at a time can use
+it.
 
 It reads server.json, board.json and tokens.json once, at the start: restart it
 after a change.`,

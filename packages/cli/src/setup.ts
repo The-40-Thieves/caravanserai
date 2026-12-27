@@ -52,8 +52,8 @@ export function refuseUnfinished(paths: SetupPaths): void {
   );
 }
 
-/** Throw unless `dir` has a setup that init finished. */
-export function requireSetup(paths: SetupPaths): void {
+/** Throw unless there is some part of a setup in its directory, and no init that did not finish. */
+function requireParts(paths: SetupPaths): void {
   refuseUnfinished(paths);
   if (present(paths).length === 0) {
     try {
@@ -65,7 +65,16 @@ export function requireSetup(paths: SetupPaths): void {
     }
     throw new CliError(`there is no board in ${paths.root}. Make one with: ${commandLine("init", paths.root)}`);
   }
+}
+
+function requireBoards(paths: SetupPaths): void {
   if (!existsSync(paths.boards)) throw new CliError(`${paths.boards} is missing`);
+}
+
+/** Throw unless there is a setup that init finished, with its boards. */
+export function requireSetup(paths: SetupPaths): void {
+  requireParts(paths);
+  requireBoards(paths);
 }
 
 /** The text of a file. */
@@ -132,10 +141,10 @@ export interface Setup {
   tokens: StaticToken[];
 }
 
-/** Read and check every file of the setup in `dir`. Throws with a line for each bad one. */
+/** Read and check every part of the setup in `dir`. Throws with a line for each bad one. */
 export function loadSetup(dir: string): Setup {
   const paths = setupPaths(dir);
-  requireSetup(paths);
+  requireParts(paths);
   const bad: string[] = [];
   const attempt = <T>(read: () => T): T | undefined => {
     try {
@@ -146,9 +155,10 @@ export function loadSetup(dir: string): Setup {
       return undefined;
     }
   };
+  attempt(() => requireBoards(paths));
   const settings = attempt(() => loadSettings(paths));
   const config = attempt(() => load(paths.policy, loadConfig));
   const tokens = attempt(() => load(paths.tokens, loadTokens));
-  if (!settings || !config || !tokens) throw new CliError(bad);
+  if (bad.length > 0 || !settings || !config || !tokens) throw new CliError(bad);
   return { paths, settings, config, tokens };
 }

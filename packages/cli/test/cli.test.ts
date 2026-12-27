@@ -582,7 +582,19 @@ describe.skipIf(!built)("serve", () => {
     expect(lines[0]).toStartWith(`caravanserai: ${join(dir, "board.json")}: `);
     expect(lines[1]).toStartWith(`caravanserai: ${join(dir, "tokens.json")}: `);
 
+    // The directory of the boards is a part like the files.
+    rmSync(join(dir, "boards"), { recursive: true });
+    const three = await run(["serve", dir]);
+    expectLines(three, 3);
+    expect(three.err).toStartWith(`caravanserai: ${join(dir, "boards")} is missing\n`);
+    expect(three.err).toEndWith(both.err);
     writeFileSync(join(dir, "board.json"), '{"edges":[]}');
+    writeFileSync(join(dir, "tokens.json"), "[]");
+    const boards = await run(["serve", dir]);
+    expectLines(boards, 1);
+    expect(boards.err).toContain("boards is missing");
+    mkdirSync(join(dir, "boards"));
+
     rmSync(join(dir, "tokens.json"));
     const missing = await run(["serve", dir]);
     expect(missing.code).toBe(1);
