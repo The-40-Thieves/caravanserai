@@ -11,7 +11,8 @@
 // live at `home` (an `iroh:` locator), creates one board, seeds it, serves
 // the loopback federation endpoint and, for bob with the token "bob-token",
 // the MCP server an HTTPS home has, and prints one JSON line:
-// { "url", "mcp", "secret", "board", "key" }. It runs until its stdin closes.
+// { "url", "mcp", "secret", "board", "key", "moved" }. It runs until its stdin
+// closes. `moved` is a second board, empty, that has moved to another home.
 //
 // Seeded on the board, all sent by alice:
 // - three messages to bob of about 200,000 bytes each, more than one
@@ -25,6 +26,7 @@ import type { Policy } from "../../../../packages/core/src/bun";
 import { federationSecret, serveFederation } from "../../../../packages/core/src/federation-endpoint";
 import { BoardHost } from "../../../../packages/core/src/host";
 import { mcpHandler } from "../../../../packages/core/src/mcp";
+import { createSealKey } from "../../../../packages/core/src/seal";
 
 interface Args {
   home: string;
@@ -76,6 +78,9 @@ sent(
   "card T1",
 );
 
+const { board: moved } = await host.create();
+await host.move(moved, `https://next.example/boards/${moved}`, (await createSealKey()).publicKey);
+
 const secretFile = join(dir, "federation.secret");
 const server = serveFederation({ host, secret: federationSecret(secretFile) });
 const mcp = Bun.serve({
@@ -84,7 +89,7 @@ const mcp = Bun.serve({
   fetch: mcpHandler({ host, authenticate: (token) => (token === "bob-token" ? "bob" : undefined) }),
 });
 process.stdout.write(
-  `${JSON.stringify({ url: `http://127.0.0.1:${server.port}`, mcp: `http://127.0.0.1:${mcp.port}/mcp`, secret: secretFile, board, key })}\n`,
+  `${JSON.stringify({ url: `http://127.0.0.1:${server.port}`, mcp: `http://127.0.0.1:${mcp.port}/mcp`, secret: secretFile, board, key, moved })}\n`,
 );
 
 // Until the test closes stdin (or exits, which closes it).

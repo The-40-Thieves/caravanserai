@@ -5,7 +5,8 @@
 //
 // - `forward`: run the envelope through the write path, with peer policy
 //   in place of the token check.
-// - `query`: `inbox`, `ack`, `ready` or `get_card` for an agent, peer policy first.
+// - `query`: `inbox`, `ack`, `ready` or `get_card` for an agent, peer policy
+//   first. The host refuses any other tool, after peer policy too.
 // - `home`: the board's newest home record, for a `query` with tool `home`.
 // - `GET /federation/events`: every wake event the host emits, one JSON line
 //   each, for the daemon to push to the machines that read that agent's inbox.
@@ -96,8 +97,6 @@ const CLOCK_STEP_MS = 1_000;
 
 /** The header a response carries its MAC in. */
 export const RESPONSE_MAC_HEADER = "x-caravanserai-mac";
-
-const TOOLS = new Set(["inbox", "ack", "ready", "get_card"]);
 
 function sha256(data: string | Uint8Array): string {
   return createHash("sha256").update(data).digest("hex");
@@ -300,7 +299,8 @@ async function ask(host: FederationEndpointOptions["host"], op: string | undefin
     const board = text(r, "board");
     if (!board) return bad("query needs board", "board");
     const tool = text(r, "tool");
-    if (!tool || !TOOLS.has(tool)) return bad("tool must be inbox, ack, ready or get_card", "tool");
+    // Any name goes on: which tools there are is told only after peer policy.
+    if (!tool) return bad("query needs tool", "tool");
     const args = r.args ?? {};
     if (args === null || typeof args !== "object" || Array.isArray(args)) return bad("args must be an object", "args");
     return answer(await host.query(board, machine, agent, tool, args as Json), op, report);

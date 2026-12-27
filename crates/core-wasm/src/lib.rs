@@ -18,7 +18,6 @@
 //! one transaction, commits on a response without `host_error`, and rolls
 //! back otherwise. See `README.md` in this crate for every message.
 
-use caravanserai_core::federation::QueryTool;
 use caravanserai_core::jcs::{self, Value};
 use caravanserai_core::{
     Admission, Approval, Board, CardQuery, Cascade, Committed, Ed25519Signer, Error, Host,
@@ -435,12 +434,8 @@ pub fn dispatch(host: &mut dyn Host, request: &str) -> String {
                 let Some(machine) = field_str(&req, "machine") else {
                     return to_text(&bad_request("machine", "query needs the machine's key_id"));
                 };
-                let Some(tool) = field_str(&req, "tool").and_then(QueryTool::parse) else {
-                    return to_text(&bad_request(
-                        "tool",
-                        "tool must be inbox, ack, ready or get_card",
-                    ));
-                };
+                // The board says which tools there are, after peer policy.
+                let tool = field_str(&req, "tool").unwrap_or_default();
                 let args = field(&req, "args").cloned().unwrap_or(o(vec![]));
                 board.query(host, machine, agent, tool, &args)
             }
