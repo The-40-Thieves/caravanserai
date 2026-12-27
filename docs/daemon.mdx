@@ -88,6 +88,8 @@ The daemon refuses to start on any of these:
 
 Relative paths (`state`, `token_file`, `event_log.path`, and a wake `command` with a separator or `cwd`) are relative to the config file's directory, and made absolute when the config is read.
 
+`run` reads the config once, when it starts. See [When a change takes effect](/reload#daemon) for the config, the token files and the federation secret.
+
 ### State directory
 
 The directory that holds `state` must be private to the daemon's user. By default it also holds the machine key (`machine.key`), so treat it like `~/.ssh`.

@@ -155,6 +155,8 @@ Serve the host over HTTPS: put it behind a TLS-terminating reverse proxy, or use
 
 A JWT check works the same way: `authenticate(jwtTokens({ issuer, jwks, audience }))`. Without a resource, a JWT needs a configured `audience`. A token accepted for a fallback `audience` that is a board resource acts on that board only. Even so, `standalonePolicy` does not count a check with a fallback `audience` as board-restricted, so do not pair it with subject `*` policy rows. Keep the agent ID in `sub`, which the issuer sets. See [JWT tokens](/standalone#jwt-tokens).
 
+The example reads the token list and the policy once, at the start. See [When a change takes effect](/reload#bun-host) for what a restart changes, and for how to [revoke a token](/reload#on-a-bun-host).
+
 A check of your own returns the agent ID, or an object with `agent` and, optionally, `expiresAt` (seconds since the Unix epoch) and `boards` (the only boards the token is good for). Return `undefined` to refuse the token.
 
 When the token check throws (a JWKS that cannot be fetched, say), the handler answers 503, not 401, so the client does not discard a good token.

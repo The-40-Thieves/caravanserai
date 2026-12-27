@@ -128,6 +128,8 @@ The agent ID decides which policy edges apply. `identify`, like `jwtTokens`'s `a
 
 A wake stream ends with the token that opened it: when the token expires, the board object closes the stream with 4401, and the client reconnects with a fresh token. A token without an expiry keeps its stream open.
 
+The list of static tokens and the policy change with a deploy. See [When a change takes effect](/reload#durable-object-host) for what a deploy does to open streams, and for how to [revoke a token](/reload#on-a-durable-object-host).
+
 When the token check throws (an unreachable JWKS, say), the request fails closed with 503, not 401.
 
 <Warning>
