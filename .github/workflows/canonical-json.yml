@@ -29,7 +29,7 @@ jobs:
       # Formatting and the wasm module do not depend on the system.
       - run: cargo fmt --check
         if: runner.os == 'Linux'
-      # On every system: each has code only it compiles.
+      # On every system: Unix and Windows each have code the other does not compile.
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo clippy --locked -p caravanserai-core-wasm --target wasm32-unknown-unknown -- -D warnings
         if: runner.os == 'Linux'
