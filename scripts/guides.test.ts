@@ -126,19 +126,22 @@ const WASM = join(ROOT, "target/wasm32-unknown-unknown/release/caravanserai_core
 if (!existsSync(WASM) && process.env.CI) throw new Error(`wasm module missing at ${WASM}`);
 
 describe.skipIf(!existsSync(WASM))("the server on the Bun host page", () => {
-  test("takes a changed tokens.json at SIGUSR2, and keeps the last good list over a bad file", async () => {
+  test("takes changed files at SIGUSR2, each on its own, and keeps the last good version of a bad one", async () => {
     const dir = mkdtempSync(join(tmpdir(), "caravanserai-server-"));
     try {
+      const [tokensFile, policyFile] = [join(dir, "tokens.json"), join(dir, "board.json")];
       const list = (...entries: object[]) => JSON.stringify(entries);
       const alice = { agent: "alice", sha256: await hashToken("token-of-alice") };
       const bob = { agent: "bob", sha256: await hashToken("token-of-bob") };
-      writeFileSync(join(dir, "board.json"), '{ "edges": [] }');
-      writeFileSync(join(dir, "tokens.json"), list(alice, bob));
+      const allow = '{ "edges": [{ "subject": "alice", "action": "send:message", "resource": "bob" }] }';
+      const deny = '{ "edges": [] }';
+      writeFileSync(tokensFile, list(alice, bob));
+      writeFileSync(policyFile, allow);
       // The page's program, on files and a port of its own.
       let code = example("docs/hosts/bun.mdx", "server.ts");
       for (const [shown, here] of [
-        ['"board.json"', JSON.stringify(join(dir, "board.json"))],
-        ['readFileSync("tokens.json"', `readFileSync(${JSON.stringify(join(dir, "tokens.json"))}`],
+        ['readFileSync("board.json"', `readFileSync(${JSON.stringify(policyFile)}`],
+        ['readFileSync("tokens.json"', `readFileSync(${JSON.stringify(tokensFile)}`],
         ['dir: "boards"', `dir: ${JSON.stringify(join(dir, "boards"))}`],
         ["port: 8787", "port: 0"],
         ["\nBun.serve(", "\nconst server = Bun.serve("],
@@ -146,24 +149,37 @@ describe.skipIf(!existsSync(WASM))("the server on the Bun host page", () => {
         expect(code.split(shown)).toHaveLength(2);
         code = code.replace(shown, () => here);
       }
-      // Then the lists it is given, and who gets in under each. The signal is
-      // raised inside the process, as Windows cannot send it.
-      const lists = [list(bob), '[{ "agent": "FAKE-raw-token", ', "[]", list(alice)];
+      // Then the files it is given, and under each who gets in, and whether
+      // alice may write to bob. The signal is raised inside the process, as
+      // Windows cannot send it.
+      const steps = [
+        { tokens: list(bob), policy: '{ "edges": [' },
+        { tokens: '[{ "agent": "FAKE-raw-token", ', policy: deny },
+        { tokens: "[]", policy: allow },
+        { tokens: '[{ "agent": "alice" }]', policy: '{ "edges": [], "limit": {} }' },
+        { tokens: list(alice), policy: deny },
+      ];
       code += `
         const { writeFileSync } = await import("node:fs");
+        const board = host.boards()[0]!;
         const call = async (token: string) => {
-          const r = await fetch(new URL("/boards/" + host.boards()[0] + "/mcp", server.url), {
+          const r = await fetch(new URL("/boards/" + board + "/mcp", server.url), {
             method: "POST",
             headers: { Authorization: "Bearer " + token, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
             body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
           });
           return r.status;
         };
-        const seen = [[await call("token-of-alice"), await call("token-of-bob")]];
-        for (const text of ${JSON.stringify(lists)}) {
-          writeFileSync(${JSON.stringify(join(dir, "tokens.json"))}, text);
+        const look = async (id: string) => {
+          const sent = await host.send("alice", { v: 1, board, message_id: id, recipient: "bob", kind: "message", payload: {} });
+          return [await call("token-of-alice"), await call("token-of-bob"), sent.error ?? "ok"];
+        };
+        const seen = [await look("m")];
+        for (const [i, { tokens, policy }] of ${JSON.stringify(steps)}.entries()) {
+          writeFileSync(${JSON.stringify(tokensFile)}, tokens);
+          writeFileSync(${JSON.stringify(policyFile)}, policy);
           process.emit("SIGUSR2");
-          seen.push([await call("token-of-alice"), await call("token-of-bob")]);
+          seen.push(await look("m" + i));
         }
         console.log("seen " + JSON.stringify(seen));
         server.stop(true);
@@ -172,16 +188,26 @@ describe.skipIf(!existsSync(WASM))("the server on the Bun host page", () => {
       `;
       const server = Bun.spawn([process.execPath, "-e", code], { cwd: ROOT, stdout: "pipe", stderr: "pipe", timeout: 60_000 });
       const [exit, out, err] = await Promise.all([server.exited, new Response(server.stdout).text(), new Response(server.stderr).text()]);
-      expect(err.trim()).toBe("tokens.json: not loaded, the last good list stays in force: static token list: not valid JSON, line 1");
+      const kept = "not loaded, the last good version stays in force:";
+      expect(err.trim().split(/\r?\n/)).toEqual([
+        expect.stringContaining(`board.json: ${kept} config: not JSON: syntax`),
+        `tokens.json: ${kept} static token list: not valid JSON, line 1`,
+        `tokens.json: ${kept} static token 0: sha256 must be 64 lowercase hex digits`,
+        `board.json: ${kept} config.limit: unknown member`,
+      ]);
       expect(exit).toBe(0);
       expect(JSON.parse(/^seen (.*)$/m.exec(out)?.[1] ?? "null")).toEqual([
-        [200, 200],
-        [401, 200],
-        [401, 200],
-        [401, 401],
-        [200, 401],
+        [200, 200, "ok"],
+        [401, 200, "ok"],
+        [401, 200, "no_edge"],
+        [401, 401, "ok"],
+        [401, 401, "ok"],
+        [200, 401, "no_edge"],
       ]);
-      expect(out.match(/the new list is in force/g)).toHaveLength(3);
+      // One line for each file at each signal: these six, and the four above.
+      expect([...out.matchAll(/^(?:tokens|board)\.json: .*$/gm)].map((m) => m[0])).toEqual(
+        ["tokens", "board", "tokens", "board", "tokens", "board"].map((f) => expect.stringContaining(`${f}.json: the version just read is in force`)),
+      );
       // The number the page tells the reader to signal.
       expect(out).toMatch(new RegExp(`^process ID ${server.pid}\\r?$`, "m"));
     } finally {

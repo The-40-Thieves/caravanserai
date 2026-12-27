@@ -120,7 +120,7 @@ Apparitor's warning: when policy is keyed on one identifier and the attacker can
 **Decision.**
 
 - `agentClaim` and `identify` MUST name a claim the issuer sets and the user cannot change. Document that the default `sub` is the only safe choice without further checking (F-04).
-- Subject `*` rows are allowed only on boards whose token check is board-restricted (static `boards`, or JWT audience per board). The standalone policy loader warns otherwise (F-05).
+- Subject `*` rows are allowed only on boards whose token check is board-restricted (static `boards`, or JWT audience per board). The standalone policy loader warns otherwise (F-05), also when a config or a token list that replaces another on a running Bun host brings the two together.
 - Peer policy suffix patterns match only an `agent_id` with exactly one `@`, whose part after it equals the pattern's. THE-1929 must ship the conformance case `x@cave@lothlorien` refused for `*@lothlorien` (F-06).
   - *Built (THE-2018):* the standalone peer policy matches `*@<suffix>` only against an `agent_id` with exactly one `@` and refuses a suffix containing `@` at load. The case runs through the federation write path on a Bun host (`packages/standalone/test/bun-host.test.ts`).
 - Edge rows stay exact strings plus `*`. No suffix or prefix patterns in edge policy in v1, so peer patterns and edge patterns can never disagree about who an agent is.
@@ -157,7 +157,7 @@ Apparitor's warning: when policy is keyed on one identifier and the attacker can
 
 **What holds.**
 
-- Federation is designed so that removing a machine key from peer policy takes effect at one point in board order (spec 12.5, design 0001 D7).
+- Federation is designed so that removing a machine key from peer policy takes effect at one point in board order (spec 12.5, design 0001 D7). On the Bun host `livePolicy` (`packages/standalone/src/policy.ts`) does that without a restart: a new config counts from each board's next call on, and is refused in the middle of a write.
 - Writes forwarded before removal stay valid, since they are signed by the board key.
 - The daemon's store holds no message bodies. It holds cursors, home records, pickups, claims still open, the ends of leases, started wakes, and the hashes and numbers of receipts and deliveries it has seen (`crates/daemon/src/store.rs`, `SCHEMA`, `Store::init`; `sync.rs`, `sync`).
 
@@ -312,7 +312,7 @@ This is the most likely real attack. Any agent that can message another agent ca
 
 ## 6. Admission defaults
 
-These are the numbers spec section 14 leaves to this document. They are host policy, not protocol, and conformance does not test them. The operator can change the limits of a board (writes to reads, and wake connections: `Limits` in `packages/core/src/admission.ts`). Those on request bodies, envelope text, federation and the ACP proxy are fixed in the code. A refusal is `rate_limited` with `retry_after_ms` (spec 10). Admission runs after the duplicate check, so a retried envelope always gets its stored receipt.
+These are the numbers spec section 14 leaves to this document. They are host policy, not protocol, and conformance does not test them. The operator can change the limits of a board (writes to reads, and wake connections: `Limits` in `packages/core/src/admission.ts`). Those on request bodies, envelope text, federation and the ACP proxy are fixed in the code. Limits replaced on a running Bun host (`livePolicy`) give nobody a fresh allowance: what a bucket holds stays, also when its limit is turned off and on again. A refusal is `rate_limited` with `retry_after_ms` (spec 10). Admission runs after the duplicate check, so a retried envelope always gets its stored receipt.
 
 | Limit | Default | Scope | Why |
 | -- | -- | -- | -- |

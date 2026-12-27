@@ -6,7 +6,9 @@
 //   token check       staticTokens (hashed key list, read by loadTokens), liveTokens
 //                     (the same, replaceable while the Bun host runs) or jwtTokens
 //                     (any OAuth issuer)
-//   edge-kind policy  a config file of AuthZEN-shaped rows (loadConfig, configEvaluator)
+//   edge-kind policy  a config file of AuthZEN-shaped rows (loadConfig, configEvaluator),
+//                     in a standalonePolicy, or a livePolicy (the same, replaceable
+//                     while the Bun host runs, with its limits and peers)
 //   admission         Admission with the threat model's limits (THE-2002)
 //   approval gate     allow all, or deny listed kinds (approvalGate)
 //   peer policy       config `peers` rows: machine key_id to agent ids or
@@ -17,11 +19,12 @@
 //
 // Bun host:
 //
-//   const config = loadConfig(readFileSync("board.json", "utf8"));
 //   const readTokens = () => loadTokens(readFileSync("tokens.json", "utf8"));
+//   const readPolicy = () => loadConfig(readFileSync("board.json", "utf8"));
 //   const tokens = liveTokens(readTokens()); // tokens.replace(readTokens()) once the file has changed
 //   // The check lets the policy warn about subject "*" rows (F-05).
-//   const host = await BoardHost.start({ dir, wasm, policy: () => standalonePolicy(config, { tokens: tokens.check }) });
+//   const live = livePolicy(readPolicy(), { tokens: tokens.check }); // live.replace(readPolicy()), the same way
+//   const host = await BoardHost.start({ dir, wasm, policy: live.policy });
 //   // Every path names its board, so a token is checked against that
 //   // board's resource (`origin` is this server's).
 //   const check = (token, board) => authenticate(tokens.check, `${origin}/boards/${board}`)(token);

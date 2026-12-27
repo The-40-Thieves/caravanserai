@@ -8,7 +8,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_LIMITS, HOSTED_LIMITS } from "@caravanserai/core/admission";
-import { BoardHost, type HostOptions, type Timers, type WakeSocket } from "@caravanserai/core/host";
+import { BoardHost, type HostOptions, type WakeSocket } from "@caravanserai/core/host";
 import { ConfigError, hashToken, livePolicy, liveTokens, loadConfig, type PolicyOptions, type StandaloneConfig, type StaticToken } from "../src";
 
 type Json = Record<string, unknown>;
@@ -154,17 +154,6 @@ describe.skipIf(!present)("a Bun host on a live policy", () => {
     for (const fn of cleanup.splice(0).reverse()) await fn();
   });
 
-  /** Timers that run only when the test says so. */
-  function manual() {
-    const pending = new Map<number, () => void>();
-    let id = 0;
-    const timers: Timers = {
-      set: (fn) => (pending.set(++id, fn), id),
-      clear: (h) => void pending.delete(h as number),
-    };
-    return { timers, pending };
-  }
-
   /** A host over `config`, on a clock the test moves. `opened` counts how often a board asked for its policy. */
   async function serve(config: StandaloneConfig, more: Partial<HostOptions> = {}) {
     const clock = { t: T0 };
@@ -172,13 +161,13 @@ describe.skipIf(!present)("a Bun host on a live policy", () => {
     const opened: string[] = [];
     const dir = mkdtempSync(join(tmpdir(), "caravanserai-live-policy-"));
     cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
-    const { timers, pending } = manual();
     const errors: unknown[] = [];
     const host = await BoardHost.start({
       dir,
       wasm: readFileSync(WASM),
       policy: (board) => (opened.push(board), live.policy(board)),
-      timers,
+      // None fires: what a board does, it does at a call.
+      timers: { set: () => undefined, clear: () => {} },
       onError: (e) => errors.push(e),
       ...more,
     });
@@ -190,7 +179,6 @@ describe.skipIf(!present)("a Bun host on a live policy", () => {
       clock,
       opened,
       errors,
-      pending,
       board: async () => (await host.create()).board,
       /** Send one envelope: "ok", or the code it is refused with. `rest` goes on top of it. */
       async send(board: string, words: string, rest: Json = {}): Promise<unknown> {
