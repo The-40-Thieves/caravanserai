@@ -977,8 +977,9 @@ export class BoardHost {
    * Serve a federated `query` frame: `inbox`, `ack`, `ready` or `get_card`
    * for `agent` on `board`, asked by machine `machine`, with the tool's own arguments.
    * Peer policy runs first; each counts against the agent's read limit as
-   * the MCP tools do. A `home` query names no agent: answer it with
-   * home().
+   * the MCP tools do, and so does a call for a tool this version does not
+   * have, which is a `bad_request`. A `home` query names no agent: answer it
+   * with home().
    */
   query(board: string, machine: string, agent: string, tool: string, args: Json = {}): Promise<Json> {
     return this.#with(board, (o) => {

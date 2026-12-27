@@ -137,6 +137,22 @@ describe("the schemas follow section 15", () => {
     expect(agent!.properties.args.additionalProperties).toEqual({ not: { type: ["object", "array"] } });
   });
 
+  test("a query frame takes the name of a tool added later, as section 12.5 and the core do", () => {
+    const [agent] = bodies.find((b) => b.type === "query")!.body.oneOf as { properties: { tool: { pattern: string; not: { enum: string[] } } } }[];
+    const { pattern, not } = agent!.properties.tool;
+    const [, chars, longest] = /^\^(\[.+\])\{1,(\d+)\}\$$/.exec(pattern)!;
+    for (const number of ["12.5", "15.2"]) expect(section(number)).toContain(`1 to ${longest} characters from \`${chars}\``);
+    const core = read("crates/core/src/federation.rs");
+    expect(core).toContain(`const MAX_TOOL_NAME: usize = ${longest};`);
+    const forwarded = /const FORWARDED_TOOLS: \[&str; \d+\] = \[([^\]]+)\];/.exec(core)?.[1] ?? "";
+    expect(not.enum).toEqual(["home", ...[...forwarded.matchAll(/"(\w+)"/g)].map((m) => m[1]!)]);
+    // Every tool of this version crosses as one or the other.
+    const name = new RegExp(pattern);
+    const tools = Object.keys((JSON.parse(read("spec/tool-text.json")) as { tools: Schema }).tools);
+    const queried = tools.filter((t) => name.test(t) && !not.enum.includes(t));
+    expect(queried.sort()).toEqual(["ack", "get_card", "inbox", "ready"]);
+  });
+
   test("a move export has the members section 12.4 signs, and `sig`", () => {
     const members = /const EXPORT_MEMBERS: \[&str; \d+\] = \[([^\]]+)\];/.exec(read("crates/core/src/home.rs"))?.[1];
     expect(members).toBeDefined();

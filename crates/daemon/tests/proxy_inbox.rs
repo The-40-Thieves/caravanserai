@@ -4,6 +4,7 @@
 mod common;
 
 use std::convert::Infallible;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
@@ -468,6 +469,78 @@ async fn a_refused_inbox_call_reaches_the_session_unchanged() {
             let s = Session::new(kind, body.clone()).await;
             assert_eq!(s.post(&tool(1, "inbox")).await, (200, body));
         }
+    }
+}
+
+/// A home of a later version may offer an argument that adds something to the
+/// page, which this daemon would then refuse. So the call is refused before
+/// it leaves, and the agent can repeat it without the argument.
+#[tokio::test]
+async fn an_inbox_call_with_an_argument_the_daemon_does_not_know_is_not_sent() {
+    let sent = Arc::new(AtomicUsize::new(0));
+    let count = sent.clone();
+    let answer = result(1, &good()).to_string();
+    let home = home_saying(200, vec![("content-type", JSON)], move || {
+        count.fetch_add(1, Ordering::SeqCst);
+        answer.clone().into()
+    })
+    .await;
+    let s = Session::to(home).await;
+    let with = |id: i64, name: &str, args: Value| {
+        let mut call = tool(id, name);
+        let all = call["params"]["arguments"].as_object_mut().unwrap();
+        all.extend(args.as_object().unwrap().clone());
+        call
+    };
+    let refused = |m: &Value, id: i64, name: &str| {
+        assert_eq!(m["id"], id, "{m}");
+        let body = &m["result"]["structuredContent"];
+        assert_eq!(m["result"]["isError"], true, "{m}");
+        assert_eq!(body["error"], "bad_request", "{m}");
+        assert_eq!(body["details"], json!({ "path": name }), "{m}");
+        let text = m["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(&serde_json::from_str::<Value>(text).unwrap(), body);
+    };
+    let wait = with(1, "inbox", json!({ "limit": 5, "wait_ms": 1000 }));
+
+    let (status, text) = s.post(&wait).await;
+    assert_eq!(status, 200);
+    refused(&serde_json::from_str(&text).unwrap(), 1, "wait_ms");
+
+    // Nothing of a batch with such a call goes out: its answers come together.
+    let mut claim = tool(2, "claim");
+    claim["params"]["arguments"] =
+        json!({ "board": B, "message_id": "c-1", "card_id": "THE-7", "generation": 1 });
+    let note = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+    let batch = json!([claim, note, with(3, "inbox", json!({ "since": 4 }))]);
+    let (status, text) = s.post(&batch).await;
+    assert_eq!(status, 200);
+    let got: Vec<Value> = serde_json::from_str(&text).unwrap();
+    assert_eq!(got.len(), 2, "{text}");
+    assert_eq!(got[0]["id"], 2);
+    assert_eq!(got[0]["error"]["code"], -32600, "{text}");
+    refused(&got[1], 3, "since");
+
+    // One that asks for no answer gets none.
+    let mut silent = wait.clone();
+    silent.as_object_mut().unwrap().remove("id");
+    assert_eq!(s.post(&silent).await, (202, String::new()));
+    assert_eq!(sent.load(Ordering::SeqCst), 0);
+
+    // The home judges everything else.
+    let mut bare = tool(1, "inbox");
+    bare["params"]["arguments"] = json!(["wait_ms"]);
+    for (i, call) in [
+        with(1, "inbox", json!({ "limit": 5 })),
+        bare,
+        with(1, "ready", json!({ "wait_ms": 1000 })),
+        with(1, "whoami", json!({ "verbose": true })),
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert_eq!(s.post(call).await.0, 200);
+        assert_eq!(sent.load(Ordering::SeqCst), i + 1, "{call}");
     }
 }
 

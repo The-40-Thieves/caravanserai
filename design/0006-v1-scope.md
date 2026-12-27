@@ -16,7 +16,7 @@ Status: **accepted** 2026-12-27.
 | Work | Issue | Why |
 | -- | -- | -- |
 | The rule for what may change within version 1, and co-signatures moved to a [draft of their own](../spec/drafts/co-signatures.md) | [#65](https://github.com/The-40-Thieves/caravanserai/issues/65) | A reader has to know what it may meet. Nothing makes or checks a co-signature, so freezing the format would freeze a guess. Done in the spec. |
-| A clear refusal when a home reached over iroh does not have a read tool | [#65](https://github.com/The-40-Thieves/caravanserai/issues/65) | New read tools are the main way version 1 grows. Today such a call ends as `home_unreachable`, which tells the caller to try again. |
+| A clear refusal when a home reached over iroh does not have a read tool | [#65](https://github.com/The-40-Thieves/caravanserai/issues/65) | New read tools are the main way version 1 grows, and a caller has to hear that the home lacks one, not that it should try again. Done. |
 | Smaller tool schemas, and a `send` schema with only what agents may send | [#64](https://github.com/The-40-Thieves/caravanserai/issues/64) | Every session pays for the schemas, and clients see them as part of the contract. |
 | `details.retry` on every refusal: repeat the same call, change it, or give up | [#64](https://github.com/The-40-Thieves/caravanserai/issues/64) | Members of `details` stay open, but clients will build on these three classes, so they have to be right first. |
 | `whoami`: the caller's own agent ID, board and policy edges | [#63](https://github.com/The-40-Thieves/caravanserai/issues/63) | An agent now learns what it may do only by trying. It shows the caller's own edges and no one else's. |

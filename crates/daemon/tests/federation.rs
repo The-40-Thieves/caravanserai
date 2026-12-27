@@ -1053,6 +1053,80 @@ async fn an_acp_session_reaches_an_iroh_home_through_the_proxy() {
     assert_eq!(status, 401);
 }
 
+/// A host that has every tool but these two.
+fn older_host(request: &Value) -> Value {
+    match request["tool"].as_str() {
+        Some("whoami" | "get_card") => {
+            json!({"error": "bad_request", "message": "no such tool", "details": {"path": "tool"}, "status": 400})
+        }
+        _ => host_answer(request),
+    }
+}
+
+/// The agent hears that the home does not have the tool, not that the home
+/// cannot be reached, which would tell it to try again (spec section 15.2).
+#[tokio::test]
+async fn an_agent_is_told_when_the_home_does_not_have_a_tool() {
+    use caravanserai_daemon::federation::mcp::{IrohMcp, LocalMcp};
+    let (client, home) = pair_within(LONG).await;
+    let host = fake_host(older_host).await;
+    let _serve = home.serve(Arc::new(Node {
+        home: Arc::new(HomeService::new(Some(
+            HostClient::new(&host.url, host.secret.clone()).unwrap(),
+        ))),
+        events: Arc::new(EventRouter::new()),
+    }));
+
+    let key = "ed25519:unused";
+    let mcp = IrohMcp::new(IrohBoardApi::new(
+        client.clone(),
+        home.key_id(),
+        BOARD,
+        key,
+        "bob",
+    ));
+    let card = json!({"board": BOARD, "card_id": "T1"});
+    let said = mcp.message(call(1, "get_card", card)).await.unwrap();
+    let result = &said["result"];
+    assert_eq!(result["isError"], true, "{said}");
+    assert_eq!(
+        result["structuredContent"],
+        json!({"error": "bad_request", "message": "no such tool", "details": {"path": "tool"}})
+    );
+
+    // One this machine does not know either goes to the host by its name.
+    let body = json!({"agent": "bob", "tool": "whoami", "args": {"verbose": true}});
+    let reply = client
+        .request(
+            home.key_id(),
+            BOARD,
+            FrameType::Query,
+            from_json(&body).unwrap(),
+            key,
+        )
+        .await
+        .unwrap();
+    let refused = to_json(reply.reply().unwrap().unwrap_err()).unwrap();
+    assert_eq!(refused["details"], json!({"path": "tool"}), "{refused}");
+    assert_eq!(
+        host.calls.lock().unwrap().last(),
+        Some(
+            &json!({"op": "query", "board": BOARD, "machine": client.key_id(), "agent": "bob",
+                    "tool": "whoami", "args": {"verbose": true}})
+        )
+    );
+
+    // The daemon's own MCP server answers for a name it does not know.
+    let calls = host.calls.lock().unwrap().len();
+    let said = mcp
+        .message(call(2, "whoami", json!({"board": BOARD})))
+        .await;
+    let refused = &said.unwrap()["result"]["structuredContent"];
+    assert_eq!(refused["error"], "bad_request");
+    assert_eq!(refused["details"], json!({"path": "name"}));
+    assert_eq!(host.calls.lock().unwrap().len(), calls);
+}
+
 /// Allows one machine's queries and refuses everyone else's, as a host's
 /// peer policy does. Agent "slow" is answered late, "held" when [`GO`] says
 /// so, "large" with a long answer, and "bug" with a panic.

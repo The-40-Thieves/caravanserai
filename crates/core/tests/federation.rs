@@ -58,6 +58,17 @@ fn query(
     tool: QueryTool,
     args: &str,
 ) -> Result<Value, Refusal> {
+    query_named(f, m, agent, tool.as_str(), args)
+}
+
+/// [`query`], for a tool this version may not have.
+fn query_named(
+    f: &mut Fixture,
+    m: &str,
+    agent: &str,
+    tool: &str,
+    args: &str,
+) -> Result<Value, Refusal> {
     let args = parse(args);
     let board = &f.board;
     tx(&mut f.host, |h| board.query(h, m, agent, tool, &args)).map_err(refusal)
@@ -235,6 +246,38 @@ fn a_query_checks_peer_policy_and_its_arguments() {
     assert_eq!(q.code, "unauthenticated");
     let q = query(&mut f, m.key_id(), B, QueryTool::Home, "{}").unwrap_err();
     assert_eq!(q.code, "bad_request");
+}
+
+/// `moved`, then peer policy, then the tool: a machine that speaks for nobody
+/// here does not learn which tools the home has.
+#[test]
+fn a_tool_the_home_does_not_have_is_refused_after_moved_and_peer_policy() {
+    let mut f = messaging();
+    let (m, stranger) = (machine(1), machine(2));
+    f.host.peer_allow(m.key_id(), B);
+    let path = |r: &Refusal| match &r.details[..] {
+        [(name, Value::String(path))] if name == "path" => path.clone(),
+        other => panic!("{other:?}"),
+    };
+    // Whatever its arguments are: the tool comes first.
+    for args in ["{}", r#"{"limit":"x","page":7}"#] {
+        for tool in ["whoami", "send", "home"] {
+            let q = query_named(&mut f, m.key_id(), B, tool, args).unwrap_err();
+            assert_eq!((q.code, path(&q).as_str()), ("bad_request", "tool"));
+        }
+        let known = query(&mut f, stranger.key_id(), B, QueryTool::Inbox, "{}").unwrap_err();
+        assert_eq!(known.code, "unauthenticated");
+        let q = query_named(&mut f, stranger.key_id(), B, "whoami", args).unwrap_err();
+        assert_eq!(q, known);
+    }
+
+    let new = format!("iroh:{}", machine(9).key_id());
+    let board = &f.board;
+    tx(&mut f.host, |h| board.move_to(h, &new, None)).unwrap();
+    for machine in [&m, &stranger] {
+        let q = query_named(&mut f, machine.key_id(), B, "whoami", "{}").unwrap_err();
+        assert_eq!(q.code, "moved");
+    }
 }
 
 /// Create card `id` as alice, with `payload`, and let bob claim cards.
@@ -603,6 +646,83 @@ fn a_bad_envelope_or_argument_does_not_drop_the_frame() {
             check_frame(text.as_bytes(), b.key_id(), T0).is_ok(),
             "{body}"
         );
+    }
+}
+
+/// A query frame from `a` to `b` with this body, checked by `b`.
+fn checked_query(body: &str) -> Result<federation::Frame, Dropped> {
+    let (a, b) = (machine(1), machine(2));
+    let text = a.sign(frame(
+        FrameType::Query,
+        a.key_id(),
+        b.key_id(),
+        BOARD_ID,
+        &ulid(T0, 1),
+        parse(body),
+    ));
+    check_frame(text.as_bytes(), b.key_id(), T0)
+}
+
+/// A later version may add a tool that reads, so a query for one this version
+/// does not have reaches the home, which refuses it.
+#[test]
+fn a_query_for_a_tool_of_a_later_version_does_not_drop_the_frame() {
+    let longest = "a".repeat(64);
+    for tool in ["whoami", "list_cards", "x", "2", "_", &longest] {
+        let body = format!(r#"{{"tool":"{tool}","agent":"bob","args":{{"role":"owner"}}}}"#);
+        let got = checked_query(&body).unwrap_or_else(|e| panic!("{tool}: {e}"));
+        assert_eq!(got.tool(), None, "{tool}");
+        assert_eq!(got.tool_name(), Some(tool));
+        assert_eq!(got.agent(), Some("bob"));
+    }
+    let got = checked_query(r#"{"tool":"ready","agent":"bob","args":{}}"#).unwrap();
+    assert_eq!(got.tool(), Some(QueryTool::Ready));
+    assert_eq!(got.tool_name(), Some("ready"));
+}
+
+#[test]
+fn a_query_whose_tool_or_shape_no_version_has_drops_the_frame() {
+    let long = "a".repeat(65);
+    let names = [
+        "",
+        "Whoami",
+        "who-ami",
+        "who ami",
+        "who.ami",
+        "whoami\\n",
+        "caf\u{e9}",
+        &long,
+        // Tools of this version that no query carries.
+        "home",
+        "send",
+        "claim",
+        "heartbeat",
+        "transition",
+        "link",
+    ];
+    let mut bodies: Vec<String> = names
+        .iter()
+        .map(|tool| format!(r#"{{"tool":"{tool}","agent":"bob","args":{{}}}}"#))
+        .collect();
+    bodies.extend(
+        [
+            r#"{"tool":7,"agent":"bob","args":{}}"#,
+            r#"{"agent":"bob","args":{}}"#,
+            // Only `home` goes without an agent.
+            r#"{"tool":"whoami"}"#,
+            r#"{"tool":"whoami","args":{}}"#,
+            r#"{"tool":"whoami","agent":"bob"}"#,
+            r#"{"tool":"whoami","agent":"@board","args":{}}"#,
+            r#"{"tool":"whoami","agent":"bob","args":[]}"#,
+            r#"{"tool":"whoami","agent":"bob","args":{"a":{}}}"#,
+            r#"{"tool":"whoami","agent":"bob","args":{"a":[1]}}"#,
+            r#"{"tool":"whoami","agent":"bob","args":{},"more":1}"#,
+        ]
+        .map(str::to_owned),
+    );
+    for body in bodies {
+        let dropped = checked_query(&body).map(|f| f.body).unwrap_err();
+        assert_eq!(dropped.check, 1, "{body}");
     }
 }
 

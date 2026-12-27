@@ -137,6 +137,23 @@ describe.skipIf(!present)("federation at the Bun host", () => {
     expect(calls).toEqual([]);
   });
 
+  test("a tool the board does not have is refused after moved and peer policy", async () => {
+    const host = await start();
+    const { board } = await host.create();
+    const denied = await host.query(board, STRANGER, "bob", "inbox");
+    expect(denied).toMatchObject({ error: "unauthenticated" });
+    // A later version's tool, and those of this one that no query runs.
+    for (const tool of ["whoami", "send", "home"]) {
+      expect(await host.query(board, LAPTOP, "bob", tool, { limit: 1 })).toMatchObject({ error: "bad_request", details: { path: "tool" } });
+      expect(await host.query(board, STRANGER, "bob", tool, { limit: 1 })).toEqual(denied);
+    }
+    await host.home(board);
+    await host.move(board, at("next")(board), (await createSealKey()).publicKey);
+    for (const machine of [LAPTOP, STRANGER]) {
+      expect(await host.query(board, machine, "bob", "whoami")).toMatchObject({ error: "moved", details: { home: at("next")(board) } });
+    }
+  });
+
   test("conformance 22: a peer policy change takes effect between two writes", async () => {
     const host = await start();
     const { board } = await host.create();
@@ -167,6 +184,11 @@ describe.skipIf(!present)("federation at the Bun host", () => {
     // bob's one read is still there for the machine that runs bob.
     expect(await host.query(board, LAPTOP, "bob", "inbox")).toHaveProperty("ok");
     expect(await host.query(board, LAPTOP, "bob", "inbox")).toMatchObject({ error: "rate_limited" });
+    // A call for a tool the board does not have counts as a read too, as one
+    // with a wrong argument does.
+    expect(await host.query(board, LAPTOP, "bob", "whoami")).toMatchObject({ error: "rate_limited" });
+    expect(await host.query(board, LAPTOP, "alice", "whoami")).toMatchObject({ error: "bad_request" });
+    expect(await host.query(board, LAPTOP, "alice", "inbox")).toMatchObject({ error: "rate_limited" });
   });
 
   test("a host whose policy has no peer denies every federated call", async () => {
@@ -245,8 +267,13 @@ describe.skipIf(!present)("federation endpoint", () => {
     expect(await got.json()).toEqual({
       ok: { id: "T1", state: "submitted", generation: 1, lease_epoch: 0, owner: "alice", title: "T1", body: { n: 1 }, prerequisites: [] },
     });
-    const wrong = await handle(post({ op: "query", board, machine: LAPTOP, agent: "bob", tool: "cards" }));
-    expect(await wrong.json()).toMatchObject({ error: "bad_request", details: { path: "tool" } });
+    // Which tools there are is the host's to say, once it has asked peer policy.
+    const unknown = async (machine: string) => {
+      const res = await handle(post({ op: "query", board, machine, agent: "bob", tool: "whoami", args: {} }));
+      return [res.status, await res.json()];
+    };
+    expect(await unknown(LAPTOP)).toMatchObject([200, { error: "bad_request", details: { path: "tool" } }]);
+    expect(await unknown(STRANGER)).toMatchObject([200, { error: "unauthenticated" }]);
 
     const denied = await handle(post({ op: "query", board, machine: STRANGER, agent: "bob", tool: "inbox" }));
     expect(denied.status).toBe(200);
@@ -387,7 +414,7 @@ describe.skipIf(!present)("federation endpoint", () => {
     expect(await status(`{"op":"home","op":"home","board":"${board}"}`)).toEqual([400, "not_plain_json"]);
     expect(await status({ op: "drop", machine: LAPTOP, agent: "alice" })).toEqual([400, "bad_request"]);
     expect(await status({ op: "forward", machine: LAPTOP, agent: "alice", envelope: { v: 1 } })).toEqual([400, "bad_request"]);
-    expect(await status({ op: "query", board, machine: LAPTOP, agent: "bob", tool: "home" })).toEqual([400, "bad_request"]);
+    expect(await status({ op: "query", board, machine: LAPTOP, agent: "bob", tool: 7 })).toEqual([400, "bad_request"]);
     expect(await status({ op: "query", board, machine: LAPTOP, agent: "bob", tool: "inbox", args: [] })).toEqual([400, "bad_request"]);
     const big = await handle(post("x".repeat(2 * 393_216 + 4_097)));
     expect(big.status).toBe(413);
