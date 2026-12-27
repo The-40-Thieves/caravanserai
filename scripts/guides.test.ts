@@ -54,6 +54,9 @@ describe("the host guides", () => {
 const WASM = join(ROOT, "target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm");
 if (!existsSync(WASM) && process.env.CI) throw new Error(`wasm module missing at ${WASM}`);
 
+/** The write the workflow page shows held for approval, and the reference it shows for it. */
+const HELD = { message_id: "docs-14.completed", ref: "publish-docs-14" };
+
 describe.skipIf(!existsSync(WASM))("the workflow guide", () => {
   test("every call runs and gets the answer the page shows", async () => {
     const page = readFileSync(join(ROOT, "docs/workflows.mdx"), "utf8").replaceAll("\r\n", "\n");
@@ -66,8 +69,18 @@ describe.skipIf(!existsSync(WASM))("the workflow guide", () => {
     const dir = mkdtempSync(join(tmpdir(), "caravanserai-guide-"));
     let host: BoardHost | undefined;
     try {
-      // The page's own policy, under the default limits.
-      host = await BoardHost.start({ dir, wasm: readFileSync(WASM), policy: () => standalonePolicy(config, { now: () => now }) });
+      // The page's own policy, under the default limits. Its gate never holds
+      // a write, so this host's holds one, the first time it is asked.
+      const asked: unknown[] = [];
+      const policy = () => {
+        const page = standalonePolicy(config, { now: () => now });
+        const approve: typeof page.approve = (stored) => {
+          if ((stored as { message_id?: unknown }).message_id === HELD.message_id && asked.push(stored) === 1) return { approval: "hold", ref: HELD.ref };
+          return page.approve(stored);
+        };
+        return { ...page, approve };
+      };
+      host = await BoardHost.start({ dir, wasm: readFileSync(WASM), policy });
       // What the page writes for the board and an epoch, and what they are here.
       const actual: Record<string, string> = { "01JF3Q2Z8X5V7W9Y0A1B2C3D4E": (await host.create()).board };
       const parse = (json: string) => JSON.parse(json.replace(/[0-9A-HJKMNP-TV-Z]{26}/g, (id) => actual[id] ?? id));
@@ -89,6 +102,9 @@ describe.skipIf(!existsSync(WASM))("the workflow guide", () => {
         calls++;
       }
       expect(calls).toBeGreaterThan(20);
+      // The held write was held, and then repeated as it was.
+      expect(asked).toHaveLength(2);
+      expect(asked[1]).toEqual(asked[0]);
     } finally {
       await host?.close();
       rmSync(dir, { recursive: true, force: true });
