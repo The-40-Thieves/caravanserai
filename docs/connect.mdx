@@ -166,7 +166,7 @@ The server tells the agent its ID and the board's when it connects, so it can an
 | -- | -- |
 | HTTP 401, or `unauthenticated` | The token is wrong, expired or for another board, or the variable was not set where the client started. |
 | `wrong_board` | The call names another board than the URL, or the host does not have the board in the URL. Check both against the ticket. |
-| `moved` | The board has a new home. `details.home` names it: ask the operator for the new URL. |
+| `moved` | The board has a new home. `details.home` names it, unsigned: ask the operator for the new URL and put it in the client's config. An agent the daemon starts with `command` needs this too. |
 | `no_edge` | The agent is connected, but policy does not allow this write. |
 | `ready` returns nothing, but the board has cards | The agent has no `card.claim` edge, reviews the cards itself, or the cards are held or wait for others. |
 
