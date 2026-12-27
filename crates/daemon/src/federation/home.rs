@@ -29,6 +29,7 @@ use caravanserai_core::jcs;
 use serde_json::{Value, json};
 
 use super::outbox::{Event, Outbox};
+use super::rate::{FRAMES_PER_SECOND, FrameRate};
 use super::readers::Readers;
 use super::transport::Federation;
 use super::{from_json, link, read_private, to_json};
@@ -50,6 +51,14 @@ const HOST_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the event stream may go without a line that verifies. The host
 /// sends one about every 15 seconds.
 const STREAM_SILENT: Duration = Duration::from_secs(60);
+
+/// Events per second to one machine, and the most at once: half of what a
+/// machine takes from another, so the home's own calls to it fit as well. A
+/// machine drops what is over its limit, which would be the newest events.
+const EVENTS_PER_SECOND: f64 = FRAMES_PER_SECOND / 2.0;
+
+/// How often to look whether a machine may get more events.
+const PACE_EVERY: Duration = Duration::from_millis(10);
 
 /// How often frames may make the log say that the host does not answer.
 const WARN_EVERY: Duration = Duration::from_secs(60);
@@ -280,6 +289,8 @@ pub struct HomeService {
     /// the wall clock is set back.
     started: Instant,
     outbox: Outbox,
+    /// The events sent to each machine.
+    pace: Mutex<FrameRate>,
     warned: Throttle,
 }
 
@@ -298,6 +309,7 @@ impl HomeService {
             readers: Readers::default(),
             started: Instant::now(),
             outbox: Outbox::default(),
+            pace: Mutex::new(FrameRate::new(EVENTS_PER_SECOND, EVENTS_PER_SECOND, 1)),
             warned: Throttle::default(),
         }
     }
@@ -506,7 +518,21 @@ impl HomeService {
                 tracing::debug!(%machine, %board, error = %e, "could not send a wake event");
                 self.outbox.clear(&machine);
             }
+            // What comes meanwhile waits in the outbox.
+            while !self.pace(&machine) {
+                tokio::time::sleep(PACE_EVERY).await;
+            }
         }
+    }
+
+    /// Count an event sent to `machine`. `false`: it may not get more yet.
+    fn pace(&self, machine: &str) -> bool {
+        let mut pace = self.pace.lock().expect("pace lock");
+        let more = pace.allow(machine, Instant::now());
+        if more {
+            pace.done(machine);
+        }
+        more
     }
 }
 
@@ -817,12 +843,14 @@ mod tests {
             Federation::bind(machine, off).await.unwrap()
         };
         let (home, live) = (bind(1).await, bind(2).await);
-        // It takes all the home sends.
         live.set_limits(super::super::admit::Limits {
             unknown_burst: 1e6,
             unknown_open: 1_000,
             ..Default::default()
         });
+        // It takes twice what the home sends, as by default. Both are low, so
+        // that a home which sends without a limit is over it on any system.
+        live.set_frame_rate(FrameRate::new(20.0, 20.0, 200));
         let got = Arc::new(Events::default());
         let _serve = live.serve(got.clone());
         home.learn(live.addr());
@@ -837,7 +865,9 @@ mod tests {
             home.learn(addr);
             readers.push(machine.key_id().to_owned());
         }
-        let service = Arc::new(HomeService::new(None));
+        let mut service = HomeService::new(None);
+        service.pace = Mutex::new(FrameRate::new(10.0, 10.0, 1));
+        let service = Arc::new(service);
         let agents = ["a", "b", "c", "d", "e"];
         for agent in agents {
             for machine in &readers {
@@ -891,9 +921,11 @@ mod tests {
                 agent: agent.into(),
                 body: Arc::new(body.unwrap()),
             };
-            assert!(service.outbox.push(live.key_id(), event));
-            let to = live.key_id().to_owned();
-            service.clone().send_to(home.clone(), to).await;
+            // The task from before may still be there, and sends it then.
+            if service.outbox.push(live.key_id(), event) {
+                let to = live.key_id().to_owned();
+                service.clone().send_to(home.clone(), to).await;
+            }
         }
         let has = |dseq| got.0.lock().unwrap().iter().any(|e| e["dseq"] == dseq);
         for _ in 0..500 {
