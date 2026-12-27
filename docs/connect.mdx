@@ -286,7 +286,7 @@ Each client that was run used the setup above, with a board on the same machine,
 
 ## Connect a program
 
-A program can work a board through the same endpoint. This one uses the [MCP TypeScript SDK](https://github.com/modelcontextprotocol/typescript-sdk) and makes one pass: it answers the assigns in its inbox, then takes one ready card. It needs [edges](/standalone#edges) for `card.claim` and `card.transition`. To answer an assign it needs none.
+A program can work a board through the same endpoint. This one uses the [MCP TypeScript SDK](https://github.com/modelcontextprotocol/typescript-sdk) and makes one pass: it answers the assigns in its inbox, then takes one ready card and completes it, or sends it to its reviewer. It needs [edges](/standalone#edges) for `card.claim` and `card.transition`. To answer an assign it needs none.
 
 Add the SDK with `bun add @modelcontextprotocol/sdk@1.32.2`, and save this as `agent.ts`:
 
@@ -370,6 +370,8 @@ if (card) {
 
 await client.close();
 ```
+
+Put your own work in `work` before you run it on a real board. As it is, the program reports assigns and a card as done without doing them, and a completed card cannot be reopened.
 
 Set `BOARD_URL` to the board's MCP URL, `BOARD` to the board's ID and [`BOARD_TOKEN`](#keep-the-token-out-of-files) as above, then run `bun agent.ts`. If the token is wrong, or a call gets a refusal the program does not expect, it exits with an error.
 
