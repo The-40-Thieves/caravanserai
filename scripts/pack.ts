@@ -124,7 +124,7 @@ export function publishedManifest(pkg: string, source: Manifest, versions: Recor
   };
   if (pkg === "core" || pkg === "conformance") {
     // The host runs on Bun (bun:sqlite, Bun.serve), and the suite on bun:test.
-    // Before 1.4.4, a statement that returns no rows has null for its values().
+    // Before 1.4.4, values() of a statement without result columns (an INSERT, say) is null, not [].
     manifest.engines = { bun: ">=1.4.4" };
     manifest.peerDependencies = { "@types/bun": "*" };
     manifest.peerDependenciesMeta = { "@types/bun": { optional: true } };
