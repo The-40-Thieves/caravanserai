@@ -82,11 +82,13 @@ The daemon refuses to start on any of these:
 - Two boards on the same ticket home host with different `dial` values (or one with and one without).
 - A `wake` table with an unknown `adapter`, a key its adapter does not take, a missing `command` (or `cwd` for `acp`), a zero timeout, an `env` that sets a variable starting with `CARAVANSERAI_` (in any case on Windows), a `token` key, or an `a2a` or `webhook` `url` that is plain `http://` off a loopback host.
 
-- On a board with an `iroh:` home: an `iroh:` locator that is not a machine `key_id`, an agent with a token, a `wake` other than `stdout`, or a `dial`.
+- On a board with an `iroh:` home: an `iroh:` locator that is not a machine `key_id`, an agent with a token, a `wake` other than `stdout` or `acp`, or a `dial`.
 - A `federation.host` without `federation.host_secret_file` or the other way round, or a `host` that is not a loopback origin.
 - An empty `event_log.path`, or an `event_log.max_bytes` of 0.
 
 Relative paths (`state`, `token_file`, `event_log.path`, and a wake `command` with a separator or `cwd`) are relative to the config file's directory, and made absolute when the config is read.
+
+`run` reads the config once, when it starts. See [When a change takes effect](/reload#daemon) for the config, the token files and the federation secret.
 
 ### State directory
 

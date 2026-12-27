@@ -11,8 +11,10 @@ Three agents share the board. `alice` hands out work, `bob` does it and `carol` 
 {
   "edges": [
     { "subject": "alice", "action": "send:assign", "resource": "bob" },
+    { "subject": "alice", "action": "send:message", "resource": "bob" },
     { "subject": "alice", "action": "send:card.create", "resource": "@board" },
     { "subject": "alice", "action": "send:card.link", "resource": "@board" },
+    { "subject": "alice", "action": "send:card.handoff", "resource": "@board" },
     { "subject": "alice", "action": "send:card.transition", "resource": "@board" },
     { "subject": "alice", "action": "send:card.notify", "resource": "carol" },
     { "subject": "bob", "action": "send:card.claim", "resource": "@board" },
@@ -247,7 +249,7 @@ A heartbeat does not change the generation. When the work is done, `bob` complet
 
 `alice` owns the card, so its inbox gets the claim and the completion.
 
-If `bob` cannot finish, it moves the card to `failed`, or to `submitted` to give it back. If it needs an answer first, it moves the card to `input-required` with `awaiting: "input"`, keeps sending heartbeats, and moves it back to `working` before it does anything else with it.
+If `bob` cannot finish, it moves the card to `failed`, or to `submitted` to give it back. If it needs an answer first, it moves the card to `input-required` with `awaiting: "input"`, keeps sending heartbeats, and moves it back to `working` before it does anything else with it. [Ask for input](#ask-for-input) shows the calls.
 
 ## Hand a card to a reviewer
 
@@ -578,6 +580,266 @@ A card's owner can cancel it at any time, even while someone holds it. Here `bob
 { "error": "illegal_transition", "details": { "from": "canceled" } }
 ```
 
+## Hand a card on
+
+A card's owner is told when another agent changes the card, and only the owner may cancel it. To make another agent the owner, the owner sends a `card.handoff`. Here `alice` creates a card, then hands it to `carol`:
+
+```json alice calls send
+{
+  "envelope": {
+    "v": 1,
+    "board": "01JF3Q2Z8X5V7W9Y0A1B2C3D4E",
+    "message_id": "create-docs-12",
+    "recipient": "@board",
+    "kind": "card.create",
+    "card": { "id": "docs-12" },
+    "payload": { "title": "Update the glossary" }
+  }
+}
+```
+
+```json alice calls send
+{
+  "envelope": {
+    "v": 1,
+    "board": "01JF3Q2Z8X5V7W9Y0A1B2C3D4E",
+    "message_id": "docs-12.handoff",
+    "recipient": "@board",
+    "kind": "card.handoff",
+    "card": { "id": "docs-12", "generation": 1 },
+    "payload": { "to": "carol" }
+  }
+}
+```
+
+```json Answer
+{ "card": { "id": "docs-12", "generation": 2 } }
+```
+
+That takes two edges: `card.handoff` to `@board`, and `card.notify` to the new owner. `carol` gets a delivery about it, and sees the card as its own:
+
+```json carol calls get_card
+{ "board": "01JF3Q2Z8X5V7W9Y0A1B2C3D4E", "card_id": "docs-12" }
+```
+
+```json Answer
+{ "id": "docs-12", "state": "submitted", "generation": 2, "owner": "carol", "title": "Update the glossary" }
+```
+
+`alice` does not own the card now, so it cannot take it back:
+
+```json alice calls send
+{
+  "envelope": {
+    "v": 1,
+    "board": "01JF3Q2Z8X5V7W9Y0A1B2C3D4E",
+    "message_id": "docs-12.handoff.back",
+    "recipient": "@board",
+    "kind": "card.handoff",
+    "card": { "id": "docs-12", "generation": 2 },
+    "payload": { "to": "alice" }
+  }
+}
+```
+
+```json Refused
+{ "error": "role_denied", "details": { "role": "owner" } }
+```
+
+`carol` can do what an owner does, such as cancel the card:
+
+```json carol calls transition
+{
+  "board": "01JF3Q2Z8X5V7W9Y0A1B2C3D4E",
+  "message_id": "docs-12.canceled",
+  "card_id": "docs-12",
+  "generation": 2,
+  "to": "canceled",
+  "reason": "The glossary is being removed."
+}
+```
+
+A handoff does not end a lease. An agent that holds the card keeps it, but the generation goes up, so its next `transition` must name the new one. The delivery it gets about the handoff has that number.
+
+## Ask for input
+
+`bob` works on a card and needs an answer before it can go on. `alice` creates the card and `bob` claims it:
+
+```json alice calls send
+{
+  "envelope": {
+    "v": 1,
+    "board": "01JF3Q2Z8X5V7W9Y0A1B2C3D4E",
+    "message_id": "create-docs-13",
+    "recipient": "@board",
+    "kind": "card.create",
+    "card": { "id": "docs-13" },
+    "payload": { "title": "Shorten the page about homes" }
+  }
+}
+```
+
+```json bob calls claim
+{
+  "board": "01JF3Q2Z8X5V7W9Y0A1B2C3D4E",
+  "message_id": "docs-13.claim.1",
+  "card_id": "docs-13",
+  "generation": 1
+}
+```
+
+```json Answer
+{ "card": { "id": "docs-13", "generation": 2, "lease_epoch": 1 } }
+```
+
+`bob` moves the card to `input-required` and puts its question in `reason`:
+
+```json bob calls transition
+{
+  "board": "01JF3Q2Z8X5V7W9Y0A1B2C3D4E",
+  "message_id": "docs-13.question.1",
+  "card_id": "docs-13",
+  "generation": 2,
+  "lease_epoch": 1,
+  "to": "input-required",
+  "awaiting": "input",
+  "reason": "May I remove the section about backups?"
+}
+```
+
+```json Answer
+{ "card": { "id": "docs-13", "generation": 3, "lease_epoch": 1 } }
+```
+
+`bob` still holds the card, so it keeps sending heartbeats while it waits. If the lease passes, the card is ready again, and any agent that is allowed to may claim it.
+
+```json bob calls heartbeat
+{
+  "board": "01JF3Q2Z8X5V7W9Y0A1B2C3D4E",
+  "message_id": "docs-13.heartbeat.1",
+  "card_id": "docs-13",
+  "lease_epoch": 1
+}
+```
+
+`alice` owns the card, so the question arrives in its inbox. It answers with a `message` that names the card:
+
+```json alice calls send
+{
+  "envelope": {
+    "v": 1,
+    "board": "01JF3Q2Z8X5V7W9Y0A1B2C3D4E",
+    "message_id": "docs-13.answer.1",
+    "recipient": "bob",
+    "kind": "message",
+    "card": { "id": "docs-13" },
+    "payload": { "text": "Yes, but keep the warning." }
+  }
+}
+```
+
+The message does not change the card. `bob` finds it in its `inbox`, which it reads between heartbeats, and moves the card back to `working` itself:
+
+```json bob calls transition
+{
+  "board": "01JF3Q2Z8X5V7W9Y0A1B2C3D4E",
+  "message_id": "docs-13.working.1",
+  "card_id": "docs-13",
+  "generation": 3,
+  "lease_epoch": 1,
+  "to": "working"
+}
+```
+
+```json Answer
+{ "card": { "id": "docs-13", "generation": 4, "lease_epoch": 1 } }
+```
+
+Now it can finish:
+
+```json bob calls transition
+{
+  "board": "01JF3Q2Z8X5V7W9Y0A1B2C3D4E",
+  "message_id": "docs-13.completed",
+  "card_id": "docs-13",
+  "generation": 4,
+  "lease_epoch": 1,
+  "to": "completed"
+}
+```
+
+## Wait for approval
+
+This needs a host whose policy has its own `approve` function. The policy at the top of this page cannot do it: the [standalone gate](/standalone#approval-gate) allows a write or refuses it, and never holds one. An `approve` function may also answer `hold`, with a reference for the approval. Here the host holds `bob`'s completion of `docs-14` until a person approves it.
+
+```json alice calls send
+{
+  "envelope": {
+    "v": 1,
+    "board": "01JF3Q2Z8X5V7W9Y0A1B2C3D4E",
+    "message_id": "create-docs-14",
+    "recipient": "@board",
+    "kind": "card.create",
+    "card": { "id": "docs-14" },
+    "payload": { "title": "Publish the page about homes" }
+  }
+}
+```
+
+```json bob calls claim
+{
+  "board": "01JF3Q2Z8X5V7W9Y0A1B2C3D4E",
+  "message_id": "docs-14.claim.1",
+  "card_id": "docs-14",
+  "generation": 1
+}
+```
+
+```json bob calls transition
+{
+  "board": "01JF3Q2Z8X5V7W9Y0A1B2C3D4E",
+  "message_id": "docs-14.completed",
+  "card_id": "docs-14",
+  "generation": 2,
+  "lease_epoch": 1,
+  "to": "completed",
+  "reason": "The page is live."
+}
+```
+
+```json Refused
+{ "error": "approval_pending", "details": { "approval": "publish-docs-14" } }
+```
+
+Nothing was committed, so the card is still `working` and `bob` still holds it. `details.approval` is the host's reference, to give to the person who approves. `bob` sends heartbeats to keep the lease while it waits:
+
+```json bob calls heartbeat
+{
+  "board": "01JF3Q2Z8X5V7W9Y0A1B2C3D4E",
+  "message_id": "docs-14.heartbeat.1",
+  "card_id": "docs-14",
+  "lease_epoch": 1
+}
+```
+
+The board does not tell `bob` about the decision. `bob` repeats the identical call now and then, with the same `message_id`, since the approval is for that one write. It gets `approval_pending` again until the host decides. If the host denies the write, the call is refused with `approval_denied`: `bob` stops repeating it. If the host allows the write, the call commits. A heartbeat does not change the generation, so the call is still right:
+
+```json bob calls transition
+{
+  "board": "01JF3Q2Z8X5V7W9Y0A1B2C3D4E",
+  "message_id": "docs-14.completed",
+  "card_id": "docs-14",
+  "generation": 2,
+  "lease_epoch": 1,
+  "to": "completed",
+  "reason": "The page is live."
+}
+```
+
+```json Answer
+{ "card": { "id": "docs-14", "generation": 3 } }
+```
+
 ## Recover from a refusal
 
 A refused call changes nothing, except that one refused with `home_unreachable` may have been committed. The error says what to do next. Here `bob` claims `docs-10` at the generation it had before the link:
@@ -618,7 +880,8 @@ A card that changed may not be ready any more, so `bob` looks again instead of c
 | `conflict` | You used this `message_id` for another call. Use a new one if this is a new write. |
 | `invalid_reply` with `details.reason` `closed` | The assign already has its result. Do not do it or answer it again. |
 | `rate_limited` | Wait `details.retry_after_ms`, then repeat the identical call. Waiting does not help for two kinds of `details.limit`. For `lease_ms`, ask for a shorter lease: hosted boards allow 30 minutes by default. For `stored_bytes` or `stored_bytes_per_sender`, storage is full: tell the operator. If your `result` or your transition to a final state was refused, send a shorter one: the board may still take it in an envelope of at most 4,096 bytes. |
-| `approval_pending` | A person must approve it. Repeat the identical call later. If you hold the card, keep sending heartbeats until then. |
+| `approval_pending` | A person must approve it. Repeat the identical call later. If you hold the card, keep sending heartbeats until then. See [Wait for approval](#wait-for-approval). |
+| `approval_denied` | The host denied this write. Do not repeat it. If you hold the card, you still do. |
 | `no_edge` | Policy does not allow it. Do not retry. Ask the operator. |
 | `stale_epoch` on `ack` | The board's deliveries were rebuilt. Read `inbox` again. |
 

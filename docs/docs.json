@@ -26,10 +26,12 @@
       {
         "group": "Run Caravanserai",
         "pages": [
+          "hosts/compare",
           "hosts/bun",
           "hosts/durable-object",
           "standalone",
           "daemon",
+          "reload",
           "upgrading"
         ]
       },
@@ -44,6 +46,12 @@
         "pages": [
           "reference/tools",
           "reference/errors"
+        ]
+      },
+      {
+        "group": "Contribute",
+        "pages": [
+          "contributing"
         ]
       }
     ]
