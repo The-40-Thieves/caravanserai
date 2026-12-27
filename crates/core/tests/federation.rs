@@ -571,6 +571,41 @@ fn reply_and_query_bodies_are_checked() {
     }
 }
 
+/// What the home checks and answers is no reason to drop a frame: its sender
+/// would hear nothing (section 12.5 check 1).
+#[test]
+fn a_bad_envelope_or_argument_does_not_drop_the_frame() {
+    let (a, b) = (machine(1), machine(2));
+    for (kind, body) in [
+        (
+            FrameType::Query,
+            r#"{"tool":"inbox","agent":"bob","args":{"wait_ms":5}}"#,
+        ),
+        (
+            FrameType::Query,
+            r#"{"tool":"inbox","agent":"bob","args":{"limit":"x"}}"#,
+        ),
+        (
+            FrameType::Forward,
+            r#"{"agent":"bob","envelope":{"board":"01JF3Q2Z8X5V7W9Y0A1B2C3D4E","extra":1}}"#,
+        ),
+    ] {
+        let id = ulid(T0, 1);
+        let text = a.sign(frame(
+            kind,
+            a.key_id(),
+            b.key_id(),
+            BOARD_ID,
+            &id,
+            parse(body),
+        ));
+        assert!(
+            check_frame(text.as_bytes(), b.key_id(), T0).is_ok(),
+            "{body}"
+        );
+    }
+}
+
 #[test]
 fn a_replay_inside_the_window_is_seen() {
     let mut seen = Seen::new();

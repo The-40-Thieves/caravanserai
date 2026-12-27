@@ -71,7 +71,8 @@
                 "$ref": "common.schema.json#/$defs/agent_id"
               },
               "envelope": {
-                "$ref": "envelope.schema.json"
+                "$comment": "An envelope of envelope.schema.json. The board checks it, and answers a bad one in a result (section 12.5 check 1).",
+                "type": "object"
               }
             }
           }
@@ -171,106 +172,22 @@
                     "$ref": "common.schema.json#/$defs/agent_id"
                   },
                   "tool": {
-                    "const": "inbox"
+                    "enum": [
+                      "inbox",
+                      "ack",
+                      "ready",
+                      "get_card"
+                    ]
                   },
                   "args": {
-                    "$comment": "inbox_input without board: the frame names it",
+                    "$comment": "The tool's input in tools.schema.json without board, which the frame names. The home checks it, and answers a bad one with bad_request (section 12.5 check 1).",
                     "type": "object",
-                    "additionalProperties": false,
-                    "properties": {
-                      "limit": {
-                        "$ref": "tools.schema.json#/$defs/inbox_input/properties/limit"
-                      }
-                    }
-                  }
-                }
-              },
-              {
-                "type": "object",
-                "additionalProperties": false,
-                "required": [
-                  "agent",
-                  "tool",
-                  "args"
-                ],
-                "properties": {
-                  "agent": {
-                    "$ref": "common.schema.json#/$defs/agent_id"
-                  },
-                  "tool": {
-                    "const": "ack"
-                  },
-                  "args": {
-                    "$comment": "ack_input without board: the frame names it",
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": [
-                      "epoch",
-                      "through"
-                    ],
-                    "properties": {
-                      "epoch": {
-                        "$ref": "tools.schema.json#/$defs/ack_input/properties/epoch"
-                      },
-                      "through": {
-                        "$ref": "tools.schema.json#/$defs/ack_input/properties/through"
-                      }
-                    }
-                  }
-                }
-              },
-              {
-                "type": "object",
-                "additionalProperties": false,
-                "required": [
-                  "agent",
-                  "tool",
-                  "args"
-                ],
-                "properties": {
-                  "agent": {
-                    "$ref": "common.schema.json#/$defs/agent_id"
-                  },
-                  "tool": {
-                    "const": "ready"
-                  },
-                  "args": {
-                    "$comment": "ready_input without board: the frame names it",
-                    "type": "object",
-                    "additionalProperties": false,
-                    "properties": {
-                      "limit": {
-                        "$ref": "tools.schema.json#/$defs/ready_input/properties/limit"
-                      }
-                    }
-                  }
-                }
-              },
-              {
-                "type": "object",
-                "additionalProperties": false,
-                "required": [
-                  "agent",
-                  "tool",
-                  "args"
-                ],
-                "properties": {
-                  "agent": {
-                    "$ref": "common.schema.json#/$defs/agent_id"
-                  },
-                  "tool": {
-                    "const": "get_card"
-                  },
-                  "args": {
-                    "$comment": "get_card_input without board: the frame names it",
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": [
-                      "card_id"
-                    ],
-                    "properties": {
-                      "card_id": {
-                        "$ref": "tools.schema.json#/$defs/get_card_input/properties/card_id"
+                    "additionalProperties": {
+                      "not": {
+                        "type": [
+                          "object",
+                          "array"
+                        ]
                       }
                     }
                   }

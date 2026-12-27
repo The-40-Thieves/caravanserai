@@ -105,10 +105,14 @@ describe("the schemas follow section 15", () => {
     "A page of `inbox`": () => openObjects(inbox, "inbox"),
     "Error codes": () => openObjects(schema("error"), "error"),
   };
-  /** Free-form JSON (section 3.4), `details` (15.2), and a body whose shape its frame's `type` decides. */
+  /**
+   * Free-form JSON (section 3.4), `details` (15.2), a body whose shape its
+   * frame's `type` decides, and what the home checks and answers, where a
+   * frame that is dropped would get no answer (section 12.5 check 1).
+   */
   const free: Record<string, string[]> = {
     Envelope: ["agent kinds/payload", "card.create/payload/body"],
-    Frame: ["frame/body"],
+    Frame: ["frame/body", "forward body/envelope", "query body/args"],
     "Error codes": ["error/details"],
   };
 
@@ -126,6 +130,11 @@ describe("the schemas follow section 15", () => {
   test("every type of frame has a closed body", () => {
     const types = (schema("federation").properties as { type: { enum: string[] } }).type.enum;
     expect(bodies.map((b) => b.type).sort()).toEqual([...types].sort());
+  });
+
+  test("a query frame takes an argument the schema does not know, but none that is nested", () => {
+    const [agent] = bodies.find((b) => b.type === "query")!.body.oneOf as { properties: { args: Schema } }[];
+    expect(agent!.properties.args.additionalProperties).toEqual({ not: { type: ["object", "array"] } });
   });
 
   test("a move export has the members section 12.4 signs, and `sig`", () => {
