@@ -182,7 +182,7 @@ live.replace(loadConfig(readFileSync("board.json", "utf8")));
 - The other limits hold for each new call as it comes. A lease that is longer than a new `leaseMsMax` runs to its end, and a lower `wakeConnections` closes no open stream.
 - Cascades that wait for their turn follow a new `cascades` rate from the next call to the board, or when their old wait is over.
 
-**Options.** They are those of [`standalonePolicy`](#validation), without `admission` and `admit`: a new config could not change limits that are not in the config. `warn` hears of subject `*` rows in the first config, and again when a new config brings one that the config before it did not have.
+**Options.** They are those of [`standalonePolicy`](#validation), without `admission` and `admit`: a new config could not change limits that are not in the config. Given one of these two, `livePolicy` throws a `ConfigError`. `warn` hears of subject `*` rows in the first config, and again when a new config brings one that the config before it did not have.
 
 **From inside a write.** A policy [must not change in the middle of a write](https://github.com/The-40-Thieves/caravanserai/blob/main/spec/v1.md#125-federation-envelope). So `replace` throws, and changes nothing, when a signer or a policy function of your own calls it. A listener of the host's `subscribe` may call it.
 

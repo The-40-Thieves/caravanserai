@@ -7,7 +7,7 @@ import { generateKeyPairSync, sign } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DEFAULT_LIMITS, HOSTED_LIMITS } from "@caravanserai/core/admission";
+import { Admission, DEFAULT_LIMITS, HOSTED_LIMITS } from "@caravanserai/core/admission";
 import { BoardHost, type HostOptions, type WakeSocket } from "@caravanserai/core/host";
 import { ConfigError, hashToken, livePolicy, liveTokens, loadConfig, type PolicyOptions, type StandaloneConfig, type StaticToken } from "../src";
 
@@ -68,6 +68,20 @@ describe("livePolicy", () => {
     live.replace(config);
     config.edges.length = 0;
     expect(live.policy(BOARD_A).edge("alice", "bob", "message")).toBe(true);
+  });
+
+  test("an option that would take the limits out of the config is refused", () => {
+    // Typed as standalonePolicy's options, so the compiler lets them through.
+    const given: [string, PolicyOptions][] = [
+      ["admission", { admission: new Admission({ ...DEFAULT_LIMITS, wakeConnections: 1 }) }],
+      ["admission", { admission: false }],
+      ["admit", { admit: () => undefined }],
+    ];
+    for (const [path, options] of given) {
+      expect(() => livePolicy({ edges: [] }, options)).toThrow(expect.objectContaining({ name: "ConfigError", path }));
+    }
+    const unset: PolicyOptions = { admission: undefined, admit: undefined };
+    expect(livePolicy({ edges: [] }, unset).policy(BOARD_A).admission.limits).toEqual(DEFAULT_LIMITS);
   });
 });
 

@@ -515,6 +515,7 @@ export function standalonePolicy(config: StandaloneConfig, options: PolicyOption
 /**
  * Options for livePolicy. Those of standalonePolicy, without the two that
  * take the limits out of the config: a new config could not change them.
+ * Given one all the same, livePolicy throws a ConfigError.
  */
 export type LivePolicyOptions = Omit<PolicyOptions, "admit" | "admission">;
 
@@ -554,6 +555,11 @@ export interface LivePolicy {
  * the rows in force unsafe is told by that check.
  */
 export function livePolicy(config: StandaloneConfig, options: LivePolicyOptions = {}): LivePolicy {
+  // The type leaves these out, but a variable of type PolicyOptions still carries them here.
+  const { admit, admission }: PolicyOptions = options;
+  if (admit !== undefined || admission !== undefined) {
+    throw new ConfigError(admit !== undefined ? "admit" : "admission", "not taken by livePolicy, since a new config could not change it; put the limits in the config's `limits` instead");
+  }
   const read = (value: StandaloneConfig) => {
     const c = parseConfig(value);
     return { config: c, limits: limitsOf(c, options.hosted), ...rulesOf(c) };
