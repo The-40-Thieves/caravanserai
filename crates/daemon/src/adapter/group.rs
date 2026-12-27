@@ -129,6 +129,12 @@ const KILL_WAIT: Duration = Duration::from_secs(10);
 #[cfg(unix)]
 const TERM_GRACE: Duration = Duration::from_secs(2);
 
+/// How long [`ProcessGroup::kill`] waits for a group that its SIGKILL did
+/// not reach to be gone, before it reports that something may still run. See
+/// [`Group::Unreached`].
+#[cfg(unix)]
+const UNREACHED_WAIT: Duration = Duration::from_secs(2);
+
 /// How often a group that is ending is looked at.
 #[cfg(unix)]
 const GROUP_POLL: Duration = Duration::from_millis(20);
@@ -235,7 +241,7 @@ impl ProcessGroup {
         self.kill_program(Ok(())).await?;
         // The program is reaped.
         let mut group = group_after(sent, true);
-        let deadline = std::time::Instant::now() + TERM_GRACE;
+        let deadline = std::time::Instant::now() + UNREACHED_WAIT;
         while group == Ok(Group::Unreached) && std::time::Instant::now() < deadline {
             // Only Gone is good news now: SIGKILL did not reach whatever a
             // later look can reach.
