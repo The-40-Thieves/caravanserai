@@ -33,12 +33,12 @@ The packages are not published yet. There are two ways to use them from a clone 
   bun run pack --tarballs dist/tgz
   ```
 
-  The command empties that directory first. Then, in your program's directory, install the core together with the JCS package that it needs:
+  The command first deletes everything in `dist/npm` and `dist/tgz`. Then, in your program's directory, install the core together with the JCS package that it needs:
 
   ```bash
   npm install \
-    /path/to/caravanserai/dist/tgz/the-40-thieves-caravanserai-core-0.1.0.tgz \
-    /path/to/caravanserai/dist/tgz/the-40-thieves-caravanserai-jcs-0.1.0.tgz
+    "/path/to/caravanserai/dist/tgz/the-40-thieves-caravanserai-core-0.1.0.tgz" \
+    "/path/to/caravanserai/dist/tgz/the-40-thieves-caravanserai-jcs-0.1.0.tgz"
   ```
 
   Install both in one command, as npm otherwise looks for the JCS package on the registry. Import `Core` from `@the-40-thieves/caravanserai-core` and `Board` from `@the-40-thieves/caravanserai-core/board`. The core package holds the wasm module, and `wasmUrl` from `@the-40-thieves/caravanserai-core/wasm` is its address.
