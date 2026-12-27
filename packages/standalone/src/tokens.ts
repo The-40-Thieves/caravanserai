@@ -13,6 +13,7 @@
 
 import { parse, PlainJsonError, type Reason } from "@caravanserai/jcs";
 import { createLocalJWKSet, createRemoteJWKSet, errors, type JSONWebKeySet, type JWTPayload, type JWTVerifyGetKey, jwtVerify } from "jose";
+import { type Restriction, RESTRICTIONS } from "./restriction";
 
 /** The spec's agent_id grammar (section 2). `@board` and other board names never match. */
 const AGENT_ID = /^[A-Za-z0-9._:/+-][A-Za-z0-9._:@/+-]{0,255}$/;
@@ -35,6 +36,25 @@ export interface Verified {
   expiresAt?: number;
   /** The only boards the token was accepted for. Absent: every board. */
   boards?: readonly string[];
+  /** From a check whose list can be replaced (liveTokens): whether the token is still good. */
+  standing?: TokenStanding;
+}
+
+/**
+ * What a check says of a token after it accepted it, so that the Bun host
+ * can close a wake stream whose token was revoked. It holds the token's
+ * hash, never the token.
+ */
+export interface TokenStanding {
+  /** What the check verifies for the token now, or undefined once it would refuse it or name another agent. */
+  current(): Verified | undefined;
+  /** Call `listener` after each change that can alter `current`. Returns the unsubscribe function. */
+  onChange(listener: () => void): () => void;
+  /**
+   * The `expiresAt` of the answer this came with. Where the answer names
+   * another, a check around this one set it, and it holds as the latest end.
+   */
+  expiresAt?: number;
 }
 
 /**
@@ -43,15 +63,12 @@ export interface Verified {
  * presented to, when the host knows it. Rejects only for failures the token
  * is not to blame for. A check that wraps another passes its result on
  * whole: one that answers with the agent id alone says the token never
- * expires and is good for every board.
+ * expires, is never revoked and is good for every board.
  */
 export type TokenCheck = (token: string, resource?: string) => Promise<string | Verified | undefined>;
 
-/** Whether each check built here accepts a token only for the boards it names. */
-const RESTRICTED = new WeakMap<TokenCheck, boolean>();
-
-function tokenCheck(check: TokenCheck, restricted: boolean): TokenCheck {
-  RESTRICTED.set(check, restricted);
+function tokenCheck(check: TokenCheck, restriction: Restriction): TokenCheck {
+  RESTRICTIONS.set(check, restriction);
   return check;
 }
 
@@ -60,13 +77,14 @@ function tokenCheck(check: TokenCheck, restricted: boolean): TokenCheck {
  * a subject `*` policy row grants only that board's tokens (threat model
  * F-05). True for static tokens that all name `boards`, and for JWT checks
  * with no fallback `audience` (every token's `aud` must name the board).
+ * For a liveTokens check, the answer is for the list now in force.
  * Undefined for a check not built here.
  */
 export function boardRestricted(check: TokenCheck): boolean | undefined {
-  return RESTRICTED.get(check);
+  return RESTRICTIONS.get(check)?.restricted();
 }
 
-/** Where load-time warnings go. Default: console.warn. Never given a token. */
+/** Where warnings go. Default: console.warn. Never given a token. */
 export type Warn = (message: string) => void;
 
 const consoleWarn: Warn = (message) => console.warn(message);
@@ -121,9 +139,23 @@ export interface StaticToken {
   sha256: string;
   /** If set, the only board ids the token is valid for. */
   boards?: string[];
+  /**
+   * If set, when the token stops being valid: whole milliseconds since the
+   * Unix epoch, as every time in the spec (section 2). Not seconds, as a
+   * JWT's `exp` and `Verified.expiresAt` are.
+   */
+  expires_at?: number;
 }
 
-const ENTRY_MEMBERS: ReadonlySet<PropertyKey> = new Set(["agent", "sha256", "boards"]);
+const ENTRY_MEMBERS: ReadonlySet<PropertyKey> = new Set(["agent", "sha256", "boards", "expires_at"]);
+
+/**
+ * The years 2001 to 9999 in milliseconds. A time of today in seconds is
+ * below them, and would read as long expired; one in microseconds is above,
+ * and would read as never.
+ */
+const EXPIRES_MIN = 1_000_000_000_000;
+const EXPIRES_MAX = 253_402_300_799_999;
 
 function tokenEntry(value: unknown, i: number): StaticToken {
   const refuse = (reason: string) => new TypeError(`static token ${i}: ${reason}`);
@@ -133,28 +165,36 @@ function tokenEntry(value: unknown, i: number): StaticToken {
   if (proto !== Object.prototype && proto !== null) throw refuse("must be an object");
   // An ignored member could be a misspelt `boards`, and the token then good for every board.
   if (!Reflect.ownKeys(value).every((k) => ENTRY_MEMBERS.has(k))) {
-    throw refuse("unknown member; an entry has only agent, sha256 and boards");
+    throw refuse("unknown member; an entry has only agent, sha256, boards and expires_at");
   }
   // Read each member once: what is checked is what is returned.
-  const { agent, sha256, boards } = value as Record<string, unknown>;
+  const { agent, sha256, boards, expires_at } = value as Record<string, unknown>;
   if (!isAgentId(agent)) throw refuse("agent is not an agent_id");
   if (typeof sha256 !== "string" || !SHA256_HEX.test(sha256)) throw refuse("sha256 must be 64 lowercase hex digits");
-  if (boards === undefined) return { agent, sha256 };
-  if (!Array.isArray(boards)) throw refuse("boards must be an array");
-  const ids = Array.from(boards, (board: unknown) => {
-    if (typeof board !== "string" || !BOARD_ID.test(board)) throw refuse("bad board id");
-    return board;
-  });
-  return { agent, sha256, boards: ids };
+  const entry: StaticToken = { agent, sha256 };
+  if (boards !== undefined) {
+    if (!Array.isArray(boards)) throw refuse("boards must be an array");
+    entry.boards = Array.from(boards, (board: unknown) => {
+      if (typeof board !== "string" || !BOARD_ID.test(board)) throw refuse("bad board id");
+      return board;
+    });
+  }
+  if (expires_at !== undefined) {
+    if (typeof expires_at !== "number" || !Number.isInteger(expires_at) || expires_at < EXPIRES_MIN || expires_at > EXPIRES_MAX) {
+      throw refuse("expires_at must be whole milliseconds since the Unix epoch");
+    }
+    entry.expires_at = expires_at;
+  }
+  return entry;
 }
 
 /**
  * Validate a static token list strictly and return a fresh copy. Throws a
  * TypeError that names the entry by its index, from 0, for an entry that is
  * not a plain object, an unknown member, an agent outside the grammar, a
- * malformed or duplicate hash, or a bad board id. So a misspelt `boards`
- * never silently makes a token good for every board. The message quotes
- * nothing from the list.
+ * malformed or duplicate hash, a bad board id, or an `expires_at` that is
+ * not whole milliseconds. So a misspelt `boards` never silently makes a
+ * token good for every board. The message quotes nothing from the list.
  */
 export function parseTokens(value: unknown): StaticToken[] {
   if (!Array.isArray(value)) throw new TypeError("static token list: must be an array");
@@ -203,43 +243,161 @@ export function loadTokens(text: string): StaticToken[] {
   return parseTokens(value);
 }
 
+/** One entry in the form the checks use. */
+interface Row extends StaticToken {
+  hash: Uint8Array;
+}
+
+/** A list in force: its entries in order, and by hash. Never changed, only replaced. */
+interface Table {
+  rows: readonly Row[];
+  byHash: ReadonlyMap<string, Row>;
+}
+
+/** Validates, as parseTokens does. */
+function tableOf(entries: StaticToken[]): Table {
+  const rows = parseTokens(entries).map((entry) => ({ ...entry, hash: unhex(entry.sha256) }));
+  return { rows, byHash: new Map(rows.map((row) => [row.sha256, row])) };
+}
+
+/** Whether a list has a token that is good for every board. */
+const hasUnbound = ({ rows }: Table) => rows.some((row) => row.boards === undefined);
+
+/** Whether a list accepts tokens only for boards it names. An empty one does not show it. */
+const allBound = (table: Table) => table.rows.length > 0 && !hasUnbound(table);
+
+/** The entry of a presented token. */
+function find({ rows }: Table, presented: Uint8Array): Row | undefined {
+  // Visit every entry and every byte: no early exit, no === on secrets.
+  let found = -1;
+  for (let i = 0; i < rows.length; i++) {
+    const hash = rows[i]!.hash;
+    let diff = 0;
+    for (let j = 0; j < hash.length; j++) diff |= hash[j]! ^ presented[j]!;
+    // Hashes are unique, so at most one entry matches.
+    found = diff === 0 ? i : found;
+  }
+  return rows[found];
+}
+
+/** What an entry verifies at a resource now, or undefined to refuse. */
+function accept(row: Row, resource: string | undefined): Verified | undefined {
+  if (row.expires_at !== undefined && Date.now() >= row.expires_at) return undefined;
+  if (row.boards !== undefined) {
+    // Fail closed: a board-restricted token needs to know the board.
+    if (resource === undefined) return undefined;
+    const board = resourceBoard(resource);
+    if (board === undefined || !row.boards.includes(board)) return undefined;
+  }
+  return { agent: row.agent, ...(row.expires_at !== undefined && { expiresAt: row.expires_at / 1000 }) };
+}
+
 /**
  * A token check over a fixed list, for solo use. The list holds hashes only,
  * so the file it comes from is not a secret. A presented token is hashed and
  * compared with every entry in constant time. Throws on a malformed list, as
  * parseTokens does, and works on a copy. Read a list from a file with
  * loadTokens. A token restricted to `boards` is refused when the host gives
- * no resource.
+ * no resource, and one with `expires_at` from that moment on. For a list
+ * that can change while the host runs, see liveTokens.
  */
 export function staticTokens(entries: StaticToken[]): TokenCheck {
-  const table = parseTokens(entries).map(({ agent, sha256, boards }) => ({
-    agent,
-    hash: unhex(sha256),
-    boards: boards === undefined ? undefined : new Set(boards),
-  }));
+  const table = tableOf(entries);
+  return tokenCheck(
+    async (token, resource) => {
+      if (typeof token !== "string" || token.length === 0) return undefined;
+      const row = find(table, await sha256(token));
+      return row && accept(row, resource);
+    },
+    { restricted: () => allBound(table) },
+  );
+}
 
-  return tokenCheck(async (token, resource) => {
-    if (typeof token !== "string" || token.length === 0) return undefined;
-    const presented = await sha256(token);
-    // Visit every entry and every byte: no early exit, no === on secrets.
-    let found = -1;
-    for (let i = 0; i < table.length; i++) {
-      const hash = table[i]!.hash;
-      let diff = 0;
-      for (let j = 0; j < hash.length; j++) diff |= hash[j]! ^ presented[j]!;
-      // Hashes are unique, so at most one entry matches.
-      found = diff === 0 ? i : found;
+/** A static token list that can be replaced while the host runs. */
+export interface LiveTokens {
+  /** The token check over the list in force: for `authenticate`, and for standalonePolicy's `tokens`. */
+  readonly check: TokenCheck;
+  /**
+   * Put another list in force, in place of the whole one before. A malformed
+   * list throws, as in staticTokens, and changes nothing. Otherwise the new
+   * list decides on every token from here on, and then, before this returns,
+   * each open wake stream of the Bun host whose token it does not accept is
+   * closed with 4401. An empty list refuses everyone. A call whose token was
+   * accepted before may still finish.
+   */
+  replace(entries: StaticToken[]): void;
+}
+
+/**
+ * staticTokens over a list that can be replaced. The first list is held to
+ * the same rules, so a malformed one throws here. Hand out `check` and keep
+ * `replace` for the code that may change who gets in.
+ *
+ * `warn` hears of a new list that breaks what a policy with subject `*`
+ * rows relies on: such rows are safe only while every token names its
+ * `boards` (threat model F-05). standalonePolicy looks at that when it is
+ * built, so it cannot say it of a later list.
+ */
+export function liveTokens(entries: StaticToken[], options: { warn?: Warn } = {}): LiveTokens {
+  let table = tableOf(entries);
+  let wildcard = false;
+  const listeners = new Set<() => void>();
+  const warn = (message: string) => {
+    try {
+      (options.warn ?? consoleWarn)(message);
+    } catch {
+      // The list is in force: a broken sink must not make it look refused.
     }
-    if (found < 0) return undefined;
-    const entry = table[found]!;
-    if (entry.boards !== undefined) {
-      // Fail closed: a board-restricted token needs to know the board.
-      if (resource === undefined) return undefined;
-      const board = resourceBoard(resource);
-      if (board === undefined || !entry.boards.has(board)) return undefined;
-    }
-    return { agent: entry.agent };
-  }, table.length > 0 && table.every((entry) => entry.boards !== undefined));
+  };
+
+  /** The standing of the token of `row`, which the check accepted at `resource` with `expiresAt`. */
+  const standing = ({ agent, sha256 }: Row, resource: string | undefined, expiresAt: number | undefined): TokenStanding => ({
+    ...(expiresAt !== undefined && { expiresAt }),
+    current() {
+      const row = table.byHash.get(sha256);
+      return row?.agent === agent ? accept(row, resource) : undefined;
+    },
+    onChange(listener) {
+      // Its own entry, so one function may listen twice.
+      const entry = () => listener();
+      listeners.add(entry);
+      return () => void listeners.delete(entry);
+    },
+  });
+
+  const check = tokenCheck(
+    async (token, resource) => {
+      if (typeof token !== "string" || token.length === 0) return undefined;
+      const presented = await sha256(token);
+      // Read after the wait: a list replaced meanwhile decides.
+      const row = find(table, presented);
+      const verified = row && accept(row, resource);
+      return verified && { ...verified, standing: standing(row!, resource, verified.expiresAt) };
+    },
+    { restricted: () => allBound(table), wildcard: () => void (wildcard = true) },
+  );
+
+  return {
+    check,
+    replace(next) {
+      const before = table;
+      table = tableOf(next);
+      for (const listener of [...listeners]) {
+        try {
+          listener();
+        } catch {
+          // Its error is not quoted: what it holds is unknown here.
+          warn("liveTokens: a listener given to a token's onChange threw, so what it guards may still be open. The new list is in force.");
+        }
+      }
+      if (wildcard && hasUnbound(table) && !hasUnbound(before)) {
+        warn(
+          "liveTokens: the new list has tokens without `boards`, and a policy built with this check has rows with subject \"*\", which now grant those tokens on every board. " +
+            'Use "*" only with static tokens that all name `boards` (threat model F-05).',
+        );
+      }
+    },
+  };
 }
 
 /** Asymmetric signature algorithms only: never `none`, never HS*. */
@@ -360,7 +518,7 @@ export function jwtTokens(options: JwtTokensOptions): TokenCheck {
     if (!isAgentId(agent)) return undefined;
     const boards = resource === undefined ? audienceBoards(audience, payload.aud) : undefined;
     return { agent, ...(typeof payload.exp === "number" && { expiresAt: payload.exp }), ...(boards && { boards }) };
-  }, restricted);
+  }, { restricted: () => restricted });
 }
 
 /**

@@ -16,7 +16,7 @@ import type { Policy } from "../src/bun";
 import { homeHandler } from "../src/home";
 import { BoardHost } from "../src/host";
 import { mcpHandler } from "../src/mcp";
-import { type TokenResult, type WakeData, wakeHandler } from "../src/wake";
+import { type TokenResult, type TokenStanding, type Verified, type WakeData, type WakeHost, wakeHandler } from "../src/wake";
 
 const WASM = new URL("../../../target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm", import.meta.url);
 const present = existsSync(WASM);
@@ -355,6 +355,233 @@ describe.skipIf(!present)("Bun host: partyline wake stream", () => {
     while (closes.length === 0 && Date.now() < end) await Bun.sleep(10);
     expect(closes).toEqual([4401]);
     expect(await host.openWake(board, "bob", socket, undefined)).toBeUndefined();
+  });
+
+  describe("a token that stops being good (`standing`)", () => {
+    /** A check for bob whose answer the test can change, and how many streams listen to it. */
+    function changeable(first: Verified = { agent: "bob" }) {
+      let answer: Verified | undefined = first;
+      const listeners = new Set<() => void>();
+      const standing: TokenStanding = {
+        current: () => answer,
+        onChange(listener) {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
+      };
+      return {
+        listeners,
+        answer: (): Verified | undefined => answer && { ...answer, standing: { ...standing, expiresAt: answer.expiresAt } },
+        change(next: Verified | undefined) {
+          answer = next;
+          for (const listener of [...listeners]) listener();
+        },
+      };
+    }
+
+    /**
+     * One connection, step by step, on a socket whose client never answers a
+     * close. `check`, `open` and `register` each let it go on to the next wait.
+     */
+    async function steps(token: ReturnType<typeof changeable>, onError: (e: unknown) => void = () => {}) {
+      const { host } = await serve(undefined, undefined, { admission: new Admission({ wakeConnections: 1 }) });
+      const { board } = await host.create();
+      const checked = Promise.withResolvers<void>();
+      const opened = Promise.withResolvers<void>();
+      const slow: WakeHost = {
+        moved: (b) => host.moved(b),
+        has: (b) => host.has(b),
+        unavailable: () => host.unavailable(),
+        openWake: async (...args) => {
+          await opened.promise;
+          return host.openWake(...args);
+        },
+        closeWake: (...args) => host.closeWake(...args),
+      };
+      const wake = wakeHandler({
+        host: slow,
+        onError,
+        async authenticate() {
+          const answer = token.answer();
+          await checked.promise;
+          return answer;
+        },
+      });
+      const closes: [number, string][] = [];
+      const sent: string[] = [];
+      let data: WakeData | undefined;
+      const req = new Request(`http://127.0.0.1/boards/${board}/partyline/wake/bob?v=1`, { headers: { Authorization: "Bearer t", upgrade: "websocket" } });
+      const fetched = wake.fetch(req, { upgrade: (_, o) => ((data = o.data), true) });
+      const ws = {
+        get data() {
+          return data!;
+        },
+        // As Bun does: nothing is sent once the server has closed.
+        send: (m: string) => (closes.length === 0 ? sent.push(m) : 0),
+        close: (code: number, reason: string) => void (closes.length === 0 && closes.push([code, reason])),
+      } as never;
+      cleanup.push(() => data && wake.websocket.close!(ws, 1000, ""));
+      return {
+        closes,
+        sent,
+        async check() {
+          checked.resolve();
+          expect(await fetched).toBeNull();
+        },
+        open: () => wake.websocket.open!(ws) as Promise<void>,
+        register: () => opened.resolve(),
+        /** Whether the stream left the agent's one place free, with nothing listening for it. */
+        async free() {
+          const place = { send() {}, close() {} };
+          const refused = await host.openWake(board, "bob", place, undefined);
+          if (!refused) host.closeWake(board, "bob", place);
+          return refused === undefined && token.listeners.size === 0;
+        },
+        event: (id: string) => host.send("alice", message(board, id)),
+      };
+    }
+
+    const GONE: [number, string] = [4401, "token no longer accepted"];
+
+    for (const point of ["during the token check", "between the upgrade and the open", "while the board opens the stream", "on an open stream"] as const) {
+      test(`${point}: the stream closes with 4401 and gets no more`, async () => {
+        const token = changeable();
+        const s = await steps(token);
+        if (point === "during the token check") token.change(undefined);
+        await s.check();
+        if (point === "between the upgrade and the open") token.change(undefined);
+        const open = s.open();
+        if (point === "while the board opens the stream") {
+          token.change(undefined);
+          expect(s.closes).toEqual([GONE]);
+        }
+        s.register();
+        await open;
+        if (point === "on an open stream") {
+          expect(s.sent).toHaveLength(1); // Hello
+          expect(s.closes).toEqual([]);
+          token.change(undefined);
+        }
+        expect(s.closes).toEqual([GONE]);
+        const before = s.sent.length;
+        expect(before).toBe(point === "on an open stream" ? 1 : 0);
+        expect(await s.event("m1")).toHaveProperty("ok");
+        expect(s.sent).toHaveLength(before);
+        expect(await s.free()).toBe(true);
+      });
+    }
+
+    test("a change that leaves the token good leaves the stream open", async () => {
+      const token = changeable({ agent: "bob", boards: undefined });
+      const s = await steps(token);
+      await s.check();
+      s.register();
+      await s.open();
+      token.change({ agent: "bob" });
+      expect(s.closes).toEqual([]);
+      expect(await s.event("m1")).toHaveProperty("ok");
+      expect(s.sent).toHaveLength(2);
+      // For another board, it is not this stream's token any more.
+      token.change({ agent: "bob", boards: ["01ARZ3NDEKTSV4RRFFQ69G5FAV"] });
+      expect(s.closes).toEqual([GONE]);
+      expect(await s.free()).toBe(true);
+    });
+
+    test("a changed expiry moves the close, but never past one the check set itself", async () => {
+      const now = Date.now() / 1000;
+      // The list's own expiry, now a later one.
+      const later = changeable({ agent: "bob", expiresAt: now + 0.3 });
+      const a = await steps(later);
+      await a.check();
+      a.register();
+      await a.open();
+      later.change({ agent: "bob", expiresAt: now + 60 });
+      // A check that wraps the list and allows less than the list does.
+      const list = changeable({ agent: "bob", expiresAt: now + 60 });
+      const b = await steps({ ...list, answer: () => ({ ...list.answer()!, expiresAt: now + 0.3 }) });
+      await b.check();
+      b.register();
+      await b.open();
+      list.change({ agent: "bob" });
+      const end = Date.now() + 5_000;
+      while (b.closes.length === 0 && Date.now() < end) await Bun.sleep(5);
+      expect(b.closes).toEqual([[4401, "token expired"]]);
+      expect(Date.now() / 1000).toBeGreaterThanOrEqual(now + 0.3);
+      expect(a.closes).toEqual([]);
+      later.change({ agent: "bob", expiresAt: now });
+      expect(a.closes).toEqual([[4401, "token expired"]]);
+    });
+
+    for (const point of ["during the token check", "between the upgrade and the open"] as const) {
+      for (const [what, next] of [["later", 60], ["no", undefined]] as const) {
+        for (const passed of [false, true]) {
+          test(`${point}: ${what} expiry replaces the first one${passed ? ", which has passed at the open" : ""}`, async () => {
+            const at = Date.now() / 1000 + 0.15;
+            const token = changeable({ agent: "bob", expiresAt: at });
+            const s = await steps(token);
+            const change = () => token.change({ agent: "bob", ...(next && { expiresAt: at + next }) });
+            if (point === "during the token check") change();
+            await s.check();
+            if (point === "between the upgrade and the open") change();
+            if (passed) await Bun.sleep(200);
+            s.register();
+            await s.open();
+            if (!passed) await Bun.sleep(200);
+            expect(s.closes).toEqual([]);
+            expect(await s.event("m1")).toHaveProperty("ok");
+            expect(s.sent).toHaveLength(2); // Hello and the event
+          });
+        }
+      }
+
+      test(`${point}: a later expiry does not lift the shorter one of a check around the list`, async () => {
+        const at = Date.now() / 1000 + 0.15;
+        const list = changeable({ agent: "bob", expiresAt: at + 30 });
+        const s = await steps({ ...list, answer: () => ({ ...list.answer()!, expiresAt: at }) });
+        const change = () => list.change({ agent: "bob", expiresAt: at + 60 });
+        if (point === "during the token check") change();
+        await s.check();
+        if (point === "between the upgrade and the open") change();
+        s.register();
+        await s.open();
+        const end = Date.now() + 5_000;
+        while (s.closes.length === 0 && Date.now() < end) await Bun.sleep(5);
+        expect(s.closes).toEqual([[4401, "token expired"]]);
+      });
+    }
+
+    test("a token that expires between the upgrade and the open closes as expired", async () => {
+      const token = changeable({ agent: "bob", expiresAt: Date.now() / 1000 + 0.05 });
+      const s = await steps(token);
+      await s.check();
+      await Bun.sleep(60);
+      token.change(undefined);
+      s.register();
+      await s.open();
+      expect(s.closes).toEqual([[4401, "token expired"]]);
+      expect(await s.free()).toBe(true);
+    });
+
+    test("a standing that fails closes the stream with 1011 and reports it", async () => {
+      const errors: unknown[] = [];
+      const token = changeable();
+      const broken = new Error("list gone");
+      let fail = false;
+      const { standing } = token.answer()!;
+      const current = () => {
+        if (fail) throw broken;
+        return standing!.current();
+      };
+      const s = await steps({ ...token, answer: () => ({ agent: "bob", standing: { ...standing!, current } }) }, (e) => errors.push(e));
+      await s.check();
+      s.register();
+      await s.open();
+      fail = true;
+      token.change({ agent: "bob" });
+      expect(s.closes).toEqual([[1011, "server error"]]);
+      expect(errors).toEqual([broken]);
+      expect(await s.free()).toBe(true);
+    });
   });
 
   test("the wake path is matched from the start, so a longer path passes through", async () => {

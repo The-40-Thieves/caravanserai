@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { exportJWK, generateKeyPair, type JSONWebKeySet, type JWTPayload, SignJWT, UnsecuredJWT } from "jose";
 import {
   authenticate,
@@ -94,12 +94,12 @@ describe("a strict token list", () => {
   ];
 
   for (const [name, read] of ways) {
-    test(`${name} refuses a member that is not agent, sha256 or boards`, () => {
-      for (const member of ["board", "Boards", "boards ", "__proto__", "constructor", "toString", "comment", "Agent", ""]) {
+    test(`${name} refuses a member that is not agent, sha256, boards or expires_at`, () => {
+      for (const member of ["board", "Boards", "boards ", "__proto__", "constructor", "toString", "comment", "Agent", "expiresAt", "expires", "exp", ""]) {
         const text = `[{"agent":"bob","sha256":"${H1}"},{"agent":"alice","sha256":"${H2}",${JSON.stringify(member)}:["${BOARD_A}"]}]`;
         const e = thrown(() => read(text));
         expect([member, e.constructor]).toEqual([member, TypeError]);
-        expect(e.message).toBe("static token 1: unknown member; an entry has only agent, sha256 and boards");
+        expect(e.message).toBe("static token 1: unknown member; an entry has only agent, sha256, boards and expires_at");
       }
     });
 
@@ -126,6 +126,10 @@ describe("a strict token list", () => {
         [`{"agent":"alice","sha256":"${H1}","boards":["${BOARD_A}","nope"]}`, "bad board id"],
         [`{"agent":"alice","sha256":"${H1}","boards":[["${BOARD_A}"]]}`, "bad board id"],
         [`{"agent":"alice","sha256":"${H2}"}`, "duplicate sha256"],
+        // Seconds, a fraction, microseconds, and what is no number.
+        ...["1797035468", "0", "-1797035468174", "1797035468174.5", "1797035468174000", "null", "true", '"1797035468174"', '"2026-12-31"', "[1797035468174]"].map(
+          (at): [string, string] => [`{"agent":"alice","sha256":"${H1}","expires_at":${at}}`, "expires_at must be whole milliseconds since the Unix epoch"],
+        ),
       ];
       for (const [entry, reason] of bad) {
         expect(() => read(`[{"agent":"bob","sha256":"${H2}"},${entry}]`)).toThrow(new TypeError(`static token 1: ${reason}`));
@@ -163,7 +167,7 @@ describe("a strict token list", () => {
     refuse([Object.assign(Object.create({ board: [BOARD_A] }), entry)], "static token 0: must be an object");
     refuse([() => entry], "static token 0: must be an object");
     // Members that Object.keys leaves out.
-    const unknown = "static token 0: unknown member; an entry has only agent, sha256 and boards";
+    const unknown = "static token 0: unknown member; an entry has only agent, sha256, boards and expires_at";
     refuse([{ ...entry, [Symbol("board")]: [BOARD_A] }], unknown);
     refuse([Object.defineProperty({ ...entry }, "board", { value: [BOARD_A], enumerable: false })], unknown);
     refuse([{ ...entry, board: undefined }], unknown);
@@ -205,6 +209,42 @@ describe("a strict token list", () => {
     const check = staticTokens([entry]);
     expect(reads).toBe(1);
     expect(await check("t", RES_B)).toBeUndefined();
+  });
+});
+
+describe("expires_at", () => {
+  test("is milliseconds, and the token is refused from that moment", async () => {
+    const at = Date.now() + 300;
+    const sha256 = await hashToken("t");
+    const list = loadTokens(`[{"agent":"alice","sha256":"${sha256}","expires_at":${at}}]`);
+    expect(list).toEqual([{ agent: "alice", sha256, expires_at: at }]);
+    const check = staticTokens(list);
+    // `expiresAt` is seconds, as a JWT's `exp`.
+    expect(await check("t", RES_A)).toEqual({ agent: "alice", expiresAt: at / 1000 });
+    expect(await authenticate(check)("t")).toEqual({ agent: "alice", expiresAt: at / 1000 });
+    expect(await resourceValidator(check)(RES_A, "t")).toMatchObject({ userId: "alice", expiresAt: at / 1000 });
+    const clock = spyOn(Date, "now");
+    try {
+      clock.mockReturnValue(at - 1);
+      expect(await check("t")).toMatchObject({ agent: "alice" });
+      clock.mockReturnValue(at);
+      expect(await check("t")).toBeUndefined();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  test("a list may hold tokens that have expired already", async () => {
+    const check = staticTokens([
+      { agent: "alice", sha256: await hashToken("old"), expires_at: Date.now() - 1 },
+      { agent: "alice", sha256: await hashToken("new") },
+    ]);
+    expect(await check("old")).toBeUndefined();
+    expect(await check("new")).toEqual({ agent: "alice" });
+  });
+
+  test("left undefined in code means no expiry", () => {
+    expect(Object.keys(parseTokens([{ agent: "alice", sha256: H1, expires_at: undefined }])[0]!)).toEqual(["agent", "sha256"]);
   });
 });
 

@@ -1,0 +1,386 @@
+// A static token list replaced while it is in use: the check alone, the
+// warning of a policy that relied on the list, and a Bun host whose MCP, A2A
+// and wake handlers share one list. The host part needs the release wasm build.
+
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { exportJWK, generateKeyPair, SignJWT } from "jose";
+import { a2aHandler } from "@caravanserai/core/a2a";
+import { BoardHost } from "@caravanserai/core/host";
+import { mcpHandler } from "@caravanserai/core/mcp";
+import { wakeHandler } from "@caravanserai/core/wake";
+import { authenticate, boardRestricted, hashToken, jwtTokens, liveTokens, loadTokens, type StaticToken, standalonePolicy, type TokenCheck, type Verified } from "../src";
+
+const BOARD_A = "01JABCDEFGHJKMNPQRSTVWXYZ0";
+const BOARD_B = "01JZZZZZZZZZZZZZZZZZZZZZZZ";
+const resource = (board: string) => `https://board.test/boards/${board}`;
+
+const entry = async (agent: string, token: string, more: Partial<StaticToken> = {}): Promise<StaticToken> => ({ agent, sha256: await hashToken(token), ...more });
+const full = async (check: TokenCheck, token: string, board?: string) => (await check(token, board && resource(board))) as Verified | undefined;
+
+describe("liveTokens", () => {
+  test("a replaced list is in force at once, whole", async () => {
+    const tokens = liveTokens([await entry("alice", "ta"), await entry("bob", "tb")]);
+    const { check, replace } = tokens;
+    expect(await full(check, "ta")).toMatchObject({ agent: "alice" });
+    replace([await entry("carol", "tb"), await entry("dave", "td")]);
+    expect(await full(check, "ta")).toBeUndefined();
+    expect(await full(check, "tb")).toMatchObject({ agent: "carol" });
+    expect(await full(check, "td")).toMatchObject({ agent: "dave" });
+  });
+
+  test("a bad list throws and changes nothing", async () => {
+    const said: string[] = [];
+    const tokens = liveTokens([await entry("alice", "ta")], { warn: (m) => said.push(m) });
+    const standing = (await full(tokens.check, "ta"))!.standing!;
+    let told = 0;
+    standing.onChange(() => told++);
+    const good = await entry("bob", "tb");
+    const bad: unknown[] = [
+      undefined,
+      "[]",
+      Promise.resolve([]),
+      [good, { ...good }],
+      [good, { ...good, sha256: "FAKE-raw-token" }],
+      [good, { agent: "carol", sha256: "1".repeat(64), board: [BOARD_A] }],
+      [good, { agent: "carol", sha256: "1".repeat(64), expires_at: 1 }],
+    ];
+    for (const list of bad) expect(() => tokens.replace(list as StaticToken[])).toThrow(TypeError);
+    expect(() => tokens.replace(loadTokens("[{"))).toThrow(SyntaxError);
+    expect(await full(tokens.check, "ta")).toMatchObject({ agent: "alice" });
+    expect(await full(tokens.check, "tb")).toBeUndefined();
+    expect([told, said]).toEqual([0, []]);
+  });
+
+  test("an empty list locks everyone out, and a later one lets them in again", async () => {
+    const list = [await entry("alice", "ta")];
+    const tokens = liveTokens(list);
+    tokens.replace([]);
+    expect(await full(tokens.check, "ta")).toBeUndefined();
+    tokens.replace(list);
+    expect(await full(tokens.check, "ta")).toMatchObject({ agent: "alice" });
+  });
+
+  test("a list replaced while a token is being hashed decides on that token", async () => {
+    const tokens = liveTokens([await entry("alice", "ta")]);
+    const asked = tokens.check("ta");
+    tokens.replace([]);
+    expect(await asked).toBeUndefined();
+  });
+
+  test("the list is a copy: changing the array later changes nothing", async () => {
+    const list = [await entry("alice", "ta")];
+    const tokens = liveTokens([]);
+    tokens.replace(list);
+    list[0]!.agent = "mallory";
+    expect(await full(tokens.check, "ta")).toMatchObject({ agent: "alice" });
+  });
+
+  test("standing: what the list says now of a token it accepted before", async () => {
+    const at = Date.now() + 60_000;
+    const first = [await entry("alice", "ta", { boards: [BOARD_A, BOARD_B] })];
+    const tokens = liveTokens(first);
+    const onA = (await full(tokens.check, "ta", BOARD_A))!.standing!;
+    const onB = (await authenticate(tokens.check, resource(BOARD_B))("ta"))!.standing!;
+    const seen: unknown[] = [];
+    const stop = onA.onChange(() => seen.push(onA.current()?.agent));
+    expect(onA.current()).toEqual({ agent: "alice" });
+
+    // Another entry comes and goes.
+    tokens.replace([await entry("bob", "tb"), ...first]);
+    expect([onA.current(), onB.current()]).toEqual([{ agent: "alice" }, { agent: "alice" }]);
+    // One board less.
+    tokens.replace([await entry("alice", "ta", { boards: [BOARD_A] })]);
+    expect([onA.current(), onB.current()]).toEqual([{ agent: "alice" }, undefined]);
+    // An expiry, to come and past.
+    tokens.replace([await entry("alice", "ta", { expires_at: at })]);
+    expect(onA.current()).toEqual({ agent: "alice", expiresAt: at / 1000 });
+    tokens.replace([await entry("alice", "ta", { expires_at: Date.now() - 1 })]);
+    expect(onA.current()).toBeUndefined();
+    // Another agent, whatever its rights.
+    tokens.replace([await entry("bob", "ta")]);
+    expect(onA.current()).toBeUndefined();
+    tokens.replace([]);
+    expect(onA.current()).toBeUndefined();
+    expect(seen).toEqual(["alice", "alice", "alice", undefined, undefined, undefined]);
+    stop();
+    tokens.replace(first);
+    expect(seen).toHaveLength(6);
+    expect(onA.current()).toEqual({ agent: "alice" });
+  });
+
+  test("standing holds no token", async () => {
+    const tokens = liveTokens([await entry("alice", "FAKE-raw-token")]);
+    const answer = (await full(tokens.check, "FAKE-raw-token"))!;
+    expect(Bun.inspect(answer, { depth: 10 })).not.toContain("FAKE-raw-token");
+  });
+
+  test("a listener that throws costs neither the swap nor the other listeners", async () => {
+    const said: string[] = [];
+    const tokens = liveTokens([await entry("alice", "ta")], {
+      warn: (m) => {
+        said.push(m);
+        throw new Error("no sink");
+      },
+    });
+    const standing = (await full(tokens.check, "ta"))!.standing!;
+    let told = 0;
+    standing.onChange(() => {
+      throw new Error("FAKE-secret");
+    });
+    standing.onChange(() => told++);
+    tokens.replace([]);
+    expect(told).toBe(1);
+    expect(said).toEqual([expect.stringContaining("onChange")]);
+    expect(said[0]).not.toContain("FAKE-secret");
+  });
+});
+
+describe("a policy with a subject * row over a live list (F-05)", () => {
+  const wildcard = { edges: [{ subject: "*", action: "send:message", resource: "bob" }] };
+  const bound = async () => [await entry("alice", "ta", { boards: [BOARD_A] })];
+  const open = async () => [await entry("alice", "ta", { boards: [BOARD_A] }), await entry("bob", "tb")];
+
+  test("boardRestricted follows the list in force", async () => {
+    const tokens = liveTokens(await bound());
+    expect(boardRestricted(tokens.check)).toBe(true);
+    tokens.replace(await open());
+    expect(boardRestricted(tokens.check)).toBe(false);
+    tokens.replace(await bound());
+    expect(boardRestricted(tokens.check)).toBe(true);
+  });
+
+  test("a swap that lets in a token for every board warns, each time it happens", async () => {
+    const said: string[] = [];
+    const policySaid: string[] = [];
+    const tokens = liveTokens(await bound(), { warn: (m) => said.push(m) });
+    standalonePolicy(wildcard, { tokens: tokens.check, warn: (m) => policySaid.push(m) });
+    expect(policySaid).toEqual([]);
+
+    tokens.replace(await bound());
+    expect(said).toEqual([]);
+    tokens.replace(await open());
+    expect(said).toEqual([expect.stringContaining('subject "*"')]);
+    expect(said[0]).toContain("F-05");
+    // Still open: said already.
+    tokens.replace(await open());
+    expect(said).toHaveLength(1);
+    // Nobody at all is not every board, and it does not hide what follows.
+    tokens.replace(await bound());
+    tokens.replace([]);
+    expect(said).toHaveLength(1);
+    tokens.replace(await open());
+    expect(said).toHaveLength(2);
+    // A policy built now hears it at load, as ever.
+    standalonePolicy(structuredClone(wildcard), { tokens: tokens.check, warn: (m) => policySaid.push(m) });
+    expect(policySaid).toEqual([expect.stringContaining("not restricted to one board")]);
+  });
+
+  test("a policy that was warned at load is warned again after the list was closed and opened", async () => {
+    const said: string[] = [];
+    const tokens = liveTokens(await open(), { warn: (m) => said.push(m) });
+    standalonePolicy(wildcard, { tokens: tokens.check, warn: () => {} });
+    tokens.replace(await bound());
+    tokens.replace(await open());
+    expect(said).toHaveLength(1);
+  });
+
+  test("no policy with such a row, no warning", async () => {
+    const said: string[] = [];
+    const tokens = liveTokens(await bound(), { warn: (m) => said.push(m) });
+    standalonePolicy({ edges: [{ subject: "alice", action: "send:message", resource: "bob" }] }, { tokens: tokens.check });
+    tokens.replace(await open());
+    expect(said).toEqual([]);
+  });
+});
+
+const WASM = new URL("../../../target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm", import.meta.url);
+const present = existsSync(WASM);
+if (!present && process.env.CI) throw new Error(`wasm module missing at ${WASM.pathname}`);
+
+describe.skipIf(!present)("a Bun host on a live token list", () => {
+  const cleanup: (() => Promise<void> | void)[] = [];
+  afterEach(async () => {
+    for (const fn of cleanup.splice(0).reverse()) await fn();
+  });
+
+  /** A host with one board for each of `names`, and MCP, A2A and wake for all of them behind `check`. */
+  async function serve(check: TokenCheck, policy: Parameters<typeof standalonePolicy>[0] = { edges: [] }) {
+    const dir = mkdtempSync(join(tmpdir(), "caravanserai-live-tokens-"));
+    cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+    const host = await BoardHost.start({ dir, wasm: readFileSync(WASM), policy: () => standalonePolicy(policy), onError: () => {} });
+    cleanup.push(() => host.close());
+    const auth = (token: string, board: string) => authenticate(check, resource(board))(token);
+    const wake = wakeHandler({ host, authenticate: auth });
+    const a2a = a2aHandler({ host, authenticate: auth, locator: resource });
+    const server = Bun.serve({
+      port: 0,
+      websocket: wake.websocket,
+      async fetch(req, srv) {
+        const r = await wake.fetch(req, srv);
+        if (r !== undefined) return r ?? undefined;
+        const a = await a2a(req);
+        if (a !== undefined) return a;
+        const board = /^\/boards\/([0-9A-HJKMNP-TV-Z]{26})\/mcp$/.exec(new URL(req.url).pathname)?.[1]!;
+        return mcpHandler({ host, board, authenticate: auth })(req);
+      },
+    });
+    cleanup.push(() => server.stop(true));
+    const at = `127.0.0.1:${server.port}`;
+    const post = (path: string, token: string, method: string, params: object) =>
+      fetch(`http://${at}/boards/${path}`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream", "A2A-Version": "1.0" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      });
+    return {
+      host,
+      board: async () => (await host.create()).board,
+      mcp: async (board: string, token: string) => (await post(`${board}/mcp`, token, "tools/list", {})).status,
+      a2a: async (board: string, token: string) => (await post(`${board}/a2a`, token, "ListTasks", {})).status,
+      async wake(board: string, agent: string, token: string) {
+        const ws = new WebSocket(`ws://${at}/boards/${board}/partyline/wake/${agent}?v=1`, { headers: { Authorization: `Bearer ${token}` } } as unknown as string[]);
+        const frames: string[] = [];
+        const closed = Promise.withResolvers<{ code: number; reason: string }>();
+        const first = Promise.withResolvers<void>();
+        let open = true;
+        ws.onmessage = (e) => (frames.push(String(e.data)), first.resolve());
+        ws.onclose = (e) => ((open = false), closed.resolve({ code: e.code, reason: e.reason }), first.resolve());
+        await first.promise;
+        return {
+          frames,
+          closed: closed.promise,
+          /** Whether the server still answers on it. */
+          async alive() {
+            const before = frames.length;
+            if (open) ws.send("ping");
+            const end = Date.now() + 5_000;
+            while (open && frames.length === before && Date.now() < end) await Bun.sleep(5);
+            return open && frames.length > before;
+          },
+        };
+      },
+    };
+  }
+
+  test("a removed token gets 401 on its next call everywhere, and its streams close with 4401; the others go on", async () => {
+    const alice = await entry("alice", "ta");
+    const bob = await entry("bob", "tb");
+    const tokens = liveTokens([alice, bob, await entry("bob", "tb2")]);
+    const s = await serve(tokens.check);
+    const board = await s.board();
+    for (const token of ["ta", "tb", "tb2"]) expect([await s.mcp(board, token), await s.a2a(board, token)]).toEqual([200, 200]);
+    const [a, b, b2] = [await s.wake(board, "alice", "ta"), await s.wake(board, "bob", "tb"), await s.wake(board, "bob", "tb2")];
+
+    tokens.replace([alice, bob]);
+    expect(await b2.closed).toEqual({ code: 4401, reason: "token no longer accepted" });
+    expect([await s.mcp(board, "tb2"), await s.a2a(board, "tb2")]).toEqual([401, 401]);
+    expect((await s.wake(board, "bob", "tb2")).frames).toEqual([]);
+    // The same agent's other token is still good.
+    expect([await a.alive(), await b.alive()]).toEqual([true, true]);
+    expect([await s.mcp(board, "tb"), await s.a2a(board, "tb")]).toEqual([200, 200]);
+
+    // A bad list changes nothing; an empty one closes everything.
+    expect(() => tokens.replace(loadTokens('[{"agent":"alice"}]'))).toThrow(TypeError);
+    expect([await a.alive(), await b.alive(), await s.mcp(board, "ta")]).toEqual([true, true, 200]);
+    tokens.replace([]);
+    expect([(await a.closed).code, (await b.closed).code]).toEqual([4401, 4401]);
+    expect([await s.mcp(board, "ta"), await s.a2a(board, "ta")]).toEqual([401, 401]);
+  });
+
+  test("a token given to another agent, or taken from one board, loses only those streams", async () => {
+    const tokens = liveTokens([]);
+    const s = await serve(tokens.check);
+    const [one, two] = [await s.board(), await s.board()];
+    tokens.replace([await entry("alice", "ta", { boards: [one, two] }), await entry("bob", "tb")]);
+    const [a1, a2, b] = [await s.wake(one, "alice", "ta"), await s.wake(two, "alice", "ta"), await s.wake(one, "bob", "tb")];
+    tokens.replace([await entry("alice", "ta", { boards: [one] }), await entry("carol", "tb")]);
+    expect((await a2.closed).code).toBe(4401);
+    expect((await b.closed).code).toBe(4401);
+    expect(await a1.alive()).toBe(true);
+    expect([await s.mcp(one, "ta"), await s.mcp(two, "ta")]).toEqual([200, 401]);
+  });
+
+  test("a stream closes at its token's expires_at, and a new expires_at moves that moment", async () => {
+    const soon = Date.now() + 700;
+    const tokens = liveTokens([await entry("alice", "ta", { expires_at: soon }), await entry("bob", "tb", { expires_at: soon }), await entry("carol", "tc")]);
+    const s = await serve(tokens.check);
+    const board = await s.board();
+    const [a, b, c] = [await s.wake(board, "alice", "ta"), await s.wake(board, "bob", "tb"), await s.wake(board, "carol", "tc")];
+    // bob's token is good for longer, carol's now ends.
+    tokens.replace([await entry("alice", "ta", { expires_at: soon }), await entry("bob", "tb"), await entry("carol", "tc", { expires_at: soon })]);
+    expect(await a.closed).toEqual({ code: 4401, reason: "token expired" });
+    expect(await c.closed).toEqual({ code: 4401, reason: "token expired" });
+    expect(Date.now()).toBeGreaterThanOrEqual(soon - 1);
+    expect(await b.alive()).toBe(true);
+    expect([await s.mcp(board, "ta"), await s.a2a(board, "ta"), await s.mcp(board, "tb")]).toEqual([401, 401, 200]);
+  });
+
+  test("a new expires_at counts for a stream whose token was checked before it", async () => {
+    const at = Date.now() + 400;
+    const tokens = liveTokens([await entry("alice", "ta", { expires_at: at }), await entry("bob", "tb", { expires_at: at })]);
+    // Hold both connections right after the list accepted their tokens.
+    let held = 0;
+    const both = Promise.withResolvers<void>();
+    const go = Promise.withResolvers<void>();
+    const s = await serve(async (token, r) => {
+      const answer = await tokens.check(token, r);
+      if (++held === 2) both.resolve();
+      await go.promise;
+      return answer;
+    });
+    const board = await s.board();
+    const streams = [s.wake(board, "alice", "ta"), s.wake(board, "bob", "tb")];
+    await both.promise;
+    tokens.replace([await entry("alice", "ta"), await entry("bob", "tb", { expires_at: at + 60_000 })]);
+    go.resolve();
+    const [a, b] = await Promise.all(streams);
+    await Bun.sleep(Math.max(0, at - Date.now()) + 50);
+    expect([await a!.alive(), await b!.alive()]).toEqual([true, true]);
+  });
+
+  test("JWT streams of a combined check outlast a swap, and a check that wraps the list passes its standing on", async () => {
+    const { publicKey, privateKey } = await generateKeyPair("ES256");
+    const jwts = jwtTokens({ issuer: "https://issuer.test", jwks: { keys: [{ ...(await exportJWK(publicKey)), alg: "ES256" }] } });
+    const tokens = liveTokens([await entry("alice", "ta")]);
+    const either: TokenCheck = async (token, r) => (await tokens.check(token, r)) ?? (await jwts(token, r));
+    const s = await serve(either);
+    const board = await s.board();
+    const jwt = await new SignJWT({}).setProtectedHeader({ alg: "ES256" }).setIssuer("https://issuer.test").setSubject("bob").setAudience(resource(board)).setExpirationTime("5m").sign(privateKey);
+    const [a, b] = [await s.wake(board, "alice", "ta"), await s.wake(board, "bob", jwt)];
+    tokens.replace([]);
+    expect((await a.closed).code).toBe(4401);
+    expect(await b.alive()).toBe(true);
+  });
+
+  test("a check of the deployment's own keeps its streams whatever happens to a list", async () => {
+    const tokens = liveTokens([await entry("alice", "ta")]);
+    const s = await serve(async (token) => (token === "own" ? "bob" : undefined));
+    const board = await s.board();
+    const b = await s.wake(board, "bob", "own");
+    tokens.replace([]);
+    expect(await b.alive()).toBe(true);
+  });
+
+  test("a call that was let in before the swap finishes; the next one is refused", async () => {
+    const tokens = liveTokens([await entry("alice", "ta")]);
+    // Hold the call right after its token was accepted.
+    const accepted = Promise.withResolvers<void>();
+    const go = Promise.withResolvers<void>();
+    const s = await serve(async (token, r) => {
+      const answer = await tokens.check(token, r);
+      accepted.resolve();
+      await go.promise;
+      return answer;
+    });
+    const board = await s.board();
+    const call = s.mcp(board, "ta");
+    await accepted.promise;
+    tokens.replace([]);
+    go.resolve();
+    expect(await call).toBe(200);
+    expect(await s.mcp(board, "ta")).toBe(401);
+  });
+});

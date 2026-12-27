@@ -8,9 +8,9 @@
 import { BoardHost } from "@caravanserai/core/host";
 import { mcpHandler } from "@caravanserai/core/mcp";
 import { callTool } from "@caravanserai/core/tools";
-import { loadConfig, standalonePolicy } from "@caravanserai/standalone";
+import { hashToken, loadConfig, standalonePolicy } from "@caravanserai/standalone";
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import ts from "typescript";
@@ -91,6 +91,71 @@ describe("the client setups on the connect page", () => {
 
 const WASM = join(ROOT, "target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm");
 if (!existsSync(WASM) && process.env.CI) throw new Error(`wasm module missing at ${WASM}`);
+
+describe.skipIf(!existsSync(WASM))("the server on the Bun host page", () => {
+  test("takes a changed tokens.json at SIGUSR2, and keeps the last good list over a bad file", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "caravanserai-server-"));
+    try {
+      const list = (...entries: object[]) => JSON.stringify(entries);
+      const alice = { agent: "alice", sha256: await hashToken("token-of-alice") };
+      const bob = { agent: "bob", sha256: await hashToken("token-of-bob") };
+      writeFileSync(join(dir, "board.json"), '{ "edges": [] }');
+      writeFileSync(join(dir, "tokens.json"), list(alice, bob));
+      // The page's program, on files and a port of its own.
+      let code = example("docs/hosts/bun.mdx", "server.ts");
+      for (const [shown, here] of [
+        ['"board.json"', JSON.stringify(join(dir, "board.json"))],
+        ['readFileSync("tokens.json"', `readFileSync(${JSON.stringify(join(dir, "tokens.json"))}`],
+        ['dir: "boards"', `dir: ${JSON.stringify(join(dir, "boards"))}`],
+        ["port: 8787", "port: 0"],
+        ["\nBun.serve(", "\nconst server = Bun.serve("],
+      ] as const) {
+        expect(code.split(shown)).toHaveLength(2);
+        code = code.replace(shown, () => here);
+      }
+      // Then the lists it is given, and who gets in under each. The signal is
+      // raised inside the process, as Windows cannot send it.
+      const lists = [list(bob), '[{ "agent": "FAKE-raw-token", ', "[]", list(alice)];
+      code += `
+        const { writeFileSync } = await import("node:fs");
+        const call = async (token: string) => {
+          const r = await fetch(new URL("/boards/" + host.boards()[0] + "/mcp", server.url), {
+            method: "POST",
+            headers: { Authorization: "Bearer " + token, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+          });
+          return r.status;
+        };
+        const seen = [[await call("token-of-alice"), await call("token-of-bob")]];
+        for (const text of ${JSON.stringify(lists)}) {
+          writeFileSync(${JSON.stringify(join(dir, "tokens.json"))}, text);
+          process.emit("SIGUSR2");
+          seen.push([await call("token-of-alice"), await call("token-of-bob")]);
+        }
+        console.log("seen " + JSON.stringify(seen));
+        server.stop(true);
+        await host.close();
+        process.exit(0);
+      `;
+      const server = Bun.spawn([process.execPath, "-e", code], { cwd: ROOT, stdout: "pipe", stderr: "pipe", timeout: 60_000 });
+      const [exit, out, err] = await Promise.all([server.exited, new Response(server.stdout).text(), new Response(server.stderr).text()]);
+      expect(err.trim()).toBe("tokens.json: not loaded, the last good list stays in force: static token list: not valid JSON, line 1");
+      expect(exit).toBe(0);
+      expect(JSON.parse(/^seen (.*)$/m.exec(out)?.[1] ?? "null")).toEqual([
+        [200, 200],
+        [401, 200],
+        [401, 200],
+        [401, 401],
+        [200, 401],
+      ]);
+      expect(out.match(/the new list is in force/g)).toHaveLength(3);
+      // The number the page tells the reader to signal.
+      expect(out).toMatch(new RegExp(`^process ID ${server.pid}\\r?$`, "m"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 120_000);
+});
 
 /** The write the workflow page shows held for approval, and the reference it shows for it. */
 const HELD = { message_id: "docs-14.completed", ref: "publish-docs-14" };
