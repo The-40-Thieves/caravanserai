@@ -5,18 +5,55 @@
 //! that ends early, or a daemon that shuts down, does not leave the
 //! program's children behind (F-16 for ACP).
 
+#[cfg(unix)]
+use nix::errno::Errno;
+#[cfg(unix)]
+use nix::sys::signal::Signal;
 #[cfg(windows)]
 use std::process::Stdio;
 use std::time::Duration;
 
-/// Signal the program's process group on Unix. The program leads its own
-/// group (`process_group(0)` at spawn), so one `killpg` reaches everything
-/// it started. It is a single system call, with no helper program to find
-/// on `PATH`, and it does not wait.
+/// Signal the program's process group on Unix, or with `None` only ask
+/// whether a signal would reach it. The program leads its own group
+/// (`process_group(0)` at spawn), so one `killpg` reaches everything it
+/// started. It is a single system call, with no helper program to find on
+/// `PATH`, and it does not wait.
 #[cfg(unix)]
-pub(super) fn signal_group(pid: u32, signal: nix::sys::signal::Signal) -> Result<(), String> {
-    let pgid = i32::try_from(pid).map_err(|_| format!("pid {pid} is out of range"))?;
-    nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pgid), signal).map_err(|e| e.to_string())
+fn signal_group(pid: u32, signal: Option<Signal>) -> nix::Result<()> {
+    let pgid = i32::try_from(pid).map_err(|_| Errno::EINVAL)?;
+    nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pgid), signal)
+}
+
+/// What a signal to a program's process group says about the group.
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+enum Group {
+    /// The signal reached a process in it.
+    Reached,
+    /// No process is left in it.
+    Gone,
+    /// It has processes, and the signal reached none of them. See
+    /// [`group_after`].
+    Unreached,
+}
+
+/// Read the result of [`signal_group`]. `reaped` is whether the program,
+/// which leads the group, has been waited for.
+///
+/// EPERM is the unclear one. macOS returns it for a group that holds only
+/// zombies, where Linux reports success. Any system returns it for a group
+/// whose processes this one may not signal. While the program has not been
+/// reaped it is an error. After that it is [`Group::Unreached`]: zombies
+/// leave the group as soon as they are reaped, so the caller looks again for
+/// a while, and a group that is still there may hold a live process.
+#[cfg(unix)]
+fn group_after(sent: nix::Result<()>, reaped: bool) -> nix::Result<Group> {
+    match sent {
+        Ok(()) => Ok(Group::Reached),
+        Err(Errno::ESRCH) => Ok(Group::Gone),
+        Err(Errno::EPERM) if reaped => Ok(Group::Unreached),
+        Err(e) => Err(e),
+    }
 }
 
 /// `taskkill /T /F` for the program's process tree on Windows, from the
@@ -92,38 +129,54 @@ const KILL_WAIT: Duration = Duration::from_secs(10);
 #[cfg(unix)]
 const TERM_GRACE: Duration = Duration::from_secs(2);
 
+/// How often a group that is ending is looked at.
+#[cfg(unix)]
+const GROUP_POLL: Duration = Duration::from_millis(20);
+
 /// End a dropped run's process group on Unix: SIGTERM, then wait up to
 /// [`TERM_GRACE`] for every process in it to exit (reaping the program as
 /// it goes), then SIGKILL whatever is left, so a process that ignores
 /// SIGTERM does not outlive the run.
 #[cfg(unix)]
 fn end_group_briefly(pid: u32, child: &mut tokio::process::Child) -> Result<(), String> {
-    use nix::sys::signal::{Signal, killpg};
-    let pgid = nix::unistd::Pid::from_raw(i32::try_from(pid).map_err(|e| e.to_string())?);
-    match killpg(pgid, Signal::SIGTERM) {
-        Ok(()) => {}
-        // The group is already empty: the program exited and took its
-        // children with it. Reap it, and there is nothing left to end.
-        Err(nix::errno::Errno::ESRCH) => {
-            let _ = child.try_wait();
-            return Ok(());
-        }
-        Err(e) => return Err(e.to_string()),
+    end_group(child, |signal| signal_group(pid, signal)).map_err(|e| e.to_string())
+}
+
+/// [`end_group_briefly`], with the call that signals the group of `child`.
+///
+/// Once the program is reaped and its group is empty, the system may give
+/// the group's ID to another program. So SIGTERM goes out before the program
+/// is reaped, nothing is sent after the group was seen gone, and SIGKILL
+/// goes out right after a look that found the group still there.
+#[cfg(unix)]
+fn end_group(
+    child: &mut tokio::process::Child,
+    signal: impl Fn(Option<Signal>) -> nix::Result<()>,
+) -> nix::Result<()> {
+    let mut reaped = || matches!(child.try_wait(), Ok(Some(_)));
+    let sent = signal(Some(Signal::SIGTERM));
+    if group_after(sent, reaped())? == Group::Gone {
+        return Ok(());
     }
     let deadline = std::time::Instant::now() + TERM_GRACE;
-    while std::time::Instant::now() < deadline {
-        let _ = child.try_wait();
-        // No process left in the group: nothing to kill.
-        if killpg(pgid, None) == Err(nix::errno::Errno::ESRCH) {
+    loop {
+        // An error here is not the last word: the program may be a zombie
+        // since it was last waited for. SIGKILL below settles it.
+        if group_after(signal(None), reaped()) == Ok(Group::Gone) {
             return Ok(());
         }
-        std::thread::sleep(Duration::from_millis(20));
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(GROUP_POLL);
     }
-    match killpg(pgid, Signal::SIGKILL) {
-        Ok(()) | Err(nix::errno::Errno::ESRCH) => Ok(()),
-        Err(e) => Err(e.to_string()),
+    match group_after(signal(Some(Signal::SIGKILL)), reaped())? {
+        Group::Reached | Group::Gone => Ok(()),
+        // Zombies should have been reaped by now, so something may still run.
+        Group::Unreached => Err(Errno::EPERM),
     }
 }
+
 /// Owns a wake program's `Child` from spawn (the command adapter's and the
 /// ACP adapter's), and ends the program and what it started if its run is
 /// dropped before the program exits: on daemon
@@ -161,16 +214,41 @@ impl ProcessGroup {
     pub(crate) async fn kill(&mut self) -> Result<(), String> {
         #[cfg(windows)]
         return self.kill_tree(taskkill, TASKKILL_WAIT).await;
-        #[cfg(not(windows))]
-        {
-            #[cfg(unix)]
-            let tree = match self.pid {
-                Some(pid) => signal_group(pid, nix::sys::signal::Signal::SIGKILL),
-                None => Ok(()),
-            };
-            #[cfg(not(unix))]
-            let tree = Ok(());
-            self.kill_program(tree).await
+        #[cfg(unix)]
+        return match self.pid {
+            Some(pid) => self.kill_group(|signal| signal_group(pid, signal)).await,
+            None => self.kill_program(Ok(())).await,
+        };
+        #[cfg(not(any(unix, windows)))]
+        self.kill_program(Ok(())).await
+    }
+
+    /// [`ProcessGroup::kill`] on Unix, with the call that signals the group.
+    /// SIGKILL goes out once, before the program is reaped, while the
+    /// group's ID cannot belong to another program.
+    #[cfg(unix)]
+    async fn kill_group(
+        &mut self,
+        signal: impl Fn(Option<Signal>) -> nix::Result<()>,
+    ) -> Result<(), String> {
+        let sent = signal(Some(Signal::SIGKILL));
+        self.kill_program(Ok(())).await?;
+        // The program is reaped.
+        let mut group = group_after(sent, true);
+        let deadline = std::time::Instant::now() + TERM_GRACE;
+        while group == Ok(Group::Unreached) && std::time::Instant::now() < deadline {
+            // Only Gone is good news now: SIGKILL did not reach whatever a
+            // later look can reach.
+            if signal(None) == Err(Errno::ESRCH) {
+                group = Ok(Group::Gone);
+            } else {
+                tokio::time::sleep(GROUP_POLL).await;
+            }
+        }
+        match group {
+            Ok(Group::Reached | Group::Gone) => Ok(()),
+            Ok(Group::Unreached) => Err(Errno::EPERM.to_string()),
+            Err(e) => Err(e.to_string()),
         }
     }
 
@@ -256,6 +334,160 @@ mod tests {
         // program ended would.
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(end_group_briefly(pid, &mut child), Ok(()));
+    }
+
+    #[test]
+    fn eperm_is_an_error_until_the_program_is_reaped() {
+        assert_eq!(group_after(Err(Errno::EPERM), false), Err(Errno::EPERM));
+        assert_eq!(group_after(Err(Errno::EPERM), true), Ok(Group::Unreached));
+        for reaped in [false, true] {
+            assert_eq!(group_after(Ok(()), reaped), Ok(Group::Reached));
+            assert_eq!(group_after(Err(Errno::ESRCH), reaped), Ok(Group::Gone));
+            assert_eq!(group_after(Err(Errno::EINVAL), reaped), Err(Errno::EINVAL));
+        }
+    }
+
+    /// Stands in for `killpg`: gives `answers` in turn, the last one again
+    /// and again, and keeps the signals it was asked to send.
+    struct Killpg {
+        answers: std::cell::RefCell<Vec<nix::Result<()>>>,
+        sent: std::cell::RefCell<Vec<Signal>>,
+    }
+
+    impl Killpg {
+        fn answering(answers: &[nix::Result<()>]) -> Self {
+            Killpg {
+                answers: std::cell::RefCell::new(answers.to_vec()),
+                sent: std::cell::RefCell::default(),
+            }
+        }
+
+        fn signal(&self, signal: Option<Signal>) -> nix::Result<()> {
+            self.sent.borrow_mut().extend(signal);
+            let mut answers = self.answers.borrow_mut();
+            if answers.len() > 1 {
+                answers.remove(0)
+            } else {
+                answers[0]
+            }
+        }
+    }
+
+    /// A program that has exited and is not reaped.
+    async fn exited() -> tokio::process::Child {
+        let child = tokio::process::Command::new("true")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        child
+    }
+
+    fn running() -> tokio::process::Child {
+        tokio::process::Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    }
+
+    const EPERM: nix::Result<()> = Err(Errno::EPERM);
+    const ESRCH: nix::Result<()> = Err(Errno::ESRCH);
+
+    // What macOS answers for a group of zombies, until they are reaped.
+    #[tokio::test]
+    async fn a_dropped_group_of_zombies_is_waited_out_and_not_killed() {
+        let killpg = Killpg::answering(&[EPERM, EPERM, EPERM, ESRCH]);
+        let ended = end_group(&mut exited().await, |s| killpg.signal(s));
+        assert_eq!(ended, Ok(()));
+        assert_eq!(*killpg.sent.borrow(), [Signal::SIGTERM]);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_group_that_stays_unreachable_is_an_error() {
+        let killpg = Killpg::answering(&[EPERM]);
+        let ended = end_group(&mut exited().await, |s| killpg.signal(s));
+        assert_eq!(ended, EPERM);
+    }
+
+    #[tokio::test]
+    async fn eperm_for_a_dropped_program_that_still_runs_is_an_error() {
+        let killpg = Killpg::answering(&[EPERM, ESRCH]);
+        let ended = end_group(&mut running(), |s| killpg.signal(s));
+        assert_eq!(ended, EPERM);
+    }
+
+    #[tokio::test]
+    async fn killing_a_group_of_zombies_is_not_an_error() {
+        let killpg = Killpg::answering(&[EPERM, EPERM, ESRCH]);
+        let mut group = ProcessGroup::new(exited().await);
+        let ended = group.kill_group(|s| killpg.signal(s)).await;
+        assert_eq!(ended, Ok(()));
+        assert_eq!(*killpg.sent.borrow(), [Signal::SIGKILL]);
+    }
+
+    #[tokio::test]
+    async fn killing_a_group_that_stays_unreachable_is_an_error() {
+        let killpg = Killpg::answering(&[EPERM]);
+        let mut group = ProcessGroup::new(running());
+        let ended = group.kill_group(|s| killpg.signal(s)).await;
+        assert_eq!(ended, Err(Errno::EPERM.to_string()));
+        assert_eq!(*killpg.sent.borrow(), [Signal::SIGKILL]);
+        assert!(
+            group.child.try_wait().unwrap().is_some(),
+            "the program ended"
+        );
+    }
+
+    /// A program that has exited, is not reaped, and left a process running
+    /// in its group. That process holds the returned pipe open.
+    async fn left_a_child(before: &str) -> (tokio::process::Child, tokio::process::ChildStdout) {
+        use tokio::io::AsyncReadExt;
+        let mut child = tokio::process::Command::new("sh")
+            .args(["-c", &format!("{before} sleep 60 & echo up")])
+            .process_group(0)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = child.stdout.take().unwrap();
+        let mut up = [0; 3];
+        out.read_exact(&mut up).await.unwrap();
+        assert_eq!(&up, b"up\n");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        (child, out)
+    }
+
+    /// The pipe closes when the last process that holds it is gone.
+    async fn assert_closes(mut out: tokio::process::ChildStdout) {
+        use tokio::io::AsyncReadExt;
+        let mut rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), out.read_to_end(&mut rest))
+            .await
+            .expect("the child of the exited program ended")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropping_a_run_ends_the_child_an_exited_program_left() {
+        let (child, out) = left_a_child("").await;
+        drop(ProcessGroup::new(child));
+        assert_closes(out).await;
+    }
+
+    #[tokio::test]
+    async fn dropping_a_run_ends_a_left_child_that_ignores_sigterm() {
+        let (mut child, out) = left_a_child("trap '' TERM;").await;
+        let pid = child.id().unwrap();
+        assert_eq!(end_group_briefly(pid, &mut child), Ok(()));
+        assert_closes(out).await;
+    }
+
+    #[tokio::test]
+    async fn killing_a_run_ends_the_child_an_exited_program_left() {
+        let (child, out) = left_a_child("").await;
+        assert_eq!(ProcessGroup::new(child).kill().await, Ok(()));
+        assert_closes(out).await;
     }
 }
 
