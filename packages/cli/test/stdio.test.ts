@@ -15,10 +15,10 @@ import { createServer } from "node:net";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import ts from "typescript";
-import { bridge, MAX_MESSAGE_BYTES, MAX_OPEN, MAX_QUEUED, MAX_QUEUED_BYTES } from "../src/stdio/bridge";
+import { bridge, MAX_CANCEL_BYTES, MAX_MESSAGE_BYTES, MAX_OPEN, MAX_QUEUED, MAX_QUEUED_BYTES } from "../src/stdio/bridge";
 import { eventsOf } from "../src/stdio/http";
 import { boardUrl } from "../src/stdio/target";
-import { NODE, NODE_PROXIES } from "./node";
+import { NODE, NODE_PROXIES, withoutNodeWarning } from "./node";
 import { built, cleanUp, scratch } from "./run";
 
 // Each test starts a process or two, which takes seconds on a busy machine.
@@ -54,7 +54,7 @@ function start(url: string, { args = [], env = { BOARD_TOKEN: TOKEN }, runtime =
     child.kill("SIGKILL");
     await child.exited;
   });
-  const err = new Response(child.stderr).text();
+  const err = new Response(child.stderr).text().then(withoutNodeWarning);
   const reader = child.stdout.getReader();
   const decoder = new TextDecoder();
   let text = "";
@@ -192,7 +192,7 @@ describe.skipIf(!built)("the bridge to a real board", () => {
       expect(sent.structuredContent).toMatchObject({ board, seq: 1, sender: "alice" });
       await client.close();
       expect(errors).toEqual([]);
-      expect(err()).toBe("");
+      expect(withoutNodeWarning(err())).toBe("");
     });
   }
 
@@ -516,6 +516,23 @@ describe("while as many calls are under way as may be", () => {
     await b.end();
   });
 
+  test("but not when the notification is large, as then it waits like any other message", async () => {
+    const { url, seen } = hanging();
+    const b = here(url);
+    const large = (id: number) => ({ ...cancelled(id), params: { requestId: id, reason: "x".repeat(MAX_CANCEL_BYTES) } });
+    b.send(...hung);
+    await until(() => seen.length === MAX_OPEN);
+    b.send(...range(1000, 1000 + MAX_QUEUED).map((id) => request(id)), large(0), cancelled(1));
+    await until(() => b.got.length === MAX_QUEUED);
+    b.send(large(2));
+    const told = () => seen.filter((s) => s.message.method === "notifications/cancelled").map((s) => s.message.params.requestId);
+    await until(() => told().length === 2);
+    expect(told()).toEqual([1, 2]);
+    expect(b.log).toHaveLength(1);
+    await b.end();
+    expect(ids(b.got)).not.toContain(0);
+  });
+
   test("only a notification cancels a call", async () => {
     const { url, seen } = hanging();
     const b = here(url);
@@ -609,6 +626,41 @@ test("a client that reads no refusals is not read from without end either", asyn
   await over;
   expect(lines).toBe(100);
 });
+
+test("nor is a client that reads nothing and cancels call after call", async () => {
+  let writes = 0;
+  const output = new (class extends PassThrough {
+    override write(...args: any[]): boolean {
+      writes++;
+      return super.write(...(args as [unknown]));
+    }
+  })();
+  const progress = `data: ${JSON.stringify({ jsonrpc: "2.0", method: "notifications/progress", params: { text: "x".repeat(1024 * 1024) } })}\n\n`;
+  const { url } = fake(({ message }) =>
+    message.id === undefined
+      ? new Response(null, { status: 202 })
+      : new Response(new ReadableStream({ start: (c) => c.enqueue(new TextEncoder().encode(progress)) }), { headers: { "content-type": "text/event-stream" } }),
+  );
+  let taken = 0;
+  async function* input() {
+    for (; taken < 60; taken++) {
+      yield Buffer.from(`${JSON.stringify(request(taken))}\n`);
+      while (writes === taken) await Bun.sleep(1);
+      yield Buffer.from(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: taken } })}\n`);
+    }
+  }
+  const token = { remedy: "", read: () => TOKEN, again: () => undefined };
+  const over = bridge({ url: new URL(url), bearer: TOKEN, token, input: input(), output, log: () => {} });
+  for (let at = -1; at !== taken; await Bun.sleep(1_000)) at = taken;
+  expect(taken).toBeGreaterThan(20);
+  expect(taken).toBeLessThan(40);
+  let lines = 0;
+  output.on("data", (chunk: Buffer) => {
+    for (const byte of chunk) if (byte === 0x0a) lines++;
+  });
+  await over;
+  expect(lines).toBe(60);
+}, 20_000);
 
 test("the refusal of one large batch waits for the client as well", async () => {
   const output = new PassThrough();

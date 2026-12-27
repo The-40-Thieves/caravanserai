@@ -8,3 +8,6 @@ export const NODE = major > 23 || (major === 23 && minor >= 6) || (major === 22 
 
 /** Whether that Node has agents that take a proxy from the environment: 22.21, 24.5 or newer. */
 export const NODE_PROXIES = major > 24 || (major === 24 && minor >= 5) || (major === 22 && minor >= 21);
+
+/** What a program itself wrote to stderr: Node 23.6 to 24.2 first warns there that it runs TypeScript source. */
+export const withoutNodeWarning = (err: string): string => err.replace(/^\(node:\d+\) ExperimentalWarning: Type Stripping .*\r?\n\(Use .*\r?\n/m, "");

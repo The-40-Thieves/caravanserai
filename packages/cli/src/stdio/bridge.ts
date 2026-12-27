@@ -30,6 +30,8 @@ export const MAX_OPEN = 64;
  */
 export const MAX_QUEUED = 1024;
 export const MAX_QUEUED_BYTES = 32 * 1024 * 1024;
+/** The largest notification of a canceled call that still goes out when no more messages can wait. It holds an id, and maybe a reason. */
+export const MAX_CANCEL_BYTES = 64 * 1024;
 /** How long the board may be silent during a call. Longer than clients wait themselves: 60 seconds is usual. */
 const IDLE_MS = 120_000;
 /** How long the calls under way have once the input has ended. */
@@ -146,19 +148,23 @@ export async function bridge(options: BridgeOptions): Promise<void> {
   const calls = new Map<Id, Message>();
   /** Resolves when the client has taken everything written so far. */
   let written: Promise<void> = Promise.resolve();
-  /** The size of the refusals that the client has not taken yet. */
-  let refusals = 0;
+  /** The size of what the client has not taken yet and no open call waits for: refusals, and what canceled calls left. */
+  let left = 0;
 
   /** Write one message. Resolves when the client has taken it, so a call stays open until then and a slow client slows the calls down. */
   const write = (text: string): Promise<void> => (written = new Promise((done) => output.write(`${text}\n`, () => done())));
+  /** Count `text` until the client has taken it. */
+  function leave(text: string, taken: Promise<void>): void {
+    left += text.length;
+    void taken.then(() => (left -= text.length));
+  }
   function refuse(id: Id | undefined, code: number, message: string, data?: Json): void {
     const text = JSON.stringify({ jsonrpc: "2.0", id, error: { code, message, data } });
-    refusals += text.length;
-    void write(text).then(() => (refusals -= text.length));
+    leave(text, write(text));
   }
-  /** Refusals cost a client nothing, so one that does not read them has to wait at some point. */
+  /** A refusal or a canceled call costs a client nothing, so one that does not read has to wait at some point. */
   const room = async () => {
-    if (refusals > MAX_QUEUED_BYTES) await written;
+    if (left > MAX_QUEUED_BYTES) await written;
   };
 
   /** Post `text`, and once more if the board refuses the token and the token file has another one by now. */
@@ -213,14 +219,22 @@ export async function bridge(options: BridgeOptions): Promise<void> {
       clearTimeout(timer);
       timer = setTimeout(() => stop.abort(noAnswer(`the board has been silent for ${idleMs / 1000} seconds`)), idleMs);
     };
-    /** Rejects when the call is stopped. */
-    const stopped = new Promise<never>((_, reject) => stop.signal.addEventListener("abort", () => reject(stop.signal.reason), { once: true }));
-    stopped.catch(() => {});
     // The wait for a client that is slow to read is no silence of the board's.
     const relay = async (text: string) => {
       stop.signal.throwIfAborted();
       clearTimeout(timer);
-      await Promise.race([write(text), stopped]);
+      const taken = write(text);
+      await new Promise<void>((resolve, reject) => {
+        const stopped = () => {
+          leave(text, taken);
+          reject(stop.signal.reason);
+        };
+        stop.signal.addEventListener("abort", stopped, { once: true });
+        void taken.then(() => {
+          stop.signal.removeEventListener("abort", stopped);
+          resolve();
+        });
+      });
       alive();
     };
     alive();
@@ -334,9 +348,10 @@ export async function bridge(options: BridgeOptions): Promise<void> {
     const cancels = message.method === "notifications/cancelled" && message.jsonrpc === "2.0" && message.id === undefined;
     const call = cancels ? cancel(message.params) : undefined;
     if (call === "waited") return;
-    if (call !== "sent") return enqueue(next);
+    if (call !== "sent" || next.bytes > MAX_CANCEL_BYTES) return enqueue(next);
     // The board has to hear of it, however many messages wait. So it goes
-    // first, in the place that the call leaves.
+    // first, in the place that the call leaves. There are never more of these
+    // than open calls.
     queue.unshift(next);
     queuedBytes += next.bytes;
     pump();
