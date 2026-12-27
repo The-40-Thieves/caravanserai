@@ -21,6 +21,7 @@ const host: ToolHost & { has(b: string): boolean; moved(b: string): string | und
   inbox: async () => ({ ok: { epoch: "e", items: [] } }),
   ack: async () => ({ ok: {} }),
   ready: async () => ({ ok: { cards: [] } }),
+  getCard: async () => ({ ok: {} }),
   cards: async () => ({ ok: { cards: [], total: 0, more: false } }),
   has: () => true,
   moved: (b) => (b === GONE ? HOME : undefined),

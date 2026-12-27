@@ -436,7 +436,10 @@ pub fn dispatch(host: &mut dyn Host, request: &str) -> String {
                     return to_text(&bad_request("machine", "query needs the machine's key_id"));
                 };
                 let Some(tool) = field_str(&req, "tool").and_then(QueryTool::parse) else {
-                    return to_text(&bad_request("tool", "tool must be inbox, ack or ready"));
+                    return to_text(&bad_request(
+                        "tool",
+                        "tool must be inbox, ack, ready or get_card",
+                    ));
                 };
                 let args = field(&req, "args").cloned().unwrap_or(o(vec![]));
                 board.query(host, machine, agent, tool, &args)
@@ -469,6 +472,9 @@ pub fn dispatch(host: &mut dyn Host, request: &str) -> String {
             "ready" => board
                 .ready(host, agent, field_int(&req, "limit"))
                 .map(|c| ready_value(&c)),
+            "get_card" => board
+                .get_card(host, agent, field_str(&req, "card_id").unwrap_or_default())
+                .and_then(|c| c.to_value()),
             "cards" => board
                 .cards(
                     host,

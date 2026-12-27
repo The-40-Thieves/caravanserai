@@ -10,8 +10,8 @@ Nothing in spec v1 stores free-form metadata on a card:
 
 - **`progress`** is a reply kind. It needs `reply_to` naming an `assign` the recipient sent the sender (section 5.3), so it cannot carry metadata about a card nobody assigned.
 - **`message`** with `card: { "id" }` as context is allowed, with a free-form payload, but it is delivered to one recipient and stored nowhere a later reader can find it. Another machine's guard sees it only if it was addressed to one of that machine's agents.
-- **`card.create` `body`** is set once and returned by no read tool (threat model T7).
-- **A new card kind, payload member or read tool** needs a new `v` (section 15), with conformance cases and both hosts changed.
+- **`card.create` `body`** is set once and never changes. `get_card` shows it to the card's parties and to agents that may claim the card (threat model T7).
+- **A new card kind or payload member** needs a new `v` (section 15), with conformance cases and both hosts changed. A new read tool needs the cases and the host changes, but no new `v`.
 
 ## 2. Decision
 

@@ -250,6 +250,36 @@
                 "type": "object",
                 "additionalProperties": false,
                 "required": [
+                  "agent",
+                  "tool",
+                  "args"
+                ],
+                "properties": {
+                  "agent": {
+                    "$ref": "common.schema.json#/$defs/agent_id"
+                  },
+                  "tool": {
+                    "const": "get_card"
+                  },
+                  "args": {
+                    "$comment": "get_card_input without board: the frame names it",
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "card_id"
+                    ],
+                    "properties": {
+                      "card_id": {
+                        "$ref": "tools.schema.json#/$defs/get_card_input/properties/card_id"
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
                   "tool"
                 ],
                 "properties": {
@@ -295,6 +325,9 @@
                   },
                   {
                     "$ref": "tools.schema.json#/$defs/ready_output"
+                  },
+                  {
+                    "$ref": "tools.schema.json#/$defs/get_card_output"
                   },
                   {
                     "$ref": "home-record.schema.json"

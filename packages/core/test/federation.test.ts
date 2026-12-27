@@ -103,7 +103,7 @@ describe.skipIf(!present)("federation at the Bun host", () => {
     expect(calls).toEqual([]);
   });
 
-  test("query answers inbox, ack and ready for an allowed machine", async () => {
+  test("query answers inbox, ack, ready and get_card for an allowed machine", async () => {
     const host = await start();
     const { board } = await host.create();
     await host.forward(LAPTOP, "alice", env(board, "m1"));
@@ -114,6 +114,9 @@ describe.skipIf(!present)("federation at the Bun host", () => {
     });
     expect(await host.query(board, LAPTOP, "bob", "inbox")).toHaveProperty("ok.items.length", 0);
     expect(await host.query(board, LAPTOP, "bob", "ready")).toEqual({ ok: { cards: [] } });
+    expect(await host.query(board, LAPTOP, "bob", "get_card", { card_id: "T1" })).toMatchObject({ error: "unknown_card", status: 404 });
+    expect(await host.query(board, LAPTOP, "bob", "get_card")).toMatchObject({ error: "bad_request", details: { path: "card_id" } });
+    expect(await host.query(board, LAPTOP, "bob", "get_card", { card_id: "T1", board })).toMatchObject({ error: "bad_request" });
     expect(await host.query(board, LAPTOP, "bob", "inbox", { nope: 1 })).toMatchObject({ error: "bad_request" });
     expect(await host.query(board, LAPTOP, "bob", "home")).toMatchObject({ error: "bad_request" });
   });
@@ -235,6 +238,15 @@ describe.skipIf(!present)("federation endpoint", () => {
 
     const q = await handle(post({ op: "query", board, machine: LAPTOP, agent: "bob", tool: "inbox", args: { limit: 1 } }));
     expect(await q.json()).toHaveProperty("ok.items.length", 1);
+
+    const card = env(board, "c1", { kind: "card.create", recipient: "@board", card: { id: "T1" }, payload: { title: "T1", body: { n: 1 } } });
+    expect(await host.forward(LAPTOP, "alice", card)).toHaveProperty("ok");
+    const got = await handle(post({ op: "query", board, machine: LAPTOP, agent: "bob", tool: "get_card", args: { card_id: "T1" } }));
+    expect(await got.json()).toEqual({
+      ok: { id: "T1", state: "submitted", generation: 1, lease_epoch: 0, owner: "alice", title: "T1", body: { n: 1 }, prerequisites: [] },
+    });
+    const wrong = await handle(post({ op: "query", board, machine: LAPTOP, agent: "bob", tool: "cards" }));
+    expect(await wrong.json()).toMatchObject({ error: "bad_request", details: { path: "tool" } });
 
     const denied = await handle(post({ op: "query", board, machine: STRANGER, agent: "bob", tool: "inbox" }));
     expect(denied.status).toBe(200);

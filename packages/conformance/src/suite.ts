@@ -31,6 +31,8 @@
 //         checked in crates/daemon/tests/home.rs, this package's in test/home.test.ts
 //   22    query frames: the same two files, and end to end over iroh in
 //         crates/daemon/tests/iroh_conformance.rs
+//   23    cases/cards.ts          get_card. Passed leases: cases/leases.ts and
+//         crates/core/tests/cards.rs
 //
 // Beyond section 16: cases/a2a.ts, the outward A2A projection (section 13).
 //

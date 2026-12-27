@@ -9,6 +9,8 @@ export interface BoardRpc {
   inbox(agent: string, limit?: number): Promise<Json>;
   ack(agent: string, epoch: string, through: number): Promise<Json>;
   ready(agent: string, limit?: number): Promise<Json>;
+  /** One whole card, if `agent` may see it, else `unknown_card`. */
+  getCard(agent: string, card: string): Promise<Json>;
   /**
    * The cards `agent` may see, for the A2A projection: its own cards as a
    * party and its `ready` list (`cards` in the core). Read-only.

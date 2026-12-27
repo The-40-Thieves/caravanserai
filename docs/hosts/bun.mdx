@@ -131,7 +131,7 @@ Bun.serve({
 
 | Path | Serves |
 | -- | -- |
-| `/boards/{board}/mcp` | The [eight MCP tools](/reference/tools), over Streamable HTTP, stateless, JSON responses. Needs a bearer token. |
+| `/boards/{board}/mcp` | The [nine MCP tools](/reference/tools), over Streamable HTTP, stateless, JSON responses. Needs a bearer token. |
 | `/boards/{board}/home` | The board's newest home record, `GET` or `HEAD`, no token. 404 `wrong_board` for a board not here. |
 | `/boards/{board}/partyline/wake/{agent}?v=1` | The agent's wake events, a partyline v1 WebSocket. Needs the same token as the tools. |
 

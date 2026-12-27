@@ -170,7 +170,7 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
     expect((await fetch(new URL("/boards/not-a-board/mcp", base), { method: "POST" })).status).toBe(404);
   });
 
-  test("the eight tools over MCP: send, inbox, ack on the board object", async () => {
+  test("the tools over MCP: send, inbox, ack on the board object", async () => {
     const alice = await client("tok-alice");
     const bob = await client("tok-bob");
     const sent = await alice.call("send", {
@@ -293,6 +293,7 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
     const claim = await bob.call("claim", { board, message_id: "claim-L", card_id: "L", generation: 1, lease_ms: 1_000 });
     expect(claim.out.card).toMatchObject({ id: "L", lease_epoch: 1 });
     expect((await bob.call("ready", { board })).out.cards.map((c: Structured) => c.id)).not.toContain("L");
+    expect((await bob.call("get_card", { board, card_id: "L" })).out).toMatchObject({ id: "L", state: "working", holder: "bob", lease_epoch: 1 });
 
     // Nothing touches the board now: only the job's alarm can expire the lease.
     await owner.until(

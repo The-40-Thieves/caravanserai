@@ -19,7 +19,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::envelope::{is_agent_id, is_board_id, is_id, is_key_id};
+use crate::envelope::{STATES, is_agent_id, is_board_id, is_id, is_key_id};
 use crate::error::CODES;
 use crate::json::{as_int, canonical, get, get_str, obj, s};
 use crate::receipt::{RECEIPT_DOMAIN, b64url, b64url_decode};
@@ -59,7 +59,8 @@ pub enum FrameType {
     Forward,
     /// The home's receipt or error for a forward.
     Result,
-    /// A tool call that is not an envelope: `inbox`, `ack`, `ready`, `home`.
+    /// A tool call that is not an envelope: `inbox`, `ack`, `ready`,
+    /// `get_card`, `home`.
     Query,
     /// The reply to a query.
     Answer,
@@ -96,6 +97,7 @@ pub enum QueryTool {
     Inbox,
     Ack,
     Ready,
+    GetCard,
     Home,
 }
 
@@ -105,6 +107,7 @@ impl QueryTool {
             QueryTool::Inbox => "inbox",
             QueryTool::Ack => "ack",
             QueryTool::Ready => "ready",
+            QueryTool::GetCard => "get_card",
             QueryTool::Home => "home",
         }
     }
@@ -115,6 +118,7 @@ impl QueryTool {
             "inbox" => QueryTool::Inbox,
             "ack" => QueryTool::Ack,
             "ready" => QueryTool::Ready,
+            "get_card" => QueryTool::GetCard,
             "home" => QueryTool::Home,
             _ => return None,
         })
@@ -379,7 +383,7 @@ fn check_body(kind: FrameType, body: &Value) -> std::result::Result<(), Dropped>
         FrameType::Query => {
             let tool = get_str(body, "tool")
                 .and_then(QueryTool::parse)
-                .ok_or_else(|| shape("tool is not inbox, ack, ready or home"))?;
+                .ok_or_else(|| shape("tool is not inbox, ack, ready, get_card or home"))?;
             if tool == QueryTool::Home {
                 return if names == ["tool"] {
                     Ok(())
@@ -747,8 +751,52 @@ fn is_output(tool: QueryTool, result: &Value) -> bool {
                         && get_str(c, "owner").is_some_and(is_agent_id)
                 })
         }
+        QueryTool::GetCard => is_card(result),
         QueryTool::Home => false,
     }
+}
+
+/// Whether `v` is a whole card, as `get_card` returns one.
+fn is_card(v: &Value) -> bool {
+    let Value::Object(members) = v else {
+        return false;
+    };
+    let required = [
+        "id",
+        "state",
+        "generation",
+        "lease_epoch",
+        "owner",
+        "title",
+        "prerequisites",
+    ];
+    required.iter().all(|name| get(v, name).is_some())
+        && members.iter().all(|(name, member)| {
+            let text = match member {
+                Value::String(s) => Some(s.as_str()),
+                _ => None,
+            };
+            match name.as_str() {
+                "id" => text.is_some_and(is_id),
+                "state" => text.is_some_and(|s| STATES.contains(&s)),
+                "generation" => at_least(v, name, 1),
+                "lease_epoch" | "lease_expires_at" => at_least(v, name, 0),
+                "owner" | "reviewer" | "holder" => text.is_some_and(is_agent_id),
+                "awaiting" => matches!(text, Some("input" | "review")),
+                "title" => text.is_some(),
+                "body" => matches!(member, Value::Object(_)),
+                "prerequisites" => match member {
+                    Value::Array(items) => items.iter().all(|p| {
+                        has_members(p, &["card", "on_failure"])
+                            && get_str(p, "card").is_some_and(is_id)
+                            && matches!(get_str(p, "on_failure"), Some("block" | "cancel"))
+                    }),
+                    _ => false,
+                },
+                "more_prerequisites" => matches!(member, Value::Bool(true)),
+                _ => false,
+            }
+        })
 }
 
 /// The rest of check 8, for a `result` or `answer` the transport has already
@@ -824,8 +872,8 @@ fn only(args: &Value, allowed: &[&str]) -> Result<()> {
 }
 
 impl<S: Signer> Board<S> {
-    /// Run a `query` that names an agent (section 12.5): `inbox`, `ack` or
-    /// `ready` for `agent`, asked by machine `machine`. Peer policy runs
+    /// Run a `query` that names an agent (section 12.5): `inbox`, `ack`,
+    /// `ready` or `get_card` for `agent`, asked by machine `machine`. Peer policy runs
     /// first. Returns what the tool returns (section 11), the `result` of
     /// the `answer`. An `inbox` stops early so the `answer` frame stays
     /// within the federation limit, and still returns one item when one
@@ -870,6 +918,12 @@ impl<S: Signer> Board<S> {
                     .max(1);
                 cards.truncate(fit);
                 Ok(read::ready_value(&cards))
+            }
+            QueryTool::GetCard => {
+                only(args, &["card_id"])?;
+                let id = get_str(args, "card_id")
+                    .ok_or_else(|| bad_request("card_id", "card_id must be a string"))?;
+                self.get_card(host, agent, id)?.to_value()
             }
             QueryTool::Ack => {
                 only(args, &["epoch", "through"])?;

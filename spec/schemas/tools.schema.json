@@ -173,6 +173,99 @@
         }
       }
     },
+    "get_card_input": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "board",
+        "card_id"
+      ],
+      "properties": {
+        "board": {
+          "$ref": "common.schema.json#/$defs/board_id",
+          "description": "The board's ID. The server's instructions give it when this endpoint serves one board."
+        },
+        "card_id": {
+          "$ref": "common.schema.json#/$defs/card_id",
+          "description": "The card's ID."
+        }
+      }
+    },
+    "get_card_output": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "state",
+        "generation",
+        "lease_epoch",
+        "owner",
+        "title",
+        "prerequisites"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "common.schema.json#/$defs/card_id"
+        },
+        "state": {
+          "$ref": "common.schema.json#/$defs/card_state"
+        },
+        "generation": {
+          "$ref": "common.schema.json#/$defs/seq"
+        },
+        "lease_epoch": {
+          "$ref": "common.schema.json#/$defs/counter"
+        },
+        "owner": {
+          "$ref": "common.schema.json#/$defs/agent_id"
+        },
+        "reviewer": {
+          "$ref": "common.schema.json#/$defs/agent_id"
+        },
+        "holder": {
+          "$ref": "common.schema.json#/$defs/agent_id"
+        },
+        "lease_expires_at": {
+          "$ref": "common.schema.json#/$defs/counter",
+          "description": "When the lease passes, by the board's clock, in milliseconds since 1970."
+        },
+        "awaiting": {
+          "enum": [
+            "input",
+            "review"
+          ]
+        },
+        "title": {
+          "type": "string"
+        },
+        "body": {
+          "type": "object"
+        },
+        "prerequisites": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "card",
+              "on_failure"
+            ],
+            "properties": {
+              "card": {
+                "$ref": "common.schema.json#/$defs/card_id"
+              },
+              "on_failure": {
+                "$ref": "common.schema.json#/$defs/on_failure"
+              }
+            }
+          }
+        },
+        "more_prerequisites": {
+          "const": true,
+          "description": "There are more prerequisites than fit."
+        }
+      }
+    },
     "claim_input": {
       "type": "object",
       "additionalProperties": false,
@@ -197,7 +290,7 @@
         },
         "generation": {
           "$ref": "common.schema.json#/$defs/seq",
-          "description": "The card's `generation`, from `ready`."
+          "description": "The card's `generation`, from `ready` or `get_card`."
         },
         "lease_ms": {
           "$ref": "common.schema.json#/$defs/lease_ms",
@@ -268,7 +361,7 @@
         },
         "generation": {
           "$ref": "common.schema.json#/$defs/seq",
-          "description": "The card's current generation, from `ready` or the newest receipt or delivery about the card."
+          "description": "The card's current generation, from `ready`, `get_card` or the newest receipt or delivery about the card."
         },
         "lease_epoch": {
           "$ref": "common.schema.json#/$defs/counter",
@@ -319,7 +412,7 @@
         },
         "generation": {
           "$ref": "common.schema.json#/$defs/seq",
-          "description": "The card's current generation, from `ready` or the newest receipt or delivery about the card."
+          "description": "The card's current generation, from `ready`, `get_card` or the newest receipt or delivery about the card."
         },
         "prerequisite": {
           "$ref": "common.schema.json#/$defs/card_id",

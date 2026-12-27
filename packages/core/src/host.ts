@@ -14,7 +14,7 @@
 //   host.lock        held under an exclusive SQLite lock by the owning host
 //
 // Transports sit on top of this: the MCP tool surface (mcp.ts, THE-1923)
-// calls send/inbox/ack/ready, the A2A projection (a2a.ts, THE-1930) calls
+// calls send/inbox/ack/ready/getCard, the A2A projection (a2a.ts, THE-1930) calls
 // cards, and the partyline wake stream (wake.ts, THE-1926) calls
 // openWake/closeWake. Each board keeps its wake events in its
 // own store, written in the same transaction as the write that produced
@@ -953,8 +953,8 @@ export class BoardHost {
   }
 
   /**
-   * Serve a federated `query` frame: `inbox`, `ack` or `ready` for `agent`
-   * on `board`, asked by machine `machine`, with the tool's own arguments.
+   * Serve a federated `query` frame: `inbox`, `ack`, `ready` or `get_card`
+   * for `agent` on `board`, asked by machine `machine`, with the tool's own arguments.
    * Peer policy runs first; each counts against the agent's read limit as
    * the MCP tools do. A `home` query names no agent: answer it with
    * home().
@@ -990,6 +990,15 @@ export class BoardHost {
 
   ready(board: string, agent: string, limit?: number): Promise<Json> {
     return this.#with(board, (o) => this.#limitRead(o, agent) ?? o.board.read(limit === undefined ? { op: "ready", agent } : { op: "ready", agent, limit }));
+  }
+
+  /**
+   * One whole card, for its parties and for an agent that `ready` lists it
+   * to; `unknown_card` for anyone else. Counted against the agent's read
+   * limit.
+   */
+  getCard(board: string, agent: string, card: string): Promise<Json> {
+    return this.#with(board, (o) => this.#limitRead(o, agent) ?? o.board.read({ op: "get_card", agent, card_id: card }));
   }
 
   /**

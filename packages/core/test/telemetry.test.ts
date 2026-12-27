@@ -142,7 +142,7 @@ describe("metrics registry", () => {
     expect(() => r.histogram("t_h", "x", {}, [1, 1])).toThrow(/increasing/);
   });
 
-  test("the closed sets match the spec: the eight tools and the section 10 codes", () => {
+  test("the closed sets match the spec: the nine tools and the section 10 codes", () => {
     expect([...TOOL_LABELS]).toEqual([...TOOL_NAMES]);
     expect(ERROR_CODES).toHaveLength(30);
     expect(ERROR_CODES).toContain("stale_lease");

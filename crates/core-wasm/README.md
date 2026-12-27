@@ -41,13 +41,14 @@ board's state is in its store.
 | `inbox` | `agent`, optional `limit` | `{epoch, cursor, items}` |
 | `ack` | `agent`, `epoch`, `through` | `{epoch, cursor}` |
 | `ready` | `agent`, optional `limit` | ready cards |
+| `get_card` | `agent`, `card_id` | the whole card |
 | `forward` | `machine` (the asking machine's key_id), `agent`, `envelope` (raw JSON text) | as `send` |
-| `query` | `machine`, `agent`, `tool` (`inbox`, `ack` or `ready`), optional `args` object | what the tool returns |
+| `query` | `machine`, `agent`, `tool` (`inbox`, `ack`, `ready` or `get_card`), optional `args` object | what the tool returns |
 
 `forward` and `query` serve a federation frame (section 12.5) the home
 machine's daemon has already checked. Peer policy (the `peer` host request)
 takes the place of the token check and runs after the `moved` check, before
-anything else. A `query` keeps an `inbox` or `ready` answer within the
+anything else. A `query` keeps every answer within the
 federation frame limit; `ack` writes, so run it in a transaction like `send`.
 
 The envelope travels as text so the core sees duplicate member names and

@@ -518,7 +518,7 @@ async fn conformance_19_peer_policy_refuses_before_the_duplicate_check_end_to_en
 }
 
 #[tokio::test]
-async fn conformance_22_inbox_ack_and_ready_through_query_frames_end_to_end() {
+async fn conformance_22_inbox_ack_ready_and_get_card_through_query_frames_end_to_end() {
     if !ready() {
         return;
     }
@@ -580,6 +580,35 @@ async fn conformance_22_inbox_ack_and_ready_through_query_frames_end_to_end() {
         ["T1"]
     );
     assert_eq!(cards[0].owner, "bob");
+
+    // get_card: the whole card, for a machine that speaks for its owner.
+    let get_card = async |agent: &str, id: &str| {
+        let args = from_json(&json!({"card_id": id})).unwrap();
+        let reply = n
+            .client
+            .request(
+                n.home.key_id(),
+                &n.host.board,
+                FrameType::Query,
+                query_body(agent, QueryTool::GetCard, args),
+                &n.host.key,
+            )
+            .await
+            .unwrap();
+        match reply.reply().expect("an answer") {
+            Ok(r) => Ok(to_json(r).unwrap()),
+            Err(e) => Err(to_json(e).unwrap()),
+        }
+    };
+    assert_eq!(
+        get_card("bob", "T1").await.unwrap(),
+        json!({
+            "id": "T1", "state": "submitted", "generation": 1, "lease_epoch": 0,
+            "owner": "bob", "title": "T1", "prerequisites": [],
+        })
+    );
+    let none = get_card("bob", "T2").await.unwrap_err();
+    assert_eq!(none["error"], "unknown_card");
 
     // The whole exchange went to the Bun host; a write still lands there.
     let w = n

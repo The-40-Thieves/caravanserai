@@ -10,8 +10,8 @@
 //! moved comes back `moved`, which is the reply.
 //!
 //! **Wake events** (filling a gap in section 12.5, which names the `event`
-//! frame but not who gets one). A machine whose `inbox`, `ack` or `ready`
-//! query for an agent passed peer policy is that agent's reader for the
+//! frame but not who gets one). A machine whose query for
+//! an agent (any tool but `home`) passed peer policy is that agent's reader for the
 //! ten minutes ([`Readers`]); the client side asks again well within that.
 //! The wake events the host emits go, as `event` frames, to the agent's
 //! current readers, only the newest for an agent when several wait

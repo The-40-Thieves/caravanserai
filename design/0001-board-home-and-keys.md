@@ -116,7 +116,7 @@ Because the key does not change, verifiers need nothing new: 8.5 checks pass acr
 
 Caches are advisory. A machine MAY keep receipts it has received (they verify on their own), the wake events for its agents, and card snapshots for display. It MUST NOT answer an agent's read from a cache as if it were the board, and never decides anything from one: writes go to the home, where generation and epoch checks catch stale views.
 
-Tool calls that are not envelopes (`inbox`, `ack`, `ready`) need to cross iroh too for a Bun-homed board. They travel as two new frame types, `query` and `answer`, checked against peer policy like a `forward`. An `inbox` answer is cut short to fit the federation frame limit.
+Tool calls that are not envelopes (`inbox`, `ack`, `ready`, and since then `get_card`) need to cross iroh too for a Bun-homed board. They travel as two new frame types, `query` and `answer`, checked against peer policy like a `forward`. An `inbox` answer is cut short to fit the federation frame limit.
 
 ## Spec changes this needs
 
