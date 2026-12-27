@@ -249,6 +249,122 @@ describe("Admission", () => {
   });
 });
 
+describe("Admission.replace", () => {
+  const slow = { perSecond: 0.001, burst: 3 };
+  /** How many writes of `sender` are admitted before one is refused, at most 50. */
+  const spree = (a: Admission, sender: string) => {
+    for (let n = 0; n < 50; n++) if (commit(a, request({ sender }))) return n;
+    return 50;
+  };
+  /** What replace() is given for `limits` alone, as `only` gives the constructor. */
+  const alone = (limits: Partial<Limits>) => only(limits, { t: 0 }).limits;
+
+  test("the new limits are in force at once, the ones not named at their defaults", () => {
+    const a = only({ leaseMsMax: 1_000 }, { t: 0 });
+    a.replace({ leaseMsMax: 2_000 });
+    expect(a.limits).toEqual({ ...DEFAULT_LIMITS, leaseMsMax: 2_000 });
+    expect(a.admit(request({ kind: "card.claim", lease_ms: 1_500 }))).toBeUndefined();
+    expect(a.admit(request({ kind: "card.claim", lease_ms: 2_001 }))).toMatchObject({ limit: "lease_ms" });
+    expect([a.wake(3), a.wake(4)]).toEqual([undefined, { retry_after_ms: 1_000, limit: "wake_connections" }]);
+    a.replace({ wakeConnections: 2 });
+    expect(a.wake(2)).toMatchObject({ limit: "wake_connections" });
+  });
+
+  test("limits that make no sense throw, and change nothing", () => {
+    const a = only({ writesPerSender: slow, wakeConnections: 1 }, { t: 0 });
+    const before = a.limits;
+    expect(() => a.replace({ wakeConnections: 9, readsPerAgent: { perSecond: 1, burst: 0 } })).toThrow("readsPerAgent.burst");
+    expect(a.limits).toBe(before);
+    expect(a.wake(1)).toMatchObject({ limit: "wake_connections" });
+    expect(spree(a, "alice")).toBe(3);
+  });
+
+  test("what a bucket holds stays: a higher burst gives nothing at once, a lower one cuts", () => {
+    const clock = { t: 0 };
+    const a = only({ writesPerSender: slow }, clock);
+    commit(a, request());
+    commit(a, request());
+    commit(a, request({ sender: "carol" }));
+    a.replace(alone({ writesPerSender: { perSecond: 1, burst: 10 } }));
+    expect(spree(a, "alice")).toBe(1);
+    // It fills at the new rate, to the new burst.
+    clock.t += 4_000;
+    expect(spree(a, "alice")).toBe(4);
+    clock.t += 60_000;
+    expect(spree(a, "alice")).toBe(10);
+    // carol has 10 by now: the lower burst cuts them, and the higher one after it gives none back.
+    a.replace(alone({ writesPerSender: { perSecond: 0.001, burst: 1 } }));
+    a.replace(alone({ writesPerSender: slow }));
+    expect(spree(a, "carol")).toBe(1);
+  });
+
+  test("the time before the change counts at the old rate", () => {
+    const clock = { t: 0 };
+    const a = only({ writesPerSender: { perSecond: 1, burst: 5 } }, clock);
+    expect(spree(a, "alice")).toBe(5);
+    clock.t += 2_000;
+    a.replace(alone({ writesPerSender: { perSecond: 100, burst: 5 } }));
+    expect(spree(a, "alice")).toBe(2);
+    expect(a.admit(request())).toEqual({ retry_after_ms: 10, limit: "writes_per_sender" });
+  });
+
+  test("off and on again refills no bucket, however long it was off", () => {
+    const clock = { t: 0 };
+    const limits = { writesPerSender: slow, writesPerBoard: { perSecond: 0.001, burst: 4 }, createsPerHour: 2, readsPerAgent: slow, cascades: slow };
+    const a = only(limits, clock);
+    const pacer = a.pacer(BOARD);
+    const read = () => a.read(BOARD, "alice") === undefined;
+    const create = () => commit(a, request({ sender: "dora", kind: "card.create" }))?.limit;
+    expect([create(), create(), create()]).toEqual([undefined, undefined, "creates_per_hour"]);
+    expect(spree(a, "alice")).toBe(2);
+    expect([read(), read(), read(), read()]).toEqual([true, true, true, false]);
+    for (let i = 0; i < 3; i++) pacer.took();
+    expect(pacer.wait()).toBeGreaterThan(0);
+
+    a.replace(alone({}));
+    expect(spree(a, "alice")).toBe(50);
+    for (let i = 0; i < 9; i++) expect([read(), create(), pacer.wait()]).toEqual([true, undefined, 0]);
+    pacer.took();
+    clock.t += 3_600_000;
+
+    a.replace(alone(limits));
+    expect(create()).toBe("creates_per_hour");
+    // The board's 4 were gone too, by 2 from dora and 2 from alice.
+    expect(commit(a, request())?.limit).toBe("writes_per_board");
+    expect(read()).toBe(false);
+    expect(pacer.wait()).toBe(1_000_000);
+    // From here on they fill again.
+    clock.t += 1_000_000;
+    expect([read(), read()]).toEqual([true, false]);
+    expect(pacer.wait()).toBe(0);
+  });
+
+  test("a limit that was off from the start begins with its burst", () => {
+    const a = only({}, { t: 0 });
+    expect(spree(a, "alice")).toBe(50);
+    a.replace(alone({ writesPerSender: slow }));
+    expect(spree(a, "alice")).toBe(3);
+  });
+
+  test("a pacer handed out before follows the new batch and rate", () => {
+    const clock = { t: 0 };
+    const a = only({ cascades: { perSecond: 1, burst: 1 }, cascadeBatch: 5 }, clock);
+    const p = a.pacer(BOARD);
+    p.took();
+    expect([p.batch, p.wait()]).toEqual([5, 1_000]);
+    a.replace(alone({ cascades: { perSecond: 100, burst: 1 }, cascadeBatch: 2 }));
+    expect([p.batch, p.wait()]).toEqual([2, 10]);
+  });
+
+  test("a write admitted before the change is still paid for by the board's bucket", () => {
+    const a = only({ writesPerBoard: slow }, { t: 0 });
+    expect(a.admit(request())).toBeUndefined();
+    a.replace(alone({ writesPerBoard: { perSecond: 0.001, burst: 2 } }));
+    a.finish(true);
+    expect(spree(a, "alice")).toBe(1);
+  });
+});
+
 describe("Buckets", () => {
   test("stay bounded when every bucket is busy, keeping the most recently used", () => {
     const buckets = new Buckets({ perSecond: 1, burst: 2 });

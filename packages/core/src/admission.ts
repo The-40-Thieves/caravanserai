@@ -125,26 +125,35 @@ export const FINISHING_BYTES = 4_096;
  */
 export const FINISHING_RESERVE_DIVISOR = 10;
 
+/** The rate of a limit that is off: its buckets keep what they hold, and gain nothing. */
+const OFF: Rate = { perSecond: 0, burst: Number.POSITIVE_INFINITY };
+
 /** Buckets kept per map before full (idle) ones are dropped. */
 export const PRUNE_AT = 10_000;
 /** What a prune leaves at most, so the next prune is PRUNE_AT - PRUNE_TO new keys away. */
 export const PRUNE_TO = 7_500;
 
 class Bucket {
+  #rate: Rate;
   #tokens: number;
   #at: number;
 
-  constructor(
-    readonly rate: Rate,
-    now: number,
-  ) {
+  constructor(rate: Rate, now: number) {
+    this.#rate = rate;
     this.#tokens = rate.burst;
     this.#at = now;
   }
 
+  /** Go on at another rate. What it holds stays, cut to the new burst. */
+  change(rate: Rate, now: number): void {
+    this.#refill(now);
+    this.#rate = rate;
+    this.#tokens = Math.min(rate.burst, this.#tokens);
+  }
+
   #refill(now: number): void {
     if (now > this.#at) {
-      this.#tokens = Math.min(this.rate.burst, this.#tokens + ((now - this.#at) * this.rate.perSecond) / 1000);
+      this.#tokens = Math.min(this.#rate.burst, this.#tokens + ((now - this.#at) * this.#rate.perSecond) / 1000);
       this.#at = now;
     }
   }
@@ -152,7 +161,7 @@ class Bucket {
   /** Milliseconds until one token is there; 0 if it is now. */
   wait(now: number): number {
     this.#refill(now);
-    return this.#tokens >= 1 ? 0 : Math.ceil(((1 - this.#tokens) * 1000) / this.rate.perSecond);
+    return this.#tokens >= 1 ? 0 : Math.ceil(((1 - this.#tokens) * 1000) / this.#rate.perSecond);
   }
 
   take(now: number): void {
@@ -162,7 +171,7 @@ class Bucket {
 
   full(now: number): boolean {
     this.#refill(now);
-    return this.#tokens >= this.rate.burst;
+    return this.#tokens >= this.#rate.burst;
   }
 }
 
@@ -176,8 +185,27 @@ class Bucket {
  */
 export class Buckets {
   readonly #map = new Map<string, Bucket>();
+  #rate: Rate | null;
 
-  constructor(readonly rate: Rate) {}
+  /** `null` for a limit that is off. */
+  constructor(rate: Rate | null) {
+    this.#rate = rate;
+  }
+
+  /** Whether the limit is on. While it is off, no bucket is to be asked. */
+  get on(): boolean {
+    return this.#rate !== null;
+  }
+
+  /**
+   * Change the rate, or turn the limit off with `null`. No bucket gains by
+   * it. The buckets stay while the limit is off, and time stops for them:
+   * turned on again, each has at most what it had when the limit went off.
+   */
+  change(rate: Rate | null, now: number): void {
+    this.#rate = rate;
+    for (const b of this.#map.values()) b.change(rate ?? OFF, now);
+  }
 
   get size(): number {
     return this.#map.size;
@@ -198,7 +226,7 @@ export class Buckets {
         this.#map.delete(k);
       }
     }
-    this.#map.set(key, (b = new Bucket(this.rate, now)));
+    this.#map.set(key, (b = new Bucket(this.#rate ?? OFF, now)));
     return b;
   }
 }
@@ -239,14 +267,23 @@ export function checkLimits(limits: Limits): void {
   checkCount(limits.wakeConnections, "wakeConnections");
 }
 
+/** Every limit, checked: the ones given over `DEFAULT_LIMITS`. */
+function complete(limits: Partial<Limits>): Readonly<Limits> {
+  const all: Limits = { ...DEFAULT_LIMITS, ...limits };
+  checkLimits(all);
+  return Object.freeze(all);
+}
+
+const hourly = (n: number | null): Rate | null => (n === null ? null : { perSecond: n / 3600, burst: n });
+
 /** Paces one board's cascades: ask before each write, then record it. */
 export interface Pacer {
   /** Milliseconds until the next cascade may be written; 0 if now. */
   wait(): number;
   /** One cascade was written. */
   took(): void;
-  /** Cascades to write before letting other work run. */
-  batch: number;
+  /** Cascades to write before letting other work run. Read it for each batch: it can change. */
+  readonly batch: number;
 }
 
 /**
@@ -273,27 +310,51 @@ export interface HostLimits {
  * instance can serve many boards.
  */
 export class Admission implements HostLimits {
-  readonly limits: Readonly<Limits>;
+  #limits: Readonly<Limits>;
   readonly #now: () => number;
-  readonly #senders: Buckets | undefined;
-  readonly #boards: Buckets | undefined;
-  readonly #creates: Buckets | undefined;
-  readonly #cascades: Buckets | undefined;
-  readonly #reads: Buckets | undefined;
+  readonly #senders: Buckets;
+  readonly #boards: Buckets;
+  readonly #creates: Buckets;
+  readonly #cascades: Buckets;
+  readonly #reads: Buckets;
   /** The board bucket the write being run will spend if it commits (`finish`). */
   #pending: Bucket | undefined;
 
   constructor(limits: Partial<Limits> = {}, now: () => number = Date.now) {
-    const all: Limits = { ...DEFAULT_LIMITS, ...limits };
-    checkLimits(all);
-    this.limits = Object.freeze(all);
+    const all = (this.#limits = complete(limits));
     this.#now = now;
-    const buckets = (r: Rate | null) => (r ? new Buckets(r) : undefined);
-    this.#senders = buckets(all.writesPerSender);
-    this.#boards = buckets(all.writesPerBoard);
-    this.#creates = all.createsPerHour === null ? undefined : new Buckets({ perSecond: all.createsPerHour / 3600, burst: all.createsPerHour });
-    this.#cascades = buckets(all.cascades);
-    this.#reads = buckets(all.readsPerAgent);
+    this.#senders = new Buckets(all.writesPerSender);
+    this.#boards = new Buckets(all.writesPerBoard);
+    this.#creates = new Buckets(hourly(all.createsPerHour));
+    this.#cascades = new Buckets(all.cascades);
+    this.#reads = new Buckets(all.readsPerAgent);
+  }
+
+  /** The limits in force. */
+  get limits(): Readonly<Limits> {
+    return this.#limits;
+  }
+
+  /**
+   * Put other limits in force, in place of all the ones before, for every
+   * holder of this object and of its pacers. They are taken as the
+   * constructor takes them: one that is not given has its default. Limits
+   * that make no sense throw, and change nothing.
+   *
+   * Nobody gets a fresh allowance: what a bucket holds stays, cut to the new
+   * burst, and fills at the new rate. A limit that is turned off and on
+   * again goes on where it stopped (`Buckets.change`), so its buckets do not
+   * refill meanwhile. A lower `wakeConnections` closes no open stream.
+   */
+  replace(limits: Partial<Limits>): void {
+    const all = complete(limits);
+    const now = this.#now();
+    this.#limits = all;
+    this.#senders.change(all.writesPerSender, now);
+    this.#boards.change(all.writesPerBoard, now);
+    this.#creates.change(hourly(all.createsPerHour), now);
+    this.#cascades.change(all.cascades, now);
+    this.#reads.change(all.readsPerAgent, now);
   }
 
   /**
@@ -334,13 +395,13 @@ export class Admission implements HostLimits {
       [this.#boards, r.board, "writes_per_board"],
     ];
     for (const [buckets, key, limit] of candidates) {
-      if (!buckets) continue;
+      if (!buckets?.on) continue;
       const b = buckets.get(key, now);
       const wait = b.wait(now);
       if (wait > 0) return { retry_after_ms: wait, limit };
       take.push(b);
     }
-    const board = this.#boards?.get(r.board, now);
+    const board = this.#boards.on ? this.#boards.get(r.board, now) : undefined;
     for (const b of take) if (b !== board) b.take(now);
     this.#pending = board;
     return undefined;
@@ -355,7 +416,7 @@ export class Admission implements HostLimits {
 
   /** Admit an `inbox`, `ready`, `get_card`, `ack` or A2A card read, or say how long to wait. */
   read(board: string, agent: string): Limited | undefined {
-    if (!this.#reads) return undefined;
+    if (!this.#reads.on) return undefined;
     const now = this.#now();
     const b = this.#reads.get(`${board}\n${agent}`, now);
     const wait = b.wait(now);
@@ -370,18 +431,21 @@ export class Admission implements HostLimits {
     return max !== null && open >= max ? { retry_after_ms: 1_000, limit: "wake_connections" } : undefined;
   }
 
-  /** The cascade pacer for one board. */
+  /** The cascade pacer for one board. It follows `replace`. */
   pacer(board: string): Pacer {
-    const batch = this.limits.cascadeBatch;
+    const limits = () => this.#limits;
     const cascades = this.#cascades;
-    if (!cascades) return { wait: () => 0, took: () => {}, batch };
     return {
-      batch,
+      get batch() {
+        return limits().cascadeBatch;
+      },
       wait: () => {
+        if (!cascades.on) return 0;
         const now = this.#now();
         return cascades.get(board, now).wait(now);
       },
       took: () => {
+        if (!cascades.on) return;
         const now = this.#now();
         cascades.get(board, now).take(now);
       },

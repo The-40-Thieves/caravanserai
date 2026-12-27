@@ -180,6 +180,19 @@ function committed(ok: unknown): ok is Committed {
   return ok !== null && typeof ok === "object" && "receipt" in ok;
 }
 
+/** Writes and reads running now, on any board: more than one when a callback of one calls another board. */
+let running = 0;
+
+/**
+ * Whether a board of this process is in the middle of a write or a read, so
+ * the caller is a policy, a signer or a beforeCommit that it called. For
+ * code that changes a policy, which must not happen in the middle of a write
+ * (spec section 12.5). Not so in onCommit: that write is over.
+ */
+export function inWrite(): boolean {
+  return running > 0;
+}
+
 export class Board {
   readonly #host: Host;
   readonly #store: Store;
@@ -232,6 +245,7 @@ export class Board {
     // anything the running write uses.
     if (this.#busy) return reentrantWrite();
     this.#busy = true;
+    running++;
     let res: Json;
     // Whether this write committed, for admission's shared capacity.
     let done = false;
@@ -248,6 +262,7 @@ export class Board {
       throw e;
     } finally {
       this.#busy = false;
+      running--;
       this.#admission?.finish(done);
     }
     const ok = res.ok;

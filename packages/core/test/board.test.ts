@@ -6,7 +6,7 @@
 import { Database } from "bun:sqlite";
 import { beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
-import { Board, type Options, type Policy, refuseBoardless, type Store } from "../src/board";
+import { Board, inWrite, type Options, type Policy, refuseBoardless, type Store } from "../src/board";
 import { Core } from "../src/index";
 
 const WASM = new URL("../../../target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm", import.meta.url);
@@ -107,6 +107,44 @@ describe.skipIf(!present)("a call made from inside a write", () => {
     fail = false;
     expect(board.send("alice", message("m1"))).toMatchObject({ ok: { seq: 1 } });
     expect(count()).toBe(1);
+  });
+
+  test("inWrite says so from every callback, after a nested write to another board too, and not from onCommit", () => {
+    const seen: [string, boolean][] = [];
+    const say = (at: string) => void seen.push([at, inWrite()]);
+    const other = setup();
+    const { board } = setup(
+      {
+        edge: () => (say("edge"), true),
+        admit: () => void say("admit"),
+        approve: () => {
+          other.board.send("alice", message("elsewhere"));
+          say("approve");
+          return { approval: "allow" };
+        },
+      },
+      { beforeCommit: () => say("beforeCommit"), onCommit: () => say("onCommit") },
+    );
+    seen.length = 0;
+    expect(board.send("alice", message("m1"))).toHaveProperty("ok");
+    expect(seen).toEqual([
+      ["admit", true],
+      ["edge", true],
+      ["approve", true],
+      ["beforeCommit", true],
+      ["onCommit", false],
+    ]);
+    expect(inWrite()).toBe(false);
+  });
+
+  test("inWrite is over after a write that threw", () => {
+    const { board } = setup({}, {
+      beforeCommit: () => {
+        throw new Error("index is down");
+      },
+    });
+    expect(() => board.send("alice", message("m1"))).toThrow("index is down");
+    expect(inWrite()).toBe(false);
   });
 });
 

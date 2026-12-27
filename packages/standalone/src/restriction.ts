@@ -7,10 +7,11 @@ export interface Restriction {
   /** Whether the check now accepts a token only for the boards it names. */
   restricted(): boolean;
   /**
-   * Set for a check whose list can be replaced: a policy with subject `*`
-   * rows was given this check, so the check warns when `restricted` is lost.
+   * Set for a check whose list can be replaced: a policy was given this
+   * check, and `inForce` says whether it has subject `*` rows now. The check
+   * warns when `restricted` is lost while one has.
    */
-  wildcard?(): void;
+  wildcard?(inForce: () => boolean): void;
 }
 
 /** By check. Absent for a check built elsewhere. */
