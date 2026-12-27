@@ -133,9 +133,8 @@ describe("a strict token list", () => {
     });
 
     test(`${name} takes an empty list, no boards at all, and one agent twice`, () => {
-      read("[]");
-      read(`[{"agent":"alice","sha256":"${H1}","boards":[]}]`);
-      read(`[{"agent":"alice","sha256":"${H1}"},{"agent":"alice","sha256":"${H2}"}]`);
+      const good = ["[]", `[{"agent":"alice","sha256":"${H1}","boards":[]}]`, `[{"agent":"alice","sha256":"${H1}"},{"agent":"alice","sha256":"${H2}"}]`];
+      for (const text of good) expect(() => read(text)).not.toThrow();
     });
   }
 
@@ -268,7 +267,7 @@ describe("loadTokens", () => {
       [`[\n  {\n    "agent": "alice\\\n    "sha256": "${H1}"\n  }\n]`, 3], // the same after a backslash
     ];
     for (const [text, line] of syntax) {
-      for (const t of [text, text.replaceAll("\n", "\r\n")]) {
+      for (const t of [text, text.replaceAll("\n", "\r\n"), text.replaceAll("\n", "\r")]) {
         const e = thrown(() => loadTokens(t));
         expect(e).toBeInstanceOf(SyntaxError);
         expect([t, e.message]).toEqual([t, `static token list: not valid JSON, line ${line}`]);

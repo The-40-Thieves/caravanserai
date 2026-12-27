@@ -197,7 +197,7 @@ export function loadTokens(text: string): StaticToken[] {
     value = parse(text);
   } catch (e) {
     if (!(e instanceof PlainJsonError)) throw e;
-    const line = e.offset === undefined ? "" : `, line ${text.slice(0, e.offset).split("\n").length}`;
+    const line = e.offset === undefined ? "" : `, line ${text.slice(0, e.offset).split(/\r\n|\r|\n/).length}`;
     throw new SyntaxError(`static token list: ${parseFailure(e.reason)}${line}`);
   }
   return parseTokens(value);
