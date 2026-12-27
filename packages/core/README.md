@@ -63,7 +63,7 @@ The MCP and A2A handlers read at most `MAX_BODY_BYTES` (4 MiB) of a request, and
 
 ## A2A projection
 
-Spec section 13 (THE-1930). Outside A2A agents read a board's cards as A2A tasks. Version 1 is read-only: cards go out, nothing comes in.
+Spec section 13 (THE-1930). Outside A2A agents read a board's cards as A2A tasks. The projection is read-only: cards go out, nothing comes in.
 
 | Path | Serves |
 | -- | -- |

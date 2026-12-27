@@ -290,8 +290,10 @@ describe.skipIf(!present)("Bun host: partyline wake stream", () => {
   });
 
   test("a stream closes with 4401 when its token expires, and one without an expiry stays open", async () => {
-    let expiresAt = Date.now() / 1000 + 0.6;
-    const check = (t: string) => (t === "short" ? { agent: "bob", expiresAt } : TOKENS[t]);
+    // Counted from the check, so a slow start of the host takes none of it.
+    let life = 2;
+    let expiresAt = 0;
+    const check = (t: string) => (t === "short" ? { agent: "bob", expiresAt: (expiresAt = Date.now() / 1000 + life) } : TOKENS[t]);
     const { host, wakeUrl } = await serve(undefined, check, { admission: new Admission({ wakeConnections: 2 }) });
     const { board } = await host.create();
     const short = partyline(wakeUrl(board, "bob", "v=1&token=short"));
@@ -307,7 +309,7 @@ describe.skipIf(!present)("Bun host: partyline wake stream", () => {
     expect(short.frames).toHaveLength(2);
 
     // A token that has expired by the time the stream opens gets nothing.
-    expiresAt = Date.now() / 1000 - 1;
+    life = -1;
     const late = partyline(wakeUrl(board, "bob", "v=1&token=short"));
     expect(await late.closedWith()).toEqual({ code: 4401, reason: "token expired" });
     expect(late.frames).toEqual([]);
@@ -315,7 +317,7 @@ describe.skipIf(!present)("Bun host: partyline wake stream", () => {
     const next = partyline(wakeUrl(board, "bob", "v=1&token=tok-bob"));
     await next.until(() => next.frames.length === 1, "Hello");
     await Promise.all([long.close(), next.close()]);
-  });
+  }, 20_000);
 
   /** An accepted stream on a socket whose client never answers a close, so the handler hears of none. */
   async function silent(host: BoardHost, board: string, expiresAt: number) {
