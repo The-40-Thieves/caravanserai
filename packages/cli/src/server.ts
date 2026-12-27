@@ -48,7 +48,13 @@ function checkNoAddress(setup: Setup): void {
   }
 }
 
-/** Sign the home record of each board that has none, and throw if one names another address than server.json does. */
+/** Throw if `home`, which `board` is signed for, is not at `url`. */
+function checkHome(board: string, home: string, url: string): void {
+  if (home === locatorOf(url, board)) return;
+  throw new CliError(`board ${board} is signed for ${originOf(home, board) ?? home}, not for ${url}. A board keeps the address it was signed for until it is moved, so put that one back as "url"`);
+}
+
+/** Sign the home record of each board that has none, and throw if one names another address than `url`. */
 export async function signRecords(host: BoardHost, url: string): Promise<void> {
   for (const board of host.boards()) {
     if (host.moved(board) !== undefined) continue;
@@ -58,10 +64,7 @@ export async function signRecords(host: BoardHost, url: string): Promise<void> {
     } catch (e) {
       throw new CliError(`board ${board} cannot give its home record: ${reason(e)}`);
     }
-    const { home } = JSON.parse(text) as { home: string };
-    if (home !== locatorOf(url, board)) {
-      throw new CliError(`board ${board} is signed for ${originOf(home, board) ?? home}, not for ${url}. A board keeps the address it was signed for until it is moved, so put that one back as "url"`);
-    }
+    checkHome(board, (JSON.parse(text) as { home: string }).home, url);
   }
 }
 
@@ -85,7 +88,13 @@ export async function startServer(options: ServerOptions): Promise<Running> {
       // Why a board failed to open has gone to the log.
       throw new CliError(host.unavailable().size > 0 ? `no board in ${paths.boards} can be served` : `there is no board in ${paths.boards}`);
     }
-    if (url !== undefined) await signRecords(host, url);
+    if (url !== undefined) {
+      // A signature is permanent, so look at every board before any of them signs.
+      for (const { board, record, movedTo } of readPlaces(paths.boards).places) {
+        if (record && movedTo === undefined) checkHome(board, record.home, url);
+      }
+      await signRecords(host, url);
+    }
 
     // A static token is checked against the board in the resource's path. The
     // host in it is not looked at, so a board with no address has one too.

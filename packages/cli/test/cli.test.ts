@@ -413,6 +413,33 @@ describe.skipIf(!built)("serve", () => {
     expect(refused.err).toContain(URL_GIVEN);
   });
 
+  test("signs nothing when any board is signed for another address, whichever comes first", async () => {
+    const dir = scratch();
+    const { board } = ticket((await run(["init", dir, "--url", URL_GIVEN])).out);
+    // Boards are opened in the order of their IDs, so have one on each side.
+    const host = await BoardHost.start({ dir: join(dir, "boards"), wasm: readFileSync(wasmUrl), policy: () => standalonePolicy({ edges: [] }), warn: () => {} });
+    const unsigned = ["0".repeat(26), `7${"Z".repeat(25)}`];
+    try {
+      for (const id of unsigned) await host.create(id);
+    } finally {
+      await host.close();
+    }
+    writeFileSync(join(dir, "server.json"), '{"url":"https://other.example.com"}');
+    const refused = await run(["serve", dir, "--port", "0"]);
+    expect(refused).toMatchObject({ code: 1, out: "" });
+    expect(refused.err).toContain(`board ${board} is signed for ${URL_GIVEN}`);
+
+    const listed = await run(["ticket", dir]);
+    expect(listed.out).toMatch(TICKET); // one ticket, of the first board
+    for (const id of unsigned) expect(listed.err).toContain(`board ${id} has signed no home record`);
+
+    // So the right address still works for all of them.
+    writeFileSync(join(dir, "server.json"), JSON.stringify({ url: URL_GIVEN }));
+    await serve(dir);
+    const all = (await run(["ticket", dir])).out.trimEnd().split("\n");
+    expect(all.map((line) => ticket(`${line}\n`).home)).toEqual([unsigned[0]!, board, unsigned[1]!].map((id) => `${URL_GIVEN}/boards/${id}`));
+  });
+
   test("says when its port is taken, and lets the directory go", async () => {
     const dir = scratch();
     await run(["init", dir, "--url", URL_GIVEN]);
