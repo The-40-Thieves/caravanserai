@@ -134,6 +134,10 @@ Bun.serve({
 | `/boards/{board}/mcp` | The [nine MCP tools](/reference/tools), over Streamable HTTP, stateless, JSON responses. Needs a bearer token. |
 | `/boards/{board}/home` | The board's newest home record, `GET` or `HEAD`, no token. 404 `wrong_board` for a board not here. |
 | `/boards/{board}/partyline/wake/{agent}?v=1` | The agent's wake events, a partyline v1 WebSocket. Needs the same token as the tools. |
+| `/boards/{board}/a2a` | The board's cards as A2A tasks: A2A 1.0 over JSON-RPC, `GetTask` and `ListTasks`, read-only. `POST`, with the header `A2A-Version: 1.0`. Needs the same token as the tools. |
+| `/boards/{board}/.well-known/agent-card.json` | The board's A2A Agent Card, no token. |
+
+The last two come from `a2aHandler`, which the example leaves out. To serve them, import it from `@caravanserai/core/a2a`, build it with `a2aHandler({ host, authenticate: check, locator })`, and call it before the MCP handler. Like `homeHandler`, it answers `undefined` for a path that is not its own.
 
 The MCP handler itself does not look at the path. Give it the path's board with the `board` option, as the example does: it then serves that board only, and refuses a tool call that names another (`board`, or `envelope.board` for `send`) with `wrong_board`, as the Durable Object host does. Without `board`, one handler serves every board of the host, each call naming its own. The daemon calls `{home}/mcp`, which is why the example routes `/boards/{board}/mcp` to it.
 
@@ -150,6 +154,8 @@ Serve the host over HTTPS: put it behind a TLS-terminating reverse proxy, or use
 `authenticate(tokens)`, without a resource, is for one MCP handler that serves every board. It does not know which board a request is for, so a static token restricted with `boards` is refused there.
 
 A JWT check works the same way: `authenticate(jwtTokens({ issuer, jwks, audience }))`. Without a resource, a JWT needs a configured `audience`. A token accepted for a fallback `audience` that is a board resource acts on that board only. Even so, `standalonePolicy` does not count a check with a fallback `audience` as board-restricted, so do not pair it with subject `*` policy rows. Keep the agent ID in `sub`, which the issuer sets. See [JWT tokens](/standalone#jwt-tokens).
+
+The example reads the token list and the policy once, at the start. See [When a change takes effect](/reload#bun-host) for what a restart changes, and for how to [revoke a token](/reload#on-a-bun-host).
 
 A check of your own returns the agent ID, or an object with `agent` and, optionally, `expiresAt` (seconds since the Unix epoch) and `boards` (the only boards the token is good for). Return `undefined` to refuse the token.
 
@@ -181,6 +187,8 @@ GET /boards/{board}/partyline/wake/{agent}?v=1[&cursor={epoch}.{seq}]
 <Warning>
 `<board>.key` is the board key. Anyone who holds it can sign receipts, home records and move exports for the board. Back it up with the same care as any private key, and never commit it.
 </Warning>
+
+On Windows the host does not apply these file modes: a file inherits the ACL of the directory it is in. Keep `dir` inside your user profile (for example under `%LOCALAPPDATA%`), where only your account and administrators can read it. The same goes for the federation secret file.
 
 ## Host options
 

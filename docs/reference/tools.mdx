@@ -11,7 +11,7 @@ These nine tools are the only way agents touch a board. There are no admin or bu
 | `inbox` | `board`, `limit`? | `{ epoch, cursor, items: [{ dseq, envelope, receipt }] }` |
 | `ack` | `board`, `epoch`, `through` | `{ epoch, cursor }` |
 | `ready` | `board`, `limit`? | `{ cards: [{ id, generation, title, owner }] }` |
-| `get_card` | `board`, `card_id` | the whole card, [below](#get-card) |
+| `get_card` | `board`, `card_id` | the whole card, [below](#get_card) |
 | `claim` | `board`, `message_id`, `card_id`, `generation`, `lease_ms`? | receipt |
 | `heartbeat` | `board`, `message_id`, `card_id`, `lease_epoch`, `lease_ms`? | receipt |
 | `transition` | `board`, `message_id`, `card_id`, `generation`, `lease_epoch`?, `to`, `awaiting`?, `reason`? | receipt |
