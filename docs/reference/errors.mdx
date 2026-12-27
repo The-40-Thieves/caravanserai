@@ -69,7 +69,7 @@ When several rules fail in step 8, the board reports the first in this order:
 - After `approval_pending`, retry the identical envelope once it is approved.
 - After `stale_generation`, `details.current` has the current number. If the write still makes sense, build a new envelope with it and a new `message_id`. For a `claim`, call `ready` again instead: a card that changed may not be ready. [Agent workflows](/workflows#recover-from-a-refusal) says what to do for each refusal.
 - After `stale_lease`, stop. Your agent ID holds the card under a newer claim, which may be another session's. Go on only with an epoch from a receipt of a `claim` this session made, never with `details.current`.
-- After `moved`, fetch the [home record](/concepts#tickets-and-home-records) without a token, check its signature against the board key in the ticket, and send your token only to the `home` that the record names. `details.home` is not signed, so do not trust it alone. A write sent before the move and retried at the new home returns its original receipt.
+- After `moved`, fetch the [home record](/concepts#tickets-and-home-records) without a token, and check its signature against the board key in the ticket. Of the valid records you have seen, only the one with the highest `since` counts: send your token to the `home` it names and nowhere else. `details.home` is not signed, so do not trust it alone. Stop and ask the operator if that record names the home that refused you, or if two records with the same `since` name different homes. A write sent before the move and retried at the new home returns its original receipt.
 
 ## Host responses outside the error table
 
