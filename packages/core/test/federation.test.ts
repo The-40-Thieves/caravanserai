@@ -314,7 +314,8 @@ describe.skipIf(!present)("federation endpoint", () => {
     // Refused for its size after its header was checked, so no body is read.
     const status = async (auth: string) => (await handle(post("", { authorization: auth, "content-length": "9999999" }))).status;
     const sign = () => authorization("POST", FEDERATION_PATH, "", nonce(), clock);
-    for (let i = 0; i < 100; i++) expect(await status(`${sign().slice(0, -4)}0000`)).toBe(401);
+    // The last digit of the MAC is changed, so that it is never the right one.
+    for (let i = 0; i < 100; i++) expect(await status(sign().replace(/.$/, (c) => (c === "0" ? "1" : "0")))).toBe(401);
     for (let i = 0; i < MAX_NONCES; i++) {
       const got = await status(sign());
       if (got !== 413) throw new Error(`request ${i}: ${got}`);
