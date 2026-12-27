@@ -16,7 +16,7 @@ import { createServer } from "node:net";
 import { join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import ts from "typescript";
-import { bridge, MAX_CANCEL_BYTES, MAX_ID_BYTES, MAX_MESSAGE_BYTES, MAX_OPEN, MAX_QUEUED, MAX_QUEUED_BYTES, MAX_UNREAD_BYTES, Unread } from "../src/stdio/bridge";
+import { bridge, MAX_CANCEL_BYTES, MAX_ECHO_BYTES, MAX_ID_BYTES, MAX_MESSAGE_BYTES, MAX_OPEN, MAX_QUEUED, MAX_QUEUED_BYTES, MAX_UNREAD_BYTES, Unread } from "../src/stdio/bridge";
 import { eventsOf } from "../src/stdio/http";
 import { boardUrl } from "../src/stdio/target";
 import { NODE, NODE_PROXIES, withoutNodeWarning } from "./node";
@@ -384,13 +384,15 @@ describe("messages", () => {
     await refused(JSON.stringify([request(5), { jsonrpc: "2.0", method: "x" }, request("six")]), -32600, 5, "six");
     await refused("[]", -32600, undefined);
     const long = `${"é".repeat(MAX_ID_BYTES / 2)}x`;
-    // An id that is too long does not come back, whatever else is wrong with its message.
-    await refused(JSON.stringify(request(long)), -32600, undefined);
-    await refused(JSON.stringify(request(long, "ping", "x".repeat(MAX_MESSAGE_BYTES))), -32600, undefined);
+    const longest = "é".repeat(MAX_ECHO_BYTES / 2);
+    // An id that is too long for a call still comes back, so that the client knows which call failed.
+    await refused(JSON.stringify(request(long)), -32600, long);
+    await refused(JSON.stringify(request(longest, "ping", "x".repeat(MAX_MESSAGE_BYTES))), -32600, longest);
+    // But not one of any size, whatever else is wrong with its message.
+    await refused(JSON.stringify(request(`${longest}x`)), -32600, undefined);
     await refused(JSON.stringify(request("x".repeat(5 * MAX_MESSAGE_BYTES))), -32600, undefined);
-    await refused(JSON.stringify({ id: long }), -32600, undefined);
-    await refused(JSON.stringify([request(long), request(8)]), -32600, undefined, 8);
-    await refused(JSON.stringify({ id: long.slice(0, -1) }), -32600, long.slice(0, -1));
+    await refused(JSON.stringify({ id: `${longest}x` }), -32600, undefined);
+    await refused(JSON.stringify([request(`${longest}x`), request(8)]), -32600, undefined, 8);
     // Too long to look for an id in.
     await refused("x".repeat(9 * MAX_MESSAGE_BYTES), -32600, undefined);
     await b.send(request(7));
@@ -785,6 +787,41 @@ describe("a client that does not read", () => {
     input.end();
     await over;
     expect(text.trimEnd().split("\n").map((line) => JSON.parse(line).id)).toEqual(["first"]);
+  });
+
+  test("gets no error of a call that it canceled while it took the message before", async () => {
+    const { url, seen } = fake(() => new Response("", { status: 500 }));
+    const chunks: Buffer[] = [];
+    const held: (() => void)[] = [];
+    let reads = false;
+    const output = new Writable({
+      write(chunk, _, done) {
+        chunks.push(chunk);
+        if (reads) done();
+        else held.push(done);
+      },
+    });
+    const input = new PassThrough();
+    const send = (message: unknown) => void input.write(`${JSON.stringify(message)}\n`);
+    const log: string[] = [];
+    const over = bridge({ url: new URL(url), bearer: TOKEN, token, input, output, log: (line) => log.push(line) });
+    send({ id: "first" });
+    while (held.length < 1) await Bun.sleep(5);
+    // The error about this one takes two writes, though it has far fewer characters than one write has bytes.
+    const large = "語".repeat(Math.floor(MAX_ECHO_BYTES / 3));
+    send({ id: large });
+    send(request("fails"));
+    while (log.length === 0) await Bun.sleep(5);
+    held[0]!();
+    while (held.length < 2) await Bun.sleep(5);
+    send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: "fails" } });
+    while (!seen.some((s) => s.message.method === "notifications/cancelled")) await Bun.sleep(5);
+    reads = true;
+    held[1]!();
+    input.end();
+    await over;
+    const text = Buffer.concat(chunks).toString();
+    expect(text.trimEnd().split("\n").map((line) => JSON.parse(line).id)).toEqual(["first", large]);
   });
 
   test("does not hide the end of its input, and gets every answer when it reads after all", async () => {

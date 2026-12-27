@@ -32,8 +32,10 @@ export const MAX_QUEUED = 1024;
 export const MAX_QUEUED_BYTES = 32 * 1024 * 1024;
 /** The largest notification of a canceled call that goes to the board as it is. Of a larger one only the id does: the rest is a reason for people. */
 export const MAX_CANCEL_BYTES = 64 * 1024;
-/** The longest id of a request. It comes back in every message about the call, but not a longer one. */
+/** The longest id of a call. It comes back in every message about the call. */
 export const MAX_ID_BYTES = 1024;
+/** The longest id that an error repeats. A call with an id between the two is refused, and the client has to know which one that was. */
+export const MAX_ECHO_BYTES = 64 * 1024;
 /**
  * How many bytes of errors the client may leave unread. They cost it nothing,
  * so one that makes them without end and does not read them would otherwise
@@ -102,6 +104,7 @@ interface Message {
 /** A line that waits for the client to take the ones before it. */
 interface Line {
   text: string;
+  bytes: number;
   /** Of the call it is for, if it goes when the client cancels that. */
   stop?: AbortController;
   /** Called once the client has taken it, or it is dropped. */
@@ -199,9 +202,11 @@ export async function bridge(options: BridgeOptions): Promise<void> {
     if (writing) return;
     writing = true;
     while (lines.length > 0) {
+      // Only what fits in one write goes together: a line behind a larger one
+      // can still be dropped until its own turn comes.
       let count = 1;
-      for (let size = lines[0]!.text.length; count < lines.length; count++) {
-        size += lines[count]!.text.length;
+      for (let size = lines[0]!.bytes; count < lines.length; count++) {
+        size += lines[count]!.bytes;
         if (size > MAX_WRITE) break;
       }
       const now = lines.splice(0, count);
@@ -222,15 +227,15 @@ export async function bridge(options: BridgeOptions): Promise<void> {
   /** Write one message. Resolves when the client has taken it, so a call stays open until then and a slow client slows the calls down. */
   function write(text: string, stop?: AbortController): Promise<void> {
     return new Promise((done) => {
-      lines.push({ text: `${text}\n`, stop, done });
+      lines.push({ text: `${text}\n`, bytes: Buffer.byteLength(text) + 1, stop, done });
       void flush();
     });
   }
   /** Resolves when the client has taken everything written so far. */
-  const taken = () => (writing ? new Promise<void>((done) => void lines.push({ text: "", done })) : Promise.resolve());
+  const taken = () => (writing ? new Promise<void>((done) => void lines.push({ text: "", bytes: 0, done })) : Promise.resolve());
   /** Write an error, in place of an answer. Resolves when the client has taken it. */
   function refuse(id: Id | undefined, code: number, message: string, data?: Json, stop?: AbortController): Promise<void> {
-    const text = JSON.stringify({ jsonrpc: "2.0", id: idBytes(id) > MAX_ID_BYTES ? undefined : id, error: { code, message, data } });
+    const text = JSON.stringify({ jsonrpc: "2.0", id: idBytes(id) > MAX_ECHO_BYTES ? undefined : id, error: { code, message, data } });
     const bytes = Buffer.byteLength(text) + 1;
     unread += bytes;
     return write(text, stop).then(() => void (unread -= bytes));
