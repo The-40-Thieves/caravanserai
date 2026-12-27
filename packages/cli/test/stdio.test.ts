@@ -9,7 +9,7 @@ import { hashToken, liveTokens, standalonePolicy } from "@caravanserai/standalon
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { chmodSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -445,8 +445,8 @@ describe("an answer that comes as an event stream", () => {
 });
 
 describe("what goes wrong becomes an error that says what to do", () => {
-  /** The bridge's answer to one request, the lines it logged, and how often the server was asked. */
-  async function failure(answer: (seen: Seen) => Response | Promise<Response>, options?: Options) {
+  /** The bridge's answer to one request, the `lines` it logged, and how often the server was asked. */
+  async function failure(answer: (seen: Seen) => Response | Promise<Response>, options?: Options, lines = 1) {
     const { url, seen } = fake(answer);
     const b = start(url, options);
     await b.send(request("call"));
@@ -454,7 +454,8 @@ describe("what goes wrong becomes an error that says what to do", () => {
     const { code, rest, err } = await b.end();
     expect(reply).toMatchObject({ jsonrpc: "2.0", id: "call", error: { code: -32603 } });
     expect([code, rest]).toEqual([0, []]);
-    expect(err).toMatch(/^caravanserai-stdio: .+\n$/);
+    expect(err).toMatch(/^(caravanserai-stdio: .+\n)+$/);
+    expect(err.trimEnd().split("\n")).toHaveLength(lines);
     expect(err + JSON.stringify(reply)).not.toContain(TOKEN);
     return { message: reply.error.message as string, data: reply.error.data as Json, err, asked: seen.length };
   }
@@ -496,6 +497,36 @@ describe("what goes wrong becomes an error that says what to do", () => {
       { args, env: {} },
     );
     expect(asked).toBe(2);
+  });
+
+  test("a refused token when the file cannot be used any more, with the reason but not the path", async () => {
+    const file = tokenFile(TOKEN);
+    const cases: [change: () => void, says: string][] = [
+      [() => writeFileSync(file, ""), "is empty"],
+      [() => writeFileSync(file, "made-up-1 made-up-2"), "more than one token"],
+      [() => rmSync(file), "ENOENT"],
+    ];
+    // Windows has no such modes.
+    if (process.platform !== "win32") cases.push([() => chmodSync(file, 0o644), "open to other users"]);
+    for (const [change, says] of cases) {
+      rmSync(file, { force: true });
+      tokenFile(TOKEN, file);
+      const { message, data, err, asked } = await failure(
+        () => {
+          change();
+          return Response.json({ error: "unauthenticated" }, { status: 401 });
+        },
+        { args: ["--token-file", file], env: {} },
+        2,
+      );
+      expect(message).toContain("HTTP 401");
+      expect(message).toContain(says);
+      expect(message).not.toContain("Put a good one");
+      expect(message + err).not.toContain("made-up");
+      expect(message).not.toContain("alice.token");
+      expect(data).toEqual({ error: "unauthenticated", status: 401 });
+      expect(asked).toBe(1);
+    }
   });
 
   test("an HTTP error, with what the server said about the message", async () => {
@@ -709,7 +740,10 @@ describe("the command line of the bridge", () => {
       [[], {}, "BOARD_TOKEN"],
       [[], { BOARD_TOKEN: " " }, "BOARD_TOKEN"],
       [["--token-env", "BOARD_AUTH"], { BOARD_TOKEN: TOKEN }, "BOARD_AUTH"],
-      [["--token-file", join(dir, "none")], { BOARD_TOKEN: TOKEN }, "ENOENT"],
+      // A token in the place of the path, one of them too long for a file name.
+      [["--token-file", "made-up-token"], {}, "ENOENT"],
+      [["--token-file", `made-up-${"x".repeat(1000)}`], {}, "--token-file"],
+      [["--token-file", `${file("held", TOKEN)}/made-up`], {}, "--token-file"],
       [["--token-file", file("empty", "")], {}, "empty"],
       [["--token-file", file("two", "Bearer made-up")], {}, "more than one"],
       [["--token-file", file("odd", "made-up-ß")], {}, "characters"],

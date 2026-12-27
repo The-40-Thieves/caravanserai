@@ -15,7 +15,7 @@ import type { IncomingMessage } from "node:http";
 import type { Writable } from "node:stream";
 import { connectionFailure, Failure, httpFailure, isObject, noAnswer, notAnAnswer } from "./failure.ts";
 import { eventsOf, post, textOf } from "./http.ts";
-import type { TokenSource } from "./target.ts";
+import { NoToken, type TokenSource } from "./target.ts";
 
 /** The largest message the endpoint takes (MAX_BODY_BYTES in @caravanserai/core/mcp). */
 export const MAX_MESSAGE_BYTES = 4 * 1024 * 1024;
@@ -114,6 +114,8 @@ export async function bridge(options: BridgeOptions): Promise<void> {
   let { bearer } = options;
   /** The headers that the handshake adds to every later message. */
   let session: Record<string, string> = {};
+  /** What to do about a refused token. */
+  let remedy = token.remedy;
   /** Resolves when the handshake under way is over: messages after it need its headers. */
   let handshake: Promise<unknown> = Promise.resolve();
   const open = new Set<Promise<void>>();
@@ -138,8 +140,11 @@ export async function bridge(options: BridgeOptions): Promise<void> {
     if (answer.statusCode !== 401) return answer;
     try {
       bearer = token.again() ?? bearer;
+      remedy = token.remedy;
     } catch (e) {
-      log((e as Error).message);
+      if (!(e instanceof NoToken)) throw e;
+      log(e.message);
+      remedy = `The bridge looked for another one, but the token file ${e.reason}. Put that right, and it is read again when the board refuses a call`;
     }
     if (bearer === used) return answer;
     answer.destroy();
@@ -181,7 +186,7 @@ export async function bridge(options: BridgeOptions): Promise<void> {
       if (status < 200 || status > 299) {
         const body = await textOf(answer, alive).catch(() => "");
         if (id !== undefined && answers(parsed(body), id)) return { text: body, headers: answer.headers };
-        throw httpFailure(status, parsed(body), token.remedy);
+        throw httpFailure(status, parsed(body), remedy);
       }
       return id === undefined ? undefined : { text: await read(answer, id, alive), headers: answer.headers };
     } catch (e) {

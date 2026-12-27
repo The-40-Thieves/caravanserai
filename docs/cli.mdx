@@ -124,7 +124,7 @@ It runs from the clone, with Node 22.18 or newer or with Bun, and needs no build
 | `--token-file <path>` | A file that holds the agent's token. On Linux and macOS it is refused when other users can open it. |
 | `--token-env <name>` | The environment variable that holds the token, in place of a file. The default is `BOARD_TOKEN`. |
 
-- **The token.** It is never taken on the command line. The file is read again when the board answers 401, and the call is sent once more if the file has another token by then. A new value in a variable needs a restart of the client.
+- **The token.** It is never taken on the command line. The file is read again when the board answers 401, and the call is sent once more if the file has another token by then. If the file cannot be used, the error says why. A new value in a variable needs a restart of the client.
 - **The URL.** It must be `https://`, or `http://` on a loopback host (`127.0.0.1`, `[::1]` or `localhost`) with [the same risk](/connect#what-you-need) as for any client. Redirects are not followed. Only an `https://` call to another machine uses the proxy that the environment names, and on Node only from 22.21 in version 22, or from 24.5.
 - **No answer.** Each call the client makes gets one answer. If the board gives none, that is a JSON-RPC error that says what happened and what to do. The command itself never sends a call again that the board may have, so a write is not made twice.
 - **A moved board.** The error names the new home, and the command does not follow it. See [`moved`](/connect#check-the-connection).
