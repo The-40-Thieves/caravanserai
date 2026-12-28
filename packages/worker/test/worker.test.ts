@@ -1031,7 +1031,14 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
     await home.policy(b, P2);
     await Bun.sleep(1_100);
     expect(await home.send(b, "m4")).toMatchObject({ error: "no_edge" });
-    expect((await home.boardErrors(b)).errors.map((e) => e.during)).toEqual(["policy store", "policy refresh", "policy store"]);
+    // So is one after the document that is stored was in force again.
+    await home.policy(b, P1);
+    await Bun.sleep(1_100);
+    expect(await home.send(b, "m5")).toMatchObject(SENT);
+    await home.policy(b, P2);
+    await Bun.sleep(1_100);
+    expect(await home.send(b, "m6")).toMatchObject({ error: "no_edge" });
+    expect((await home.boardErrors(b)).errors.map((e) => e.during)).toEqual(["policy store", "policy refresh", "policy store", "policy store"]);
   });
 
   test("a board with no policy document is not made, and one with a mistake is not quoted", async () => {

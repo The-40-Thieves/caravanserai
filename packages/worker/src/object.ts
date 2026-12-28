@@ -221,7 +221,7 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
     readonly #keeper: PolicyKeeper | undefined;
     /** The policy document the store is known to hold: null for none, undefined before the first look after a wake. */
     #kept: string | null | undefined;
-    /** The last document the store could not take, and when it was last tried. */
+    /** The document in force, while the store has not taken it, and when it was last tried. */
     #unkept: { text: string; at: number } | undefined;
 
     constructor(ctx: DurableObjectState, env: Env) {
@@ -782,10 +782,12 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
       }
       await this.#keeper.refresh(since);
       const text = this.#keeper.text;
+      // The failure counts for as long as its document is in force: after another one, it is written at once, and reported.
+      if (this.#unkept?.text !== text) this.#unkept = undefined;
       if (text === undefined || text === this.#kept) return;
       // Tried again, or a wake while the source is down would put an older
       // document back in force; but not at each call, since each would fail.
-      const failed = this.#unkept?.text === text ? this.#unkept : undefined;
+      const failed = this.#unkept;
       const age = failed && Date.now() - failed.at;
       if (age !== undefined && age >= 0 && age < Math.max(RETRY_MS, maxAgeMs)) return;
       try {
