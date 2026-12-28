@@ -232,13 +232,15 @@ export class Board {
 
   /**
    * Run one request in its own transaction; roll back unless it succeeded.
-   * A write (not a read) is traced and counted (telemetry.ts).
+   * A write (not a read) is traced and counted (telemetry.ts). `pacer` hears
+   * of a write that commits before onCommit does, whose listener may replace
+   * the limits: a cascade is paid for under those it was written under.
    */
-  write(request: Json): Json {
-    return traceWrite(this.#telemetry, this.#id, typeof request.op === "string" ? request.op : "", () => this.#write(request));
+  write(request: Json, pacer?: Pacer): Json {
+    return traceWrite(this.#telemetry, this.#id, typeof request.op === "string" ? request.op : "", () => this.#write(request, pacer));
   }
 
-  #write(request: Json): Json {
+  #write(request: Json, pacer?: Pacer): Json {
     // A policy, signer or beforeCommit that calls back into the board. The
     // core refuses a write inside its own, but not one inside the rest of
     // the transaction, so the shell refuses all of them, before touching
@@ -265,6 +267,7 @@ export class Board {
       running--;
       this.#admission?.finish(done);
     }
+    if (done) pacer?.took();
     const ok = res.ok;
     if (this.#onCommit && committed(ok)) {
       try {
@@ -433,12 +436,10 @@ export class Board {
         if (!("ok" in queued)) return { drained, error: queued };
         return queued.ok === true ? { drained, more: true, wait_ms: wait } : { drained };
       }
-      const res = this.write({ op: "cascade_next" });
+      const res = this.write({ op: "cascade_next" }, pacer);
       if (!("ok" in res)) return { drained, error: res };
       if (res.ok === null) return { drained };
-      if (!committed(res.ok)) continue; // dropped
-      pacer?.took();
-      drained++;
+      if (committed(res.ok)) drained++; // else dropped
     }
     const queued = this.read({ op: "cascades_queued" });
     if (!("ok" in queued)) return { drained, error: queued };

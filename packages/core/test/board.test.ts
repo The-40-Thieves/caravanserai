@@ -6,6 +6,7 @@
 import { Database } from "bun:sqlite";
 import { beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
+import { Admission, type Rate } from "../src/admission";
 import { Board, inWrite, type Options, type Policy, refuseBoardless, type Store } from "../src/board";
 import { Core } from "../src/index";
 
@@ -145,6 +146,50 @@ describe.skipIf(!present)("a call made from inside a write", () => {
     });
     expect(() => board.send("alice", message("m1"))).toThrow("index is down");
     expect(inWrite()).toBe(false);
+  });
+});
+
+describe.skipIf(!present)("a cascade is paid for under the limit it was written under", () => {
+  const five: Rate = { perSecond: 0.001, burst: 5 };
+  /** Write 3 cascades from `before` on, a listener of the first putting `after` in force. How many of `five` are left. */
+  function left(before: Rate | null, after: Rate | null): number {
+    const now = () => 1_797_000_000_000;
+    const admission = new Admission({ cascades: five }, now);
+    const pacer = admission.pacer(BOARD);
+    // The bucket is there, and full, before the limit is first turned off.
+    expect(pacer.wait()).toBe(0);
+    admission.replace({ cascades: before });
+    const seqs: number[] = [];
+    const { board } = setup({ now, admission }, {
+      pacer,
+      onCommit: (c) => {
+        seqs.push(c.seq);
+        if (c.seq === 6) admission.replace({ cascades: after });
+      },
+    });
+    const send = (id: string, kind: string, card: Json, payload: Json) =>
+      expect(board.send("alice", { v: 1, board: BOARD, message_id: id, recipient: "@board", kind, card, payload })).toHaveProperty("ok");
+    send("p", "card.create", { id: "P" }, { title: "p" });
+    for (const d of ["D1", "D2", "D3"]) send(d, "card.create", { id: d }, { title: d, prerequisites: [{ card: "P", on_failure: "cancel" }] });
+    send("x", "card.transition", { id: "P", generation: 1 }, { to: "canceled" });
+    expect(seqs).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    admission.replace({ cascades: five });
+    let n = 0;
+    for (; pacer.wait() === 0; n++) pacer.took();
+    return n;
+  }
+
+  test("each costs one while the limit stays on, and nothing while it is off", () => {
+    expect(left(five, five)).toBe(2);
+    expect(left(null, null)).toBe(5);
+  });
+
+  test("the first still costs one when its listener turns the limit off", () => {
+    expect(left(five, null)).toBe(4);
+  });
+
+  test("the first still costs nothing when its listener turns the limit on", () => {
+    expect(left(null, five)).toBe(3);
   });
 });
 
