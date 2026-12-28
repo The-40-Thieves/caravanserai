@@ -77,7 +77,7 @@ Each threat lists what holds today (with code references), what is missing, and 
 **What holds.**
 
 - Static tokens are stored as SHA-256 only, and compared over every entry and every byte with no early exit (`packages/standalone/src/tokens.ts`, `staticTokens`).
-- A static token list with a mistake in it is refused whole, with an error. An entry may hold only `agent`, `sha256` and `boards`: a misspelt `boards` would otherwise leave the token good for every board (`tokens.ts`, `parseTokens`, which `staticTokens` runs). `loadTokens` reads the text of a list and also refuses a member name that appears twice, which `JSON.parse` would accept in silence. The errors quote nothing from the list, in case someone pasted a token there.
+- A static token list with a mistake in it is refused whole, with an error. An entry may hold only `agent`, `sha256`, `boards` and `expires_at`: a misspelt `boards` would otherwise leave the token good for every board (`tokens.ts`, `parseTokens`, which `staticTokens` runs). `loadTokens` reads the text of a list and also refuses a member name that appears twice, which `JSON.parse` would accept in silence. The errors quote nothing from the list, in case someone pasted a token there.
 - JWT tokens:
   - Must carry `exp`, accept asymmetric algorithms only, and must name the board as audience, or the `audience` the operator configured (`tokens.ts`, `DEFAULT_ALGORITHMS`, `jwtTokens`). A configured audience that is not a board resource does not limit the token to one board.
   - A board-restricted static token is refused when the host cannot name the board (`tokens.ts`, `staticTokens`).
