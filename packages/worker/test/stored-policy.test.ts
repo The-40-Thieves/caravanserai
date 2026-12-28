@@ -127,6 +127,21 @@ describe("PolicyKeeper", () => {
     expect([state.reads, allowed()]).toEqual([2, true]);
   });
 
+  test("a read that ended while a call waited is the call's own, good or bad", async () => {
+    const { state, kept, allowed } = keeper(fail);
+    const came = kept.reads;
+    await kept.refresh();
+    await kept.refresh(came);
+    expect([state.reads, kept.policy]).toEqual([1, undefined]);
+    // A call that comes later tries for itself, and one that comes during a read shares it.
+    state.text = P1;
+    const later = kept.reads;
+    await Promise.all([kept.refresh(later), kept.refresh(later)]);
+    expect([state.reads, allowed()]).toEqual([2, true]);
+    await kept.refresh(later);
+    expect(state.reads).toBe(2);
+  });
+
   test("a stored document that is refused too is reported with the first failure", async () => {
     const { reports, kept } = keeper(fail, "not json");
     await kept.refresh();

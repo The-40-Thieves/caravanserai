@@ -59,6 +59,8 @@
 //                                     its policy was read: { errors, reads }
 //   POST /test/boards/{id}/row        { name, value } into the object's own table, _cv_host
 //                                     (null: delete it), behind the object's back
+//   POST /test/boards/{id}/full       { full }: whether that table takes no policy
+//   GET  /test/boards/{id}/policy     the policy document in that table, as JSON
 //
 // Home B signs its boards' A2A Agent Cards with CARD_KEY, a test-only key
 // that is no board's key (spec section 8.3); home A serves them unsigned.
@@ -333,6 +335,17 @@ function configBoard(wakeStreamMs: number) {
       sql.exec("DELETE FROM _cv_host WHERE name = ?", name);
       if (value !== null) sql.exec("INSERT INTO _cv_host (name, value) VALUES (?, ?)", name, value);
     }
+
+    async setFull(full: boolean): Promise<void> {
+      const { sql } = this.ctx.storage;
+      sql.exec("DROP TRIGGER IF EXISTS test_full");
+      if (full) sql.exec("CREATE TRIGGER test_full BEFORE INSERT ON _cv_host WHEN NEW.name = 'policy' BEGIN SELECT RAISE(ABORT, 'the table is full'); END");
+    }
+
+    async storedPolicy(): Promise<string | null> {
+      const row = this.ctx.storage.sql.exec("SELECT value FROM _cv_host WHERE name = 'policy'").toArray()[0];
+      return row === undefined ? null : String(row.value);
+    }
   };
 }
 
@@ -481,6 +494,13 @@ export default {
       if (row && request.method === "POST") {
         const { name, value } = (await request.json()) as { name: string; value: string | null };
         await (boards.getByName(row[1]!) as unknown as ConfigBoard).setRow(name, value);
+        return new Response(null, { status: 204 });
+      }
+      const kept = /^\/test\/boards\/([^/]+)\/(full|policy)$/.exec(url.pathname);
+      if (kept) {
+        const board = boards.getByName(kept[1]!) as unknown as ConfigBoard;
+        if (kept[2] === "policy") return Response.json(await board.storedPolicy());
+        await board.setFull(((await request.json()) as { full: boolean }).full);
         return new Response(null, { status: 204 });
       }
     }

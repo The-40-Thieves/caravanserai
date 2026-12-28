@@ -60,6 +60,7 @@ export class PolicyKeeper {
   /** When the last read began. */
   #readAt = Number.NEGATIVE_INFINITY;
   #reading: Promise<void> | undefined;
+  #reads = 0;
 
   constructor(options: PolicyKeeperOptions) {
     this.#options = options;
@@ -76,19 +77,30 @@ export class PolicyKeeper {
     return this.#text;
   }
 
+  /** How many reads have ended, good or bad. */
+  get reads(): number {
+    return this.#reads;
+  }
+
   /**
    * Read the source if the last read is too old. Callers at the same time
    * share one read. A failed read counts as one, so the next comes
-   * `maxAgeMs` later; with no policy in force, every call tries. Never
-   * rejects: failures go to `report`.
+   * `maxAgeMs` later; with no policy in force, every call tries. `since` is
+   * `reads` as it was when the call came: a read that ended after that, such
+   * as the one of the board's wake, is the call's own. Never rejects:
+   * failures go to `report`.
    */
-  refresh(): Promise<void> {
+  refresh(since = this.#reads): Promise<void> {
+    if (this.#reads > since) return Promise.resolve();
     if (this.#reading) return this.#reading;
     const age = this.#now() - this.#readAt;
     // A negative age is a clock set back: read, rather than wait for it to catch up.
     if (this.#opened && age >= 0 && age < this.#options.maxAgeMs) return Promise.resolve();
     this.#readAt = this.#now();
-    return (this.#reading = this.#read().finally(() => (this.#reading = undefined)));
+    return (this.#reading = this.#read().finally(() => {
+      this.#reading = undefined;
+      this.#reads++;
+    }));
   }
 
   async #read(): Promise<void> {

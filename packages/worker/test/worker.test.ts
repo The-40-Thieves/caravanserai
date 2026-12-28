@@ -1009,6 +1009,31 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
     expect((await home.boardErrors(b)).errors.map((e) => e.during)).toEqual(["policy store"]);
   });
 
+  test("a document the object could not store is stored later, also when its source is down by then", async () => {
+    const home = live();
+    await home.tokens("alice", "bob");
+    const { board: b } = await home.create(P1);
+    await home.full(b, true);
+    await home.policy(b, P2);
+    await Bun.sleep(1_100);
+    expect(await home.send(b, "m1")).toMatchObject({ error: "no_edge" });
+    expect(await home.keptPolicy(b)).toBe(P1);
+    await home.full(b, false);
+    await home.policy(b, "!throw");
+    await Bun.sleep(1_100);
+    expect(await home.send(b, "m2")).toMatchObject({ error: "no_edge" });
+    expect(await home.keptPolicy(b)).toBe(P2);
+    // The same document, refused again later, is a new failure.
+    await home.policy(b, P1);
+    await Bun.sleep(1_100);
+    expect(await home.send(b, "m3")).toMatchObject(SENT);
+    await home.full(b, true);
+    await home.policy(b, P2);
+    await Bun.sleep(1_100);
+    expect(await home.send(b, "m4")).toMatchObject({ error: "no_edge" });
+    expect((await home.boardErrors(b)).errors.map((e) => e.during)).toEqual(["policy store", "policy refresh", "policy store"]);
+  });
+
   test("a board with no policy document is not made, and one with a mistake is not quoted", async () => {
     const home = live();
     await home.tokens("alice", "bob");

@@ -123,6 +123,13 @@ export function configHome(base: URL, prefix: "/l" | "/h") {
       const r = await ask(`/test/boards/${board}/row`, { method: "POST", body: JSON.stringify({ name, value }) });
       if (r.status !== 204) throw new Error(`row: ${r.status} ${await r.text()}`);
     },
+    /** Whether that table takes no policy document from now on. */
+    full: async (board: string, full: boolean) => {
+      const r = await ask(`/test/boards/${board}/full`, { method: "POST", body: JSON.stringify({ full }) });
+      if (r.status !== 204) throw new Error(`full: ${r.status} ${await r.text()}`);
+    },
+    /** The policy document the object would wake on without its source. */
+    keptPolicy: (board: string) => json<string | null>(`/test/boards/${board}/policy`),
     /** Wakes the object: `instance` is another one after each hibernation. */
     storage: (board: string) => json<{ tables: string[]; instance: string }>(`/test/boards/${board}/storage`),
   };

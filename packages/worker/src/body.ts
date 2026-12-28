@@ -35,9 +35,9 @@ export async function withBody(request: Request): Promise<Request> {
     }
   } catch (e) {
     const broken = new ReadableStream({ start: (controller) => controller.error(e) });
-    return new Request(request, { body: broken, duplex: "half" } as RequestInit);
+    return new Request(request, { method: "POST", body: broken, duplex: "half" } as RequestInit);
   }
   // Not awaited: the refusal of a large body does not wait for the sender.
   if (size > MAX_BODY_BYTES) reader.cancel().catch(() => {});
-  return new Request(request, { body: bytes.subarray(0, size) });
+  return new Request(request, { method: "POST", body: bytes.subarray(0, size) });
 }

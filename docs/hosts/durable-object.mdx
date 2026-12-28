@@ -207,7 +207,7 @@ A change in KV [may take 60 seconds or more](https://developers.cloudflare.com/k
 **What a mistake does.** A list or document is taken whole or not at all.
 
 - A token list that has a mistake, or cannot be read within 5 seconds, gives every request that needs a token a 503, on every board. Nobody gets in until it is fixed. `onError` of `boardWorker` gets the error, with `during: "token check"`.
-- A policy document that has a mistake, or cannot be read within 5 seconds, changes nothing: the last good one that each board has read stays in force, also after the board's object has hibernated. For a board that nobody called since, that can be older than the one you stored before the bad one. `onError` of `boardObject` gets the error, with `during: "policy refresh"`. A board that never had a good document does not open, and cannot be created or imported (`"policy load"`).
+- A policy document that has a mistake, or cannot be read within 5 seconds, changes nothing: the last good one that each board has read stays in force, also after the board's object has hibernated. For a board that nobody called since, that can be older than the one you stored before the bad one. `onError` of `boardObject` gets the error, with `during: "policy refresh"`. A board that never had a good document does not open, and cannot be created or imported (`"policy load"`). When the object cannot keep a new good document for its next wake, that document is in force all the same, and later calls try to keep it again (`"policy store"`).
 
 So check a file with `loadTokens` or `loadConfig` before you store it.
 

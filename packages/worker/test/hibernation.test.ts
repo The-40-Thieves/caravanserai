@@ -90,10 +90,11 @@ describe.skipIf(!present)("a hibernated board object in workerd", () => {
       }
       return { board, ...(await home.storage(board)) };
     };
-    const [changed, badAfterP2, downAfterP1, unread, other, hung, none, lease] = await Promise.all([
+    const [changed, badAfterP2, downAfterP1, unread, other, hung, none, hungNone, lease] = await Promise.all([
       open(P1),
       open(P1, P2),
       open(P2, P1),
+      open(P1),
       open(P1),
       open(P1),
       open(P1),
@@ -109,8 +110,10 @@ describe.skipIf(!present)("a hibernated board object in workerd", () => {
     const claim = await home.call(lease.board, "tok-bob", "claim", { board: lease.board, message_id: "claim-L", card_id: "L", generation: 1, lease_ms: 18_000 });
     expect(claim).toMatchObject({ card: { id: "L" } });
     const expired = () => watch.frames.some((f) => f.t === "event" && f.event.kind === "card.expire" && f.event.card === "L");
-    // One board has read no document that it could keep.
+    // Two boards have read no document that they could keep.
     await home.row(none.board, "policy", null);
+    await home.row(hungNone.board, "policy", null);
+    const { reads } = await home.boardErrors(hungNone.board);
 
     await Bun.sleep(IDLE_MS);
     await home.policy(none.board, '{"edges": "a secret plan"}');
@@ -121,6 +124,7 @@ describe.skipIf(!present)("a hibernated board object in workerd", () => {
     await home.policy(unread.board, P2);
     await home.policy(unread.board, "not json");
     await home.policy(hung.board, "!hang");
+    await home.policy(hungNone.board, "!hang");
     await home.policy(lease.board, "!throw");
 
     const sent = async (b: { board: string; instance: string }) => {
@@ -141,13 +145,24 @@ describe.skipIf(!present)("a hibernated board object in workerd", () => {
       { answer: SENT, errors: [{ during: "policy refresh" }] },
       { answer: SENT, errors: [] },
     ]);
-    const late = await sent(hung);
+    // The call that wakes a board waits for one read, not for one at the
+    // wake and one of its own: also when a read is old after a second, as
+    // here, and with no policy in force.
+    const inbox = async (b: string) => (await home.post(b, "mcp", "tok-alice", "tools/call", { name: "inbox", arguments: { board: b } })).text();
+    const waited = Date.now();
+    const [late, unopened] = await Promise.all([sent(hung), inbox(hungNone.board)]);
+    expect(Date.now() - waited).toBeWithin(4_900, 9_000);
     expect(late.answer).toMatchObject(SENT);
-    // Once at the wake, and again by the send, since a read is old after a second here.
-    expect(new Set(late.errors.map((e) => `${e.during}: ${e.message}`))).toEqual(new Set(["policy refresh: the policy source gave no document within 5 seconds"]));
+    const HUNG = "the policy source gave no document within 5 seconds";
+    expect(late.errors).toEqual([{ during: "policy refresh", message: HUNG }]);
+    expect(unopened).toContain("the board is unavailable");
+    expect(await home.boardErrors(hungNone.board)).toEqual({ errors: [{ during: "policy load", message: HUNG }], reads: reads + 1 });
+    // The next call asks again.
+    await home.policy(hungNone.board, P1);
+    expect(await home.send(hungNone.board, "after")).toMatchObject(SENT);
 
     // With no policy at all the board runs no call, and says no more than that.
-    const refused = await (await home.post(none.board, "mcp", "tok-alice", "tools/call", { name: "inbox", arguments: { board: none.board } })).text();
+    const refused = await inbox(none.board);
     expect(refused).toContain("the board is unavailable");
     expect(refused).not.toMatch(/secret|policy/);
     const unavailable = rawPartyline(home.wakeUrl(none.board, "alice"));

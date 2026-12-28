@@ -99,7 +99,8 @@ export interface BoardObjectOptions<Env> {
    * cascades, wake). With a policy source, `during` is "policy refresh" when
    * a read failed and an earlier policy decides on, "policy load" when there
    * is none, so the board's calls fail, and "policy store" when the object
-   * could not keep a good document for its next wake.
+   * could not keep a good document for its next wake; it goes on trying, and
+   * says so once for each document.
    */
   onError?: (error: unknown, context: { board: string; during: string }) => void;
   /**
@@ -220,6 +221,8 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
     readonly #keeper: PolicyKeeper | undefined;
     /** The policy document the store is known to hold: null for none, undefined before the first look after a wake. */
     #kept: string | null | undefined;
+    /** The last document the store could not take, and when it was last tried. */
+    #unkept: { text: string; at: number } | undefined;
 
     constructor(ctx: DurableObjectState, env: Env) {
       super(ctx, env);
@@ -312,8 +315,7 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
      * drain the cascades they queue. A host error if an expiry failed.
      */
     async sweep(): Promise<Json> {
-      await this.#lifecycle.start();
-      await this.#refreshPolicy();
+      await this.#ready();
       const opened = this.#opened();
       if (!opened.open) return opened.refused;
       const open = opened.open;
@@ -346,8 +348,7 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
       const left = () => (movedTo(this.#store) === undefined ? undefined : storedHomeRecord(this.#store));
       const stored = left();
       if (stored !== undefined) return stored;
-      await this.#lifecycle.start();
-      await this.#refreshPolicy();
+      await this.#ready();
       // The board may have moved during the waits.
       const since = left();
       if (since !== undefined) return since;
@@ -416,12 +417,13 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
      * with `moved`; after `releaseKey` the export is gone for good.
      */
     async move(locator: string, from?: string, to?: string): Promise<{ export: string; record: string; sealedSeed?: string }> {
+      const reads = this.#keeper?.reads;
       await this.#lifecycle.start();
       const board = this.#name();
       const moving = movedTo(this.#store);
       if (moving !== undefined && moving !== locator) throw refused("move", movedRefusal(board, moving));
       // A board that has moved is loaded once more for its export, and needs a policy for that.
-      await (moving === undefined ? this.#refreshPolicy() : this.#keeper?.refresh());
+      await (moving === undefined ? this.#refreshPolicy(reads) : this.#keeper?.refresh(reads));
       const seed = this.#identity();
       let sealedSeed: string | undefined;
       if (seed?.name === "seed") {
@@ -618,13 +620,14 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
     async fetch(request: Request): Promise<Response> {
       // A stream's life counts from here, right after the token check, and not from the end of the waits below.
       const until = wakeStreamMs === null ? undefined : Date.now() + wakeStreamMs;
+      const reads = this.#keeper?.reads;
       await this.#lifecycle.start();
       if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
         return new Response("expected a WebSocket upgrade", { status: 426 });
       }
       const agent = request.headers.get(AGENT_HEADER);
       if (!agent) return closedSocket(CLOSE.unauthorized, "no agent");
-      await this.#refreshPolicy();
+      await this.#refreshPolicy(reads);
       const opened = this.#opened();
       // 1011: a server error, which a client retries with backoff.
       if (!opened.open) return closedSocket("error" in opened.refused ? CLOSE.forbidden : 1011, "board unavailable");
@@ -755,14 +758,21 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
       return movedTo(this.#store) === undefined && this.#identity() !== undefined;
     }
 
+    /** Wait for the object's startup, then for the policy: for one read of it, also when the call wakes the object. */
+    async #ready(): Promise<void> {
+      const reads = this.#keeper?.reads;
+      await this.#lifecycle.start();
+      await this.#refreshPolicy(reads);
+    }
+
     /**
      * Read the policy source if it is time to, and keep a new good document
      * for the next wake. Awaited before the synchronous part of a call,
      * never inside it: a policy must not change in the middle of a write.
      * A board that is not here reads nothing, so nobody can drive reads with
-     * made-up board ids. Never rejects.
+     * made-up board ids. `since`: see PolicyKeeper. Never rejects.
      */
-    async #refreshPolicy(): Promise<void> {
+    async #refreshPolicy(since?: number): Promise<void> {
       if (!this.#keeper) return;
       try {
         if (!this.#hosts()) return;
@@ -770,19 +780,25 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
         // The call meets the same broken store, and reports it.
         return;
       }
-      await this.#keeper.refresh();
+      await this.#keeper.refresh(since);
       const text = this.#keeper.text;
       if (text === undefined || text === this.#kept) return;
+      // Tried again, or a wake while the source is down would put an older
+      // document back in force; but not at each call, since each would fail.
+      const failed = this.#unkept?.text === text ? this.#unkept : undefined;
+      const age = failed && Date.now() - failed.at;
+      if (age !== undefined && age >= 0 && age < Math.max(RETRY_MS, maxAgeMs)) return;
       try {
         // The board may have moved during the read.
         if (!this.#hosts()) return;
         if (this.#kept === undefined && this.#storedPolicy() === text) return;
-        // Set first: a store that cannot take it is reported once for each document, not at each call.
-        this.#kept = text;
         this.#hostRow("INSERT OR REPLACE", "policy", text);
-      } catch (e) {
         this.#kept = text;
-        report(e, { board: this.#name(), during: "policy store" });
+        this.#unkept = undefined;
+      } catch (e) {
+        this.#unkept = { text, at: Date.now() };
+        // Once for each document, not at each try.
+        if (!failed) report(e, { board: this.#name(), during: "policy store" });
       }
     }
 
@@ -887,8 +903,7 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
      * expiry job. Each task runs synchronously, so two never interleave.
      */
     async #with(task: (o: Open) => Json): Promise<Json> {
-      await this.#lifecycle.start();
-      await this.#refreshPolicy();
+      await this.#ready();
       const opened = this.#opened();
       if (!opened.open) return opened.refused;
       const open = opened.open;
