@@ -33,6 +33,8 @@ function boardsFor(paths: SetupPaths, asked: string[] | undefined): string[] {
   if (live.length + failed.size === 0) throw new CliError(`each board in ${paths.boards} has moved away: ${places.map(({ board }) => board).join(", ")}`);
   const ids = [...live.map(({ board }) => board), ...failed.keys()].join(", ");
   if (asked === undefined && live.length > 1) throw new CliError(`${paths.boards} has ${live.length} boards, so say which the token is for with --board: ${ids}`);
+  const moved = places.filter(({ board, movedTo }) => movedTo !== undefined && asked?.includes(board)).map(({ board }) => board);
+  if (moved.length > 0) throw new CliError(`--board names a board that has moved away: ${moved.join(", ")}`);
   const chosen = asked === undefined ? live : live.filter(({ board }) => asked.includes(board));
   if (asked !== undefined && chosen.length < asked.length) throw new CliError(`--board names a board that is not in ${paths.boards}. It has: ${ids}`);
   for (const { board, record } of chosen) {

@@ -1293,6 +1293,19 @@ describe.skipIf(!built)("agent add", () => {
       expect(both(dir)).toEqual(before);
       expect(existsSync(tokenFile("carol"))).toBe(false);
     }
+
+    // The moved board is in the directory, so the error does not say that it is not, with another beside it too.
+    let live = "";
+    await withHost(moved, async (host) => (live = (await host.create()).board));
+    for (const asked of [id, `${live},${id}`]) {
+      const refused = await run(["agent", "add", "carol", moved, "--board", asked]);
+      expectLines(refused, 1);
+      expect(refused.err).toContain(`--board names a board that has moved away: ${id}`);
+      expect(tokensOf(moved)).toEqual([]);
+    }
+    // A board that is named twice counts once.
+    expect(await run(["agent", "add", "carol", moved, "--board", `${live},${live}`])).toMatchObject({ code: 0 });
+    expect(tokensOf(moved)).toMatchObject([{ agent: "carol", boards: [live] }]);
   });
 
   test("makes a token for the boards that are named while another cannot be read", async () => {
