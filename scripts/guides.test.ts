@@ -172,6 +172,16 @@ describe("the client setups on the connect page", () => {
     });
   }
 
+  test("have the names that agent add says to change for a second board", () => {
+    expect(page).toContain("\n### Two boards in one client\n");
+    expect(page).toContain("\n## Set up the client\n");
+    for (const client of CLIENTS) {
+      const text = client.setup(SHOWN).replaceAll(STDIO_SHOWN, "");
+      expect(text.split("caravanserai")).toHaveLength(2);
+      expect([...new Set(text.match(/BOARD_[A-Z]+/g))]).toEqual(client.variable === undefined ? [] : [client.variable]);
+    }
+  });
+
   test("are each printed by agent add, or known to be left out", () => {
     // What the Codex command writes, and the files that take the token itself. A new setup goes to clients.ts or here.
     const left = ["toml config.toml", "json ~/.config/devin/mcp_config.json", "json ~/.gemini/config/mcp_config.json", "json Zed settings.json"];

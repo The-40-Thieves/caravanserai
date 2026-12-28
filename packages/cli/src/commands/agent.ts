@@ -8,6 +8,7 @@ import { type Client, CLIENTS, setVariable, STDIO } from "../clients";
 import { addEdges, changeTokens, editing, unconfirmedNote, undoneNote } from "../edit";
 import { askServer, outcomeOf } from "../in-force";
 import { CliError, commandLine, paste, quote, result, say } from "../output";
+import { checkPlace } from "../server";
 import { loadSettings, readPolicy, readTokens, type SetupPaths } from "../setup";
 import { idOf, isThere, newToken, removeToken, tokenFile, writeToken } from "../token-file";
 import { DEFAULT_HOST, DEFAULT_PORT } from "./serve";
@@ -27,8 +28,13 @@ export const works = (entry: StaticToken): boolean => !ended(entry) && entry.boa
 /** The numbers of the entries of `agent` that have ended. They go when it gets a new one, or they would pile up. */
 export const endedOf = (agent: string, tokens: readonly StaticToken[]): number[] => tokens.flatMap((entry, i) => (entry.agent === agent && ended(entry) ? [i] : []));
 
-/** The boards that a token is for: those `asked` for, or the only one. Throws when one of them cannot take a token, or when nobody can tell which is the only one. */
-function boardsFor(paths: SetupPaths, asked: string[] | undefined): string[] {
+/**
+ * The boards that a token is for: those `asked` for, or the only one. Throws
+ * when one of them cannot take a token, or when nobody can tell which is the
+ * only one. It also throws when one is not at `origin`, the address in
+ * server.json: the client would send the token to whoever is there.
+ */
+function boardsFor(paths: SetupPaths, asked: string[] | undefined, origin: string | undefined): string[] {
   const { places, failed } = readPlaces(paths.boards);
   const unread = [...failed].filter(([board]) => asked === undefined || asked.includes(board));
   if (unread.length > 0) throw new CliError(unread.map(([board, why]) => `board ${board} cannot be read, so nothing was changed: ${why}`));
@@ -41,10 +47,17 @@ function boardsFor(paths: SetupPaths, asked: string[] | undefined): string[] {
   if (moved.length > 0) throw new CliError(`--board names a board that has moved away: ${moved.join(", ")}`);
   const chosen = asked === undefined ? live : live.filter(({ board }) => asked.includes(board));
   if (asked !== undefined && chosen.length < asked.length) throw new CliError(`--board names a board that is not in ${paths.boards}. It has: ${ids}`);
-  for (const { board, record } of chosen) {
-    if (record?.home.startsWith("iroh:")) {
-      throw new CliError(`board ${board} has an iroh: home, where agents have no token. Name their machine in the "peers" of board.json instead: https://docs.the40thieves.dev/caravanserai/standalone#peers`);
+  for (const place of chosen) {
+    if (place.record?.home.startsWith("iroh:")) {
+      throw new CliError(`board ${place.board} has an iroh: home, where agents have no token. Name their machine in the "peers" of board.json instead: https://docs.the40thieves.dev/caravanserai/standalone#peers`);
     }
+  }
+  // One that has signed no address yet gets it at the next start of serve, which is refused when any board is signed for another, or may be.
+  const unsigned = chosen.find(({ record }) => !record);
+  for (const place of unsigned ? live : chosen) checkPlace(paths, place, origin);
+  const [unknown] = failed;
+  if (unsigned && unknown && origin !== undefined) {
+    throw new CliError(`board ${unsigned.board} has signed no address yet, and board ${unknown[0]} cannot be read (${unknown[1]}), so nobody can tell whether ${origin} is right. Start serve first: it settles this, or says what to repair`);
   }
   return asked ?? chosen.map(({ board }) => board);
 }
@@ -60,42 +73,57 @@ const allowed = ({ edges }: StandaloneConfig, action: string): string[] => [
 /** What --client takes. */
 const NAMES = CLIENTS.map(({ name }) => name).join(", ").replace(/, ([^,]*)$/, " or $1");
 
-/** Where the page has every setup. */
+/** Where the page has every setup, and what changes in the setup of a second board. */
 const CONNECT = "https://docs.the40thieves.dev/caravanserai/connect#set-up-the-client";
+const TWO_BOARDS = "https://docs.the40thieves.dev/caravanserai/connect#two-boards-in-one-client";
+
+/** Where `serve` listens unless it is told otherwise, and what to say of that address. Another program on this machine may have the port. */
+const DEFAULT_ORIGIN = `http://${DEFAULT_HOST}:${DEFAULT_PORT}`;
+const LOCAL = `the board has no public address. ${DEFAULT_ORIGIN} is where serve listens by default, for clients on this machine alone. If serve says another address when it starts, put that one in its place, or the client sends the token to whatever listens on this one`;
 
 /**
  * Say how the agent's client connects: the whole setup of `client`, or where
  * to and how it gets the token. The token is in `tokenFile`, and not in here.
  * With no `origin`, the board is only at the address `serve` has by default,
- * which is on this machine.
+ * which is on this machine. What the person may have to change in a setup is
+ * said before it.
  */
 function sayConnection(client: Client | undefined, [first, ...others]: readonly string[], tokenFile: string, origin: string | undefined): void {
-  const urlOf = (board: string) => `${locatorOf(origin ?? `http://${DEFAULT_HOST}:${DEFAULT_PORT}`, board)}/mcp`;
+  const urlOf = (board: string) => `${locatorOf(origin ?? DEFAULT_ORIGIN, board)}/mcp`;
   const url = urlOf(first!);
   const set = (variable: string) => setVariable(process.platform === "win32" ? "powershell" : "posix", variable, quote(tokenFile));
   const sayOthers = () => {
     for (const board of others) say(`the token is also for board ${board}. Give it an entry with a name of its own, and this URL: ${urlOf(board)}`);
   };
   if (!client) {
-    const only = origin === undefined ? ", on this machine and while serve uses its default port: the board has no public address" : "";
-    say(`its client connects to ${url}${only}. The setup of each client: ${CONNECT}`);
+    say(`its client connects to ${url}. The setup of each client: ${CONNECT}`);
+    if (origin === undefined) say(LOCAL);
     sayOthers();
+    say(`if the client has another board already, give this entry another name than that one, and use another variable than BOARD_TOKEN: ${TWO_BOARDS}`);
     say(`most clients take the token from a variable. In the shell that starts the client, run: ${set("BOARD_TOKEN")}`);
     return;
   }
-  say(`the setup of ${client.title}. ${client.place[0]!.toUpperCase()}${client.place.slice(1)}:`);
+  if (origin === undefined) say(LOCAL);
+  // Every setup has the same names in it. The word is also in the paths, which stay.
+  const { variable } = client;
+  const names = variable === undefined ? "the name of the entry, caravanserai" : `two names: that of the entry, caravanserai, and that of the variable, ${variable}, which is also in the command after it`;
+  const harm = variable === undefined ? "With the same name, this entry can replace the other one" : "With the same names, this entry can replace the other one, or the other board can get this token";
+  // The page says why.
+  const ending = variable === "BOARD_AUTH" ? ". Do not end the new name of the variable in _TOKEN" : "";
+  say(`if the client has another board already, in the setup below first change ${names}${ending}. ${harm}: ${TWO_BOARDS}`);
+  // Codex has a command, which writes the file itself.
+  const there = client.name === "codex" ? "" : ". If the file is there already, add this to what it has";
+  say(`the setup of ${client.title}. ${client.place[0]!.toUpperCase()}${client.place.slice(1)}${there}:`);
   paste(client.setup({ url, tokenFile, stdio: STDIO }));
-  if (client.variable === undefined) say("it reads the token from its file. It needs Node 22.18 or newer (in version 23, from 23.6)");
+  if (variable === undefined) say("it reads the token from its file. It needs Node 22.18 or newer (in version 23, from 23.6)");
   else {
-    // That app does not start from a shell.
-    const where = client.name === "grok-build" ? "Set that where the app gets its environment. In a shell" : "In the shell that starts it, run";
-    say(`it takes the token from ${client.variable}. ${where}:`);
-    paste(set(client.variable));
+    // That app is seldom started from a shell, and the command sets the variable in that shell alone.
+    const where = client.name === "grok-build" ? "Set that to the token where the app gets its environment. Only if you start the app from a shell, run this there first" : "In the shell that starts it, run";
+    say(`it takes the token from ${variable}. ${where}:`);
+    paste(set(variable));
   }
   sayOthers();
-  if (origin === undefined) say("the board has no public address, so this is for a client on this machine, and for serve on its default port");
-  // Codex has a command, which writes the file itself.
-  say(`${client.name === "codex" ? "" : "if that file is there already, add the entry to it. "}More: ${CONNECT}`);
+  say(`more: ${CONNECT}`);
 }
 
 export const agentAdd: Command = {
@@ -151,7 +179,7 @@ A server that is running takes the change by itself, within about a second.`,
       const policy = readPolicy(paths);
       const tokens = readTokens(paths);
       const { url: origin } = loadSettings(paths);
-      const boards = boardsFor(paths, asked);
+      const boards = boardsFor(paths, asked, origin);
       const working = tokens.value.filter((entry) => entry.agent === agent && works(entry));
       const covers = (entry: StaticToken, board: string) => entry.boards === undefined || entry.boards.includes(board);
       const covering = working.find((entry) => boards.some((board) => covers(entry, board)));

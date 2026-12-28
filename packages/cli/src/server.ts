@@ -11,11 +11,11 @@ import { MAX_BODY_BYTES, mcpHandler } from "@caravanserai/core/mcp";
 import { type WakeData, wakeHandler } from "@caravanserai/core/wake";
 import { authenticate, livePolicy, liveTokens, loadConfig, loadTokens } from "@caravanserai/standalone";
 import { isHomeAt, locatorOf, originOf } from "./address";
-import { openHost, readPlaces } from "./boards";
+import { openHost, type Place, readPlaces } from "./boards";
 import { removeInForce, writeInForce } from "./in-force";
 import { type Watched, watchFiles } from "./live";
 import { CliError, commandLine, errorCode, reason } from "./output";
-import { loadBytes, type Setup } from "./setup";
+import { loadBytes, type Setup, type SetupPaths } from "./setup";
 
 /** How long the requests that run have to finish when the server stops, and then how long the last answers have to get out. */
 const DRAIN_MS = 2_000;
@@ -41,17 +41,25 @@ export interface Running {
   stop(): Promise<void>;
 }
 
+/**
+ * Throw unless a board is at `url`, the address in server.json, or has none
+ * when that is undefined. A board that has signed no home record gets the
+ * address at the next start, and one that has moved away needs none.
+ */
+export function checkPlace(paths: SetupPaths, { board, record, movedTo }: Place, url: string | undefined): void {
+  if (!record || movedTo !== undefined) return;
+  if (url !== undefined) return checkHome(board, record.home, url);
+  const origin = originOf(record.home, board);
+  throw new CliError(
+    origin === undefined
+      ? `the home record of board ${board} names ${record.home}, a home this command does not serve`
+      : `${paths.settings} has no url, but board ${board} is signed for ${origin}. Finish with: ${commandLine("init", [paths.root], { url: origin })}`,
+  );
+}
+
 /** Throw if a board without an address in server.json has signed a home record all the same. */
-function checkNoAddress(setup: Setup): void {
-  for (const { board, record, movedTo } of readPlaces(setup.paths.boards).places) {
-    if (!record || movedTo !== undefined) continue;
-    const origin = originOf(record.home, board);
-    throw new CliError(
-      origin === undefined
-        ? `the home record of board ${board} names ${record.home}, a home this command does not serve`
-        : `${setup.paths.settings} has no url, but board ${board} is signed for ${origin}. Finish with: ${commandLine("init", [setup.paths.root], { url: origin })}`,
-    );
-  }
+function checkNoAddress({ paths }: Setup): void {
+  for (const place of readPlaces(paths.boards).places) checkPlace(paths, place, undefined);
 }
 
 /** Throw if `home`, which `board` is signed for, is not at `url`. */
