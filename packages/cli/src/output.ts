@@ -40,9 +40,9 @@ export function quote(arg: string): string {
 /** What starts this command: its name where a package manager put it, or Bun and the source file in a clone, which puts nothing on the PATH. */
 export const PROGRAM = /[\\/]node_modules[\\/]/.test(import.meta.dir) ? "caravanserai" : `bun ${quote(join(import.meta.dir, "main.ts"))}`;
 
-/** A command for the user to run on the setup in `root`, which a shell takes as it is. */
-export function commandLine(name: string, root: string, ...options: string[]): string {
-  return [PROGRAM, name, ...[root, ...options].map(quote)].join(" ");
+/** The command `name` with its arguments, for the user to run, which a shell takes as it is. */
+export function commandLine(name: string, ...args: string[]): string {
+  return [PROGRAM, name, ...args.map(quote)].join(" ");
 }
 
 /** A failure the command explains itself, one line for each thing that is wrong. */

@@ -4,7 +4,9 @@
 //                    or {} while the board has no public address
 //   board.json       the policy file (loadConfig)
 //   tokens.json      the token list, hashes only (loadTokens)
-//   boards/          the BoardHost directory: stores, keys and the lock
+//   boards/          the BoardHost directory: stores, keys and its lock, and
+//                    edit.lock, held while a command changes the setup or a
+//                    server starts on it (edit.ts)
 //   init.unfinished  there from the start of init until it is done or undone
 //
 // Every file is read strictly, and what is wrong with one is a single line
@@ -77,8 +79,17 @@ export function requireSetup(paths: SetupPaths): void {
   requireBoards(paths);
 }
 
-/** The text of a file. */
-function readText(path: string): string {
+/** A file of the setup as it was read. */
+export interface Read<T> {
+  path: string;
+  bytes: Uint8Array;
+  text: string;
+  /** What its strict loader made of the text. */
+  value: T;
+}
+
+/** What a file holds, as bytes and as text. */
+function readText(path: string): { bytes: Uint8Array; text: string } {
   let bytes: Uint8Array;
   try {
     bytes = readFileSync(path);
@@ -94,14 +105,14 @@ function readText(path: string): string {
   }
   // Some Windows editors write one, and "not valid JSON" would not say why.
   if (text.startsWith("\ufeff")) throw new CliError(`${path}: starts with a byte order mark. Save it as UTF-8 without one`);
-  return text;
+  return { bytes, text };
 }
 
 /** Read `path` with a strict loader, and say which file it was when that refuses it. */
-function load<T>(path: string, loader: (text: string) => T): T {
-  const text = readText(path);
+function load<T>(path: string, loader: (text: string) => T): Read<T> {
+  const { bytes, text } = readText(path);
   try {
-    return loader(text);
+    return { path, bytes, text, value: loader(text) };
   } catch (e) {
     throw new CliError(`${path}: ${reason(e)}`);
   }
@@ -130,7 +141,17 @@ export function parseSettings(text: string): Settings {
 
 /** Read and check server.json. */
 export function loadSettings(paths: SetupPaths): Settings {
-  return load(paths.settings, parseSettings);
+  return load(paths.settings, parseSettings).value;
+}
+
+/** Read and check board.json. */
+export function readPolicy(paths: SetupPaths): Read<StandaloneConfig> {
+  return load(paths.policy, loadConfig);
+}
+
+/** Read and check tokens.json. */
+export function readTokens(paths: SetupPaths): Read<StaticToken[]> {
+  return load(paths.tokens, loadTokens);
 }
 
 /** Everything a server needs from a setup. */
@@ -157,8 +178,8 @@ export function loadSetup(dir: string): Setup {
   };
   attempt(() => requireBoards(paths));
   const settings = attempt(() => loadSettings(paths));
-  const config = attempt(() => load(paths.policy, loadConfig));
-  const tokens = attempt(() => load(paths.tokens, loadTokens));
+  const config = attempt(() => readPolicy(paths).value);
+  const tokens = attempt(() => readTokens(paths).value);
   if (bad.length > 0 || !settings || !config || !tokens) throw new CliError(bad);
   return { paths, settings, config, tokens };
 }

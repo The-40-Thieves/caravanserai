@@ -12,6 +12,7 @@ import { type StandaloneConfig, standalonePolicy, staticTokens } from "@caravans
 import { isHomeAt, locatorOf, originOf, publicOrigin, ticketOf } from "../address";
 import { type Command, usage } from "../args";
 import { openHost, readPlaces } from "../boards";
+import { editing } from "../edit";
 import { CliError, commandLine, reason, result, say } from "../output";
 import { checkBoards, signRecords } from "../server";
 import { loadSettings, loadSetup, present, refuseUnfinished, type Setup, type SetupPaths, setupPaths } from "../setup";
@@ -244,7 +245,10 @@ it one.`,
       if (url === undefined) {
         throw new CliError(`${paths.root} already has a board. It has no public address yet. To give it one, run: ${commandLine("init", paths.root, "--url", "https://<host>")}`);
       }
-      for (const ticket of await giveAddress(loadSetup(paths.root), url, readWasm())) result(ticket);
+      // For its errors. What counts is read again, once no other command changes it.
+      loadSetup(paths.root);
+      const address = url;
+      for (const ticket of await editing(paths, () => giveAddress(loadSetup(paths.root), address, readWasm()))) result(ticket);
       say(`the board in ${paths.root} now has the address ${url}`);
       return;
     }

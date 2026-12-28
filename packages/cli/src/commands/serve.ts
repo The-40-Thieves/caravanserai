@@ -1,6 +1,7 @@
 // caravanserai serve: run the server of server.ts until a signal ends it.
 
 import { type Command, usage } from "../args";
+import { editing } from "../edit";
 import { commandLine, say } from "../output";
 import { startServer } from "../server";
 import { loadSetup } from "../setup";
@@ -60,9 +61,16 @@ after a change.`,
     const hostname = (options.host ?? DEFAULT_HOST).replace(/^\[(.*)\]$/, "$1");
     const port = options.port ?? DEFAULT_PORT;
     if (!/^\d{1,5}$/.test(port) || Number(port) > 65535) throw usage("--port must be a number from 0 to 65535", serve);
-    const setup = loadSetup(positionals[0] ?? ".");
+    // For its errors. What counts is read again below.
+    const { paths } = loadSetup(positionals[0] ?? ".");
     const stopped = stopSignal();
-    const server = await startServer({ ...setup, wasm: readWasm(), hostname, port: Number(port), log: say });
+    // No command changes the setup between the read and the lock on the
+    // boards. So one that sees no server after a change knows that the next
+    // one starts with it.
+    const { setup, server } = await editing(paths, async () => {
+      const setup = loadSetup(paths.root);
+      return { setup, server: await startServer({ ...setup, wasm: readWasm(), hostname, port: Number(port), log: say }) };
+    });
 
     if (!isLoopback(hostname)) {
       say(`warning: other machines can reach ${hostname}, and this server has no TLS, so tokens cross the network in plain text. Put a TLS proxy in front of it, and let only the proxy reach it`);

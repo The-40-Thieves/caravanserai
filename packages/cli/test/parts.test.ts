@@ -1,17 +1,21 @@
-// The parts a child process cannot show: every rule for an address, a set-up
-// that fails half way, and a missing board core.
+// The parts a child process cannot show: every rule for an address, commands
+// of two words, changes to a file that keep the rest of it, a set-up that
+// fails half way, and a missing board core.
 
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { hashToken } from "@caravanserai/standalone";
+import { BoardHost } from "@caravanserai/core/host";
+import { hashToken, standalonePolicy } from "@caravanserai/standalone";
 import { publicOrigin } from "../src/address";
+import { choose, type Command, parse } from "../src/args";
 import { createSetup } from "../src/commands/init";
 import { isLoopback } from "../src/commands/serve";
+import { addEdges, changeTokens, editing, editItems, replaceFile, serverState } from "../src/edit";
 import { startServer } from "../src/server";
-import { loadSetup } from "../src/setup";
+import { loadSetup, readPolicy, readTokens, setupPaths } from "../src/setup";
 import { readWasm } from "../src/wasm";
 import { built, cleanUp, scratch } from "./run";
 
@@ -74,6 +78,166 @@ test("only an address of this machine alone is loopback", () => {
 
 test("a missing board core is an error with the command that builds it", () => {
   expect(() => readWasm(pathToFileURL(join(scratch(), "none.wasm")))).toThrow("cargo build --locked -p caravanserai-core-wasm --target wasm32-unknown-unknown --release");
+});
+
+describe("a command of two words", () => {
+  const made = (name: string, least?: number): Command => ({ name, takes: "", most: 2, summary: `Does ${name}`, about: "", options: {}, run: async () => {}, ...(least !== undefined && { least }) });
+  const commands = [made("init"), made("agent add", 1), made("agent list")];
+
+  test("is found by its words, and the rest are its arguments", () => {
+    expect(choose(commands, ["agent", "add", "bob", "list"])).toEqual({ command: commands[1]!, rest: ["bob", "list"] });
+    expect(choose(commands, ["init", "agent"])).toEqual({ command: commands[0]!, rest: ["agent"] });
+  });
+
+  test("has help for its first word, which lists only its own", () => {
+    for (const flag of ["--help", "-h"]) {
+      const { help } = choose(commands, ["agent", flag]) as { help: string };
+      expect(help).toContain("Does agent add");
+      expect(help).toContain("Does agent list");
+      expect(help).not.toContain("Does init");
+    }
+  });
+
+  test("needs its second word, and the error repeats none that was given", () => {
+    for (const argv of [["agent"], ["agent", "made-up-value"]]) expect(() => choose(commands, argv)).toThrow(/^agent takes add or list\. /);
+    expect(() => choose(commands, ["made-up-value", "add"])).toThrow(/^no such command\. /);
+  });
+
+  test("says when an argument it needs is missing or empty", () => {
+    for (const argv of [[], [""], ["", "dir"]]) expect(() => parse(commands[1]!, argv)).toThrow(/^an argument is missing\. /);
+    expect(parse(commands[1]!, ["bob"])).toEqual({ positionals: ["bob"], options: {} });
+    expect(parse(commands[1]!, ["--help"])).toBe("help");
+  });
+});
+
+describe("an edit of a list", () => {
+  test("changes the entries it names and no other character", () => {
+    const change = (text: string, member: string | undefined, changed: [number, string | undefined][], ...added: string[]) => editItems(text, member, new Map(changed), added);
+    for (const [text, changed, added, after] of [
+      ["[]", [], ["1"], "[\n  1\n]"],
+      ["[]\r\n", [], ["1", "2"], "[\r\n  1,\r\n  2\r\n]\r\n"],
+      ["[1]", [], ["2"], "[1,2]"],
+      ["[ 1 ]", [], ["2"], "[ 1, 2 ]"],
+      ["[1, 2]", [], ["3", "4"], "[1, 2, 3, 4]"],
+      ["[\n  1,\n\n  2\n]\n", [], ["3"], "[\n  1,\n\n  2,\n\n  3\n]\n"],
+      ["[\r\n\t1\r\n]", [], ["2"], "[\r\n\t1,\r\n\t2\r\n]"],
+      ["[\n  1,\n  2,\n\n  3\n]", [[0, undefined]], [], "[\n  2,\n\n  3\n]"],
+      ["[\n  1,\n  2,\n\n  3\n]", [[1, undefined]], [], "[\n  1,\n  3\n]"],
+      ["[\n  1,\n  2,\n\n  3\n]", [[2, undefined]], [], "[\n  1,\n  2\n]"],
+      ["[\n  1,\n  2\n]", [[0, undefined], [1, undefined]], [], "[]"],
+      ["[\n  1,\n  2\n]", [[0, undefined], [1, undefined]], ["3"], "[\n  3\n]"],
+      ["[ {\"a\": [1, 2]} , \"],[\" ]", [[0, "9"]], ["8"], "[ 9 , \"],[\", 8 ]"],
+    ] as [string, [number, string | undefined][], string[], string][]) {
+      expect(change(text, undefined, changed, ...added), text).toBe(after);
+    }
+
+    // The member of an object, wherever the same name is written elsewhere.
+    expect(change('{"peers": [{"edges": [1]}], "x": "edges", "edges": [2]}', "edges", [], "3")).toBe('{"peers": [{"edges": [1]}], "x": "edges", "edges": [2,3]}');
+    expect(change('{"\\u0065dges": []}', "edges", [], "3")).toBe('{"\\u0065dges": [\n  3\n]}');
+    expect(change('{\n  "edges": [\n  ]\n}', "edges", [], "3")).toBe('{\n  "edges": [\n    3\n  ]\n}');
+  });
+
+  test("gives the list that was meant, for any list", () => {
+    let seed = 1;
+    const next = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
+    const space = () => ["", " ", "\n", "\r\n  ", "\t"][next(5)]!;
+    const value = (depth: number): string => {
+      const kind = next(depth > 2 ? 3 : 5);
+      if (kind === 0) return String(next(100));
+      if (kind === 1) return ['"],["', '"a\\"]"', '"edges"', '"{"', "true", "null"][next(6)]!;
+      if (kind === 2) return "{}";
+      const items = Array.from({ length: next(4) }, (_, i) => `${space()}${kind === 3 ? "" : `"${["edges", "a", "b"][i]}"${space()}:`}${space()}${value(depth + 1)}${space()}`);
+      return kind === 3 ? `[${items.join(",")}]` : `{${items.join(",")}}`;
+    };
+    for (let i = 0; i < 2000; i++) {
+      const items = Array.from({ length: next(5) }, () => value(1));
+      const list = `[${space()}${items.map((item) => `${space()}${item}${space()}`).join(",")}]`;
+      const member = next(2) === 0 ? undefined : "edges";
+      const text = member === undefined ? `${space()}${list}${space()}` : `{${space()}"a":${value(1)},"edges"${space()}:${space()}${list},"z":${value(1)}}`;
+      const changed = new Map(items.flatMap((_, at): [number, string | undefined][] => (next(3) === 0 ? [[at, next(2) === 0 ? undefined : '{"new":1}']] : [])));
+      const added = Array.from({ length: next(3) }, (_, at) => `"added ${at}"`);
+      const meant = [...items.flatMap((item, at) => (changed.has(at) ? (changed.get(at) ?? []) : item)), ...added].map((item) => JSON.parse(item) as unknown);
+      const after = JSON.parse(editItems(text, member, changed, added)) as { edges: unknown[] };
+      expect(member === undefined ? after : after.edges, text).toEqual(meant as never);
+      if (member !== undefined) expect({ ...after, edges: [] }, text).toEqual({ ...(JSON.parse(text) as object), edges: [] });
+    }
+  });
+});
+
+describe("a change to a file of a set-up", () => {
+  /** A directory with the files that a change needs, and no board. */
+  const files = (tokens = "[]\n", policy = '{"edges":[]}\n') => {
+    const paths = setupPaths(scratch());
+    mkdirSync(paths.boards);
+    writeFileSync(paths.tokens, tokens);
+    writeFileSync(paths.policy, policy);
+    return paths;
+  };
+  const entry = { agent: "alice", sha256: "a".repeat(64) };
+
+  test("keeps every other entry as it is written", () => {
+    const paths = files(`[\n  { "sha256": "${"b".repeat(64)}",\n    "agent": "bob" }\n]\n`, '{\n  "edges": [],\n  "approval": { "deny": ["card.handoff"] }\n}\n');
+    changeTokens(readTokens(paths), new Map(), [entry]);
+    expect(readFileSync(paths.tokens, "utf8")).toBe(`[\n  { "sha256": "${"b".repeat(64)}",\n    "agent": "bob" },\n  ${JSON.stringify(entry)}\n]\n`);
+    const row = { subject: "alice", action: "send:assign", resource: "bob" };
+    addEdges(readPolicy(paths), [row]);
+    expect(readFileSync(paths.policy, "utf8")).toBe(`{\n  "edges": [\n    ${JSON.stringify(row)}\n  ],\n  "approval": { "deny": ["card.handoff"] }\n}\n`);
+    expect(readdirSync(paths.root).sort()).toEqual(["board.json", "boards", "tokens.json"]);
+  });
+
+  test("is not made when the file has changed since it was read", () => {
+    const paths = files();
+    const read = readTokens(paths);
+    writeFileSync(paths.tokens, "[ ]\n");
+    expect(() => changeTokens(read, new Map(), [entry])).toThrow(`${paths.tokens} changed while this ran`);
+    expect(readFileSync(paths.tokens, "utf8")).toBe("[ ]\n");
+    expect(readdirSync(paths.root).sort()).toEqual(["board.json", "boards", "tokens.json"]);
+  });
+
+  test("is refused when the new text would not load as what was meant", () => {
+    const paths = files();
+    expect(() => changeTokens(readTokens(paths), new Map(), [entry, entry])).toThrow();
+    expect(readFileSync(paths.tokens, "utf8")).toBe("[]\n");
+  });
+
+  test.skipIf(process.platform === "win32")("keeps the mode of the file, and a link stays a link", () => {
+    const paths = files();
+    const real = join(scratch(), "real.json");
+    renameSync(paths.tokens, real);
+    chmodSync(real, 0o640);
+    symlinkSync(real, paths.tokens);
+    replaceFile(readTokens(paths), "[ ]\n");
+    expect(lstatSync(paths.tokens).isSymbolicLink()).toBe(true);
+    expect(readFileSync(real, "utf8")).toBe("[ ]\n");
+    expect(statSync(real).mode & 0o777).toBe(0o640);
+  });
+
+  test("waits for the one before it", async () => {
+    const paths = files();
+    const order: string[] = [];
+    const first = editing(paths, async () => {
+      await Bun.sleep(300);
+      order.push("first");
+    });
+    await Bun.sleep(50);
+    await Promise.all([first, editing(paths, async () => void order.push("second"))]);
+    expect(order).toEqual(["first", "second"]);
+    await expect(editing(paths, () => Promise.reject(new Error("no")))).rejects.toThrow("no");
+    // A task that failed let go too.
+    await editing(paths, async () => {});
+    if (process.platform !== "win32") expect(statSync(join(paths.boards, "edit.lock")).mode & 0o777).toBe(0o600);
+  });
+
+  test.skipIf(!built)("knows from its lock whether a host has the boards", async () => {
+    const paths = files();
+    expect(serverState(paths.boards)).toBe("unseen");
+    const host = await BoardHost.start({ dir: paths.boards, wasm: readWasm(), policy: () => standalonePolicy({ edges: [] }) });
+    expect(serverState(paths.boards)).toBe("open");
+    await host.close();
+    expect(serverState(paths.boards)).toBe("unseen");
+    writeFileSync(join(paths.boards, "host.lock"), "not a database, but as long as this line of text is".repeat(100));
+    expect(serverState(paths.boards)).toEqual({ unknown: "SQLITE_NOTADB" });
+  });
 });
 
 describe.skipIf(!built)("a set-up", () => {

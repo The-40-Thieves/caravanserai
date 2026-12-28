@@ -11,7 +11,9 @@ import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { STARTER_POLICY } from "../src/commands/init";
+import { editing } from "../src/edit";
 import { PROGRAM } from "../src/output";
+import { setupPaths } from "../src/setup";
 import { built, cleanUp, type Result, run, scratch, serve, shown } from "./run";
 
 // Each test starts the command several times, which takes seconds on a busy machine.
@@ -234,8 +236,8 @@ describe.skipIf(!built)("init", () => {
     await run(["init", dir]);
     // Opening the boards would remove this import, as it does everything else that is due.
     for (const suffix of ["sqlite", "importing"]) writeFileSync(join(dir, "boards", `01JF3Q2Z8X5V7W9Y0A1B2C3D4E.${suffix}`), "");
-    // Without the index of a log: SQLite may make that anew for whoever only reads the store.
-    const stored = () => Object.fromEntries(Object.entries(filesIn(dir)).filter(([name]) => !name.endsWith("-shm")));
+    // Without the index of a log: SQLite may make that anew for whoever only reads the store. And without the lock of the command itself.
+    const stored = () => Object.fromEntries(Object.entries(filesIn(dir)).filter(([name]) => !name.endsWith("-shm") && name !== "edit.lock"));
     const before = stored();
     const refused = await run(["init", dir, "--url", URL_GIVEN], { failing: "write 1" });
     expectLines(refused, 1);
@@ -401,6 +403,17 @@ describe.skipIf(!built)("init", () => {
     expect(ticket(finished.out).home).toStartWith(`${URL_GIVEN}/`);
   });
 
+  test("does not give an address while another command changes the setup, and says so", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    await editing(setupPaths(dir), async () => {
+      const refused = await run(["init", dir, "--url", URL_GIVEN]);
+      expectLines(refused, 1);
+      expect(refused.err).toContain(`another command is changing ${dir}`);
+    });
+    expect(await run(["init", dir, "--url", URL_GIVEN])).toMatchObject({ code: 0 });
+  });
+
   test("prints commands that a shell takes as they are, whatever is in the path", async () => {
     const root = scratch();
     const dir = join(root, "it's $HOME & `co` (1)");
@@ -557,6 +570,24 @@ describe.skipIf(!built)("serve", () => {
     expect(server.err()).toContain("nobody can connect");
     expect(server.err()).toContain("tokens.json");
     await expect(call(server.origin, board, ALICE, "inbox", { board })).rejects.toMatchObject({ code: 401 });
+  });
+
+  test("waits for a command that is changing the setup, and starts with what it wrote", async () => {
+    const dir = scratch();
+    const { board } = ticket((await run(["init", dir, "--url", URL_GIVEN])).out);
+    const asked = performance.now();
+    await (await serve(dir)).end();
+    // Well past a normal start, and well before the command gives up.
+    const wait = Math.min(6_000, Math.max(2_000, 3 * (performance.now() - asked)));
+    let starting: ReturnType<typeof serve> | undefined;
+    await editing(setupPaths(dir), async () => {
+      starting = serve(dir);
+      const first = await Promise.race([starting.then(() => "listening", () => "gone"), Bun.sleep(wait).then(() => "waiting")]);
+      expect(first).toBe("waiting");
+      await listTokens(dir);
+    });
+    const server = await starting!;
+    expect((await call(server.origin, board, ALICE, "inbox", { board })).isError ?? false).toBe(false);
   });
 
   test("warns about an address other machines can reach", async () => {

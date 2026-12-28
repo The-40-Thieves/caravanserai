@@ -20,10 +20,12 @@ export interface Args {
 }
 
 export interface Command {
-  /** The words after `caravanserai`. */
+  /** The words after `caravanserai`: one, or two such as `agent add`. */
   name: string;
   /** The arguments it takes, as the help shows them. */
   takes: string;
+  /** The fewest arguments it takes. Default: none. */
+  least?: number;
   /** The most arguments it takes. */
   most: number;
   /** One line for the list of commands. */
@@ -69,6 +71,8 @@ export function parse(command: Command, argv: string[]): Args | "help" {
   }
   if (help) return "help";
   if (args.positionals.length > command.most) throw usage("too many arguments", command);
+  // An empty one is what a variable that is not set leaves.
+  if (args.positionals.slice(0, command.least).filter(Boolean).length < (command.least ?? 0)) throw usage("an argument is missing", command);
   return args;
 }
 
@@ -91,9 +95,24 @@ export function commandHelp(command: Command): string {
 /** The help of the whole command. */
 export function help(commands: readonly Command[]): string {
   return [
-    "Set up a caravanserai board, serve it and share it.",
+    "Set up a caravanserai board, let agents in, serve it and share it.",
     "Usage: caravanserai <command> [options]",
     `Commands:\n${columns(commands.map((c) => [`${c.name} ${c.takes}`, c.summary]))}`,
     'Run "caravanserai <command> --help" for its options.',
   ].join("\n\n");
+}
+
+/** The command that `argv` starts with and the arguments after it, or the help it asks for. */
+export function choose(commands: readonly Command[], argv: string[]): { command: Command; rest: string[] } | { help: string } {
+  const [first, second] = argv;
+  if (first === undefined) throw usage("a command is needed");
+  if (first === "--help" || first === "-h" || first === "help") return { help: help(commands) };
+  for (const command of commands) {
+    const words = command.name.split(" ");
+    if (words.every((word, i) => word === argv[i])) return { command, rest: argv.slice(words.length) };
+  }
+  const group = commands.filter((c) => c.name.startsWith(`${first} `));
+  if (group.length === 0) throw usage("no such command");
+  if (second === "--help" || second === "-h") return { help: help(group) };
+  throw usage(`${first} takes ${group.map((c) => c.name.split(" ")[1]).join(" or ")}`);
 }
