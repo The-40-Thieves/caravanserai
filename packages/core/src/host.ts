@@ -18,8 +18,8 @@
 // mode, so beside an old store that others can read, new ones are as open.
 //
 // Transports sit on top of this: the MCP tool surface (mcp.ts, THE-1923)
-// calls send/inbox/ack/ready/getCard/whoami, the A2A projection (a2a.ts, THE-1930)
-// calls cards, and the partyline wake stream (wake.ts, THE-1926) calls
+// calls send/inbox/ack/ready/getCard/listCards/whoami, the A2A projection
+// (a2a.ts, THE-1930) calls cards, and the partyline wake stream (wake.ts, THE-1926) calls
 // openWake/closeWake. Each board keeps its wake events in its
 // own store, written in the same transaction as the write that produced
 // them (the hub of hub.ts, shared with the Durable Object host), and sends
@@ -45,7 +45,7 @@ import { Core, type Signer, type SqlValue } from "./index";
 import { Metrics } from "./metrics";
 import { createSealKey, isSealKey, maxExportOf, openSeed, sealKeyOf, sealSeed } from "./seal";
 import type { Telemetry } from "./telemetry";
-import { envelopeBoard } from "./tools";
+import { type CardListQuery, envelopeBoard } from "./tools";
 import { ULID, ulid } from "./ulid";
 
 export { ulid } from "./ulid";
@@ -974,8 +974,8 @@ export class BoardHost {
   }
 
   /**
-   * Serve a federated `query` frame: `inbox`, `ack`, `ready`, `get_card` or
-   * `whoami` for `agent` on `board`, asked by machine `machine`, with the
+   * Serve a federated `query` frame: `inbox`, `ack`, `ready`, `get_card`,
+   * `list_cards` or `whoami` for `agent` on `board`, asked by machine `machine`, with the
    * tool's own arguments.
    * Peer policy runs first; each counts against the agent's read limit as
    * the MCP tools do, and so does a call for a tool this version does not
@@ -1022,6 +1022,12 @@ export class BoardHost {
    */
   getCard(board: string, agent: string, card: string): Promise<Json> {
     return this.#with(board, (o) => this.#limitRead(o, agent) ?? o.board.read({ op: "get_card", agent, card_id: card }));
+  }
+
+  /** One page of the cards `getCard` would show the agent, by ID. Counted against its read limit. */
+  listCards(board: string, agent: string, query: CardListQuery): Promise<Json> {
+    // `query` first, so that nothing in it can replace the agent or the operation.
+    return this.#with(board, (o) => this.#limitRead(o, agent) ?? o.board.read({ ...query, op: "list_cards", agent }));
   }
 
   /** The agent's ID, inbox position and own policy edges. Counted against its read limit. */

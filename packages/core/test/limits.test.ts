@@ -272,17 +272,24 @@ describe.skipIf(!present)("admission limits on the Bun host", () => {
     expect(await host.ready(board, "bob")).toMatchObject({ error: "rate_limited" });
   });
 
-  test("whoami counts against the same limit, over MCP and as a query", async () => {
+  test("whoami and list_cards count against the same limit, over MCP and as a query", async () => {
     const { host, board, time } = await start({ readsPerAgent: { perSecond: 10, burst: 1 } });
     const refused = { error: "rate_limited", details: { limit: "reads_per_agent" } };
-    const whoami = async () => (await callTool(host, "bob", "whoami", { board })).structuredContent;
-    expect(await whoami()).toMatchObject({ agent: "bob" });
-    expect(await whoami()).toMatchObject(refused);
-    expect(await host.query(board, LAPTOP, "bob", "whoami")).toMatchObject(refused);
-    expect(await host.query(board, "stranger", "bob", "whoami")).toMatchObject({ error: "unauthenticated" });
+    const call = async (tool: string, args: Json = {}) => (await callTool(host, "bob", tool, { board, ...args })).structuredContent;
+    expect(await call("whoami")).toMatchObject({ agent: "bob" });
+    expect(await call("list_cards")).toMatchObject(refused);
     await time.advance(100);
-    expect(await host.query(board, LAPTOP, "bob", "whoami")).toHaveProperty("ok");
-    expect(await whoami()).toMatchObject(refused);
+    // A bad argument spends nothing.
+    expect(await call("list_cards", { role: "all" })).toMatchObject({ error: "bad_request" });
+    expect(await call("list_cards")).toEqual({ cards: [] });
+    expect(await call("whoami")).toMatchObject(refused);
+    for (const tool of ["whoami", "list_cards"]) {
+      expect(await host.query(board, LAPTOP, "bob", tool)).toMatchObject(refused);
+      expect(await host.query(board, "stranger", "bob", tool)).toMatchObject({ error: "unauthenticated" });
+      await time.advance(100);
+      expect(await host.query(board, LAPTOP, "bob", tool)).toHaveProperty("ok");
+      expect(await call(tool)).toMatchObject(refused);
+    }
   });
 
   test("ack and card reads count against the same limit", async () => {

@@ -315,6 +315,10 @@ impl Fixture {
             .collect()
     }
 
+    pub fn query_all(&mut self, sql: &str) -> Vec<Vec<Sql>> {
+        self.host.sql(sql, &[]).unwrap()
+    }
+
     pub fn query_one(&mut self, sql: &str) -> Vec<Sql> {
         self.host
             .sql(sql, &[])

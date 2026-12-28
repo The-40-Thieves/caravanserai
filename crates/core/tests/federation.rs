@@ -1,6 +1,7 @@
 //! Federation (spec/v1.md section 12.5): frames and their receiver checks
 //! (section 16 item 18), peer policy on `forward` (item 19) and `query`
-//! frames for `inbox`, `ack`, `ready`, `get_card` and `whoami` (item 22).
+//! frames for `inbox`, `ack`, `ready`, `get_card`, `list_cards` and `whoami`
+//! (item 22).
 
 mod common;
 
@@ -275,6 +276,56 @@ fn whoami_crosses_as_a_query_and_its_largest_answer_fits_a_frame() {
     assert!(answer.len() <= MAX_FRAME_BYTES, "{} bytes", answer.len());
     let answer = check_frame(answer.as_bytes(), asker.key_id(), T0).unwrap();
     verify_reply(&answer, &f.key(), Some(QueryTool::Whoami)).unwrap();
+}
+
+#[test]
+fn list_cards_crosses_as_a_query_and_its_pages_fit_a_frame() {
+    let mut f = messaging();
+    let (home, asker) = (machine(1), machine(2));
+    f.host.peer_allow(asker.key_id(), B);
+    f.host.allow(B, "@board", "card.create");
+    // Each quote is one byte and two canonical ones.
+    let title = r#"\""#.repeat(100_000);
+    for id in ["T1", "T2"] {
+        f.send(
+            B,
+            &card_env(
+                &format!("create-{id}"),
+                "card.create",
+                &format!(r#"{{"id":"{id}"}}"#),
+                &format!(r#"{{"title":"{title}"}}"#),
+            ),
+        )
+        .receipt();
+    }
+    let mut ask = |args: &str| query(&mut f, asker.key_id(), B, QueryTool::ListCards, args);
+    let first = ask("{}").unwrap();
+    assert_eq!(text(get(&first, &["next"])), "T1");
+    let second = ask(r#"{"role":"owner","state":"submitted","after":"T1","limit":1}"#).unwrap();
+    assert_eq!(get(&second, &["next"]), &Value::Null);
+    for (bad, path) in [
+        (r#"{"role":5}"#, "role"),
+        (r#"{"role":"all"}"#, "role"),
+        (r#"{"state":null}"#, "state"),
+        (r#"{"state":"lost"}"#, "state"),
+        (r#"{"after":1}"#, "after"),
+        (r#"{"after":"not a card"}"#, "after"),
+        (r#"{"limit":"5"}"#, "limit"),
+        (r#"{"limit":0}"#, "limit"),
+        (r#"{"limit":201}"#, "limit"),
+        (r#"{"agent":"alice"}"#, "agent"),
+    ] {
+        let r = ask(bad).unwrap_err();
+        assert_eq!(r.code, "bad_request", "{bad}");
+        let path = Value::String(path.to_owned());
+        assert_eq!(r.details, [("path".to_owned(), path)], "{bad}");
+    }
+    for page in [first, second] {
+        let answer = answer_frame(&home, asker.key_id(), page);
+        assert!(answer.len() <= MAX_FRAME_BYTES, "{} bytes", answer.len());
+        let answer = check_frame(answer.as_bytes(), asker.key_id(), T0).unwrap();
+        verify_reply(&answer, &f.key(), Some(QueryTool::ListCards)).unwrap();
+    }
 }
 
 /// `moved`, then peer policy, then the tool: a machine that speaks for nobody
@@ -1099,7 +1150,9 @@ fn an_answer_has_the_shape_of_the_tool_that_was_asked() {
     )
     .unwrap();
     let whoami = query(&mut f, asker.key_id(), B, QueryTool::Whoami, "{}").unwrap();
+    let list = query(&mut f, asker.key_id(), B, QueryTool::ListCards, "{}").unwrap();
     let real = [
+        (QueryTool::ListCards, list),
         (QueryTool::GetCard, card),
         (QueryTool::Whoami, whoami),
         (QueryTool::Inbox, inbox),
@@ -1185,6 +1238,51 @@ fn a_ready_answer_stays_within_the_federation_limit() {
     let answer = answer_frame(&home, asker.key_id(), ready);
     assert!(answer.len() <= MAX_FRAME_BYTES, "{} bytes", answer.len());
     check_frame(answer.as_bytes(), asker.key_id(), T0).unwrap();
+}
+
+#[test]
+fn a_list_cards_answer_has_every_member_and_no_other() {
+    let f = messaging();
+    let (home, asker) = (machine(1), machine(2));
+    let key = f.key();
+    let check = |result: &str| {
+        let text = answer_frame(&home, asker.key_id(), parse(result));
+        let frame = check_frame(text.as_bytes(), asker.key_id(), T0).unwrap();
+        verify_reply(&frame, &key, Some(QueryTool::ListCards))
+    };
+    let full = r#"{"cards":[{"id":"T1","state":"input-required","generation":2,"title":"t","owner":"alice","reviewer":"carol","holder":"bob","awaiting":"review"}],"next":"T1"}"#;
+    check(full).unwrap();
+    for optional in [
+        r#","next":"T1""#,
+        r#","reviewer":"carol""#,
+        r#","holder":"bob""#,
+        r#","awaiting":"review""#,
+    ] {
+        check(&full.replace(optional, "")).unwrap();
+    }
+    for (from, to) in [
+        (r#""next":"T1""#, r#""next":"a b""#),
+        (r#""next":"T1""#, r#""next":null"#),
+        (r#""next":"T1""#, r#""more":true"#),
+        (r#""cards":["#, r#""list":["#),
+        (r#""id":"T1","#, ""),
+        (r#""state":"input-required","#, ""),
+        ("input-required", "paused"),
+        (r#""generation":2"#, r#""generation":0"#),
+        (r#""title":"t","#, ""),
+        (r#""title":"t""#, r#""title":1"#),
+        (r#""owner":"alice","#, ""),
+        (r#""holder":"bob""#, r#""holder":null"#),
+        (r#""awaiting":"review""#, r#""awaiting":"tea""#),
+        // What only get_card has.
+        (r#""title":"t""#, r#""title":"t","body":{}"#),
+        (r#""title":"t""#, r#""title":"t","lease_epoch":1"#),
+        (r#""title":"t""#, r#""title":"t","prerequisites":[]"#),
+    ] {
+        let bad = full.replace(from, to);
+        assert_ne!(bad, full, "{from}");
+        assert_eq!(check(&bad).unwrap_err().check, 8, "{bad}");
+    }
 }
 
 #[test]

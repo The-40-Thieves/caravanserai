@@ -626,7 +626,7 @@ async fn conformance_22_inbox_ack_ready_and_get_card_through_query_frames_end_to
 /// server says, `complete` included; and a policy that cannot list its edges
 /// fails that one call (section 11).
 #[tokio::test]
-async fn conformance_22_whoami_through_the_daemon_is_the_homes_own_answer() {
+async fn conformance_22_the_reads_through_the_daemon_are_the_homes_own_answers() {
     use caravanserai_daemon::federation::mcp::{IrohMcp, LocalMcp};
     if !ready() {
         return;
@@ -668,22 +668,33 @@ async fn conformance_22_whoami_through_the_daemon_is_the_homes_own_answer() {
         })
     );
     assert_eq!(who, direct("whoami", board.clone()).await);
+    let ready = json!({ "board": n.host.board, "role": "ready", "limit": 1 });
+    let list = ask(&bob, "list_cards", ready.clone()).await;
+    assert_eq!(
+        list,
+        json!({"cards": [{
+            "id": "T1", "state": "submitted", "generation": 1, "title": "T1", "owner": "bob",
+        }]})
+    );
+    assert_eq!(list, direct("list_cards", ready).await);
 
     // A machine that does not speak for bob, and a board that is gone.
     let stranger = session(&n.stranger, &n.host.board, "bob");
-    let denied = ask(&stranger, "whoami", board.clone()).await;
-    assert_eq!(denied["error"], "unauthenticated", "{denied}");
-    let gone = session(&n.client, &n.host.moved, "bob");
-    let gone = ask(&gone, "whoami", json!({ "board": n.host.moved })).await;
-    assert_eq!(gone["error"], "moved", "{gone}");
+    let elsewhere = session(&n.client, &n.host.moved, "bob");
+    for name in ["whoami", "list_cards"] {
+        let denied = ask(&stranger, name, board.clone()).await;
+        assert_eq!(denied["error"], "unauthenticated", "{denied}");
+        let gone = ask(&elsewhere, name, json!({ "board": n.host.moved })).await;
+        assert_eq!(gone["error"], "moved", "{gone}");
+    }
 
     // The policy throws when it is asked for alice's edges.
     let alice = session(&n.client, &n.host.board, "alice");
     let failed = ask(&alice, "whoami", board.clone()).await;
     assert_eq!(failed["error"], "home_unreachable", "{failed}");
     assert_eq!(failed["details"]["retry"], "same");
-    let ready = ask(&alice, "ready", board).await;
-    assert_eq!(ready, json!({"cards": []}));
+    let list = ask(&alice, "list_cards", board).await;
+    assert_eq!(list, json!({"cards": []}));
 }
 
 /// A home without a read tool says so, to a machine peer policy allows only

@@ -42,9 +42,10 @@ board's state is in its store.
 | `ack` | `agent`, `epoch`, `through` | `{epoch, cursor}` |
 | `ready` | `agent`, optional `limit` | ready cards |
 | `get_card` | `agent`, `card_id` | the whole card |
+| `list_cards` | `agent`, optional `role`, `state`, `after`, `limit`; one of the wrong type is a `bad_request` | `{cards, next}`, `next` only when more cards follow |
 | `whoami` | `agent` | `{agent, board, inbox, edges, complete}` |
 | `forward` | `machine` (the asking machine's key_id), `agent`, `envelope` (raw JSON text) | as `send` |
-| `query` | `machine`, `agent`, `tool` (`inbox`, `ack`, `ready`, `get_card` or `whoami`; any other is a `bad_request`, after peer policy), optional `args` object | what the tool returns |
+| `query` | `machine`, `agent`, `tool` (`inbox`, `ack`, `ready`, `get_card`, `list_cards` or `whoami`; any other is a `bad_request`, after peer policy), optional `args` object | what the tool returns |
 
 `forward` and `query` serve a federation frame (section 12.5) the home
 machine's daemon has already checked. Peer policy (the `peer` host request)

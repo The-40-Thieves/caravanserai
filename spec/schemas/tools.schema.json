@@ -548,6 +548,97 @@
         }
       }
     },
+    "list_cards_input": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "board"
+      ],
+      "properties": {
+        "board": {
+          "$ref": "common.schema.json#/$defs/board_id",
+          "description": "The board's ID. The server's instructions give it when this endpoint serves one board."
+        },
+        "role": {
+          "description": "Only cards you own, review, hold, or may claim now.",
+          "enum": [
+            "owner",
+            "reviewer",
+            "holder",
+            "ready"
+          ]
+        },
+        "state": {
+          "$ref": "common.schema.json#/$defs/card_state",
+          "description": "Only cards in this state."
+        },
+        "after": {
+          "$ref": "common.schema.json#/$defs/card_id",
+          "description": "The `next` of the page before."
+        },
+        "limit": {
+          "description": "The most to return. Left out, it is 50.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200
+        }
+      }
+    },
+    "list_cards_output": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cards"
+      ],
+      "properties": {
+        "cards": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "state",
+              "generation",
+              "title",
+              "owner"
+            ],
+            "properties": {
+              "id": {
+                "$ref": "common.schema.json#/$defs/card_id"
+              },
+              "state": {
+                "$ref": "common.schema.json#/$defs/card_state"
+              },
+              "generation": {
+                "$ref": "common.schema.json#/$defs/seq"
+              },
+              "title": {
+                "type": "string"
+              },
+              "owner": {
+                "$ref": "common.schema.json#/$defs/agent_id"
+              },
+              "reviewer": {
+                "$ref": "common.schema.json#/$defs/agent_id"
+              },
+              "holder": {
+                "$ref": "common.schema.json#/$defs/agent_id"
+              },
+              "awaiting": {
+                "enum": [
+                  "input",
+                  "review"
+                ]
+              }
+            }
+          }
+        },
+        "next": {
+          "$ref": "common.schema.json#/$defs/card_id"
+        }
+      }
+    },
     "claim_input": {
       "type": "object",
       "additionalProperties": false,

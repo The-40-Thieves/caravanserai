@@ -39,16 +39,16 @@ mod write;
 
 pub use caravanserai_jcs as jcs;
 pub use envelope::{
-    BOARD, Envelope, Kind, is_agent_id, is_board_id, is_home_locator, is_id, is_key_id,
-    locator_names_board, parse_envelope,
+    BOARD, Envelope, Kind, is_agent_id, is_board_id, is_card_state, is_home_locator, is_id,
+    is_key_id, locator_names_board, parse_envelope,
 };
 pub use error::Refusal;
 pub use home::{EXPORT_DOMAIN, HOME_DOMAIN};
 pub use json::{Obj, hash, obj};
 pub use locate::{HomeChoice, HomeRecord, TICKET_PREFIX, Ticket, choose_home, verify_home_record};
 pub use read::{
-    Ack, CARD_BYTES, CardQuery, CardView, Cards, FullCard, Inbox, InboxItem, PartyView, ReadyCard,
-    Whoami, ready_value,
+    Ack, CARD_BYTES, CardList, CardListQuery, CardQuery, CardView, Cards, FullCard, Inbox,
+    InboxItem, ListedCard, PartyView, ReadyCard, Whoami, is_card_role, ready_value,
 };
 pub use receipt::{
     Ed25519Signer, HostSigner, RECEIPT_DOMAIN, Signer, b64url, b64url_decode, verify_chain,

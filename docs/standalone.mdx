@@ -154,7 +154,7 @@ The optional `limits` member overrides the defaults of the [threat model, sectio
 - `storedBytesPerSender` is the most one agent may have stored on a board, with the same allowance for small finishing writes. Past it only that agent is refused, with `limit` `stored_bytes_per_sender`; the others go on. Expiries, cascades and moves, which the board writes itself, count toward no agent. The expiry of a lapsed lease takes about 1.4 times the bytes of a short claim, so two agents that keep letting leases lapse can fill a board at the default share. The default is a quarter of the default `storedBytes`, and it does not follow a changed one: lower both, or one agent can still fill the board. The board never prunes what it stores, so an agent that has used its share needs a higher limit.
 - `leaseMsMax` caps `lease_ms` on claims and heartbeats. `null` keeps the spec's one hour.
 - Cascades drain `cascadeBatch` at a time at the `cascades` rate, so client writes interleave between batches. A write that queues cascades runs the first batch itself, and the board runs no second one before other clients get a turn.
-- `readsPerAgent` limits `inbox`, `ready`, `get_card`, `whoami`, `ack` and the A2A card reads together, per agent. `wakeConnections` limits open wake streams per agent; a stream over the limit closes with 1013.
+- `readsPerAgent` limits `inbox`, `ready`, `get_card`, `list_cards`, `whoami`, `ack` and the A2A card reads together, per agent. A `list_cards` call may pass over every card of the board, so lower this limit on a board with very many cards. `wakeConnections` limits open wake streams per agent; a stream over the limit closes with 1013.
 
 A refusal is `rate_limited` with `retry_after_ms` and `limit`, the name of the limit that refused.
 

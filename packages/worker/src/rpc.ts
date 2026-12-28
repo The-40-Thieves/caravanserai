@@ -1,6 +1,8 @@
 // The RPC surface of a board object, as the Worker and deployments call it.
 // Its own module, with no Workers-only imports, so Bun-side code can use it.
 
+import type { CardListQuery } from "@caravanserai/core/tools";
+
 type Json = Record<string, unknown>;
 
 export interface BoardRpc {
@@ -11,6 +13,8 @@ export interface BoardRpc {
   ready(agent: string, limit?: number): Promise<Json>;
   /** One whole card, if `agent` may see it, else `unknown_card`. */
   getCard(agent: string, card: string): Promise<Json>;
+  /** One page of the cards `getCard` would show `agent`, by ID. */
+  listCards(agent: string, query: CardListQuery): Promise<Json>;
   /** The agent's ID, inbox position and own policy edges. */
   whoami(agent: string): Promise<Json>;
   /**

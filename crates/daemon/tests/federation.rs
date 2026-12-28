@@ -388,6 +388,14 @@ fn the_card() -> Value {
     })
 }
 
+fn the_list() -> Value {
+    json!({
+        "cards": [{"id": "T1", "state": "working", "generation": 2, "title": "t",
+                   "owner": "alice", "holder": "bob"}],
+        "next": "T1",
+    })
+}
+
 fn the_whoami() -> Value {
     json!({
         "agent": "bob", "board": BOARD, "inbox": {"cursor": 1, "waiting": 2},
@@ -404,6 +412,7 @@ fn host_answer(request: &Value) -> Value {
             json!({"error": "wrong_board", "message": "not here", "status": 400})
         }
         Some("query") if request["tool"] == "get_card" => json!({"ok": the_card()}),
+        Some("query") if request["tool"] == "list_cards" => json!({"ok": the_list()}),
         Some("query") if request["tool"] == "whoami" => json!({"ok": the_whoami()}),
         Some("query") => json!({"ok": {"epoch": EPOCH, "cursor": 0, "items": []}}),
         Some("forward") => {
@@ -887,6 +896,7 @@ async fn an_acp_session_reaches_an_iroh_home_through_the_proxy() {
             "ack",
             "ready",
             "get_card",
+            "list_cards",
             "claim",
             "heartbeat",
             "transition",
@@ -934,6 +944,70 @@ async fn an_acp_session_reaches_an_iroh_home_through_the_proxy() {
         let result = &bad.unwrap()["result"];
         assert_eq!(result["structuredContent"]["error"], "bad_request");
     }
+
+    // And list_cards, with the arguments it was given and no others.
+    let args =
+        json!({"board": BOARD, "role": "holder", "state": "working", "after": "T0", "limit": 1});
+    let (_, list) = rpc(&url, &auth, call(10, "list_cards", args)).await;
+    let result = &list.unwrap()["result"];
+    assert_eq!(result["structuredContent"], the_list());
+    assert_ne!(result["isError"], true);
+    {
+        let calls = host.calls.lock().unwrap();
+        let last = calls.last().unwrap();
+        assert_eq!(last["tool"], "list_cards");
+        assert_eq!(
+            last["args"],
+            json!({"role": "holder", "state": "working", "after": "T0", "limit": 1})
+        );
+    }
+    // A bad one is refused before the home and the board, first the limit.
+    let calls = host.calls.lock().unwrap().len();
+    for (path, message, args) in [
+        (
+            "limit",
+            "limit must be an integer from 1 to 200",
+            json!({"limit": 201, "role": 5}),
+        ),
+        (
+            "role",
+            "role must be owner, reviewer, holder or ready",
+            json!({"role": "all", "state": "lost"}),
+        ),
+        (
+            "role",
+            "role must be owner, reviewer, holder or ready",
+            json!({"role": 5}),
+        ),
+        (
+            "state",
+            "state must be a card state",
+            json!({"state": null, "after": 1}),
+        ),
+        (
+            "after",
+            "after is not a card ID",
+            json!({"after": "x".repeat(400_000)}),
+        ),
+        (
+            "card_id",
+            "unknown argument card_id",
+            json!({"card_id": "T1"}),
+        ),
+    ] {
+        for board in [BOARD, "01JF3Q2Z8X5V7W9Y0A1B2C3D4F"] {
+            let mut args = args.clone();
+            args["board"] = json!(board);
+            let (_, bad) = rpc(&url, &auth, call(11, "list_cards", args)).await;
+            let refusal = &bad.unwrap()["result"]["structuredContent"];
+            assert_eq!(
+                refusal,
+                &json!({"error": "bad_request", "message": message,
+                        "details": {"path": path, "retry": "changed"}})
+            );
+        }
+    }
+    assert_eq!(host.calls.lock().unwrap().len(), calls);
 
     // And whoami, which names no agent but the caller.
     let args = json!({"board": BOARD});
@@ -1085,7 +1159,7 @@ async fn an_acp_session_reaches_an_iroh_home_through_the_proxy() {
 /// A host that has every tool but these.
 fn older_host(request: &Value) -> Value {
     match request["tool"].as_str() {
-        Some("get_card" | "whoami" | "later_tool") => {
+        Some("get_card" | "list_cards" | "whoami" | "later_tool") => {
             json!({"error": "bad_request", "message": "no such tool", "details": {"path": "tool"}, "status": 400})
         }
         _ => host_answer(request),
@@ -1116,6 +1190,7 @@ async fn an_agent_is_told_when_the_home_does_not_have_a_tool() {
     ));
     for (tool, args) in [
         ("get_card", json!({"board": BOARD, "card_id": "T1"})),
+        ("list_cards", json!({"board": BOARD, "role": "ready"})),
         ("whoami", json!({"board": BOARD})),
     ] {
         let said = mcp.message(call(1, tool, args)).await.unwrap();

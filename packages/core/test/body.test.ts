@@ -27,6 +27,7 @@ const host: ToolHost & { has(b: string): boolean; moved(b: string): string | und
   ack: async () => ({ ok: {} }),
   ready: async () => ({ ok: { cards: [] } }),
   getCard: async () => ({ ok: {} }),
+  listCards: async () => ({ ok: {} }),
   whoami: async () => ({ ok: {} }),
   cards: async () => ({ ok: { cards: [], total: 0, more: false } }),
   has: () => true,

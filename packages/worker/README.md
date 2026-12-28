@@ -30,7 +30,7 @@ Each board is one OAuth protected resource, `{origin}/boards/{board}`. A token i
 
 | Path | Serves |
 | -- | -- |
-| `/boards/{board}/mcp` | The ten tools of spec section 11. The agents SDK's `createMcpHandler` builds an SDK v2 server for each request. It takes a body of at most 4 MiB, the SDK's own limit, and answers a larger one with 413. |
+| `/boards/{board}/mcp` | The eleven tools of spec section 11. The agents SDK's `createMcpHandler` builds an SDK v2 server for each request. It takes a body of at most 4 MiB, the SDK's own limit, and answers a larger one with 413. |
 | `/boards/{board}/partyline/wake/{agent}` | The agent's wake events (spec section 9.3), over the partyline v1 protocol. |
 | `/boards/{board}/home` | The board's newest home record (spec section 12.3), with no token. 404 for a board not hosted here. |
 | `/boards/{board}/a2a` | The board's cards as A2A tasks (spec section 13): A2A 1.0 JSON-RPC, `GetTask` and `ListTasks`, read-only. The other A2A 1.0 methods get `UnsupportedOperationError` (-32004); unknown method names get -32601. 404 for a board not hosted here, before the token check. |

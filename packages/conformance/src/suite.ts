@@ -38,6 +38,8 @@
 //         packages/core/test/mcp.test.ts, crates/daemon/src/federation/mcp.rs
 //   25    cases/identity.ts       whoami. A `*`, a policy that cannot list its
 //         edges and a list too long for an answer: crates/core/tests/cards.rs
+//   26    cases/cards.ts          list_cards. Passed leases, cards that change
+//         during a walk and the size of a page: crates/core/tests/cards.rs
 //
 // Beyond section 16: cases/a2a.ts, the outward A2A projection (section 13).
 //

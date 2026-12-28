@@ -3,7 +3,7 @@
 // one board (its audience), checked by workers-oauth-provider's
 // OAuthResourceServer before anything else runs. Under the resource:
 //
-//   /boards/{board}/mcp                   the ten tools (MCP, Streamable HTTP)
+//   /boards/{board}/mcp                   the eleven tools (MCP, Streamable HTTP)
 //   /boards/{board}/partyline/wake/{agent} the agent's wake events (partyline v1)
 //   /boards/{board}/a2a                   cards as A2A tasks (JSON-RPC, read-only)
 //

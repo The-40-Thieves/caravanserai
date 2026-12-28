@@ -92,6 +92,7 @@ describe.skipIf(!present)("a token accepted for one board", () => {
     ["inbox", { board }],
     ["ready", { board }],
     ["get_card", { board, card_id: "C1" }],
+    ["list_cards", { board }],
     ["whoami", { board }],
     ["ack", { board, epoch, through: 1 }],
     ["claim", { board, message_id: "k", card_id: "C1", generation: 1 }],

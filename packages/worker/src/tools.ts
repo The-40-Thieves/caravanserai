@@ -19,7 +19,7 @@ function wrongBoard(board: string): Json {
  */
 export function boardTools(
   board: string,
-  stub: Pick<BoardRpc, "send" | "inbox" | "ack" | "ready" | "getCard" | "whoami">,
+  stub: Pick<BoardRpc, "send" | "inbox" | "ack" | "ready" | "getCard" | "listCards" | "whoami">,
   onError: (error: unknown) => void,
 ): ToolHost {
   const rpc = async (call: () => Promise<Json>): Promise<Json> => {
@@ -36,6 +36,7 @@ export function boardTools(
     ack: async (b, agent, epoch, through) => (b === board ? rpc(() => stub.ack(agent, epoch, through)) : wrongBoard(b)),
     ready: async (b, agent, limit) => (b === board ? rpc(() => stub.ready(agent, limit)) : wrongBoard(b)),
     getCard: async (b, agent, card) => (b === board ? rpc(() => stub.getCard(agent, card)) : wrongBoard(b)),
+    listCards: async (b, agent, query) => (b === board ? rpc(() => stub.listCards(agent, query)) : wrongBoard(b)),
     whoami: async (b, agent) => (b === board ? rpc(() => stub.whoami(agent)) : wrongBoard(b)),
   };
 }

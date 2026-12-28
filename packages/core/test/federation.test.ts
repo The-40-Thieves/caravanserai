@@ -103,7 +103,7 @@ describe.skipIf(!present)("federation at the Bun host", () => {
     expect(calls).toEqual([]);
   });
 
-  test("query answers inbox, ack, ready, get_card and whoami for an allowed machine", async () => {
+  test("query answers inbox, ack, ready, get_card, list_cards and whoami for an allowed machine", async () => {
     const host = await start();
     const { board } = await host.create();
     await host.forward(LAPTOP, "alice", env(board, "m1"));
@@ -117,6 +117,10 @@ describe.skipIf(!present)("federation at the Bun host", () => {
     expect(await host.query(board, LAPTOP, "bob", "get_card", { card_id: "T1" })).toMatchObject({ error: "unknown_card", status: 404 });
     expect(await host.query(board, LAPTOP, "bob", "get_card")).toMatchObject({ error: "bad_request", details: { path: "card_id" } });
     expect(await host.query(board, LAPTOP, "bob", "get_card", { card_id: "T1", board })).toMatchObject({ error: "bad_request" });
+    expect(await host.query(board, LAPTOP, "bob", "list_cards", { role: "holder" })).toEqual({ ok: { cards: [] } });
+    for (const [path, value] of [["role", 5], ["state", null], ["after", 1], ["limit", "5"], ["agent", "alice"]] as const) {
+      expect(await host.query(board, LAPTOP, "bob", "list_cards", { [path]: value })).toMatchObject({ error: "bad_request", details: { path } });
+    }
     expect(await host.query(board, LAPTOP, "bob", "whoami")).toEqual({ ok: { agent: "bob", board, inbox: { cursor: 1, waiting: 0 }, edges: [], complete: false } });
     expect(await host.query(board, LAPTOP, "bob", "whoami", { agent: "alice" })).toMatchObject({ error: "bad_request", details: { path: "agent" } });
     expect(await host.query(board, LAPTOP, "bob", "inbox", { nope: 1 })).toMatchObject({ error: "bad_request" });

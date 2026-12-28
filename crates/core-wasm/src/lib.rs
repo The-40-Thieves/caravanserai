@@ -20,9 +20,9 @@
 
 use caravanserai_core::jcs::{self, Value};
 use caravanserai_core::{
-    Admission, Approval, Board, CardQuery, Cascade, Committed, Ed25519Signer, Edge, EdgeList,
-    Error, Host, HostError, HostSigner, Limited, Refusal, Sent, Signer, Sql, b64url, b64url_decode,
-    parse_envelope, ready_value,
+    Admission, Approval, Board, CardListQuery, CardQuery, Cascade, Committed, Ed25519Signer, Edge,
+    EdgeList, Error, Host, HostError, HostSigner, Limited, Refusal, Sent, Signer, Sql, b64url,
+    b64url_decode, parse_envelope, ready_value,
 };
 use std::cell::RefCell;
 
@@ -502,6 +502,9 @@ pub fn dispatch(host: &mut dyn Host, request: &str) -> String {
             "get_card" => board
                 .get_card(host, agent, field_str(&req, "card_id").unwrap_or_default())
                 .and_then(|c| c.to_value()),
+            "list_cards" => CardListQuery::from_args(&req)
+                .and_then(|query| board.list_cards(host, agent, query))
+                .map(|c| c.to_value()),
             "whoami" => board.whoami(host, agent).map(|w| w.to_value()),
             "cards" => board
                 .cards(

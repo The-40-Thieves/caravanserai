@@ -205,6 +205,7 @@ export default function (driver: () => HostDriver): void {
         ["inbox", { board: b.board }],
         ["ready", { board: b.board }],
         ["get_card", { board: b.board, card_id: "C1" }],
+        ["list_cards", { board: b.board }],
         ["whoami", { board: b.board }],
         ["ack", { board: b.board, epoch: waiting.epoch, through: waiting.items[0].dseq }],
       ] as const) {
