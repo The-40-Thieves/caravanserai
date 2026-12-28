@@ -31,7 +31,7 @@ export const endedOf = (agent: string, tokens: readonly StaticToken[]): number[]
 /**
  * The boards that a token is for: those `asked` for, or the only one. Throws
  * when one of them cannot take a token, or when nobody can tell which is the
- * only one. It also throws when one is not at `origin`, the address in
+ * only one. It also throws when one is not signed for `origin`, the address in
  * server.json: the client would send the token to whoever is there.
  */
 function boardsFor(paths: SetupPaths, asked: string[] | undefined, origin: string | undefined): string[] {
@@ -52,12 +52,12 @@ function boardsFor(paths: SetupPaths, asked: string[] | undefined, origin: strin
       throw new CliError(`board ${place.board} has an iroh: home, where agents have no token. Name their machine in the "peers" of board.json instead: https://docs.the40thieves.dev/caravanserai/standalone#peers`);
     }
   }
-  // One that has signed no address yet gets it at the next start of serve, which is refused when any board is signed for another, or may be.
+  // Without an address serve starts only when no board has signed one.
+  for (const place of origin === undefined ? live : chosen) checkPlace(paths, place, origin);
+  // Only what a board has signed proves its address. A server that was started before the url was put in server.json is somewhere else.
   const unsigned = chosen.find(({ record }) => !record);
-  for (const place of unsigned ? live : chosen) checkPlace(paths, place, origin);
-  const [unknown] = failed;
-  if (unsigned && unknown && origin !== undefined) {
-    throw new CliError(`board ${unsigned.board} has signed no address yet, and board ${unknown[0]} cannot be read (${unknown[1]}), so nobody can tell whether ${origin} is right. Start serve first: it settles this, or says what to repair`);
+  if (unsigned && origin !== undefined) {
+    throw new CliError(`${paths.settings} has the url ${origin}, but board ${unsigned.board} is not signed for it yet, so nothing was changed. serve does that when it starts, and it is permanent. Start it, or restart it if it is running, and then run this again`);
   }
   return asked ?? chosen.map(({ board }) => board);
 }
@@ -79,7 +79,7 @@ const TWO_BOARDS = "https://docs.the40thieves.dev/caravanserai/connect#two-board
 
 /** Where `serve` listens unless it is told otherwise, and what to say of that address. Another program on this machine may have the port. */
 const DEFAULT_ORIGIN = `http://${DEFAULT_HOST}:${DEFAULT_PORT}`;
-const LOCAL = `the board has no public address. ${DEFAULT_ORIGIN} is where serve listens by default, for clients on this machine alone. If serve says another address when it starts, put that one in its place, or the client sends the token to whatever listens on this one`;
+const LOCAL = `the board has no public address, so this is for a client on this machine alone. ${DEFAULT_ORIGIN} is where serve listens by default. If serve says another port when it starts, or another loopback address such as [::1], put that in its place, or the client sends the token to whatever listens on this one. A client on another machine needs a board with a public https address`;
 
 /**
  * Say how the agent's client connects: the whole setup of `client`, or where

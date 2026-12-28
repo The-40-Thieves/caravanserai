@@ -19,6 +19,7 @@ import { editing } from "../src/edit";
 import { writeInForce } from "../src/in-force";
 import { COMMANDS } from "../src/main";
 import { PROGRAM, quote } from "../src/output";
+import { signRecords } from "../src/server";
 import { setupPaths } from "../src/setup";
 import { NODE } from "./node";
 import { becomes, built, cleanUp, home, type Result, run, scratch, serve, shown } from "./run";
@@ -50,6 +51,9 @@ async function withHost(dir: string, task: (host: BoardHost) => Promise<unknown>
     await host.close();
   }
 }
+
+/** Sign every board of a directory for the address in its server.json, as serve does when it starts. */
+const signBoards = (dir: string) => withHost(dir, (host) => signRecords(host, URL_GIVEN), (board) => `${URL_GIVEN}/boards/${board}`);
 
 /** Open the wake stream of `agent`, and wait for its first message. `code` is what it was closed with. */
 async function wakeStream(origin: string, board: string, agent: string, token: string): Promise<{ code(): number | undefined; close(): void }> {
@@ -1381,6 +1385,7 @@ describe.skipIf(!built)("agent add", () => {
     expect(tokensOf(dir)).toEqual([]);
 
     expect(await run(["agent", "add", "alice", dir, "--board", first])).toMatchObject({ code: 0 });
+    await signBoards(dir);
     // The first token's file is in the way, and the error says what a second one needs.
     const inTheWay = await run(["agent", "add", "alice", dir, "--board", second]);
     expectLines(inTheWay, 1);
@@ -1457,6 +1462,7 @@ describe.skipIf(!built)("agent add", () => {
       expect(tokensOf(moved)).toEqual([]);
     }
     // A board that is named twice counts once.
+    await signBoards(moved);
     expect(await run(["agent", "add", "carol", moved, "--board", `${live},${live}`])).toMatchObject({ code: 0 });
     expect(tokensOf(moved)).toMatchObject([{ agent: "carol", boards: [live] }]);
   });
@@ -1665,7 +1671,7 @@ describe.skipIf(!built)("agent add, for the agent's client", () => {
     const dir = scratch();
     await run(["init", dir]);
     const url = `http://127.0.0.1:8787/boards/${boardIn(dir)}/mcp`;
-    const local = "caravanserai: the board has no public address. http://127.0.0.1:8787 is where serve listens by default, for clients on this machine alone. If serve says another address when it starts, put that one in its place, or the client sends the token to whatever listens on this one\n";
+    const local = "caravanserai: the board has no public address, so this is for a client on this machine alone. http://127.0.0.1:8787 is where serve listens by default. If serve says another port when it starts, or another loopback address such as [::1], put that in its place, or the client sends the token to whatever listens on this one. A client on another machine needs a board with a public https address\n";
     const added = await run(["agent", "add", "carol", dir]);
     expect(added.err).toContain(`its client connects to ${url}. The setup of each client: ${CONNECT}\n${local}`);
     const named = await run(["agent", "add", "dave", dir, "--client", "gemini-cli"]);
@@ -1719,7 +1725,8 @@ describe.skipIf(!built)("agent add, for the agent's client", () => {
     await run(["init", dir, "--url", URL_GIVEN]);
     const first = boardIn(dir);
     let second = "";
-    await withHost(dir, async (host) => (second = (await host.create()).board), (board) => `${URL_GIVEN}/boards/${board}`);
+    await withHost(dir, async (host) => (second = (await host.create()).board));
+    await signBoards(dir);
     const other = `caravanserai: the token is also for board ${first}. Give it an entry with a name of its own, and this URL: ${URL_GIVEN}/boards/${first}/mcp\n`;
     // In the order that --board has them, which is not that of their IDs.
     const added = await run(["agent", "add", "carol", dir, "--board", `${second},${first}`, "--client", "claude-code"]);
@@ -1762,35 +1769,43 @@ describe.skipIf(!built)("agent add, for the agent's client", () => {
     expect(JSON.parse(pasted(added.err)[0]!).mcpServers.caravanserai.url).toBe(`${URL_GIVEN}/boards/${board}/mcp`);
   });
 
-  test("makes no token for a board that has signed nothing while another one shows that the address is wrong", async () => {
+  test("makes no token for an address that the board has not signed yet, until serve has started with it", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    const board = boardIn(dir);
+    const settings = join(dir, "server.json");
+    const before = both(dir);
+    const add = () => run(["agent", "add", "carol", dir]);
+    // It keeps running without the address, and would confirm the token.
+    const old = await serve(dir);
+    writeFileSync(settings, JSON.stringify({ url: URL_GIVEN }));
+    const refused = await add();
+    expectLines(refused, 1);
+    expect(refused).toMatchObject({ out: "" });
+    expect(refused.err).toContain(`${settings} has the url ${URL_GIVEN}, but board ${board} is not signed for it yet, so nothing was changed. `);
+    expect(both(dir)).toEqual(before);
+    expect(existsSync(tokenFile("carol"))).toBe(false);
+    await old.end();
+    await serve(dir);
+    const added = await add();
+    expect(added, added.err).toMatchObject({ code: 0 });
+    expect(added.err).toContain(`its client connects to ${URL_GIVEN}/boards/${board}/mcp. `);
+  });
+
+  test("makes no token for a board without an address while another board has signed one", async () => {
     const dir = scratch();
     await run(["init", dir, "--url", URL_GIVEN]);
     const signed = boardIn(dir);
     let unsigned = "";
     await withHost(dir, async (host) => (unsigned = (await host.create()).board));
-    const add = () => run(["agent", "add", "carol", dir, "--board", unsigned]);
-    for (const text of ['{ "url": "https://other.example.com" }', "{}"]) {
-      writeFileSync(join(dir, "server.json"), text);
-      const before = both(dir);
-      const refused = await add();
-      expectLines(refused, 1);
-      expect(refused).toMatchObject({ out: "" });
-      expect(refused.err).toContain(`board ${signed} is signed for ${URL_GIVEN}`);
-      expect(both(dir)).toEqual(before);
-      expect(existsSync(tokenFile("carol"))).toBe(false);
-    }
-    writeFileSync(join(dir, "server.json"), JSON.stringify({ url: URL_GIVEN }));
-    // One that cannot be read may be signed for another address.
-    const unread = join(dir, "boards", "01JF3Q2Z8X5V7W9Y0A1B2C3D4E.sqlite");
-    writeFileSync(unread, "not a store");
-    const refused = await add();
+    writeFileSync(join(dir, "server.json"), "{}");
+    const before = both(dir);
+    const refused = await run(["agent", "add", "carol", dir, "--board", unsigned]);
     expectLines(refused, 1);
-    expect(refused.err).toContain(`board ${unsigned} has signed no address yet, and board 01JF3Q2Z8X5V7W9Y0A1B2C3D4E cannot be read (`);
+    expect(refused).toMatchObject({ out: "" });
+    expect(refused.err).toContain(`server.json has no url, but board ${signed} is signed for ${URL_GIVEN}. `);
+    expect(both(dir)).toEqual(before);
     expect(existsSync(tokenFile("carol"))).toBe(false);
-    rmSync(unread);
-    const added = await add();
-    expect(added, added.err).toMatchObject({ code: 0 });
-    expect(added.err).toContain(`its client connects to ${URL_GIVEN}/boards/${unsigned}/mcp. `);
   });
 
   test("changes nothing when server.json has a mistake or is missing", async () => {
