@@ -109,29 +109,15 @@
             },
             "payload": {
               "type": "object",
-              "description": "What the kind takes. A card kind takes only the members listed, any other kind any members."
-            }
-          },
-          "anyOf": [
-            {
-              "type": "object",
-              "properties": {
-                "kind": {
-                  "enum": [
-                    "message",
-                    "assign",
-                    "progress"
-                  ]
-                }
-              }
-            },
-            {
-              "type": "object",
-              "properties": {
-                "kind": {
-                  "const": "result"
+              "description": "What the kind takes. The card kinds take only the members listed.",
+              "anyOf": [
+                {
+                  "type": "object",
+                  "description": "`message`, `assign`, `progress`: any members."
                 },
-                "payload": {
+                {
+                  "type": "object",
+                  "description": "`result`: also any other members.",
                   "required": [
                     "status"
                   ],
@@ -141,16 +127,10 @@
                       "description": "How the work ended."
                     }
                   }
-                }
-              }
-            },
-            {
-              "type": "object",
-              "properties": {
-                "kind": {
-                  "const": "cancel"
                 },
-                "payload": {
+                {
+                  "type": "object",
+                  "description": "`cancel`: also any other members.",
                   "required": [
                     "target"
                   ],
@@ -160,16 +140,10 @@
                       "description": "The `message_id` of the `assign` to call off."
                     }
                   }
-                }
-              }
-            },
-            {
-              "type": "object",
-              "properties": {
-                "kind": {
-                  "const": "card.create"
                 },
-                "payload": {
+                {
+                  "type": "object",
+                  "description": "`card.create`: only these members. Put anything else in `body`.",
                   "required": [
                     "title"
                   ],
@@ -180,7 +154,7 @@
                     },
                     "body": {
                       "type": "object",
-                      "description": "The details, and anything else: any members."
+                      "description": "The details: any members."
                     },
                     "owner": {
                       "$ref": "common.schema.json#/$defs/agent_id",
@@ -212,16 +186,10 @@
                       }
                     }
                   }
-                }
-              }
-            },
-            {
-              "type": "object",
-              "properties": {
-                "kind": {
-                  "const": "card.handoff"
                 },
-                "payload": {
+                {
+                  "type": "object",
+                  "description": "`card.handoff`.",
                   "required": [
                     "to"
                   ],
@@ -231,35 +199,20 @@
                       "description": "The agent that becomes the card's owner."
                     }
                   }
-                }
-              }
-            },
-            {
-              "type": "object",
-              "properties": {
-                "kind": {
-                  "enum": [
-                    "card.claim",
-                    "card.heartbeat"
-                  ]
                 },
-                "payload": {
+                {
+                  "type": "object",
+                  "description": "`card.claim`, `card.heartbeat`.",
                   "properties": {
                     "lease_ms": {
                       "$ref": "common.schema.json#/$defs/lease_ms",
                       "description": "How long the lease lasts, in milliseconds. Left out, it is 300000."
                     }
                   }
-                }
-              }
-            },
-            {
-              "type": "object",
-              "properties": {
-                "kind": {
-                  "const": "card.transition"
                 },
-                "payload": {
+                {
+                  "type": "object",
+                  "description": "`card.transition`.",
                   "required": [
                     "to"
                   ],
@@ -281,16 +234,10 @@
                       "description": "Why."
                     }
                   }
-                }
-              }
-            },
-            {
-              "type": "object",
-              "properties": {
-                "kind": {
-                  "const": "card.link"
                 },
-                "payload": {
+                {
+                  "type": "object",
+                  "description": "`card.link`.",
                   "required": [
                     "prerequisite"
                   ],
@@ -305,9 +252,9 @@
                     }
                   }
                 }
-              }
+              ]
             }
-          ]
+          }
         }
       }
     },

@@ -520,20 +520,6 @@ describe("tool layer", () => {
     }
   });
 
-  test("the send schema refuses a payload without what its kind requires", () => {
-    const takes = fits(input("send"));
-    const refuses = (kind: string, payload: Structured) => {
-      const card = kind.startsWith("card.") ? { recipient: "@board", card: { id: "C" } } : { recipient: "bob" };
-      expect([kind, payload, takes({ envelope: { v: 1, board: "01ARZ3NDEKTSV4RRFFQ69G5FAV", message_id: "m", kind, payload, ...card } })]).toEqual([kind, payload, false]);
-    };
-    for (const kind of ["result", "cancel", "card.create", "card.handoff", "card.transition", "card.link"]) refuses(kind, {});
-    // What another kind takes does not help.
-    refuses("result", { status: "half done" });
-    refuses("card.create", { to: "bob" });
-    refuses("card.handoff", { title: "t" });
-    refuses("card.claim", { lease_ms: 1 });
-  });
-
   test("the schema of send does not decide what send takes", async () => {
     const { host, sent } = recorder();
     const envelopes = [{ v: 1, kind: "card.expire" }, { v: 1, kind: "message", added_later: 1 }, '{"v":1,"kind":"message"}'];
@@ -553,13 +539,12 @@ describe("tool layer", () => {
 
   test("every member of the send envelope says what it is", () => {
     const silent: string[] = [];
-    const walk = (schema: Structured, path: string, said = new Set<string>()) => {
+    const walk = (schema: Structured, path: string) => {
       for (const [name, p] of Object.entries((schema.properties ?? {}) as Record<string, Structured>)) {
-        if (!p.description && !said.has(name)) silent.push(`${path}/${name}`);
+        if (!p.description) silent.push(`${path}/${name}`);
         walk(p, `${path}/${name}`);
       }
-      // A branch says more of a member that is described beside it.
-      for (const branch of schema.anyOf ?? []) walk(branch, path, new Set(Object.keys(schema.properties ?? {})));
+      for (const branch of schema.anyOf ?? []) walk(branch, path);
       if (schema.items) walk(schema.items, `${path}[]`);
     };
     walk(input("send"), "");
@@ -569,7 +554,7 @@ describe("tool layer", () => {
   // Codex rewrites an input schema of more than 5,000 bytes, and takes every
   // description out first. It counts its own form of the schema, which this
   // follows: no limits on values, `enum` for `const`, a `type` with each `enum`
-  // and with `properties`, and `properties` in each object.
+  // and `properties` in each object.
   test("the schema of send fits in what Codex keeps", () => {
     const reduce = (node: unknown): unknown => {
       if (Array.isArray(node)) return node.map(reduce);
@@ -577,13 +562,26 @@ describe("tool layer", () => {
       const { pattern: _p, minimum: _min, maximum: _max, minLength: _len, const: only, ...rest } = node as Structured;
       if (only !== undefined) rest.enum = [only];
       if (rest.enum !== undefined) rest.type ??= "string";
-      if (rest.properties !== undefined) rest.type ??= "object";
       if (rest.type === "object") rest.properties ??= {};
       return Object.fromEntries(Object.entries(rest).map(([k, v]) => [k, reduce(v)]));
     };
     // Members that have such a name would be lost: there are none.
     expect(JSON.stringify(input("send"))).not.toMatch(/"(pattern|minimum|maximum|minLength|const)":\{/);
     expect(Buffer.byteLength(JSON.stringify(reduce(input("send"))))).toBeLessThan(5_000);
+  });
+
+  // Codex shows its model a tool's arguments as a type. For an object with a
+  // choice beside its `properties` it shows the choice alone: the model then
+  // never sees the shared members, and leaves out `card` for a card.create.
+  test("no input schema has a choice beside properties", () => {
+    const found: string[] = [];
+    const walk = (node: unknown, path: string) => {
+      if (node === null || typeof node !== "object") return;
+      if ("properties" in node && ["anyOf", "oneOf", "allOf"].some((k) => k in node)) found.push(path);
+      for (const [k, v] of Object.entries(node)) walk(v, `${path}/${k}`);
+    };
+    for (const { name } of TOOL_DEFINITIONS) walk(input(name), name);
+    expect(found).toEqual([]);
   });
 
   // The daemon builds the same definitions from the same files
