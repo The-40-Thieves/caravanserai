@@ -7,6 +7,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import type { ChildProcess } from "node:child_process";
+import { createPrivateKey, sign } from "node:crypto";
 import { existsSync } from "node:fs";
 import { connect } from "node:net";
 import { checkResult } from "@caravanserai/conformance/schemas";
@@ -14,6 +15,7 @@ import { verifyChain } from "@caravanserai/conformance/verify";
 import { createSealKey, openSeed, sealSeed, withMaxExport } from "@caravanserai/core/seal";
 import { ulid } from "@caravanserai/core/ulid";
 import { verifyAgentCard } from "@caravanserai/core/a2a";
+import { DOWN, HANGS, JWT_KEY, LISTED } from "./fixture/jwt";
 import { freePort, partyline, rawPartyline, startWrangler, WASM } from "./wrangler";
 
 const present = existsSync(WASM);
@@ -675,6 +677,34 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
     expect(tool?.attributes).toMatchObject({ "caravanserai.tool": "send", "caravanserai.board": board, "caravanserai.status": "ok" });
     const text = JSON.stringify(spans);
     for (const leak of ["tok-alice", "alice", "otel-1", "span-payload"]) expect(text).not.toContain(leak);
+  });
+
+  test("a JWT is refused by the revocation list, and gets 503 on every route when the list fails or hangs", async () => {
+    const key = createPrivateKey({ key: JWT_KEY, format: "jwk" });
+    const part = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
+    const jwt = (iss: string, sub: string) => {
+      const iat = Math.floor(Date.now() / 1000);
+      const signed = `${part({ alg: "EdDSA" })}.${part({ iss, sub, aud: `https://a.home.test/boards/${board}`, iat, exp: iat + 300 })}`;
+      return `${signed}.${sign(null, Buffer.from(signed), key).toString("base64url")}`;
+    };
+    const statuses = async (token: string) => {
+      const authorization = `Bearer ${token}`;
+      const post = (path: string, method: string) =>
+        fetch(new URL(`/boards/${board}/${path}`, base), {
+          method: "POST",
+          headers: { authorization, "content-type": "application/json", accept: "application/json, text/event-stream", "a2a-version": "1.0" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: {} }),
+        });
+      const wake = fetch(new URL(`/boards/${board}/partyline/wake/alice?v=1`, base), { headers: { authorization } });
+      return (await Promise.all([post("mcp", "ping"), post("a2a", "ListTasks"), wake])).map((r) => r.status);
+    };
+    // 426: the wake route is asked without an upgrade, but the token is good.
+    expect(await statuses(jwt(LISTED, "alice"))).toEqual([200, 200, 426]);
+    expect(await statuses(jwt(LISTED, "bob"))).toEqual([401, 401, 401]);
+    expect(await Promise.all([statuses(jwt(DOWN, "alice")), statuses(jwt(HANGS, "alice"))])).toEqual([
+      [503, 503, 503],
+      [503, 503, 503],
+    ]);
   });
 
   test("A2A: Agent Cards are unsigned at home A, signed with home B's card key, and unknown boards have none", async () => {

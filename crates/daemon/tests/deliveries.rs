@@ -316,7 +316,7 @@ async fn mcp_answer(
 /// through the proxy. Each must hand on every one of the `want` deliveries.
 async fn read_everywhere(page: &str, key: &str, agent: &str, want: usize) {
     let token = std::env::temp_dir().join(format!("cvs-token-{}", ulid::Ulid::new()));
-    std::fs::write(&token, "t").unwrap();
+    common::write_token(&token, "t");
     let source = TokenSource::File(token.clone());
     let locator = format!("https://b.example/boards/{BOARD_ID}");
     for form in [Form::Json, Form::TextOnly, Form::Sse] {

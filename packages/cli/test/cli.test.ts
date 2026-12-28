@@ -8,11 +8,15 @@ import { hashToken, standalonePolicy } from "@caravanserai/standalone";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, chownSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { userInfo } from "node:os";
 import { join } from "node:path";
 import { STARTER_POLICY } from "../src/commands/init";
+import { editing } from "../src/edit";
+import { COMMANDS } from "../src/main";
 import { PROGRAM } from "../src/output";
-import { built, cleanUp, type Result, run, scratch, serve, shown } from "./run";
+import { setupPaths } from "../src/setup";
+import { built, cleanUp, home, type Result, run, scratch, serve, shown } from "./run";
 
 // Each test starts the command several times, which takes seconds on a busy machine.
 setDefaultTimeout(240_000);
@@ -51,6 +55,14 @@ function expectLines(refused: Result, lines: number) {
   const said = refused.err.trimEnd().split("\n");
   expect(said, refused.err).toHaveLength(lines);
   for (const line of said) expect(line).toStartWith("caravanserai: ");
+}
+
+/** Run a command line as the user's shell does. */
+async function inShell(line: string): Promise<{ out: string; err: string }> {
+  const shell = process.platform === "win32" ? ["powershell", "-NoProfile", "-NonInteractive", "-Command"] : ["sh", "-c"];
+  const child = Bun.spawn([...shell, line], { stdin: "ignore", stdout: "pipe", stderr: "pipe", env: { ...process.env, HOME: home(), USERPROFILE: home() } });
+  const [out, err] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
+  return { out: out.replaceAll("\r", ""), err };
 }
 
 /** Call one tool of a board as the holder of `token`. */
@@ -234,8 +246,8 @@ describe.skipIf(!built)("init", () => {
     await run(["init", dir]);
     // Opening the boards would remove this import, as it does everything else that is due.
     for (const suffix of ["sqlite", "importing"]) writeFileSync(join(dir, "boards", `01JF3Q2Z8X5V7W9Y0A1B2C3D4E.${suffix}`), "");
-    // Without the index of a log: SQLite may make that anew for whoever only reads the store.
-    const stored = () => Object.fromEntries(Object.entries(filesIn(dir)).filter(([name]) => !name.endsWith("-shm")));
+    // Without the index of a log: SQLite may make that anew for whoever only reads the store. And without the lock of the command itself.
+    const stored = () => Object.fromEntries(Object.entries(filesIn(dir)).filter(([name]) => !name.endsWith("-shm") && name !== "edit.lock"));
     const before = stored();
     const refused = await run(["init", dir, "--url", URL_GIVEN], { failing: "write 1" });
     expectLines(refused, 1);
@@ -395,21 +407,30 @@ describe.skipIf(!built)("init", () => {
     expect(refused.err).toContain("permanent");
     expect(readdirSync(dir).sort()).toEqual(["board.json", "boards", "server.json", "tokens.json"]);
     const again = shown(refused.err);
-    expect(again).toEqual(["init", dir, "--url", URL_GIVEN]);
+    expect(again).toEqual(["init", "--url", URL_GIVEN, dir]);
     const finished = await run(again);
     expect(finished).toMatchObject({ code: 0 });
     expect(ticket(finished.out).home).toStartWith(`${URL_GIVEN}/`);
+  });
+
+  test("does not give an address while another command changes the setup, and says so", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    await editing(setupPaths(dir), async () => {
+      const refused = await run(["init", dir, "--url", URL_GIVEN]);
+      expectLines(refused, 1);
+      expect(refused.err).toContain(`another command is changing ${dir}`);
+    });
+    expect(await run(["init", dir, "--url", URL_GIVEN])).toMatchObject({ code: 0 });
   });
 
   test("prints commands that a shell takes as they are, whatever is in the path", async () => {
     const root = scratch();
     const dir = join(root, "it's $HOME & `co` (1)");
     const printed = /run: (.+)$/m.exec((await run(["init", dir])).err)![1]!.replace("https://<host>", URL_GIVEN);
-    const shell = process.platform === "win32" ? ["powershell", "-NoProfile", "-NonInteractive", "-Command"] : ["sh", "-c"];
-    const child = Bun.spawn([...shell, printed], { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
-    const [out, err] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
-    expect(ticket(out.replaceAll("\r", "")).home, err).toStartWith(URL_GIVEN);
-    expect((await run(["ticket", dir])).out).toBe(out.replaceAll("\r", ""));
+    const { out, err } = await inShell(printed);
+    expect(ticket(out).home, err).toStartWith(URL_GIVEN);
+    expect((await run(["ticket", dir])).out).toBe(out);
   });
 
   test("prints commands that work as they are, also for a path with a space", async () => {
@@ -420,7 +441,7 @@ describe.skipIf(!built)("init", () => {
     const made = await run(nowhere);
     expect(made).toMatchObject({ code: 0 });
     const [finish, next] = made.err.split("\n").filter((line) => line.includes("run:")).map(shown);
-    expect(finish).toEqual(["init", dir, "--url", "https://<host>"]);
+    expect(finish).toEqual(["init", "--url", "https://<host>", dir]);
     expect(next).toEqual(["serve", dir]);
     expect(shown((await run(["ticket", dir])).err)).toEqual(finish!);
     const finished = await run(finish!.map((arg) => arg.replace("https://<host>", URL_GIVEN)));
@@ -557,6 +578,40 @@ describe.skipIf(!built)("serve", () => {
     expect(server.err()).toContain("nobody can connect");
     expect(server.err()).toContain("tokens.json");
     await expect(call(server.origin, board, ALICE, "inbox", { board })).rejects.toMatchObject({ code: 401 });
+  });
+
+  test("waits for a command that is changing the setup, and starts with what it wrote", async () => {
+    const dir = scratch();
+    const { board } = ticket((await run(["init", dir, "--url", URL_GIVEN])).out);
+    const asked = performance.now();
+    await (await serve(dir)).end();
+    // Well past a normal start, and well before the command gives up.
+    const wait = Math.min(6_000, Math.max(2_000, 3 * (performance.now() - asked)));
+    let starting: ReturnType<typeof serve> | undefined;
+    await editing(setupPaths(dir), async () => {
+      starting = serve(dir);
+      const first = await Promise.race([starting.then(() => "listening", () => "gone"), Bun.sleep(wait).then(() => "waiting")]);
+      expect(first).toBe("waiting");
+      await listTokens(dir);
+    });
+    const server = await starting!;
+    expect((await call(server.origin, board, ALICE, "inbox", { board })).isError ?? false).toBe(false);
+  });
+
+  // Windows has no signal to send another process.
+  test.skipIf(process.platform === "win32")("stops at one signal while it waits for such a command, and does not start", async () => {
+    const dir = scratch();
+    await run(["init", dir, "--url", URL_GIVEN]);
+    const asked = performance.now();
+    await (await serve(dir)).end();
+    // Well past the start of the wait, and well before it is over.
+    const stopAfter = Math.min(6_000, Math.max(2_000, 3 * (performance.now() - asked)));
+    await editing(setupPaths(dir), async () => {
+      const began = performance.now();
+      const stopped = await run(["serve", dir, "--port", "0"], { stopAfter });
+      expect(stopped).toEqual({ code: 0, out: "", err: "caravanserai: stopped\n" });
+      expect(performance.now() - began - stopAfter).toBeLessThan(2_000);
+    });
   });
 
   test("warns about an address other machines can reach", async () => {
@@ -834,16 +889,1062 @@ describe.skipIf(!built)("ticket", () => {
   });
 });
 
+/** A SHA-256, as tokens.json has it. */
+const HASH = /[0-9a-f]{64}/;
+interface Entry {
+  agent: string;
+  sha256: string;
+  boards?: string[];
+  expires_at?: number;
+}
+const tokensOf = (dir: string) => JSON.parse(readFileSync(join(dir, "tokens.json"), "utf8")) as Entry[];
+const edgesOf = (dir: string) => (JSON.parse(readFileSync(join(dir, "board.json"), "utf8")) as typeof STARTER_POLICY).edges;
+const both = (dir: string) => [readFileSync(join(dir, "board.json"), "utf8"), readFileSync(join(dir, "tokens.json"), "utf8")];
+const tokenFile = (agent: string) => join(home(), ".config", "caravanserai", `${agent}.token`);
+/** The token in a file that a command made. */
+function tokenIn(path: string): string {
+  const text = readFileSync(path, "utf8");
+  expect(text).toMatch(/^cvsr_[A-Za-z0-9_-]{43}\n$/);
+  return text.trimEnd();
+}
+/** Whether the server lets the holder of `token` in. */
+const letIn = async (origin: string, board: string, token: string) => {
+  try {
+    return !(await call(origin, board, token, "inbox", { board })).isError;
+  } catch (e) {
+    expect(e).toMatchObject({ code: 401 });
+    return false;
+  }
+};
+/** The text that Windows has for who may open `path`, with a SID or a fixed abbreviation for each. */
+function aclOf(path: string): string {
+  const saved = join(scratch(), "acl");
+  expect(Bun.spawnSync([join(process.env.SystemRoot!, "System32", "icacls.exe"), path, "/save", saved]).exitCode).toBe(0);
+  return readFileSync(saved, "utf16le").trimEnd().split("\r\n").at(-1)!;
+}
+/** Give everyone all rights to `dir` and to what is made in it. */
+const openToAll = (dir: string) => {
+  if (process.platform === "darwin") expect(Bun.spawnSync(["/bin/chmod", "+a", "everyone allow read,file_inherit", dir]).exitCode).toBe(0);
+  if (process.platform !== "win32") return chmodSync(dir, 0o777);
+  expect(Bun.spawnSync([join(process.env.SystemRoot!, "System32", "icacls.exe"), dir, "/grant", "*S-1-1-0:(OI)(CI)F"]).exitCode).toBe(0);
+};
+/** Give `dir` on Windows, and what is made in it, to the user, the system and administrators alone. */
+const onlyTheUser = (dir: string) => {
+  const rights = [userInfo().username, "*S-1-5-18", "*S-1-5-32-544"].map((who) => `${who}:(OI)(CI)F`);
+  expect(Bun.spawnSync([join(process.env.SystemRoot!, "System32", "icacls.exe"), dir, "/inheritance:r", "/grant:r", ...rights]).exitCode).toBe(0);
+};
+/** Expect that only the user can open the file, and on Windows the system and administrators, whatever its folder allows. */
+function expectPrivate(path: string) {
+  // macOS lists the entries of an access list below the file.
+  if (process.platform === "darwin") expect(Bun.spawnSync(["/bin/ls", "-le", path]).stdout.toString().trimEnd()).not.toContain("\n");
+  if (process.platform !== "win32") return expect(statSync(path).mode & 0o777).toBe(0o600);
+  const acl = aclOf(path);
+  // Protected from the rights of the folder, and three entries: the user, SYSTEM and Administrators.
+  expect(acl).toMatch(/^D:P(AI)?(\(A;;FA;;;[^;()]+\)){3}$/);
+  expect(acl).toContain(";;;SY)");
+  expect(acl).toContain(";;;BA)");
+  expect(acl).not.toContain(";;;WD)");
+}
+
+describe.skipIf(!built)("agent add", () => {
+  test("lets alice and bob in on a new setup, and a card goes from one to the other", async () => {
+    const dir = scratch();
+    const { board } = ticket((await run(["init", dir, "--url", URL_GIVEN])).out);
+    const [policy] = both(dir);
+    for (const agent of ["alice", "bob"]) {
+      const added = await run(["agent", "add", agent, dir]);
+      // The path is the whole result.
+      expect(added, added.err).toMatchObject({ code: 0, out: `${tokenFile(agent)}\n` });
+      expect(added.err).toContain(board);
+      // No rows were added, but it is good to know whose cards bob reads.
+      expect(added.err).not.toContain("board.json");
+      expect(added.err.includes("Agents that may create cards: alice")).toBe(agent === "bob");
+      // The token is in its file and nowhere else, and the list has its hash.
+      const token = tokenIn(tokenFile(agent));
+      expect(added.out + added.err + both(dir).join("")).not.toContain(token);
+      expect(tokensOf(dir).at(-1)).toEqual({ agent, sha256: await hashToken(token), boards: [board] });
+    }
+    expect(both(dir)[0]).toBe(policy!);
+
+    const server = await serve(dir);
+    const send = (agent: string, id: string, kind: string, card: unknown, payload: unknown) =>
+      call(server.origin, board, tokenIn(tokenFile(agent)), "send", { envelope: { v: 1, board, message_id: id, recipient: "@board", kind, card, payload } });
+    expect((await send("alice", "m1", "card.create", { id: "pages-1" }, { title: "Count the pages" })).structuredContent).toMatchObject({ sender: "alice" });
+    expect((await send("bob", "m2", "card.claim", { id: "pages-1", generation: 1 }, { lease_ms: 60_000 })).structuredContent).toMatchObject({ sender: "bob" });
+  });
+
+  test("makes a file that only its owner can open, in a folder that is open to all, and under any umask", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    const folder = scratch();
+    openToAll(folder);
+    const path = join(folder, "alice.token");
+    expect(await run(["agent", "add", "alice", dir, "--token-file", path])).toMatchObject({ code: 0, out: `${path}\n` });
+    expectPrivate(path);
+    // Nothing of the making is left beside it.
+    expect(readdirSync(folder)).toEqual(["alice.token"]);
+    expect(await run(["agent", "add", "bob", dir])).toMatchObject({ code: 0 });
+    expectPrivate(tokenFile("bob"));
+
+    if (process.platform === "win32") return;
+    for (const [i, umask] of [0, 0o777].entries()) {
+      const agent = `carol${i}`;
+      const lock = join(dir, "boards", "edit.lock");
+      rmSync(join(home(), ".config"), { recursive: true });
+      // This command makes the lock again.
+      rmSync(lock);
+      const added = await run(["agent", "add", agent, dir], { umask });
+      expect(added.code, added.err).toBe(0);
+      expectPrivate(tokenFile(agent));
+      for (const made of [join(home(), ".config"), join(home(), ".config", "caravanserai")]) expect(statSync(made).mode & 0o777).toBe(0o700);
+      // The next command has to open the lock.
+      expect(statSync(lock).mode & 0o777).toBe(0o600);
+    }
+  });
+
+  test("writes no token to a file that others could open", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    const before = both(dir);
+    const folder = scratch();
+    openToAll(folder);
+    const unusable = "Windows PowerShell, which makes it, cannot be used here";
+    const open = "Windows does not say that it is closed to other users";
+    const failures =
+      process.platform === "win32"
+        ? { "none 1": unusable, "policy 1": unusable, "spawn 1": unusable, "skip 1": unusable, "everyone 1": open, "inherit 1": open, "nolist 1": "Its file system may keep no access lists. Say another place with --token-file", "torn 1": "Windows error 0x" }
+        : { "modes 1": "its file system keeps no file modes", ...(process.platform === "darwin" && { "spawn 1": "chmod" }) };
+    for (const [failing, says] of Object.entries(failures)) {
+      const refused = await run(["agent", "add", "carol", dir, "--token-file", join(folder, "carol.token")], { failing });
+      expectLines(refused, 1);
+      expect(refused.out).toBe("");
+      expect(refused.err).toContain("no token was written");
+      expect(refused.err).toContain(says);
+      expect([failing, ...readdirSync(folder)]).toEqual([failing]);
+      expect(both(dir)).toEqual(before);
+    }
+  });
+
+  // There a file takes the rights of its folder, and these may change later. A
+  // program that opened it before it was closed could go on reading it.
+  test.skipIf(process.platform !== "win32")("on Windows makes the file closed, before the token is in it, and with no other file beside it", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    const folder = scratch();
+    openToAll(folder);
+    const path = join(folder, "alice.token");
+    const hold = `${path}.hold`;
+    writeFileSync(hold, "");
+    const added = run(["agent", "add", "alice", dir, "--token-file", path], { failing: "hold 1" });
+    try {
+      // Until it is there, or the command has ended without it.
+      let done = false;
+      void added.then(() => (done = true));
+      while (!existsSync(path) && !done) await Bun.sleep(20);
+      expectPrivate(path);
+      expect(statSync(path).size).toBe(0);
+      expect(readdirSync(folder).sort()).toEqual(["alice.token", "alice.token.hold"]);
+    } finally {
+      // Or the program that waits for this keeps the file open.
+      rmSync(hold);
+      await added;
+    }
+    expect(await added).toMatchObject({ code: 0, out: `${path}\n` });
+    tokenIn(path);
+    expectPrivate(path);
+  });
+
+  // Nobody else is in the list then, but the folder decides who will be.
+  test.skipIf(process.platform !== "win32")("on Windows writes no token to a file that takes rights from its folder, whoever these let in", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    const folder = scratch();
+    onlyTheUser(folder);
+    const refused = await run(["agent", "add", "carol", dir, "--token-file", join(folder, "carol.token")], { failing: "inherit 1" });
+    expectLines(refused, 1);
+    expect(refused.err).toContain("Windows does not say that it is closed to other users");
+    expect(readdirSync(folder)).toEqual([]);
+  });
+
+  test("writes over nothing, and through no link", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    const before = both(dir);
+    const refuse = async (path: string, says: string) => {
+      const refused = await run(["agent", "add", "carol", dir, "--token-file", path]);
+      expectLines(refused, 1);
+      expect(refused.out).toBe("");
+      expect(refused.err).toContain(says);
+      // It could be a token, typed in the wrong place.
+      expect(refused.err).not.toContain(path);
+      expect(both(dir)).toEqual(before);
+    };
+    const folder = scratch();
+    const file = join(folder, "mine");
+    writeFileSync(file, "mine");
+    await refuse(file, "already exists");
+    expect(readFileSync(file, "utf8")).toBe("mine");
+    await refuse(folder, "already exists");
+    await refuse(join(folder, "nowhere", "carol.token"), "does not exist");
+    // A junction on Windows, where anyone can make one.
+    const linked = join(scratch(), "linked");
+    symlinkSync(folder, linked, "junction");
+    await refuse(join(linked, "carol.token"), "is a link");
+    if (process.platform !== "win32") {
+      const dangling = join(folder, "dangling");
+      symlinkSync(join(folder, "target"), dangling);
+      await refuse(dangling, "already exists");
+    }
+    expect(existsSync(join(folder, "target"))).toBe(false);
+    if (process.platform === "win32") {
+      await refuse(join(folder, "carol:token"), "a file name cannot have a colon");
+      // One that was not there yet when the command looked.
+      const late = join(folder, "late");
+      const refused = await run(["agent", "add", "carol", dir, "--token-file", late], { failing: "raced 1" });
+      expectLines(refused, 1);
+      expect(refused.err).toContain("Windows error 0x80070050");
+      expect(readFileSync(late, "utf8")).toBe("mine");
+      expect(both(dir)).toEqual(before);
+    }
+
+    // The path that is not from the command line is named.
+    mkdirSync(join(home(), ".config", "caravanserai"), { recursive: true });
+    writeFileSync(tokenFile("carol"), "mine");
+    const there = await run(["agent", "add", "carol", dir]);
+    expectLines(there, 1);
+    expect(there.err).toContain(`${tokenFile("carol")} already exists`);
+    expect(there.err).toContain("--token-file");
+  });
+
+  test("gives a new agent the rows to claim cards, and says whose cards it reads", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    const added = await run(["agent", "add", "carol", dir]);
+    expect(added, added.err).toMatchObject({ code: 0 });
+    const rows = ["send:card.claim", "send:card.heartbeat", "send:card.transition"].map((action) => ({ subject: "carol", action, resource: "@board" }));
+    expect(edgesOf(dir)).toEqual([...STARTER_POLICY.edges, ...rows]);
+    expect(added.err).toContain("added to board.json: carol send:card.claim @board, ");
+    expect(added.err).toContain("Agents that may create cards: alice.");
+  });
+
+  test("gives what the options say, and no row twice", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    const options = ["--cards", "claim,create", "--assign-from", "alice,dave", "--assign-to", "bob"];
+    const added = await run(["agent", "add", "carol", dir, ...options]);
+    expect(added, added.err).toMatchObject({ code: 0 });
+    const board = (action: string) => ({ subject: "carol", action, resource: "@board" });
+    const edges = [
+      ...STARTER_POLICY.edges,
+      ...["send:card.claim", "send:card.heartbeat", "send:card.transition", "send:card.create"].map(board),
+      { subject: "alice", action: "send:assign", resource: "carol" },
+      { subject: "dave", action: "send:assign", resource: "carol" },
+      { subject: "carol", action: "send:assign", resource: "bob" },
+    ];
+    expect(edgesOf(dir)).toEqual(edges);
+    // Nobody has heard of dave.
+    expect(added.err).toContain("an agent that --assign-from names has no token and no other row");
+    expect(added.err).not.toContain("--assign-to names");
+
+    // With the rows there already, the policy is not even written.
+    writeFileSync(join(dir, "tokens.json"), "[]");
+    rmSync(tokenFile("carol"));
+    const again = await run(["agent", "add", "carol", dir, ...options], { failing: "rename 2" });
+    expect(again, again.err).toMatchObject({ code: 0 });
+    expect(again.err).not.toContain("added to board.json");
+    expect(edgesOf(dir)).toEqual(edges);
+
+    const none = await run(["agent", "add", "erin", dir, "--cards", "none"]);
+    expect(none, none.err).toMatchObject({ code: 0 });
+    expect(edgesOf(dir)).toEqual(edges);
+    expect(none.err).not.toContain("create cards");
+
+    // Both options make the same row.
+    const itself = await run(["agent", "add", "frank", dir, "--cards", "none", "--assign-from", "frank", "--assign-to", "frank"]);
+    expect(itself, itself.err).toMatchObject({ code: 0 });
+    expect(edgesOf(dir)).toEqual([...edges, { subject: "frank", action: "send:assign", resource: "frank" }]);
+  });
+
+  test("refuses a second token for the same board, and prints the command that replaces the first", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    await run(["agent", "add", "alice", dir]);
+    const before = both(dir);
+    const path = join(scratch(), "second.token");
+    const refused = await run(["agent", "add", "alice", dir, "--token-file", path]);
+    expectLines(refused, 1);
+    expect(refused.err).toContain("alice already has a token");
+    expect(refused.err).toContain("If the file with that token is not in the default place, name it with --token-file");
+    expect(refused.err).not.toContain(path);
+    expect(shown(refused.err)).toEqual(["token", "rotate", "alice", dir]);
+    expect(both(dir)).toEqual(before);
+  });
+
+  test("prints commands that work for an agent whose ID starts with a dash", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    // PowerShell takes such a word apart at the dot, unless it is quoted.
+    const agent = "-bob.x:y";
+    const path = join(scratch(), "bob.token");
+    const add = ["agent", "add", "--token-file", path, "--", agent, dir];
+    expect(await run(add)).toMatchObject({ code: 0, out: `${path}\n` });
+    const old = tokensOf(dir)[0]!.sha256;
+    const refused = await run(add);
+    expectLines(refused, 1);
+    // It is run as it is, and gets as far as the name of the file, which this ID cannot be.
+    const line = /run: (.+)$/m.exec(refused.err)![1]!;
+    expect((await inShell(line)).err).toContain("this agent ID cannot be a file name");
+    // Where npm installed it, PowerShell passes the words on through a script.
+    if (process.platform === "win32") {
+      expect(line).toStartWith(PROGRAM);
+      expect((await inShell(`& { ${PROGRAM} $args }${line.slice(PROGRAM.length)}`)).err).toContain("this agent ID cannot be a file name");
+    }
+    const [token, rotate, ...rest] = shown(refused.err);
+    expect(await run([token!, rotate!, "--token-file", path, ...rest])).toMatchObject({ code: 0, out: `${path}\n` });
+    expect(tokensOf(dir)).toMatchObject([{ agent }]);
+    expect(tokensOf(dir)[0]!.sha256).not.toBe(old);
+  });
+
+  test("takes the place of a token that has expired", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    const sha256 = "a".repeat(64);
+    writeFileSync(join(dir, "tokens.json"), JSON.stringify([{ agent: "alice", sha256, expires_at: 1_000_000_000_000 }, { agent: "bob", sha256: "b".repeat(64), expires_at: 1_000_000_000_000 }]));
+    expect(await run(["agent", "add", "alice", dir])).toMatchObject({ code: 0 });
+    // Only the agent's own go.
+    expect(tokensOf(dir).map(({ agent }) => agent)).toEqual(["bob", "alice"]);
+    expect(tokensOf(dir)[1]!.sha256).not.toBe(sha256);
+  });
+
+  test("binds the token to the board, asks which when there are several, and gives a second one for another", async () => {
+    const dir = scratch();
+    await run(["init", dir, "--url", URL_GIVEN]);
+    const first = boardIn(dir);
+    let second = "";
+    await withHost(dir, async (host) => (second = (await host.create()).board));
+    const asks = await run(["agent", "add", "alice", dir]);
+    expectLines(asks, 1);
+    for (const board of [first, second]) expect(asks.err).toContain(board);
+    expect(asks.err).toContain("--board");
+    const unknown = "01JF3Q2Z8X5V7W9Y0A1B2C3D4E";
+    const wrong = await run(["agent", "add", "alice", dir, "--board", unknown]);
+    expectLines(wrong, 1);
+    expect(wrong.err).toContain(first);
+    expect(wrong.err).not.toContain(unknown);
+    expect(tokensOf(dir)).toEqual([]);
+
+    expect(await run(["agent", "add", "alice", dir, "--board", first])).toMatchObject({ code: 0 });
+    // The first token's file is in the way, and the error says what a second one needs.
+    const inTheWay = await run(["agent", "add", "alice", dir, "--board", second]);
+    expectLines(inTheWay, 1);
+    expect(inTheWay.err).toContain("--token-file");
+    const path = join(home(), "alice-2.token");
+    expect(await run(["agent", "add", "alice", dir, "--board", second, "--token-file", path])).toMatchObject({ code: 0 });
+    expect(tokensOf(dir).map(({ boards }) => boards)).toEqual([[first], [second]]);
+    // For one that already has the first, only the second is open.
+    expect(await run(["agent", "add", "carol", dir, "--board", first])).toMatchObject({ code: 0 });
+    const before = both(dir);
+    const partly = await run(["agent", "add", "carol", dir, "--board", `${second},${first}`]);
+    expectLines(partly, 1);
+    expect(partly.err).toContain(`carol already has a token for board ${first}, and no token gets more boards later`);
+    expect(partly.err).toContain(`run this again with --board ${second} and a file of its own`);
+    expect(partly.err).not.toContain("rotate");
+    expect(both(dir)).toEqual(before);
+    expect(await run(["token", "revoke", "carol", dir])).toMatchObject({ code: 0 });
+
+    expect(await run(["agent", "add", "bob", dir, "--board", `${second},${first}`])).toMatchObject({ code: 0 });
+    expect(tokensOf(dir)[2]!.boards).toEqual([second, first]);
+
+    const server = await serve(dir);
+    expect([await letIn(server.origin, first, tokenIn(tokenFile("alice"))), await letIn(server.origin, second, tokenIn(tokenFile("alice")))]).toEqual([true, false]);
+    expect([await letIn(server.origin, first, tokenIn(path)), await letIn(server.origin, second, tokenIn(path))]).toEqual([false, true]);
+  });
+
+  test("stops before it writes when a board cannot take a token", async () => {
+    // One whose agents have none.
+    const iroh = scratch();
+    await run(["init", iroh]);
+    const key = Buffer.from(await crypto.subtle.exportKey("raw", ((await crypto.subtle.generateKey("Ed25519", true, ["sign"])) as CryptoKeyPair).publicKey)).toString("base64url");
+    await withHost(iroh, (host) => host.home(boardIn(iroh)), () => `iroh:ed25519:${key}`);
+    // One that is gone, and one that nobody can read.
+    const empty = scratch();
+    await run(["init", empty]);
+    for (const name of readdirSync(join(empty, "boards"))) rmSync(join(empty, "boards", name));
+    const broken = scratch();
+    await run(["init", broken]);
+    writeFileSync(join(broken, "boards", "01JF3Q2Z8X5V7W9Y0A1B2C3D4E.sqlite"), "not a database, but as long as this line of text is".repeat(100));
+    const moved = scratch();
+    await run(["init", moved, "--url", URL_GIVEN]);
+    const other = await BoardHost.start({ dir: join(scratch(), "boards"), wasm: readFileSync(wasmUrl), policy: () => standalonePolicy({ edges: [] }), warn: () => {} });
+    const id = boardIn(moved);
+    await withHost(moved, async (host) => host.move(id, `https://new.example.com/boards/${id}`, await other.prepareImport(id)));
+    await other.close();
+
+    for (const [dir, says] of [
+      [iroh, '"peers"'],
+      [empty, "there is no board in"],
+      [broken, "board 01JF3Q2Z8X5V7W9Y0A1B2C3D4E cannot be read"],
+      [moved, `moved away: ${id}`],
+    ] as const) {
+      const before = both(dir);
+      const refused = await run(["agent", "add", "carol", dir]);
+      expectLines(refused, 1);
+      expect(refused.err).toContain(says);
+      expect(both(dir)).toEqual(before);
+      expect(existsSync(tokenFile("carol"))).toBe(false);
+    }
+
+    // The moved board is in the directory, so the error does not say that it is not, with another beside it too.
+    let live = "";
+    await withHost(moved, async (host) => (live = (await host.create()).board));
+    for (const asked of [id, `${live},${id}`]) {
+      const refused = await run(["agent", "add", "carol", moved, "--board", asked]);
+      expectLines(refused, 1);
+      expect(refused.err).toContain(`--board names a board that has moved away: ${id}`);
+      expect(tokensOf(moved)).toEqual([]);
+    }
+    // A board that is named twice counts once.
+    expect(await run(["agent", "add", "carol", moved, "--board", `${live},${live}`])).toMatchObject({ code: 0 });
+    expect(tokensOf(moved)).toMatchObject([{ agent: "carol", boards: [live] }]);
+  });
+
+  test("makes a token for the boards that are named while another cannot be read", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    const board = boardIn(dir);
+    const broken = "01JF3Q2Z8X5V7W9Y0A1B2C3D4E";
+    writeFileSync(join(dir, "boards", `${broken}.sqlite`), "not a database, but as long as this line of text is".repeat(100));
+    const before = both(dir);
+    // Named, or perhaps the one that is meant.
+    for (const options of [["--board", broken], ["--board", `${board},${broken}`], []]) {
+      const refused = await run(["agent", "add", "carol", dir, ...options]);
+      expectLines(refused, 1);
+      expect(refused.err).toContain(`board ${broken} cannot be read, so nothing was changed`);
+      expect(both(dir)).toEqual(before);
+    }
+    expect(await run(["agent", "add", "carol", dir, "--board", board])).toMatchObject({ code: 0 });
+    expect(tokensOf(dir)).toMatchObject([{ agent: "carol", boards: [board] }]);
+
+    // Not even one is left that can be read.
+    rmSync(join(dir, "boards", `${board}.sqlite`));
+    const none = await run(["agent", "add", "dave", dir, "--board", board]);
+    expectLines(none, 1);
+    expect(none.err).toContain("--board names a board that is not in");
+  });
+
+  test("takes an agent whose ID reads as a path when the directory is given too", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    for (const [i, agent] of [".bob", "/team/bob", "../bob"].entries()) {
+      const alone = await run(["agent", "add", agent, "--token-file", join(home(), "bob")], { cwd: dir });
+      expect(alone).toMatchObject({ code: 2, out: "" });
+      expect(alone.err).toContain("give the directory after it");
+      // No file gets a name from it.
+      const refused = await run(["agent", "add", agent, dir]);
+      expectLines(refused, 1);
+      expect(refused.err).toContain("this agent ID cannot be a file name. Say where the token goes with --token-file");
+      expect(await run(["agent", "add", agent, dir, "--token-file", join(home(), `bob-${i}`)])).toMatchObject({ code: 0 });
+      expect(tokensOf(dir).at(-1)!.agent).toBe(agent);
+    }
+  });
+
+  test("ends the token when it is told to, and needs a file name for an agent that makes none", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    expect(await run(["agent", "add", "alice", dir, "--expires-in", "90d"])).toMatchObject({ code: 0 });
+    expect(Math.abs(tokensOf(dir)[0]!.expires_at! - (Date.now() + 90 * 86_400_000))).toBeLessThan(60_000);
+    expect(await run(["agent", "add", "bob", dir, "--expires-in", "never"])).toMatchObject({ code: 0 });
+    expect(tokensOf(dir)[1]).not.toHaveProperty("expires_at");
+
+    const refused = await run(["agent", "add", "team/carol", dir]);
+    expectLines(refused, 1);
+    expect(refused.err).toContain("--token-file");
+    expect(refused.err).not.toContain("carol");
+    expect(await run(["agent", "add", "team/carol", dir, "--token-file", join(home(), "carol")])).toMatchObject({ code: 0 });
+  });
+
+  test("when it is killed, leaves no token that works, and the next run says what is in the way", async () => {
+    // At the rename of board.json, and at that of tokens.json.
+    for (const failing of ["kill 1", "kill 2"]) {
+      const dir = scratch();
+      await run(["init", dir]);
+      expect((await run(["agent", "add", "carol", dir], { failing })).code).toBe(137);
+      expect(tokensOf(dir)).toEqual([]);
+      const refused = await run(["agent", "add", "carol", dir]);
+      expectLines(refused, 1);
+      expect(refused.err).toContain(tokenFile("carol"));
+      rmSync(tokenFile("carol"));
+      expect(await run(["agent", "add", "carol", dir])).toMatchObject({ code: 0 });
+      expect(edgesOf(dir)).toHaveLength(STARTER_POLICY.edges.length + 3);
+      expect(tokensOf(dir)[0]!.sha256).toBe(await hashToken(tokenIn(tokenFile("carol"))));
+      rmSync(tokenFile("carol"));
+    }
+  });
+
+  test("when a file cannot be written, leaves no token and says which rows are there", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    const [policy, tokens] = both(dir);
+    // The token, board.json and tokens.json. On Windows another program writes the token.
+    const failures = process.platform === "win32" ? ["torn 1", "write 1", "rename 1", "write 2", "rename 2"] : ["write 1", "write 2", "rename 1", "write 3", "rename 2"];
+    for (const [i, failing] of failures.entries()) {
+      const refused = await run(["agent", "add", "carol", dir], { failing });
+      const rows = i > 2;
+      expectLines(refused, rows ? 2 : 1);
+      expect(refused.out).toBe("");
+      expect(refused.err).toContain(failing === "torn 1" ? "no token was written" : "ENOSPC");
+      expect(refused.err.includes("carol can do nothing with them until it has a token")).toBe(rows);
+      expect(existsSync(tokenFile("carol"))).toBe(false);
+      expect(readdirSync(dir).sort()).toEqual(["board.json", "boards", "server.json", "tokens.json"]);
+      expect(both(dir)[1]).toBe(tokens!);
+      if (rows) writeFileSync(join(dir, "board.json"), policy!);
+      else expect(both(dir)[0]).toBe(policy!);
+    }
+  });
+
+  test("when tokens.json cannot be written, says that the rows count for a token the agent already has", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    await run(["agent", "add", "alice", dir]);
+    let second = "";
+    await withHost(dir, async (host) => (second = (await host.create()).board));
+    const add = ["agent", "add", "alice", dir, "--board", second, "--cards", "claim", "--token-file", join(home(), "alice-2.token")];
+    const refused = await run(add, { failing: "rename 2" });
+    expectLines(refused, 2);
+    expect(edgesOf(dir)).toHaveLength(STARTER_POLICY.edges.length + 3);
+    expect(refused.err).toContain("the new rows are in board.json already. alice has a token that works, so they count for that one from the next start of a server");
+    expect(refused.err).not.toContain("can do nothing");
+  });
+
+  test("keeps every entry when eight run at once", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    const agents = Array.from({ length: 8 }, (_, i) => `agent-${i}`);
+    const all = await Promise.all(agents.map((agent) => run(["agent", "add", agent, dir])));
+    expect(all.map(({ code, err }) => [code, err.includes("another command")])).toEqual(agents.map(() => [0, false]));
+    expect(tokensOf(dir).map(({ agent }) => agent).sort()).toEqual(agents);
+    for (const { agent, sha256 } of tokensOf(dir)) expect(await hashToken(tokenIn(tokenFile(agent)))).toBe(sha256);
+    expect(edgesOf(dir)).toHaveLength(STARTER_POLICY.edges.length + 24);
+  });
+
+  test("says that a running server refuses the token until it is restarted", async () => {
+    const dir = scratch();
+    const { board } = ticket((await run(["init", dir, "--url", URL_GIVEN])).out);
+    const first = await serve(dir);
+    const added = await run(["agent", "add", "alice", dir]);
+    expect(added, added.err).toMatchObject({ code: 0, out: `${tokenFile("alice")}\n` });
+    expect(added.err).toContain(`has ${dir} open`);
+    expect(added.err).toContain("restart it now: until then it refuses this token");
+    const token = tokenIn(tokenFile("alice"));
+    expect(await letIn(first.origin, board, token)).toBe(false);
+    await first.end();
+    expect(await letIn((await serve(dir)).origin, board, token)).toBe(true);
+  });
+});
+
+describe.skipIf(!built)("agent list", () => {
+  test("prints a line for each token, and for each agent that only board.json names", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    const board = boardIn(dir);
+    const hash = (digit: string) => digit.repeat(64);
+    writeFileSync(
+      join(dir, "tokens.json"),
+      JSON.stringify([
+        { agent: "alice", sha256: hash("a"), boards: [board], expires_at: 4_000_000_000_000 },
+        { agent: "alice", sha256: hash("b"), boards: [board, "01JF3Q2Z8X5V7W9Y0A1B2C3D4E"] },
+        { agent: "carol", sha256: hash("c"), expires_at: 1_000_000_000_000 },
+        { agent: "carol", sha256: hash("d"), boards: [] },
+      ]),
+    );
+    writeFileSync(
+      join(dir, "board.json"),
+      JSON.stringify({
+        edges: [...STARTER_POLICY.edges, { subject: "*", action: "send:message", resource: "*" }, { subject: "alice", action: "send:message", resource: "dave" }],
+        peers: [{ machine: `ed25519:${"A".repeat(43)}`, agents: ["erin"] }],
+      }),
+    );
+    const listed = await run(["agent", "list", dir]);
+    expect(listed).toEqual({
+      code: 0,
+      err: "",
+      out: [
+        `alice\taaaaaaaa\t${board}\t2096-10-02T07:06:40.000Z`,
+        `alice\tbbbbbbbb\t${board},01JF3Q2Z8X5V7W9Y0A1B2C3D4E\tnever`,
+        "carol\tcccccccc\t*\texpired",
+        "carol\tdddddddd\t-\tnever",
+        "bob\t-\t-\t-",
+        "dave\t-\t-\t-",
+        "",
+      ].join("\n"),
+    });
+    expect(listed.out).not.toMatch(HASH);
+    // It only reads, and says nothing of a server.
+    await withHost(dir, async () => expect(await run(["agent", "list"], { cwd: dir })).toEqual(listed));
+    expect(existsSync(join(dir, "boards", "edit.lock"))).toBe(false);
+  });
+
+  test("prints the tokens when board.json is bad, and then fails", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    await listTokens(dir);
+    writeFileSync(join(dir, "board.json"), "{");
+    const listed = await run(["agent", "list", dir]);
+    expectLines(listed, 1);
+    expect(listed.out).toStartWith("alice\t");
+    expect(listed.err).toContain(join(dir, "board.json"));
+  });
+
+  test("on an empty list says how to add an agent", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    writeFileSync(join(dir, "board.json"), '{"edges":[]}');
+    const listed = await run(["agent", "list", dir]);
+    expect(listed).toMatchObject({ code: 0, out: "" });
+    expect(shown(listed.err)).toEqual(["agent", "add", "<agent>", dir]);
+  });
+});
+
+/** The start of the SHA-256 of a token, as the commands show it. */
+const idFor = async (token: string) => (await hashToken(token)).slice(0, 8);
+
+describe.skipIf(!built)("token rotate", () => {
+  /** A setup with a token for alice, and that token. */
+  async function withAlice(...options: string[]) {
+    const dir = scratch();
+    const { board } = ticket((await run(["init", dir, "--url", URL_GIVEN])).out);
+    expect(await run(["agent", "add", "alice", dir, ...options])).toMatchObject({ code: 0 });
+    return { dir, board, old: tokenIn(tokenFile("alice")) };
+  }
+
+  test("puts the new token in the same file, and ends the old one", async () => {
+    const { dir, board, old } = await withAlice();
+    writeFileSync(join(dir, "board.json"), "not looked at");
+    const rotated = await run(["token", "rotate", "alice", dir]);
+    expect(rotated, rotated.err).toMatchObject({ code: 0, out: `${tokenFile("alice")}\n` });
+    const token = tokenIn(tokenFile("alice"));
+    expect(token).not.toBe(old);
+    expectPrivate(tokenFile("alice"));
+    expect(readdirSync(join(home(), ".config", "caravanserai"))).toEqual(["alice.token"]);
+    expect(tokensOf(dir)).toEqual([{ agent: "alice", sha256: await hashToken(token), boards: [board] }]);
+    for (const secret of [old, token]) expect(rotated.err).not.toContain(secret);
+    expect(rotated.err).toContain(`the old one, ${await idFor(old)}, is out of tokens.json`);
+    expect(rotated.err).toContain(`no server was seen on ${dir}`);
+    expect(rotated.err).not.toContain("another file");
+
+    writeFileSync(join(dir, "board.json"), '{"edges":[]}');
+    const server = await serve(dir);
+    expect([await letIn(server.origin, board, old), await letIn(server.origin, board, token)]).toEqual([false, true]);
+  });
+
+  test("keeps the old one for as long as it is told to, and prints the command that ends it sooner", async () => {
+    const { dir, board, old } = await withAlice();
+    const rotated = await run(["token", "rotate", "alice", dir, "--keep-old", "24h"]);
+    expect(rotated, rotated.err).toMatchObject({ code: 0, out: `${tokenFile("alice")}\n` });
+    const token = tokenIn(tokenFile("alice"));
+    const [first, second] = tokensOf(dir);
+    expect(first).toMatchObject({ agent: "alice", sha256: await hashToken(old), boards: [board] });
+    expect(Math.abs(first!.expires_at! - (Date.now() + 86_400_000))).toBeLessThan(60_000);
+    expect(second).toEqual({ agent: "alice", sha256: await hashToken(token), boards: [board] });
+    expect(rotated.err).toContain(`works until ${new Date(first!.expires_at!).toISOString()}`);
+
+    const server = await serve(dir);
+    expect([await letIn(server.origin, board, old), await letIn(server.origin, board, token)]).toEqual([true, true]);
+    await server.end();
+    const revoke = shown(rotated.err);
+    expect(revoke).toEqual(["token", "revoke", "--id", await idFor(old), "alice", dir]);
+    expect(await run(revoke)).toMatchObject({ code: 0, out: "" });
+    expect(tokensOf(dir)).toEqual([second!]);
+  });
+
+  test("beside a running server, says that it takes the old token and refuses the new one, and that is so", async () => {
+    const { dir, board, old } = await withAlice();
+    let server = await serve(dir);
+    const rotated = await run(["token", "rotate", "alice", dir]);
+    // The old token should be dead, and is not.
+    expect(rotated).toMatchObject({ code: 1, out: `${tokenFile("alice")}\n` });
+    const token = tokenIn(tokenFile("alice"));
+    expect(rotated.err).toContain(`has ${dir} open`);
+    expect(rotated.err).toContain("restart it now: until then it takes the old token and refuses the new one");
+    expect([await letIn(server.origin, board, old), await letIn(server.origin, board, token)]).toEqual([true, false]);
+    await server.end();
+    server = await serve(dir);
+    expect([await letIn(server.origin, board, old), await letIn(server.origin, board, token)]).toEqual([false, true]);
+
+    // With an overlap nothing should be dead yet. But that server knows of no end.
+    const kept = await run(["token", "rotate", "alice", dir, "--keep-old", "1h"]);
+    expect(kept, kept.err).toMatchObject({ code: 0, out: `${tokenFile("alice")}\n` });
+    expect(kept.err).toContain("restart it now");
+    expect(kept.err).not.toMatch(/works until|\d{4}-\d\d-\d\dT/);
+  });
+
+  test("makes the file when there is none and says who is locked out, and leaves one with any other content", async () => {
+    const { dir, old } = await withAlice();
+    const path = join(home(), "new.token");
+    writeFileSync(path, "mine\n");
+    const before = both(dir);
+    const refused = await run(["token", "rotate", "alice", dir, "--token-file", path]);
+    expectLines(refused, 1);
+    expect(refused.err).toContain(`does not hold the token ${await idFor(old)}`);
+    expect(refused.err).not.toContain(path);
+    expect(readFileSync(path, "utf8")).toBe("mine\n");
+    expect(both(dir)).toEqual(before);
+    expect(existsSync(`${path}.new`)).toBe(false);
+
+    rmSync(path);
+    const rotated = await run(["token", "rotate", "alice", dir, "--token-file", path]);
+    expect(rotated, rotated.err).toMatchObject({ code: 0, out: `${path}\n` });
+    expect(tokensOf(dir)[0]!.sha256).toBe(await hashToken(tokenIn(path)));
+    expectPrivate(path);
+    // The file with the old one is still where it was, and what it holds is dead.
+    expect(tokenIn(tokenFile("alice"))).toBe(old);
+    expect(rotated.err).toContain("the file that --token-file names was not there, so it is new. Programs that read the old token from another file are locked out now, and need the new one");
+    expect(rotated.err).not.toContain(path);
+
+    // With an overlap, or beside a server, that comes later.
+    rmSync(path);
+    const kept = await run(["token", "rotate", "alice", dir, "--token-file", path, "--keep-old", "1h"]);
+    expect(kept.err).toContain("are locked out when that one ends, and need the new one");
+    writeFileSync(join(dir, "tokens.json"), JSON.stringify(tokensOf(dir).slice(1)));
+    rmSync(path);
+    await serve(dir);
+    const beside = await run(["token", "rotate", "alice", dir, "--token-file", path]);
+    expect(beside.code).toBe(1);
+    expect(beside.err).toContain("are locked out once the server is restarted, and need the new one");
+  });
+
+  // The test after this one does it with a real file of another user, but only root can make one.
+  test.skipIf(process.platform === "win32")("leaves the file of another user alone and changes nothing", async () => {
+    const { dir, old } = await withAlice();
+    const before = both(dir);
+    const refused = await run(["token", "rotate", "alice", dir], { failing: "owner 1" });
+    expectLines(refused, 1);
+    expect(refused.out).toBe("");
+    expect(refused.err).toContain(`${tokenFile("alice")} belongs to another user`);
+    expect(both(dir)).toEqual(before);
+    expect(tokenIn(tokenFile("alice"))).toBe(old);
+    expect(readdirSync(join(home(), ".config", "caravanserai"))).toEqual(["alice.token"]);
+  });
+
+  test.skipIf(process.getuid?.() !== 0)("as root, leaves the file of another user alone and changes nothing, and replaces a file of root", async () => {
+    const { dir, old } = await withAlice();
+    const file = tokenFile("alice");
+    const before = both(dir);
+    chownSync(file, 1001, 1001);
+    for (const keep of [[], ["--keep-old", "1h"]]) {
+      const refused = await run(["token", "rotate", "alice", dir, ...keep]);
+      expectLines(refused, 1);
+      expect(refused.out).toBe("");
+      expect(refused.err).toContain(`${file} belongs to another user`);
+      expect(refused.err).toContain("Run this as that user, or name a new file with --token-file");
+      expect(both(dir)).toEqual(before);
+      expect(tokenIn(file)).toBe(old);
+      expect(statSync(file).uid).toBe(1001);
+      expect(readdirSync(join(home(), ".config", "caravanserai"))).toEqual(["alice.token"]);
+    }
+    chownSync(file, 0, 0);
+    expect(await run(["token", "rotate", "alice", dir])).toMatchObject({ code: 0, out: `${file}\n` });
+    expect(tokensOf(dir)[0]!.sha256).toBe(await hashToken(tokenIn(file)));
+
+    // The other way out.
+    chownSync(file, 1001, 1001);
+    const path = join(home(), "new.token");
+    expect(await run(["token", "rotate", "alice", dir, "--token-file", path])).toMatchObject({ code: 0, out: `${path}\n` });
+    expect(statSync(path).uid).toBe(0);
+    expectPrivate(path);
+  });
+
+  test.skipIf(process.platform === "win32")("says so when other users could open the old file, as they cannot open the new one", async () => {
+    const { dir } = await withAlice();
+    const file = tokenFile("alice");
+    for (const options of [[], ["--keep-old", "1h", "--id"]]) {
+      for (const mode of [0o640, 0o600]) {
+        chmodSync(file, mode);
+        const which = options.length > 0 ? [await idFor(tokenIn(file))] : [];
+        const rotated = await run(["token", "rotate", "alice", dir, ...options, ...which]);
+        expect(rotated, rotated.err).toMatchObject({ code: 0, out: `${file}\n` });
+        const says = `the old file was open to other users (mode 640), and the new one is not. If one of them needs the token, such as a daemon that runs as another user, let that user read ${file} again`;
+        expect(rotated.err.includes(says), rotated.err).toBe(mode === 0o640);
+        expect(rotated.err.includes("open to other users")).toBe(mode === 0o640);
+        expectPrivate(file);
+      }
+    }
+  });
+
+  // Windows has no such mode, and root enters every folder.
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)("repeats no first argument that it does not know when the folder of the tokens cannot be entered, and nor does agent add", async () => {
+    const { dir } = await withAlice();
+    const folder = join(home(), ".config", "caravanserai");
+    chmodSync(folder, 0);
+    const [unknown, known, added] = [await run(["token", "rotate", "made-up-value", dir]), await run(["token", "rotate", "alice", dir]), await run(["agent", "add", "made-up-value", dir])];
+    chmodSync(folder, 0o700);
+    for (const refused of [unknown, known, added]) {
+      expectLines(refused, 1);
+      expect(refused.err).not.toContain("made-up-value");
+    }
+    // The list comes first.
+    expect(unknown.err).toContain("that agent has no token in");
+    for (const { err } of [known, added]) expect(err).toContain(`${folder} cannot be read (EACCES)`);
+  });
+
+  test("asks which token when several work, and repeats no ID that it does not know", async () => {
+    const { dir, board, old } = await withAlice();
+    const other = "made-up-second-token";
+    writeFileSync(join(dir, "tokens.json"), JSON.stringify([...tokensOf(dir), { agent: "alice", sha256: await hashToken(other) }, { agent: "bob", sha256: "b".repeat(64) }]));
+    const asks = await run(["token", "rotate", "alice", dir]);
+    expectLines(asks, 1);
+    for (const token of [old, other]) expect(asks.err).toContain(await idFor(token));
+    expect(asks.err).toContain("--id");
+    for (const command of ["rotate", "revoke"]) {
+      const unknown = await run(["token", command, "alice", dir, "--id", "0123456789abcdef"]);
+      expectLines(unknown, 1);
+      expect(unknown.err).toContain(await idFor(old));
+      expect(unknown.err).not.toContain("01234567");
+    }
+    expect(await run(["token", "rotate", "alice", dir, "--id", await idFor(old)])).toMatchObject({ code: 0 });
+    // Each keeps what it had: the other one is still good on every board.
+    expect(tokensOf(dir)).toEqual([
+      { agent: "alice", sha256: await hashToken(other) },
+      { agent: "bob", sha256: "b".repeat(64) },
+      { agent: "alice", sha256: await hashToken(tokenIn(tokenFile("alice"))), boards: [board] },
+    ]);
+  });
+
+  test("counts no token that is for no board, and leaves its entry", async () => {
+    const { dir, old } = await withAlice();
+    const nowhere = { agent: "alice", sha256: "a".repeat(64), boards: [] };
+    writeFileSync(join(dir, "tokens.json"), JSON.stringify([nowhere, ...tokensOf(dir)]));
+    const refused = await run(["token", "rotate", "alice", dir, "--id", "aaaaaaaa"]);
+    expectLines(refused, 1);
+    expect(refused.err).toContain("alice has no token with that ID that still works");
+    const again = await run(["agent", "add", "alice", dir]);
+    expect(shown(again.err)).toEqual(["token", "rotate", "alice", dir]);
+    expect(await run(["token", "rotate", "alice", dir])).toMatchObject({ code: 0 });
+    expect(tokensOf(dir)).toMatchObject([nowhere, { agent: "alice", sha256: await hashToken(tokenIn(tokenFile("alice"))) }]);
+    expect(tokensOf(dir)).toHaveLength(2);
+    expect(tokenIn(tokenFile("alice"))).not.toBe(old);
+
+    writeFileSync(join(dir, "tokens.json"), JSON.stringify([nowhere]));
+    const none = await run(["token", "rotate", "alice", dir]);
+    expectLines(none, 1);
+    expect(shown(none.err)).toEqual(["agent", "add", "alice", dir]);
+  });
+
+  test("leaves a file with .new after its name alone when another agent's token is in it", async () => {
+    const { dir } = await withAlice();
+    const next = `${tokenFile("alice")}.new`;
+    expect(await run(["agent", "add", "bob", dir, "--token-file", next])).toMatchObject({ code: 0 });
+    const [token, before] = [tokenIn(next), both(dir)];
+    const refused = await run(["token", "rotate", "alice", dir]);
+    expectLines(refused, 1);
+    expect(refused.err).toContain(`${next} holds the token ${await idFor(token)} of bob, which works, and is left as it is`);
+    expect(refused.err).not.toContain("cut short");
+    expect(refused.err).not.toContain(`to ${tokenFile("alice")}`);
+    expect(tokenIn(next)).toBe(token);
+    expect(both(dir)).toEqual(before);
+  });
+
+  test("leaves a file with .new after its name alone when a second token of the agent is in it", async () => {
+    const { dir, old } = await withAlice();
+    const next = `${tokenFile("alice")}.new`;
+    expect(await run(["agent", "add", "bob", dir, "--token-file", next])).toMatchObject({ code: 0 });
+    // As with a second board: both tokens work, and neither has an end.
+    writeFileSync(join(dir, "tokens.json"), JSON.stringify(tokensOf(dir).map((entry) => ({ ...entry, agent: "alice" }))));
+    const [token, before] = [tokenIn(next), both(dir)];
+    for (const id of [[], ["--id", await idFor(old)]]) {
+      const refused = await run(["token", "rotate", "alice", dir, ...id]);
+      expectLines(refused, 1);
+      expect(refused.err).toContain(`${next} holds the token ${await idFor(token)} of alice, which works, and is left as it is`);
+      expect(refused.err).not.toContain("cut short");
+    }
+    expect([tokenIn(tokenFile("alice")), tokenIn(next)]).toEqual([old, token]);
+    expect(both(dir)).toEqual(before);
+  });
+
+  test("asks for an end when the old token has one, and drops the agent's expired entries alone", async () => {
+    const { dir, old } = await withAlice("--expires-in", "90d");
+    const past = 1_000_000_000_000;
+    writeFileSync(join(dir, "tokens.json"), JSON.stringify([{ agent: "alice", sha256: "a".repeat(64), expires_at: past }, { agent: "bob", sha256: "b".repeat(64), expires_at: past }, ...tokensOf(dir)]));
+    const refused = await run(["token", "rotate", "alice", dir]);
+    expectLines(refused, 1);
+    expect(refused.err).toContain("--expires-in");
+    expect(tokenIn(tokenFile("alice"))).toBe(old);
+    expect(await run(["token", "rotate", "alice", dir, "--expires-in", "30d"])).toMatchObject({ code: 0 });
+    expect(tokensOf(dir).map(({ agent }) => agent)).toEqual(["bob", "alice"]);
+    expect(Math.abs(tokensOf(dir)[1]!.expires_at! - (Date.now() + 30 * 86_400_000))).toBeLessThan(60_000);
+
+    const none = await run(["token", "rotate", "bob", dir]);
+    expectLines(none, 1);
+    expect(shown(none.err)).toEqual(["agent", "add", "bob", dir]);
+  });
+
+  test("when it is killed, leaves every token that works in a file, and the next run says where", async () => {
+    const path = tokenFile;
+    for (const keep of [[], ["--keep-old", "1h"]]) {
+      const { dir, old } = await withAlice();
+      const [, before] = both(dir);
+      // Before tokens.json: nothing has changed but a file that works nowhere.
+      expect((await run(["token", "rotate", "alice", dir, ...keep], { failing: "kill 1" })).code).toBe(137);
+      expect(both(dir)[1]).toBe(before!);
+      expect(tokenIn(path("alice"))).toBe(old);
+      const first = await run(["token", "rotate", "alice", dir, ...keep]);
+      expectLines(first, 1);
+      expect(first.err).toContain(`${path("alice")}.new exists`);
+      expect(first.err).toContain("remove it");
+      rmSync(`${path("alice")}.new`);
+
+      // After it: the new token works, and is beside its place.
+      expect((await run(["token", "rotate", "alice", dir, ...keep], { failing: "kill 2" })).code).toBe(137);
+      const token = tokenIn(`${path("alice")}.new`);
+      expect(tokensOf(dir).at(-1)!.sha256).toBe(await hashToken(token));
+      expect(tokenIn(path("alice"))).toBe(old);
+      const second = await run(["token", "rotate", "alice", dir, ...keep]);
+      expectLines(second, 1);
+      expect(second.err).toContain(`${path("alice")}.new is left from a rotation that was cut short. It holds the token ${await idFor(token)} of alice`);
+      expect(second.err).toContain(`Move it to ${path("alice")}`);
+      rmSync(join(home(), ".config"), { recursive: true });
+    }
+
+    // With no file to replace, the new one is in its place from the start.
+    const { dir } = await withAlice();
+    rmSync(path("alice"));
+    expect((await run(["token", "rotate", "alice", dir], { failing: "kill 1" })).code).toBe(137);
+    const next = await run(["token", "rotate", "alice", dir]);
+    expectLines(next, 1);
+    expect(next.err).toContain(`${path("alice")} does not hold the token`);
+    expect(next.err).toContain("remove it");
+  });
+
+  test("when a file cannot be written, keeps the old token, or says where the new one is", async () => {
+    const { dir, old } = await withAlice();
+    const before = both(dir);
+    // The first modes are those of the old file.
+    for (const failing of process.platform === "win32" ? ["torn 1", "write 1", "rename 1", "everyone 1"] : ["write 1", "write 2", "rename 1", "modes 2"]) {
+      const refused = await run(["token", "rotate", "alice", dir], { failing });
+      expectLines(refused, 1);
+      expect(refused.out).toBe("");
+      expect(both(dir)).toEqual(before);
+      expect(tokenIn(tokenFile("alice"))).toBe(old);
+      expect([failing, ...readdirSync(join(home(), ".config", "caravanserai"))]).toEqual([failing, "alice.token"]);
+    }
+    const left = await run(["token", "rotate", "alice", dir], { failing: "rename 2" });
+    expect(left).toMatchObject({ code: 1, out: "" });
+    expect(left.err).toContain(`is still in ${tokenFile("alice")}.new (ENOSPC). Move it to ${tokenFile("alice")}`);
+    expect(tokensOf(dir)[0]!.sha256).toBe(await hashToken(tokenIn(`${tokenFile("alice")}.new`)));
+  });
+});
+
+describe.skipIf(!built)("token revoke", () => {
+  /** A list with three tokens, written by hand. */
+  const list = async (dir: string) => {
+    const entries = [["alice", "made-up-1"], ["bob", "made-up-2"], ["alice", "made-up-3"]].map(async ([agent, token]) => `  { "agent": "${agent}",\n    "sha256": "${await hashToken(token!)}" }`);
+    const text = `[\n${(await Promise.all(entries)).join(",\n\n")}\n]\n`;
+    writeFileSync(join(dir, "tokens.json"), text);
+    return text;
+  };
+
+  test("removes every token of the agent, or the one with the ID, also when board.json is bad", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    writeFileSync(join(dir, "board.json"), "{");
+    const text = await list(dir);
+    const ids = [await idFor("made-up-1"), await idFor("made-up-3")];
+    const one = await run(["token", "revoke", "alice", dir, "--id", ids[0]!]);
+    expect(one, one.err).toMatchObject({ code: 0, out: "" });
+    expect(one.err).toContain(`removed 1 token of alice from ${join(dir, "tokens.json")}: ${ids[0]}\n`);
+    // The others stay as they were written.
+    expect(readFileSync(join(dir, "tokens.json"), "utf8")).toBe(`[\n${text.slice(text.indexOf('  { "agent": "bob"'))}`);
+
+    await list(dir);
+    const all = await run(["token", "revoke", "alice", dir]);
+    expect(all, all.err).toMatchObject({ code: 0, out: "" });
+    expect(all.err).toContain(ids.join(", "));
+    expect(all.err).toContain("editor");
+    expect(all.err).toContain(`no server was seen on ${dir}`);
+    expect(tokensOf(dir).map(({ agent }) => agent)).toEqual(["bob"]);
+  });
+
+  test("fails for an agent without a token, and repeats no name that it does not know", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    const text = await list(dir);
+    for (const command of ["rotate", "revoke"]) {
+      const refused = await run(["token", command, "made-up-value", dir]);
+      expectLines(refused, 1);
+      expect(refused.err).toContain("that agent has no token in");
+      expect(refused.err).not.toContain("made-up-value");
+    }
+    expect(both(dir)[1]).toBe(text);
+  });
+
+  test("says that a running server still takes the token, and it does, until it is restarted", async () => {
+    const dir = scratch();
+    const { board } = ticket((await run(["init", dir, "--url", URL_GIVEN])).out);
+    await list(dir);
+    const server = await serve(dir);
+    const revoked = await run(["token", "revoke", "alice", dir]);
+    expect(revoked).toMatchObject({ code: 1, out: "" });
+    expect(revoked.err).toContain("removed 2 tokens of alice");
+    expect(revoked.err).toContain(`has ${dir} open`);
+    expect(revoked.err).toContain("restart it now: until then it still takes what you removed");
+    expect(await letIn(server.origin, board, "made-up-1")).toBe(true);
+    // The second time there is nothing to remove, and the token still works.
+    const again = await run(["token", "revoke", "alice", dir]);
+    expectLines(again, 2);
+    expect(again.err).toContain("that agent has no token in");
+    expect(again.err).toContain("a token that was removed since it started");
+    expect(await letIn(server.origin, board, "made-up-1")).toBe(true);
+
+    // A server that was killed holds nothing any more.
+    await server.end("SIGKILL");
+    expect(await run(["token", "revoke", "bob", dir])).toMatchObject({ code: 0 });
+    expect(await letIn((await serve(dir)).origin, board, "made-up-1")).toBe(false);
+  });
+
+  // Windows refuses the rename while a program has the file open, and the command then tries again.
+  test("leaves what another program writes to the list while the command waits for it", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    await list(dir);
+    const refused = await run(["token", "revoke", "alice", dir], { failing: "busy 1" });
+    expectLines(refused, 1);
+    expect(refused.err).toContain(process.platform === "win32" ? "changed while this ran, so it is left as it is" : "cannot be replaced (EPERM)");
+    expect(both(dir)[1]).toBe("mine");
+    expect(readdirSync(dir).sort()).toEqual(["board.json", "boards", "server.json", "tokens.json"]);
+  });
+
+  test("when it is killed or cannot write, has changed nothing, and can be run again", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    const text = await list(dir);
+    expect((await run(["token", "revoke", "alice", dir], { failing: "kill 1" })).code).toBe(137);
+    expect(both(dir)[1]).toBe(text);
+    for (const failing of ["write 1", "rename 1"]) {
+      const refused = await run(["token", "revoke", "alice", dir], { failing });
+      expectLines(refused, 1);
+      expect(refused.err).toContain("is left as it is");
+      expect(both(dir)[1]).toBe(text);
+    }
+    expect(await run(["token", "revoke", "alice", dir])).toMatchObject({ code: 0 });
+    expect(tokensOf(dir)).toHaveLength(1);
+  });
+});
+
 describe("the command line", () => {
   test("has help for the command and for each subcommand, on stdout", async () => {
     const all = await run(["--help"]);
     expect(all).toMatchObject({ code: 0, err: "" });
-    for (const name of ["init", "serve", "ticket"]) {
-      expect(all.out).toContain(name);
-      const one = await run([name, "--help"]);
+    for (const { name, takes } of COMMANDS) {
+      expect(all.out).toContain(`${name} ${takes}`);
+      const one = await run([...name.split(" "), "--help"]);
       expect(one).toMatchObject({ code: 0, err: "" });
-      expect(one.out).toContain(`caravanserai ${name} [dir]`);
+      expect(one.out).toContain(`caravanserai ${name} ${takes}`);
     }
+    const agent = await run(["agent", "--help"]);
+    expect(agent).toMatchObject({ code: 0, err: "" });
+    expect(agent.out).toContain("agent add");
+    expect(agent.out).toContain("agent list");
+    expect(agent.out).not.toContain("ticket");
   });
 
   test("refuses what it does not know with exit code 2, and repeats no value it was given", async () => {
@@ -851,6 +1952,28 @@ describe("the command line", () => {
     for (const args of [
       [],
       ["agent"],
+      ["agent", "made-up-value"],
+      ["agent", "add"],
+      ["agent", "add", ""],
+      ["agent", "add", "."],
+      ["agent", "add", "../team-board"],
+      ["agent", "add", "@made-up-value"],
+      ["agent", "add", "carol", dir, "made-up-value"],
+      ["agent", "add", "carol", dir, "--cards", "made-up-value"],
+      ["agent", "add", "carol", dir, "--assign-from", "alice,*"],
+      ["agent", "add", "carol", dir, "--assign-to", "@board"],
+      ["agent", "add", "carol", dir, "--board", "made-up-value"],
+      ["agent", "add", "carol", dir, "--expires-in", "made-up-value"],
+      ["agent", "list", dir, "made-up-value"],
+      ["token"],
+      ["token", "made-up-value"],
+      ["token", "rotate"],
+      ["token", "rotate", "alice", dir, "--id", "made-up-value"],
+      ["token", "rotate", "alice", dir, "--keep-old", "0"],
+      ["token", "rotate", "alice", dir, "--expires-in", "made-up-value"],
+      ["token", "revoke"],
+      ["token", "revoke", "alice", dir, "--id", "made-up-value"],
+      ["token", "revoke", "alice", dir, "--id=ABCDEF01"],
       ["init", dir, "--tokn=made-up-value"],
       ["init", dir, "--url"],
       ["init", dir, "--url", "https://a.example", "--url", "https://b.example"],
@@ -865,9 +1988,23 @@ describe("the command line", () => {
       expect(refused.err).toStartWith("caravanserai: ");
       expect(refused.err).not.toContain("made-up-value");
       // A command that works in a clone, where no `caravanserai` is on the PATH.
-      const command = args.length > 0 && args[0] !== "agent" ? ` ${args[0]}` : "";
-      expect(refused.err).toEndWith(`run: ${PROGRAM}${command} --help\n`);
+      const command = COMMANDS.find(({ name }) => args.join(" ").startsWith(name));
+      expect(refused.err).toEndWith(`run: ${PROGRAM}${command ? ` ${command.name}` : ""} --help\n`);
       expect(PROGRAM).toStartWith("bun ");
+    }
+    // A token of this command is an agent ID too, and would be printed and kept as one.
+    const token = `cvsr_${"made-up-value-".repeat(4).slice(0, 43)}`;
+    for (const args of [["agent", "add", token], ["agent", "add", token, dir], ["token", "rotate", token, dir], ["token", "revoke", token, dir], ["agent", "add", "carol", dir, "--assign-from", `alice,${token}`], ["agent", "add", "carol", dir, "--assign-to", token]]) {
+      const refused = await run(args);
+      expect([args, refused.code, refused.out]).toEqual([args, 2, ""]);
+      expect(refused.err).toContain(args[2] === token ? "the first argument is a token, not an agent ID" : "must be agent IDs with commas between");
+      expect(refused.err).not.toContain(token);
+    }
+    // A failure repeats no value either: someone may give a token where a directory goes.
+    for (const words of [["agent", "add"], ["token", "rotate"], ["token", "revoke"]]) {
+      const nowhere = await run([...words, "carol", "made-up-value"], { cwd: dir });
+      expectLines(nowhere, 1);
+      expect(nowhere.err).not.toContain("made-up-value");
     }
     expect(readdirSync(dir)).toEqual([]);
   });

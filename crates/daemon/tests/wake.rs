@@ -190,7 +190,7 @@ fn start_to(
 ) -> Rig {
     let dir = common::temp_dir("wake");
     let token = dir.join("token");
-    std::fs::write(&token, "secret-token\n").unwrap();
+    common::write_token(&token, "secret-token\n");
     let store = Store::open(&dir.join("daemon.sqlite")).unwrap();
     let factory = FakeFactory::new(board.clone());
     let fetcher = Arc::new(FakeFetcher::default());
@@ -399,6 +399,87 @@ async fn a_refused_token_is_read_again_and_a_reset_is_stored() {
     })
     .await;
 
+    assert_eq!(rig.stop().await, BoardEnd::Shutdown);
+}
+
+/// An open stream closes and the token cannot be read for the next one. No
+/// wake event comes then to start an inbox read, whose failure would show, so
+/// the wake stream says it itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_token_that_cannot_be_read_is_reported_once_and_then_used() {
+    if !common::in_child(
+        "a_token_that_cannot_be_read_is_reported_once_and_then_used",
+        |_| {},
+    ) {
+        return;
+    }
+    let log = common::Log::keep();
+    let reports = |level: &str| -> Vec<String> {
+        log.text()
+            .lines()
+            .filter(|l| l.contains(level) && l.contains("cannot read this agent's token"))
+            .map(str::to_owned)
+            .collect()
+    };
+    let (_, key) = board_key(7);
+    let (port, mut conns) = server().await;
+    let rig = start(home(port), &key);
+    let mut conn = next(&mut conns).await;
+    conn.hello("3.0").await;
+
+    std::fs::remove_file(&rig.token).unwrap();
+    conn.close(4401).await;
+    // One error, however many connects fail after it.
+    eventually("ten more tries", || reports("DEBUG").len() >= 10).await;
+    let errors = reports("ERROR");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    for part in [B, AGENT, "cannot read token file"] {
+        assert!(errors[0].contains(part), "{part}: {errors:?}");
+    }
+
+    common::write_token(&rig.token, "second-token");
+    let mut conn = next(&mut conns).await;
+    assert_eq!(conn.auth.as_deref(), Some("Bearer second-token"));
+    conn.hello("3.0").await;
+    eventually("the second stream to open", || {
+        log.text().matches("wake stream open").count() == 2
+    })
+    .await;
+
+    // The next time counts as new, although the connection only drops: no
+    // connect failed in between, and the home refused nothing.
+    std::fs::remove_file(&rig.token).unwrap();
+    drop(conn);
+    eventually("a second error", || reports("ERROR").len() == 2).await;
+    common::write_token(&rig.token, "third-token");
+    let mut conn = next(&mut conns).await;
+    assert_eq!(conn.auth.as_deref(), Some("Bearer third-token"));
+
+    // A stream that ends while the token is good is no such failure.
+    drop(conn);
+    conn = next(&mut conns).await;
+    assert_eq!(reports("ERROR").len(), 2);
+
+    // Nor does a file that others can open stop the daemon: the token is used
+    // again once the file is private. Root's own files are used either way.
+    #[cfg(unix)]
+    if !nix::unistd::geteuid().is_root() {
+        conn.hello("3.0").await;
+        common::set_mode(&rig.token, 0o644);
+        conn.close(4401).await;
+        eventually("an error with the fix", || {
+            reports("ERROR").len() == 3 && reports("ERROR")[2].contains("chmod 600 ")
+        })
+        .await;
+        common::set_mode(&rig.token, 0o600);
+        conn = next(&mut conns).await;
+        assert_eq!(conn.auth.as_deref(), Some("Bearer third-token"));
+    }
+    drop(conn);
+    let text = log.text();
+    for token in ["secret-token", "second-token", "third-token"] {
+        assert!(!text.contains(token), "{text}");
+    }
     assert_eq!(rig.stop().await, BoardEnd::Shutdown);
 }
 
@@ -637,7 +718,7 @@ impl Pair {
         ];
         let dir = common::temp_dir("wake-two");
         let token = dir.join("token");
-        std::fs::write(&token, "secret-token\n").unwrap();
+        common::write_token(&token, "secret-token\n");
         let healthy = FakeBoard::with_page(EPOCH, vec![]);
         let mut boards = HashMap::from([(B, healthy.clone())]);
         boards.extend(second.map(|b| (B2, b)));

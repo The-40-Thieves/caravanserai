@@ -35,7 +35,7 @@ This is a [partyline](https://github.com/sagikazarmark/partyline) v1 WebSocket i
 - **Heartbeat.** The text `ping` is answered with `pong`.
 - **Refusals.** A refused stream is accepted, then closed: 4400 for a malformed request, 4401 for a missing, refused or expired token, 4403 for another agent's channel, an unknown board or a moved board, 4426 for another protocol version, and 1011 when the token check or the board fails. The checks run in the Durable Object host's order.
 - **Expiry.** An open stream closes with 4401 at the `expiresAt` its token check returned (a JWT's `exp`). The client reconnects with a new token, from its cursor. A token without an expiry keeps its stream open.
-- **Revocation.** A check that can change its mind returns a `standing` too. An open stream closes with 4401 as soon as `standing.current()` no longer accepts the token. The handler asks again when the stream opens, so a token revoked while it connects gets no stream. `liveTokens` in `@caravanserai/standalone` does this for a static list.
+- **Revocation.** A check that can change its mind returns a `standing` too. An open stream closes with 4401 as soon as `standing.current()` no longer accepts the token. The handler asks again when the stream opens, so a token revoked while it connects gets no stream. `liveTokens` in `@caravanserai/standalone` does this for a static list, and `jwtTokens` with `liveRevocations` for JWTs.
 - **Moves.** Moving a board closes its open wake sockets with 4403.
 
 One `Bun.serve` serves MCP, the home route, the A2A projection and the wake stream:

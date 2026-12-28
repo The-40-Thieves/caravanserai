@@ -5,12 +5,13 @@
 // program must work a board. Those two need the release wasm build. The connect
 // page's client configs must parse, none may hold a token, and the one that
 // starts a local command must reach a board. The command line page must show
-// commands, options and files that the command takes.
+// commands, options and files that the command takes, and the standalone page a
+// revocation list that loads.
 
 import { BoardHost } from "@caravanserai/core/host";
 import { mcpHandler } from "@caravanserai/core/mcp";
 import { callTool, TOOL_DEFINITIONS } from "@caravanserai/core/tools";
-import { hashToken, loadConfig, loadTokens, standalonePolicy } from "@caravanserai/standalone";
+import { hashToken, loadConfig, loadRevocations, loadTokens, standalonePolicy } from "@caravanserai/standalone";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { afterEach, describe, expect, test } from "bun:test";
@@ -19,7 +20,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import ts from "typescript";
 import { parse as parseYaml } from "yaml";
-import { parse as parseArgs } from "../packages/cli/src/args";
+import { choose, parse as parseArgs } from "../packages/cli/src/args";
 import { STARTER_POLICY } from "../packages/cli/src/commands/init";
 import { COMMANDS } from "../packages/cli/src/main";
 import { parseSettings } from "../packages/cli/src/setup";
@@ -71,17 +72,17 @@ describe("the command line page", () => {
   const block = (text: string, title: string) => new RegExp(`^ *\`\`\`json ${title}\\n([\\s\\S]*?)^ *\`\`\`$`, "m").exec(text)![1]!;
 
   test("shows only commands that the command takes, and each of them", () => {
-    const shown = [...page.matchAll(/^ *bun packages\/cli\/src\/main\.ts (\S+)(.*)$/gm)];
-    for (const [, name, rest] of shown) {
-      const command = COMMANDS.find((c) => c.name === name);
-      if (!command) throw new Error(`there is no command ${name}`);
-      expect(parseArgs(command, rest!.split(" ").filter(Boolean))).not.toBe("help");
-    }
-    expect([...new Set(shown.map((m) => m[1]!))].sort()).toEqual(COMMANDS.map((c) => c.name).sort());
+    const shown = [...page.matchAll(/^ *bun packages\/cli\/src\/main\.ts (.*)$/gm)].map((m) => {
+      const chosen = choose(COMMANDS, m[1]!.split(" ").filter(Boolean));
+      if ("help" in chosen) throw new Error(`no command in ${m[0]}`);
+      expect(parseArgs(chosen.command, chosen.rest)).not.toBe("help");
+      return chosen.command.name;
+    });
+    expect([...new Set(shown)].sort()).toEqual(COMMANDS.map((c) => c.name).sort());
   });
 
   test("lists every option", () => {
-    const listed = [...page.matchAll(/^\| `(\w+)` \| `--(\w+)[^`]*` \|/gm)].map((m) => `${m[1]} ${m[2]}`);
+    const listed = [...page.matchAll(/^\| `([\w ]+)` \| `--([\w-]+)[^`]*` \|/gm)].map((m) => `${m[1]} ${m[2]}`);
     expect(listed).toEqual(COMMANDS.flatMap((c) => Object.keys(c.options).map((option) => `${c.name} ${option}`)));
   });
 
@@ -99,6 +100,15 @@ describe("the command line page", () => {
     const guide = /Save it as `board\.json`:\n *```json\n([\s\S]*?)^ *```$/m.exec(read("docs/hosts/bun.mdx"))![1]!;
     expect(loadConfig(guide)).toEqual(STARTER_POLICY);
   });
+});
+
+test("the revocation list on the standalone page loads, with a rule of each kind", () => {
+  const page = readFileSync(join(ROOT, "docs/standalone.mdx"), "utf8").replaceAll("\r\n", "\n");
+  const list = /^```json revoked\.json\n([\s\S]*?)^```$/m.exec(page)![1]!;
+  expect(loadRevocations(list.replace(/<[^>]+>/, "0".repeat(64)))).toEqual([
+    { agent: "alice", issued_before: expect.any(Number) },
+    { jwt_sha256: "0".repeat(64) },
+  ]);
 });
 
 /** The stdio command, as the connect page names it. */

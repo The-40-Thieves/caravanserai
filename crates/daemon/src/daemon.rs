@@ -710,6 +710,8 @@ impl Daemon {
         let mut stopping = false;
         let mut end = None;
         let mut refusals = Refusals::default();
+        // The log already says that the token cannot be read.
+        let mut unread = false;
         loop {
             tokio::select! {
                 biased;
@@ -721,6 +723,7 @@ impl Daemon {
                     None => break,
                     Some(event) => {
                         refusals.observe(&event, board, &agent.id);
+                        unread = token_unread(&event, unread, board, agent);
                         if let Some(e) = self.on_event(event, board, home, &agent.id, &handle, wake).await {
                             end = Some(e);
                         }
@@ -810,6 +813,48 @@ impl Daemon {
         {
             tracing::warn!(%board, %agent, error = %e, "cannot store the wake cursor");
         }
+    }
+}
+
+/// Whether the agent's token cannot be read, as far as `event` shows, given
+/// that `unread` was the answer before it. The first time it logs an error,
+/// and `debug` until a token was read again.
+///
+/// The client reports a connect that failed because of the token as it does
+/// any other that failed, and its own log has the reason at `debug` only. An
+/// open stream that closes would then leave the agent without wakes, and the
+/// log without a word: no event arrives to start an inbox read, which would
+/// fail with the same reason. So the token is read here once more.
+fn token_unread(
+    event: &ClientEvent<Box<RawValue>>,
+    unread: bool,
+    board: &str,
+    agent: &AgentConfig,
+) -> bool {
+    match event {
+        ClientEvent::Status(Status::Waiting {
+            retry_in,
+            last_code: None,
+            ..
+        }) => match agent.token.read() {
+            Ok(_) => false,
+            Err(e) if unread => {
+                tracing::debug!(%board, agent = %agent.id, error = %e, ?retry_in, "still cannot read this agent's token");
+                true
+            }
+            Err(e) => {
+                tracing::error!(
+                    %board, agent = %agent.id, error = %e,
+                    "cannot read this agent's token, so its wake stream stays closed; trying again until the token can be read"
+                );
+                true
+            }
+        },
+        // The home answered, so the connect had a token.
+        ClientEvent::Status(
+            Status::Open | Status::Unauthorized { .. } | Status::Waiting { .. },
+        ) => false,
+        _ => unread,
     }
 }
 
@@ -1010,5 +1055,50 @@ mod tests {
         assert!(observe_run(&mut r, 9).iter().all(|l| *l == Logged::Warn));
         r.observe(&ClientEvent::Reset, "b", "a");
         assert_eq!(observe_run(&mut r, 10).last(), Some(&Logged::Error));
+    }
+
+    fn waiting(last_code: Option<u16>) -> ClientEvent<Box<RawValue>> {
+        ClientEvent::Status(Status::Waiting {
+            retry_in: Duration::from_secs(1),
+            attempt: 1,
+            last_code,
+        })
+    }
+
+    #[test]
+    fn an_unreadable_token_is_new_again_after_an_answer_or_a_good_read() {
+        let path = std::env::temp_dir().join(format!("cvs-unread-{}", ulid::Ulid::new()));
+        let agent = AgentConfig {
+            id: "a".into(),
+            token: crate::config::TokenSource::File(path.clone()),
+            wake: Default::default(),
+        };
+        let after = |event, unread| token_unread(&event, unread, "b", &agent);
+
+        // There is no token file. Only a connect that failed without an
+        // answer looks for it.
+        for unread in [false, true] {
+            assert!(after(waiting(None), unread));
+            assert_eq!(
+                after(ClientEvent::Status(Status::Connecting), unread),
+                unread
+            );
+            // The home answered, so there was a token.
+            assert!(!after(ClientEvent::Status(Status::Open), unread));
+            assert!(!after(waiting(Some(1006)), unread));
+            assert!(!after(refused(1), unread));
+        }
+
+        // The file is back, and the connect failed for another reason.
+        std::fs::write(&path, "made-up-token").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        for unread in [false, true] {
+            assert!(!after(waiting(None), unread));
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 }

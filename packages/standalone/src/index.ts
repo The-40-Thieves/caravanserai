@@ -5,7 +5,7 @@
 //   Interface         Default
 //   token check       staticTokens (hashed key list, read by loadTokens), liveTokens
 //                     (the same, replaceable while the Bun host runs) or jwtTokens
-//                     (any OAuth issuer)
+//                     (any OAuth issuer, with an optional revocation list)
 //   edge-kind policy  a config file of AuthZEN-shaped rows (loadConfig, configEvaluator),
 //                     in a standalonePolicy, or a livePolicy (the same, replaceable
 //                     while the Bun host runs, with its limits and peers)

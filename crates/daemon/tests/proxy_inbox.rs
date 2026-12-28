@@ -98,7 +98,7 @@ impl Session {
         let reg = match home {
             Ok(upstream) => {
                 let token = std::env::temp_dir().join(format!("cvs-token-{}", ulid::Ulid::new()));
-                std::fs::write(&token, "board-token").unwrap();
+                common::write_token(&token, "board-token");
                 proxy.register(upstream, TokenSource::File(token), Some(log))
             }
             Err(local) => proxy.register_local(local, Some(log)),

@@ -3,21 +3,21 @@
 // stderr. It exits with 0, with 1 when a command fails, and with 2 when the
 // command line is wrong.
 
-import { type Command, commandHelp, help, parse, usage } from "./args";
+import { choose, type Command, commandHelp, parse } from "./args";
+import { agentAdd, agentListed } from "./commands/agent";
 import { init } from "./commands/init";
 import { serve } from "./commands/serve";
 import { ticket } from "./commands/ticket";
+import { tokenRevoke, tokenRotate } from "./commands/token";
 import { CliError, errorCode, reason, result, say } from "./output";
 
 /** Every command, in the order the help lists them. */
-export const COMMANDS: readonly Command[] = [init, serve, ticket];
+export const COMMANDS: readonly Command[] = [init, agentAdd, agentListed, tokenRotate, tokenRevoke, serve, ticket];
 
 async function main(argv: string[]): Promise<void> {
-  const [name, ...rest] = argv;
-  if (name === "--help" || name === "-h" || name === "help") return result(help(COMMANDS));
-  if (name === undefined) throw usage("a command is needed");
-  const command = COMMANDS.find((c) => c.name === name);
-  if (!command) throw usage("no such command");
+  const chosen = choose(COMMANDS, argv);
+  if ("help" in chosen) return result(chosen.help);
+  const { command, rest } = chosen;
   const args = parse(command, rest);
   if (args === "help") return result(commandHelp(command));
   await command.run(args);

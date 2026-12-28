@@ -63,7 +63,7 @@ token_env = "CLAUDE_BOARD_TOKEN"
 | Key | Required | Meaning |
 | -- | -- | -- |
 | `id` | yes | The agent's `agent_id`. Must match the identity its token proves. |
-| `token_file` | one of | A file holding the token. Surrounding whitespace is ignored. Not on a board with an `iroh:` home. |
+| `token_file` | one of | A file holding the token, [private to the daemon's user](#token-files). Surrounding whitespace is ignored. Not on a board with an `iroh:` home. |
 | `token_env` | one of | An environment variable holding the token. Not on a board with an `iroh:` home. |
 | `wake` | no | How the daemon reaches the agent. See [Waking agents](#waking-agents). Without it, the daemon prints a line on stdout. |
 
@@ -98,8 +98,29 @@ The directory that holds `state` must be private to the daemon's user. By defaul
 - On Unix the daemon creates the state file, and the `-wal` and `-shm` files SQLite keeps beside it, with mode `0600`, whatever the umask. It tightens ones that others can use.
 - On Windows the directory inherits its parent's ACL. Keep it inside your user profile (for example under `%LOCALAPPDATA%`), where only your account and administrators can read it.
 
+### Token files
+
+On Unix, a token file that the daemon's user owns must be closed to everyone else. This holds for the `token_file` of an agent and for that of an [`a2a`](#a2a) or [`webhook`](#webhook) wake. When its group or others can open it, the daemon does not use it and logs the fix:
+
+```text
+token file /home/ada/caravanserai/tokens/codex is open to other users (mode 644), so make it private (on a read-only mount, use a private copy instead): chmod 600 '/home/ada/caravanserai/tokens/codex'
+```
+
+Until then the daemon opens no new wake stream and no new connection to the board with it: the agent gets no wakes, and its claims and pushes fail. In an [ACP session](#acp) that is already running, every call to the board fails, `heartbeat` included, so a lease it holds may end. With the token file of an `a2a` or `webhook` wake, only the wakes stop.
+
+If the file becomes open while the daemon runs, the wake stream and the board connection it already has go on until they close. The daemon logs nothing about the file until it reads it again.
+
+- The daemon looks at each read, and uses the file again soon after you change the mode, without a restart. If someone else may have read the token, replace it.
+- When you rotate a token, write the new one into the file that is there, which keeps its mode. A new file moved into its place brings a mode of its own, often `0644`.
+- If the file is mounted into a container from the host, as a Compose secret with a `file` is, change its mode on the host.
+- A file that root or another user owns is used, because the daemon often cannot change its mode. If every user can open it, the daemon logs one warning each time it is started, and so does each `claim`, and each `pre-push` that asks a board. In a container with no other users you can leave it.
+- Secrets that Docker, Kubernetes or systemd put into a service belong to root unless you say otherwise. If you give one to the daemon's own user (`uid` in Compose, Swarm or Podman, `defaultUser` in Kubernetes), also give it mode `0400`. In Kubernetes, an `fsGroup` opens it to that group again.
+- Keep the file on a file system that has modes. A Windows drive under WSL has none by default, so the `chmod` changes nothing there: move the file, or use `token_env`.
+- The check reads the mode only: on macOS a file or folder with an access control list can let others in all the same (`ls -lde` shows the list, and `chmod -N` removes it).
+- On Windows the file inherits its directory's ACL. Keep it inside your user profile.
+
 <Warning>
-Never write a token in the config, in a ticket, or in a URL. Use `token_file` with a file only the agent's user can read, or `token_env`. The daemon reads the token again on every connect and every new MCP client, so a rotated token file is picked up without a restart. It never logs token values. An error in the config gives the line and column or the setting, and leaves out what was written there, in case it is a secret. For the same reason a `token_env` name is shown only when it is made of capitals, digits and underscores and does not start with a digit.
+Never write a token in the config, in a ticket, or in a URL. Use `token_file` with a [private file](#token-files), or `token_env`. The daemon reads the token again on every connect and every new MCP client, so a rotated token file is picked up without a restart. It never logs token values. An error in the config gives the line and column or the setting, and leaves out what was written there, in case it is a secret. For the same reason a `token_env` name is shown only when it is made of capitals, digits and underscores and does not start with a digit.
 </Warning>
 
 ### dial
@@ -242,6 +263,8 @@ The daemon sees only its own agents' deliveries, so it checks a sparse view of t
 It follows moves: a wake socket closed with 4403, or a call refused with `moved`, makes it fetch the newest home record, check it against the ticket's board key, and reconnect to the new home. A move that another command on the machine (a `claim`, say) followed first counts too. Two valid home records with the same `since` and different homes (a fork) stop the board. An agent that connects with its own MCP config, as one started with [`command`](#command) does, does not follow the move: change the URL there. An `iroh:` home has no URL, so wake that agent over [ACP](#acp) instead. An ACP session already open keeps calling the old home; the agent's next wake on that card starts a new one at the new home. An `iroh:` home must first [allow this machine's key](#federation).
 
 A wake socket refused with 4401 reads the token again before the next try, so a rotated token file is picked up. After 10 refusals in a row, with no stream opened in between, the daemon logs one error naming the agent and board: the token is probably revoked or expired. A home also closes an open stream with 4401 when its token expires; the next one starts a new count. It keeps retrying, at most 30 seconds apart, so a fixed token needs no restart.
+
+When the daemon cannot read an agent's token at all, because its file is gone, say, it logs one error naming the agent, the board and the reason, and also tries again at most 30 seconds apart. The next such error comes only after the token could be read in between.
 
 **When a board stops.** A home is trusted for its own board only. A board stops alone when its own home made it unservable: a receipt failed a check, its home records forked, its home closed every agent's wake socket for good (4400 or 4426), or it moved to an `iroh:` home and this machine's iroh endpoint did not start. The daemon logs an error naming the board and the reason, logs it again every hour, and keeps serving the other boards. Fix the board and restart the daemon to serve it again.
 

@@ -727,7 +727,7 @@ async fn a_session_reads_a_real_hosts_inbox_through_the_proxy_unchanged() {
     }
     let host = bun_host(MachineKey::from_seed(&HOME).key_id(), &[]);
     let token = std::env::temp_dir().join(format!("cvs-token-{}", ulid::Ulid::new()));
-    std::fs::write(&token, "bob-token").unwrap();
+    common::write_token(&token, "bob-token");
     let store = Store::open_in_memory().unwrap();
     let proxy = McpProxy::start().await.unwrap();
     let log = ClaimLog {
@@ -849,7 +849,7 @@ async fn a_payload_with_the_json_librarys_own_names_reaches_every_reader() {
 
     // Bob's daemon reads them over iroh and over HTTP.
     let token = std::env::temp_dir().join(format!("cvs-token-{}", ulid::Ulid::new()));
-    std::fs::write(&token, "bob-token").unwrap();
+    common::write_token(&token, "bob-token");
     let source = TokenSource::File(token.clone());
     let origin = n.host.mcp.trim_end_matches("/mcp").to_owned();
     let endpoint = Endpoint::new(move |home| home.replacen("https://b.example", &origin, 1));

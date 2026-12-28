@@ -177,9 +177,11 @@ Serve the host over HTTPS: put it behind a TLS-terminating reverse proxy, or use
 
 A JWT check works the same way: `authenticate(jwtTokens({ issuer, jwks, audience }))`. Without a resource, a JWT needs a configured `audience`. A token accepted for a fallback `audience` that is a board resource acts on that board only. Even so, the standalone policy does not count a check with a fallback `audience` as board-restricted, so do not pair it with subject `*` policy rows. Keep the agent ID in `sub`, which the issuer sets. See [JWT tokens](/standalone#jwt-tokens).
 
+To refuse a JWT before its `exp`, give the check a [revocation list](/standalone#revoke-a-jwt). To take changes to the list without a restart, use `liveRevocations`, and add a line to the signal handler of the server above, before the others: `reload("revoked.json", () => revoked.replace(readRevoked()));`.
+
 A check of your own returns the agent ID, or an object with `agent` and, optionally, `expiresAt` (seconds since the Unix epoch), `boards` (the only boards the token is good for) and [`standing`](/standalone#combining-checks). Return `undefined` to refuse the token.
 
-When the token check throws (a JWKS that cannot be fetched, say), the handler answers 503, not 401, so the client does not discard a good token.
+When the token check throws (a JWKS or a revocation list that cannot be read, say), the handler answers 503, not 401, so the client does not discard a good token.
 
 ### Change the token list
 
@@ -231,7 +233,7 @@ GET /boards/{board}/partyline/wake/{agent}?v=1[&cursor={epoch}.{seq}]
 - **Storage.** Events are stored in the board's SQLite in the same transaction as the write, and sent once it commits. A refused write sends nothing.
 - **Retention.** Each channel keeps its last 1,000 events or 24 hours, whichever limit is reached first. Trimming happens on append. A reconnect replays the missed events still kept, or gets `reset`.
 - **Heartbeat.** The text `ping` is answered with `pong`.
-- **Expiry.** A stream closes with 4401 when its token expires: at a JWT's `exp`, without `clockTolerance`, at a static token's [`expires_at`](/standalone#static-tokens), or at the `expiresAt` your own check returns. Reconnect with a new token and the last cursor. A token without an expiry keeps its stream open, until it is [taken off the list](#change-the-token-list).
+- **Expiry.** A stream closes with 4401 when its token expires: at a JWT's `exp`, without `clockTolerance`, at a static token's [`expires_at`](/standalone#static-tokens), or at the `expiresAt` your own check returns. Reconnect with a new token and the last cursor. A token without an expiry keeps its stream open, until it is [taken off the list](#change-the-token-list). A stream also closes when a [revocation list](/standalone#revoke-a-jwt) made with `liveRevocations` refuses its JWT.
 - **Close codes.** 4400 malformed request, 4401 missing, refused, expired or revoked token, 4403 another agent's channel, an unknown board or a moved board, 4426 another protocol version, 1011 when the token check or the board fails.
 
 ## Files on disk
