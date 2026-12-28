@@ -14,9 +14,18 @@
 // Under `/c` home A's boards are served again by a Worker with no origin
 // configured, as in a first local run. A test sets the hostname a request
 // arrives on with the header `x-test-host` (then over https).
+// Under `/l` and `/h` are two homes, at `https://l.home.test` and
+// `https://h.home.test`, whose token list and policies are in the KV namespace
+// CONFIG and change while they run: key `tokens`, and `policy:{board}` for
+// each board. The value `!throw` makes a read of it throw, `!hang` makes it
+// never end, and a value after `!slow ` comes half a second late. Their wake
+// streams end after 3 seconds, and 25 under `/h`, which is long enough for the
+// object to hibernate first. Their `onError` always throws, once it has kept
+// what it heard.
 // Test-only routes, per home (prefixed with `/b` for home B):
 //
-//   POST /test/boards                 create a board
+//   POST /test/boards                 create a board, with the id of `?id=` if given;
+//                                     a failure is 500 { error }
 //   POST /test/boards/{id}/knobs      set its policy knobs
 //   POST /test/boards/{id}/limits     turn on admission limits: a partial Limits in
 //                                     (every limit not named is off)
@@ -31,11 +40,27 @@
 //                                     { version } in, the error and what is stored out
 //   GET  /test/boards/{id}/storage    its object's table names, and the instance
 //                                     (new after hibernation)
+//   GET  /test/boards/{id}/sockets    the attachments of its open wake sockets
 //   POST /test/boards/{id}/pad        { bytes } of filler in its export (0: none)
 //   GET  /test/defaults               one board whose policy sets no admission, and
 //                                     one with admission turned off: how many of 60
 //                                     reads at once each refused
+//   POST /test/nopolicy               create a board whose policy function gives nothing: { error }
 //   GET  /test/spans                  the spans this isolate recorded (THE-1935)
+//   POST /test/options                { wakeStreamMs?, maxAgeMs? } in, what boardObject
+//                                     throws for them out: { error }
+//
+// Under `/l` and `/h` only:
+//
+//   POST /test/config                 { key, value } into CONFIG (null: delete it)
+//   GET  /test/errors                 what `onError` of the Worker heard
+//   GET  /test/reads                  how often a token check read the token list
+//   GET  /test/boards/{id}/errors     what `onError` of the board heard, and how often
+//                                     its policy was read: { errors, reads }
+//   POST /test/boards/{id}/row        { name, value } into the object's own table, _cv_host
+//                                     (null: delete it), behind the object's back
+//   POST /test/boards/{id}/full       { full }: whether that table takes no policy
+//   GET  /test/boards/{id}/policy     the policy document in that table, as JSON
 //
 // Home B signs its boards' A2A Agent Cards with CARD_KEY, a test-only key
 // that is no board's key (spec section 8.3); home A serves them unsigned.
@@ -49,7 +74,7 @@ import wasm from "../../../../target/wasm32-unknown-unknown/release/caravanserai
 import { boardTokenOf, type Knobs, THROWING_TOKEN, TOKENS, testPolicy } from "@caravanserai/conformance/policy";
 import { Admission, type HostLimits, type Limits } from "@caravanserai/core/admission";
 import { boardObject, boardWorker, createBoard, parseRefusal, type BoardRpc } from "../../src";
-import { resourceValidator } from "../../../standalone/src/tokens";
+import { loadTokens, resourceValidator, staticTokens, storedPolicy } from "../../../standalone/src";
 import { checkJwt } from "./jwt";
 import { hostSigner } from "./signer";
 
@@ -60,6 +85,9 @@ interface Env {
   BOARDS_B: Namespace;
   SIGNED: Namespace;
   UNLIMITED: Namespace;
+  LIVE: Namespace;
+  SLEEPY: Namespace;
+  CONFIG: KVNamespace;
 }
 
 /**
@@ -105,8 +133,15 @@ const noAdmission = () => ({ ...testPolicy(() => undefined), admission: undefine
 /** Boards whose receipts the host signs (spec section 14, receipt signer). */
 export const SignedBoard = boardObject<Env>({ wasm, policy: noAdmission, signer: hostSigner });
 
+const NO_POLICY_BOARD = "01J00000000000000000000000";
+
 /** The same policy, with the host's own limits turned off. */
-export const UnlimitedBoard = boardObject<Env>({ wasm, policy: noAdmission, admission: false });
+export const UnlimitedBoard = boardObject<Env>({
+  wasm,
+  // For this board the function gives nothing, against its type.
+  policy: (board) => (board === NO_POLICY_BOARD ? (undefined as never) : noAdmission()),
+  admission: false,
+});
 
 /** Every limit that can be off. */
 const OFF: Partial<Limits> = {
@@ -122,6 +157,13 @@ const OFF: Partial<Limits> = {
   readsPerAgent: null,
   wakeConnections: null,
 };
+
+/** An object's table names. Local workerd keeps the object's name in a table of its own. */
+const tableNames = (sql: SqlStorage) =>
+  [...sql.exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")].map((r) => r.name).filter((n) => !n.startsWith("__miniflare"));
+
+/** The attachments of an object's open sockets. */
+const attachments = (ctx: DurableObjectState): unknown[] => ctx.getWebSockets().filter((ws) => ws.readyState === WebSocket.OPEN).map((ws) => ws.deserializeAttachment());
 
 /**
  * A home's board class, with test-only hooks: policy knobs and a store
@@ -160,10 +202,11 @@ function testBoard() {
     readonly #instance = crypto.randomUUID();
 
     async storage(): Promise<{ tables: string[]; instance: string }> {
-      const sql = this.ctx.storage.sql;
-      const tables = [...sql.exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")];
-      // Local workerd keeps the object's name in a table of its own.
-      return { tables: tables.map((r) => r.name).filter((n) => !n.startsWith("__miniflare")), instance: this.#instance };
+      return { tables: tableNames(this.ctx.storage.sql), instance: this.#instance };
+    }
+
+    async sockets(): Promise<unknown[]> {
+      return attachments(this.ctx);
     }
 
     /** Filler that only an export reads: cursors of agents that do not exist. */
@@ -232,6 +275,84 @@ export const Board = testBoard();
 export const BoardB = testBoard();
 type TestBoard = InstanceType<typeof Board>;
 
+/** The value of `key` in CONFIG, as a store that works, fails or hangs would give it. */
+async function config(env: Env, key: string): Promise<string | null> {
+  const value = await env.CONFIG.get(key);
+  if (value === "!throw") throw new Error("the store is down");
+  if (value === "!hang") return new Promise(() => {});
+  if (value?.startsWith("!slow ")) {
+    await scheduler.wait(500);
+    return value.slice("!slow ".length);
+  }
+  return value;
+}
+
+type Heard = { during: string; message: string };
+const heard = (error: unknown, during: string): Heard => ({ during, message: error instanceof Error ? error.message : String(error) });
+/** What the Workers of `/l` and `/h` reported. */
+const WORKER_ERRORS: Heard[] = [];
+/** How often their Workers read the token list. */
+let tokenReads = 0;
+/** What their boards reported and how often each read its policy, by board. Here, since an object's fields go when it hibernates. */
+const BOARD_ERRORS = new Map<string, Heard[]>();
+const POLICY_READS = new Map<string, number>();
+
+/** The board class of a home whose policies are in CONFIG. */
+function configBoard(wakeStreamMs: number) {
+  const Base = boardObject<Env>({
+    wasm,
+    policy: storedPolicy(
+      (board, env: Env) => {
+        POLICY_READS.set(board, (POLICY_READS.get(board) ?? 0) + 1);
+        return config(env, `policy:${board}`);
+      },
+      { hosted: true, maxAgeMs: 1_000 },
+    ),
+    wakeStreamMs,
+    onError: (e, { board, during }) => {
+      BOARD_ERRORS.set(board, [...(BOARD_ERRORS.get(board) ?? []), heard(e, during)]);
+      throw new Error("onError is down");
+    },
+  });
+  return class extends Base {
+    readonly #instance = crypto.randomUUID();
+
+    async storage(): Promise<{ tables: string[]; instance: string }> {
+      return { tables: tableNames(this.ctx.storage.sql), instance: this.#instance };
+    }
+
+    async sockets(): Promise<unknown[]> {
+      return attachments(this.ctx);
+    }
+
+    async errors(board: string): Promise<{ errors: Heard[]; reads: number }> {
+      return { errors: BOARD_ERRORS.get(board) ?? [], reads: POLICY_READS.get(board) ?? 0 };
+    }
+
+    async setRow(name: string, value: string | null): Promise<void> {
+      const { sql } = this.ctx.storage;
+      sql.exec("CREATE TABLE IF NOT EXISTS _cv_host (name TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID");
+      sql.exec("DELETE FROM _cv_host WHERE name = ?", name);
+      if (value !== null) sql.exec("INSERT INTO _cv_host (name, value) VALUES (?, ?)", name, value);
+    }
+
+    async setFull(full: boolean): Promise<void> {
+      const { sql } = this.ctx.storage;
+      sql.exec("DROP TRIGGER IF EXISTS test_full");
+      if (full) sql.exec("CREATE TRIGGER test_full BEFORE INSERT ON _cv_host WHEN NEW.name = 'policy' BEGIN SELECT RAISE(ABORT, 'the table is full'); END");
+    }
+
+    async storedPolicy(): Promise<string | null> {
+      const row = this.ctx.storage.sql.exec("SELECT value FROM _cv_host WHERE name = 'policy'").toArray()[0];
+      return row === undefined ? null : String(row.value);
+    }
+  };
+}
+
+export const LiveBoard = configBoard(3_000);
+export const SleepyBoard = configBoard(25_000);
+type ConfigBoard = InstanceType<typeof LiveBoard>;
+
 const worker = (boards: (env: Env) => Namespace, origin: string | undefined, signCards = false) =>
   boardWorker<Env, { broken?: boolean }>({
     boards,
@@ -272,17 +393,40 @@ const worker = (boards: (env: Env) => Namespace, origin: string | undefined, sig
     },
   });
 
+/** The Worker of a home whose token list is in CONFIG. */
+const configWorker = (boards: (env: Env) => Namespace, origin: string) =>
+  boardWorker<Env>({
+    boards,
+    origin,
+    authorizationServers: () => ["https://issuer.test"],
+    validateToken: (env) =>
+      resourceValidator(
+        staticTokens(async () => {
+          tokenReads++;
+          return loadTokens((await config(env, "tokens")) ?? "");
+        }),
+      ),
+    onError: (e, { during }) => {
+      WORKER_ERRORS.push(heard(e, during));
+      throw new Error("onError is down");
+    },
+  });
+
 const HOMES = {
   a: { prefix: "", origin: "https://a.home.test", boards: (env: Env) => env.BOARDS },
   b: { prefix: "/b", origin: "https://b.home.test", boards: (env: Env) => env.BOARDS_B },
   c: { prefix: "/c", origin: "https://a.home.test", boards: (env: Env) => env.BOARDS },
   s: { prefix: "/s", origin: "https://s.home.test", boards: (env: Env) => env.SIGNED },
+  l: { prefix: "/l", origin: "https://l.home.test", boards: (env: Env) => env.LIVE },
+  h: { prefix: "/h", origin: "https://h.home.test", boards: (env: Env) => env.SLEEPY },
 };
 const apps = {
   a: worker(HOMES.a.boards, HOMES.a.origin),
   b: worker(HOMES.b.boards, HOMES.b.origin, true),
   c: worker(HOMES.c.boards, undefined),
   s: worker(HOMES.s.boards, HOMES.s.origin),
+  l: configWorker(HOMES.l.boards, HOMES.l.origin),
+  h: configWorker(HOMES.h.boards, HOMES.h.origin),
 };
 
 export default {
@@ -310,17 +454,57 @@ export default {
       };
       return Response.json({ defaults: await refused(env.SIGNED), off: await refused(env.UNLIMITED) });
     }
-    const name = (["b", "c", "s"] as const).find((n) => url.pathname.startsWith(`/${n}/`)) ?? "a";
+    if (request.method === "POST" && url.pathname === "/test/nopolicy") {
+      return Response.json({ error: await createBoard(env.UNLIMITED, NO_POLICY_BOARD).then(() => null, String) });
+    }
+    if (request.method === "POST" && url.pathname === "/test/options") {
+      const { wakeStreamMs, maxAgeMs } = (await request.json()) as { wakeStreamMs?: number | null; maxAgeMs?: number };
+      try {
+        boardObject<Env>({ wasm, policy: storedPolicy(() => null, { maxAgeMs }), wakeStreamMs });
+        return Response.json({ error: null });
+      } catch (e) {
+        return Response.json({ error: String(e) });
+      }
+    }
+    const name = (["b", "c", "s", "l", "h"] as const).find((n) => url.pathname.startsWith(`/${n}/`)) ?? "a";
     const home = HOMES[name];
     url.pathname = url.pathname.slice(home.prefix.length) || "/";
     const boards = home.boards(env);
     const locator = (board: string) => `${home.origin}/boards/${board}`;
 
     if (request.method === "POST" && url.pathname === "/test/boards") {
-      const created = await createBoard(boards);
-      return Response.json({ ...created, locator: locator(created.board) });
+      try {
+        const created = await createBoard(boards, url.searchParams.get("id") ?? undefined);
+        return Response.json({ ...created, locator: locator(created.board) });
+      } catch (e) {
+        return Response.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
+      }
     }
-    const hook = /^\/test\/boards\/([^/]+)\/(knobs|limits|dump|prepare|move|import|release|schema|newer|storage|pad)$/.exec(url.pathname);
+    if (name === "l" || name === "h") {
+      if (request.method === "POST" && url.pathname === "/test/config") {
+        const { key, value } = (await request.json()) as { key: string; value: string | null };
+        await (value === null ? env.CONFIG.delete(key) : env.CONFIG.put(key, value));
+        return new Response(null, { status: 204 });
+      }
+      if (request.method === "GET" && url.pathname === "/test/errors") return Response.json(WORKER_ERRORS);
+      if (request.method === "GET" && url.pathname === "/test/reads") return Response.json(tokenReads);
+      const errors = /^\/test\/boards\/([^/]+)\/errors$/.exec(url.pathname);
+      if (errors) return Response.json(await (boards.getByName(errors[1]!) as unknown as ConfigBoard).errors(errors[1]!));
+      const row = /^\/test\/boards\/([^/]+)\/row$/.exec(url.pathname);
+      if (row && request.method === "POST") {
+        const { name, value } = (await request.json()) as { name: string; value: string | null };
+        await (boards.getByName(row[1]!) as unknown as ConfigBoard).setRow(name, value);
+        return new Response(null, { status: 204 });
+      }
+      const kept = /^\/test\/boards\/([^/]+)\/(full|policy)$/.exec(url.pathname);
+      if (kept) {
+        const board = boards.getByName(kept[1]!) as unknown as ConfigBoard;
+        if (kept[2] === "policy") return Response.json(await board.storedPolicy());
+        await board.setFull(((await request.json()) as { full: boolean }).full);
+        return new Response(null, { status: 204 });
+      }
+    }
+    const hook = /^\/test\/boards\/([^/]+)\/(knobs|limits|dump|prepare|move|import|release|schema|newer|storage|sockets|pad)$/.exec(url.pathname);
     if (hook) {
       const [, board, what] = hook as unknown as [string, string, string];
       const stub = boards.getByName(board) as unknown as TestBoard;
@@ -352,6 +536,7 @@ export default {
           return Response.json({ version: await stub.schemaVersion() });
         }
         if (what === "storage" && request.method === "GET") return Response.json(await stub.storage());
+        if (what === "sockets" && request.method === "GET") return Response.json(await stub.sockets());
         if (what === "pad" && request.method === "POST") {
           await stub.pad(((await request.json()) as { bytes: number }).bytes);
           return new Response(null, { status: 204 });

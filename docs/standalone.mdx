@@ -7,8 +7,8 @@ The host interfaces of [spec section 14](https://github.com/The-40-Thieves/carav
 
 | Interface | Standalone default |
 | -- | -- |
-| Token check | `staticTokens` (a hashed list), `liveTokens` (one you can replace while the Bun host runs) or `jwtTokens` (any OAuth issuer). `jwtTokens` can take a [revocation list](#revoke-a-jwt). |
-| Edge-kind policy | A config file of AuthZEN-shaped rows (`loadConfig`), used by `standalonePolicy` or `livePolicy` (one you can replace while the Bun host runs) |
+| Token check | `staticTokens` (a hashed list, or a function that reads one at each check), `liveTokens` (one you can replace while the Bun host runs) or `jwtTokens` (any OAuth issuer). `jwtTokens` can take a [revocation list](#revoke-a-jwt). |
+| Edge-kind policy | A config file of AuthZEN-shaped rows (`loadConfig`), used by `standalonePolicy`, `livePolicy` (one you can replace while the Bun host runs) or `storedPolicy` (one that a Durable Object host reads again from a store) |
 | Admission | `Admission` with the threat model's limits (`DEFAULT_LIMITS`, or `HOSTED_LIMITS` for hosted boards), tuned by the config's `limits` |
 | Approval gate | Allow every kind, or deny the kinds you list |
 | Receipt signer | The board's own Ed25519 seed, kept by the host. No code needed. |
@@ -162,7 +162,7 @@ The policy runs inside the write transaction. It must stay synchronous and do no
 
 ### List the edges of an agent
 
-[`whoami`](/reference/tools#whoami) shows an agent its own edges. `configEvaluator`, and so `standalonePolicy` and `livePolicy`, can list them. For an evaluator of your own, give the function a `list`:
+[`whoami`](/reference/tools#whoami) shows an agent its own edges. `configEvaluator`, and so `standalonePolicy`, `livePolicy` and `storedPolicy`, can list them. For an evaluator of your own, give the function a `list`:
 
 ```ts
 import { edgePolicy, type AccessEvaluator, type AccessRequest } from "@caravanserai/standalone";
@@ -206,7 +206,7 @@ live.replace(loadConfig(readFileSync("board.json", "utf8")));
 
 **From inside a write.** A policy [must not change in the middle of a write](https://github.com/The-40-Thieves/caravanserai/blob/main/spec/v1.md#125-federation-envelope). So `replace` throws, and changes nothing, when a signer or a policy function of your own calls it. A listener of the host's `subscribe` may call it.
 
-This is for the Bun host only, for now. On a Durable Object host the policy changes with a [deploy](/reload#durable-object-host).
+`livePolicy` is for the Bun host. On a Durable Object host, use `storedPolicy`, which takes the same options and a function that reads the config's text: see [Change tokens and the policy without a deploy](/hosts/durable-object#change-tokens-and-the-policy-without-a-deploy).
 
 ## Static tokens
 
@@ -257,6 +257,8 @@ Read the file with `loadTokens(text)` and pass the result to `staticTokens`, as 
 
 `staticTokens` compares a presented token's hash with every entry in constant time.
 
+In place of the list, `staticTokens` takes a function that gives it, for a list in a store. It is asked at every check, so keep it fast. The next request follows a new list. If the function throws, takes more than 5 seconds, or gives anything but a well-formed list, **every** token gets 503 until it works again. An empty list is a good one, and refuses everyone. The function form is for the [Durable Object host](/hosts/durable-object#change-tokens-and-the-policy-without-a-deploy). On the Bun host it works too, but a wake stream then lasts until its token's `expires_at`, so use `liveTokens` there.
+
 A token with `boards` is refused when the host cannot say which board a request is for. A [Bun host](/hosts/bun#tokens) MCP endpoint that serves every board is such a case; one that serves a single board, the Bun host's wake stream and the Durable Object host are not. A tool call that names a board the token is not valid for is refused with `wrong_board`.
 
 ### Replace the list while the host runs
@@ -277,7 +279,7 @@ tokens.replace(loadTokens(readFileSync("tokens.json", "utf8")));
 
 If a policy that was given `tokens.check` has subject `*` rows, a new list that brings in a token without `boards` logs a warning, because those rows now grant that token on every board. The list is in force all the same. `liveTokens(entries, { warn })` sends the warning elsewhere than `console.warn`.
 
-This is for the Bun host only, for now. On a Durable Object host `replace` would reach one Worker instance and close no stream: there, [redeploy](/reload#durable-object-host).
+`liveTokens` is for the Bun host. On a Durable Object host `replace` would reach one Worker instance and close no stream: there, give `staticTokens` a function, as in [Change tokens and the policy without a deploy](/hosts/durable-object#change-tokens-and-the-policy-without-a-deploy).
 
 ## JWT tokens
 
@@ -359,7 +361,7 @@ revoked.replace(readRevoked());
 
 `replace` takes a whole list. A list with a mistake throws, and the one before stays in force. Otherwise the new list is in force when `replace` returns, and every open wake stream whose JWT it refuses has been closed with 4401. The file must exist: start with `[]`.
 
-`revocations` can also be a function that gives the list. It is asked at every check of a JWT that is otherwise good, so keep it fast. The next call follows a new list, but an open wake stream lasts until its token's `exp`. If the function throws, takes more than 5 seconds, or gives anything but a well-formed list, **every** JWT gets 503 until it works again. See [the Durable Object host](/hosts/durable-object#tokens) for an example.
+`revocations` can also be a function that gives the list. It is asked at every check of a JWT that is otherwise good, so keep it fast. The next call follows a new list. An open wake stream lasts until its token's `exp` on the Bun host, and at most [`wakeStreamMs`](/hosts/durable-object#options), 10 minutes by default, on the Durable Object host. If the function throws, takes more than 5 seconds, or gives anything but a well-formed list, **every** JWT gets 503 until it works again. See [the Durable Object host](/hosts/durable-object#tokens) for an example.
 
 `loadRevocations` refuses what [`loadTokens`](#static-tokens) refuses: text that is not JSON, a member name that appears twice, and any member other than those above. Its errors never quote the file. Rules may repeat; for one agent the latest time counts.
 
@@ -395,7 +397,7 @@ Pass `resource` on, or the inner checks cannot tell which board the token is for
 
 `standing` is how the Bun host learns that a token was revoked. `liveTokens` sets it, and so does `jwtTokens` with a [revocation list](#revoke-a-jwt), unless that list is a function. `standing.current()` gives what the check says of the token now, or `undefined`, and `standing.onChange(listener)` tells of each change. It knows the token by its hash, so the host keeps no token to check an open stream again. A check of your own can set it too, to have its wake streams closed with 4401. Give it the same `expiresAt` as the answer it goes with, if there is one. A check that wraps `liveTokens` can answer with an earlier `expiresAt` of its own: the stream then ends at that time, whatever a new list says. A check that does not set it works as before.
 
-A check may also answer with the agent ID alone, as a string. The host then takes the token to have no expiry, no board restriction and no standing: its wake streams stay open after the token expires or is revoked, and an endpoint that serves every board accepts it for all of them. The standalone policy cannot tell whether a check it did not build is board-restricted, so it warns about subject `*` rows.
+A check may also answer with the agent ID alone, as a string. The host then takes the token to have no expiry, no board restriction and no standing. On the Bun host its wake streams stay open after the token expires or is revoked. On the Durable Object host they end within [`wakeStreamMs`](/hosts/durable-object#options), 10 minutes by default. An endpoint that serves every board accepts the token for all of them. The standalone policy cannot tell whether a check it did not build is board-restricted, so it warns about subject `*` rows.
 
 ## Receipt signer
 

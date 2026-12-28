@@ -79,7 +79,8 @@ function tokenCheck(check: TokenCheck, restriction: Restriction): TokenCheck {
  * F-05). True for static tokens that all name `boards`, and for JWT checks
  * with no fallback `audience` (every token's `aud` must name the board).
  * For a liveTokens check, the answer is for the list now in force.
- * Undefined for a check not built here.
+ * Undefined for staticTokens over a function, whose list is not known
+ * before a check asks for it, and for a check not built here.
  */
 export function boardRestricted(check: TokenCheck): boolean | undefined {
   return RESTRICTIONS.get(check)?.restricted();
@@ -347,15 +348,36 @@ function accept(row: Row, resource: string | undefined): Verified | undefined {
 }
 
 /**
- * A token check over a fixed list, for solo use. The list holds hashes only,
+ * A token check over a static list, for solo use. The list holds hashes only,
  * so the file it comes from is not a secret. A presented token is hashed and
  * compared with every entry in constant time. Throws on a malformed list, as
  * parseTokens does, and works on a copy. Read a list from a file with
  * loadTokens. A token restricted to `boards` is refused when the host gives
- * no resource, and one with `expires_at` from that moment on. For a list
- * that can change while the host runs, see liveTokens.
+ * no resource, and one with `expires_at` from that moment on.
+ *
+ * The list can also be a function that gives it, for one kept where a host
+ * of many processes can read it (the Durable Object host). It is asked at
+ * every check, so the list it gives decides from the next request on. If it
+ * throws, takes more than 5 seconds, or gives anything but a well-formed
+ * list, the check rejects, so the host answers 503 and lets nobody in. An
+ * empty list is a good one, and refuses everyone. A wake stream of the Bun
+ * host then lasts until the token's `expires_at`: for a list that changes
+ * while that host runs, see liveTokens.
  */
-export function staticTokens(entries: StaticToken[]): TokenCheck {
+export function staticTokens(entries: StaticToken[] | (() => StaticToken[] | Promise<StaticToken[]>)): TokenCheck {
+  if (typeof entries === "function") {
+    return tokenCheck(
+      async (token, resource) => {
+        if (typeof token !== "string" || token.length === 0) return undefined;
+        const presented = await sha256(token);
+        const table = tableOf((await askList("staticTokens: the function", entries)) as StaticToken[]);
+        // Judged after the list has come, which can take a while.
+        const row = find(table, presented);
+        return row && accept(row, resource);
+      },
+      { restricted: () => undefined },
+    );
+  }
   const table = tableOf(entries);
   return tokenCheck(
     async (token, resource) => {
@@ -586,11 +608,11 @@ export function liveRevocations(entries: Revocation[], options: { warn?: Warn } 
 /** How long a function may take to give the list: as long as jose lets a JWKS fetch take. */
 const LIST_TIMEOUT_MS = 5_000;
 
-/** The list a function gives, or a rejection: also when it hangs, since the client would then get no answer at all. */
-async function askList(give: () => unknown): Promise<unknown> {
+/** The list the function `name` gives, or a rejection: also when it hangs, since the client would then get no answer at all. */
+async function askList(name: string, give: () => unknown): Promise<unknown> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`jwtTokens: the revocations function gave no list within ${LIST_TIMEOUT_MS / 1000} seconds`)), LIST_TIMEOUT_MS);
+    timer = setTimeout(() => reject(new Error(`${name} gave no list within ${LIST_TIMEOUT_MS / 1000} seconds`)), LIST_TIMEOUT_MS);
   });
   try {
     // The race goes on listening to the one that lost, so a failure after the limit is no unhandled rejection.
@@ -666,7 +688,7 @@ function revocationsOf(options: JwtTokensOptions): AskRevocations | undefined {
   if (!("revocations" in options)) return undefined;
   const given: unknown = options.revocations;
   if (typeof given === "function") {
-    return async (jwt, answer) => (rulesOf(await askList(given as () => unknown))(jwt) ? undefined : answer);
+    return async (jwt, answer) => (rulesOf(await askList("jwtTokens: the revocations function", given as () => unknown))(jwt) ? undefined : answer);
   }
   const list = Array.isArray(given) ? liveRevocations(given).list : (given as RevocationList | null | undefined);
   if (typeof list?.revokes !== "function" || typeof list.onChange !== "function") {
