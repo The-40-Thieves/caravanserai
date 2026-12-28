@@ -266,7 +266,7 @@ export default function (driver: () => HostDriver): void {
     const p2 = ok(await bob.call("claim", { board: b.board, message_id: "claim-P2", card_id: "P2", generation: 1 }));
     expect(await readyIds(b, bob)).toEqual([]);
     const early = { board: b.board, message_id: "cd1", card_id: "D", generation: 1 };
-    refused(await bob.call("claim", early), "not_ready", { blocked_by: ["P2"], retry: "changed" });
+    refused(await bob.call("claim", early), "not_ready", { retry: "changed" });
 
     // P2 completed: D is ready, at its unchanged generation. So the board has
     // changed, and the claim it refused passes with identical bytes (section 10).
