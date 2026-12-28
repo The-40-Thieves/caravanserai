@@ -3,8 +3,9 @@
 // does no I/O: the core makes them inside the write transaction. No Bun or
 // Workers APIs, so both hosts run this file unchanged.
 
+import type { Edge, EdgeCheck, EdgeList } from "@caravanserai/core";
 import { Admission, DEFAULT_LIMITS, HOSTED_LIMITS, type Limits, type Rate } from "@caravanserai/core/admission";
-import { inWrite, type Policy } from "@caravanserai/core/board";
+import { inWrite, type Policy, type PolicySource } from "@caravanserai/core/board";
 import { parse, PlainJsonError } from "@caravanserai/jcs";
 import { RESTRICTIONS } from "./restriction";
 import { boardRestricted, isAgentId, type TokenCheck, type Warn } from "./tokens";
@@ -300,7 +301,14 @@ export interface AccessRequest {
 }
 
 /** An AuthZEN evaluator: the seam where Cedar or OpenFGA can replace the config. */
-export type AccessEvaluator = (request: AccessRequest) => { decision: boolean };
+export type AccessEvaluator = {
+  (request: AccessRequest): { decision: boolean };
+  /**
+   * The edges of `agent`, for `whoami`. Optional. They must agree with the
+   * decisions. Synchronous. undefined when this evaluator cannot list them.
+   */
+  list?(agent: string): EdgeList | undefined;
+};
 
 function member(o: unknown, key: string): unknown {
   return o !== null && typeof o === "object" && !Array.isArray(o) ? (o as Obj)[key] : undefined;
@@ -330,11 +338,19 @@ const key = (subject: string, action: string, resource: string) => `${subject}\u
 /**
  * Evaluate requests against config rows. Rows are compiled into a set once,
  * so a call is at most eight lookups however many rows there are. Anything
- * no row allows, and any request of unexpected shape, is denied.
+ * no row allows, and any request of unexpected shape, is denied. Its `list`
+ * has the rows of the agent and of `*`, as they are written, and is complete.
  */
 export function configEvaluator(rules: EdgeRule[]): AccessEvaluator {
-  const rows = new Set(parseConfig({ edges: rules }).edges.map((r) => key(r.subject, r.action.slice(5), r.resource)));
-  return (request) => {
+  const { edges } = parseConfig({ edges: rules });
+  const rows = new Set(edges.map((r) => key(r.subject, r.action.slice(5), r.resource)));
+  const bySubject = new Map<string, Edge[]>();
+  for (const { subject, action, resource } of edges) {
+    const own = bySubject.get(subject);
+    if (own === undefined) bySubject.set(subject, [{ action, resource }]);
+    else own.push({ action, resource });
+  }
+  const evaluate: AccessEvaluator = (request) => {
     const read = readRequest(request);
     if (!read) return { decision: false };
     const [s, a, r] = read;
@@ -352,16 +368,19 @@ export function configEvaluator(rules: EdgeRule[]): AccessEvaluator {
     }
     return { decision: false };
   };
+  evaluate.list = (agent) => ({ edges: [agent, "*"].flatMap((subject) => (bySubject.get(subject) ?? []).map((row) => ({ ...row }))), complete: true });
+  return evaluate;
 }
 
 /**
  * The core's `edge(sender, recipient, action)` call as an AuthZEN request:
  * subject `sender`, action `send:<action>`, resource `recipient`. Adds no
  * implied edges: the core does that (section 5.4). A throwing evaluator, or
- * a decision that is not `true`, denies.
+ * a decision that is not `true`, denies. It can list an agent's edges when
+ * the evaluator can.
  */
 export function edgePolicy(evaluate: AccessEvaluator): Policy["edge"] {
-  return (sender, recipient, action) => {
+  const edge: EdgeCheck = (sender, recipient, action) => {
     try {
       return (
         evaluate({
@@ -374,6 +393,8 @@ export function edgePolicy(evaluate: AccessEvaluator): Policy["edge"] {
       return false;
     }
   };
+  if (evaluate.list !== undefined) edge.list = (agent) => evaluate.list?.(agent);
+  return edge;
 }
 
 /**
@@ -446,7 +467,9 @@ function wildcardWarning(by: string, c: StandaloneConfig, tokens: TokenCheck | u
       ? "the token check accepts tokens that are not restricted to one board"
       : tokens === undefined
         ? `no token check was given to ${by} (pass \`tokens\`) to show its tokens are restricted to one board`
-        : "the token check was not built by staticTokens, liveTokens or jwtTokens, so whether its tokens are restricted to one board is unknown";
+        : RESTRICTIONS.has(tokens)
+          ? "the token check asks a function for its list, so whether its tokens are restricted to one board is not known here"
+          : "the token check was not built by staticTokens, liveTokens or jwtTokens, so whether its tokens are restricted to one board is unknown";
   return (
     `${by}: ${rows.join(", ")} has subject "*", which grants every token the check accepts, and ${why}. ` +
     'Use "*" only with board-restricted tokens: static tokens that all name `boards`, or jwtTokens without a fallback `audience` (threat model F-05).'
@@ -544,6 +567,15 @@ export interface LivePolicy {
   replace(config: StandaloneConfig): void;
 }
 
+/** Throws for an option that would keep a new config from changing the limits. */
+function refuseFixed(by: string, options: LivePolicyOptions): void {
+  // The type leaves these out, but a variable of type PolicyOptions still carries them here.
+  const { admit, admission }: PolicyOptions = options;
+  if (admit !== undefined || admission !== undefined) {
+    throw new ConfigError(admit !== undefined ? "admit" : "admission", `not taken by ${by}, since a new config could not change it; put the limits in the config's \`limits\` instead`);
+  }
+}
+
 /**
  * standalonePolicy over a config that can be replaced. The first config is
  * held to the same rules, so a malformed one throws here. Hand out `policy`
@@ -555,11 +587,14 @@ export interface LivePolicy {
  * the rows in force unsafe is told by that check.
  */
 export function livePolicy(config: StandaloneConfig, options: LivePolicyOptions = {}): LivePolicy {
-  // The type leaves these out, but a variable of type PolicyOptions still carries them here.
-  const { admit, admission }: PolicyOptions = options;
-  if (admit !== undefined || admission !== undefined) {
-    throw new ConfigError(admit !== undefined ? "admit" : "admission", "not taken by livePolicy, since a new config could not change it; put the limits in the config's `limits` instead");
-  }
+  refuseFixed("livePolicy", options);
+  const { wildcard, ...live } = replaceable(config, options);
+  if (options.tokens !== undefined) RESTRICTIONS.get(options.tokens)?.wildcard?.(wildcard);
+  return live;
+}
+
+/** What livePolicy gives, and whether the config in force has a subject `*` row. The token check is not told to ask that. */
+function replaceable(config: StandaloneConfig, options: LivePolicyOptions): LivePolicy & { wildcard(): boolean } {
   const read = (value: StandaloneConfig) => {
     const c = parseConfig(value);
     return { config: c, limits: limitsOf(c, options.hosted), ...rulesOf(c) };
@@ -570,7 +605,6 @@ export function livePolicy(config: StandaloneConfig, options: LivePolicyOptions 
   /** By board, to change them all. A board that has left the host keeps its own, for when it comes back. */
   const admissions = new Map<string, Admission>();
 
-  if (options.tokens !== undefined) RESTRICTIONS.get(options.tokens)?.wildcard?.(() => hasWildcard(current.config));
   const warning = wildcardWarning("livePolicy", current.config, options.tokens);
   if (warning !== undefined) sink(warning);
 
@@ -579,10 +613,12 @@ export function livePolicy(config: StandaloneConfig, options: LivePolicyOptions 
       let admission = admissions.get(board);
       if (admission === undefined) admissions.set(board, (admission = new Admission(current.limits, now)));
       const own = admission;
+      const edge: EdgeCheck = (sender, recipient, action) => current.edge(sender, recipient, action);
+      edge.list = (agent) => current.edge.list?.(agent);
       // The host takes these functions once, when it opens the board.
       return {
         now,
-        edge: (sender, recipient, action) => current.edge(sender, recipient, action),
+        edge,
         admit: (request) => own.admit(request),
         approve: (stored) => current.approve(stored),
         peer: (machine, agent) => current.peer(machine, agent),
@@ -606,5 +642,75 @@ export function livePolicy(config: StandaloneConfig, options: LivePolicyOptions 
         // The config is in force: a broken sink must not make it look refused.
       }
     },
+    wildcard: () => hasWildcard(current.config),
+  };
+}
+
+/** Options for storedPolicy: those of livePolicy, and how old a read may be. */
+export type StoredPolicyOptions = LivePolicyOptions & {
+  /**
+   * How old the last read may be when a call comes, in milliseconds.
+   * Default 30,000. 0 reads at every call.
+   */
+  maxAgeMs?: number;
+};
+
+/**
+ * For boardObject's `policy` on the Durable Object host: a policy whose
+ * config is kept in a store, as the text that loadConfig reads, and can
+ * change without a deploy. `read` gets the board id and the environment and
+ * gives the text, so boards may share one config or each have their own.
+ *
+ * Each board object has a livePolicy of its own and asks `read` again when a
+ * call comes and its last read is older than `maxAgeMs`. A config is taken
+ * whole or not at all: if a read fails, or the text has a mistake, the last
+ * good config that the board has read stays in force. A board that never had
+ * one does not open.
+ *
+ * `warn` hears of subject `*` rows as in livePolicy, but hears each distinct
+ * message once, however many boards open the config and however often.
+ */
+export function storedPolicy<Env>(read: PolicySource<Env>["read"], options: StoredPolicyOptions = {}): PolicySource<Env> {
+  // Now, not at the first board.
+  refuseFixed("storedPolicy", options);
+  const { maxAgeMs, ...rest } = options;
+  const sink = options.warn ?? consoleWarn;
+  const sent = new Set<string>();
+  const warn: Warn = (message) => {
+    if (sent.has(message)) return;
+    sent.add(message);
+    try {
+      sink(message);
+    } catch {
+      // A broken sink must not make a good config look refused.
+    }
+  };
+  /**
+   * The boards whose config has a subject `*` row, by the last word of each.
+   * An object goes without a word, and the token check keeps what it is
+   * given. So it gets one function for all boards, not one at each opening.
+   * Undefined when there is no check that asks.
+   */
+  let wildcards: Set<string> | undefined;
+  const restriction = options.tokens && RESTRICTIONS.get(options.tokens);
+  if (restriction?.wildcard !== undefined) {
+    const boards = (wildcards = new Set<string>());
+    restriction.wildcard(() => boards.size > 0);
+  }
+  return {
+    read,
+    open(text, board) {
+      const live = replaceable(loadConfig(text), { ...rest, warn });
+      const note = () => void (live.wildcard() ? wildcards?.add(board) : wildcards?.delete(board));
+      note();
+      return {
+        policy: live.policy(board),
+        replace(next) {
+          live.replace(loadConfig(next));
+          note();
+        },
+      };
+    },
+    ...(maxAgeMs !== undefined && { maxAgeMs }),
   };
 }

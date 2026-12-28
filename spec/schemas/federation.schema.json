@@ -172,7 +172,7 @@
                     "$ref": "common.schema.json#/$defs/agent_id"
                   },
                   "tool": {
-                    "$comment": "inbox, ack, ready, get_card or the name of a tool added later. The home answers a tool it does not have with bad_request (section 12.5).",
+                    "$comment": "inbox, ack, ready, get_card, list_cards, whoami or the name of a tool added later. The home answers a tool it does not have with bad_request (section 12.5).",
                     "type": "string",
                     "pattern": "^[a-z0-9_]{1,64}$",
                     "not": {
@@ -252,6 +252,12 @@
                   },
                   {
                     "$ref": "tools.schema.json#/$defs/get_card_output"
+                  },
+                  {
+                    "$ref": "tools.schema.json#/$defs/list_cards_output"
+                  },
+                  {
+                    "$ref": "tools.schema.json#/$defs/whoami_output"
                   },
                   {
                     "$ref": "home-record.schema.json"

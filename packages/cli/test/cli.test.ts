@@ -649,6 +649,44 @@ describe.skipIf(!built)("serve", () => {
     expect(server.err()).toContain(`${join(dir, "board.json")}: the version just read is in force\n`);
   });
 
+  test("whoami and list_cards follow board.json while it runs, and a bad file changes neither", async () => {
+    const dir = scratch();
+    const { board } = ticket((await run(["init", dir, "--url", URL_GIVEN])).out);
+    const [alice, bob] = [ALICE, "made-up-token-of-bob"];
+    writeFileSync(join(dir, "tokens.json"), JSON.stringify([{ agent: "alice", sha256: await hashToken(alice) }, { agent: "bob", sha256: await hashToken(bob) }]));
+    const server = await serve(dir);
+    const ask = async (token: string, name: string, args: object = {}) => (await call(server.origin, board, token, name, { board, ...args })).structuredContent as any;
+    const edges = async (token: string) => (await ask(token, "whoami")).edges.map((e: any) => `${e.action} ${e.resource}`);
+    const ready = async () => (await ask(bob, "list_cards", { role: "ready" })).cards.map((c: any) => c.id);
+    const CARDS = ["send:card.claim @board", "send:card.heartbeat @board", "send:card.transition @board"];
+
+    expect(await ask(alice, "whoami")).toEqual({
+      agent: "alice",
+      board,
+      inbox: { cursor: 0, waiting: 0 },
+      edges: [{ action: "send:assign", resource: "bob" }, { action: "send:card.create", resource: "@board" }],
+      complete: true,
+    });
+    const card = { v: 1, board, message_id: "c1", recipient: "@board", kind: "card.create", card: { id: "C1" }, payload: { title: "Count the pages" } };
+    expect(await ask(alice, "send", { board: undefined, envelope: card })).toMatchObject({ sender: "alice" });
+    expect([await edges(bob), await ready()]).toEqual([CARDS, ["C1"]]);
+
+    const path = join(dir, "board.json");
+    writeFileSync(path, JSON.stringify({ edges: STARTER_POLICY.edges.filter((e) => e.action !== "send:card.claim") }));
+    await becomes("the row is gone", async () => (await edges(bob)).length === 2);
+    expect([await edges(bob), await ready()]).toEqual([CARDS.slice(1), []]);
+    writeFileSync(path, JSON.stringify({ edges: [...STARTER_POLICY.edges, { subject: "bob", action: "send:mesage", resource: "alice" }] }));
+    await becomes("the log has the mistake", () => server.err().includes("so a row you took out of the file still counts"));
+    expect([await edges(bob), await ready()]).toEqual([CARDS.slice(1), []]);
+
+    // Once `agent add` says that the server has it, the new agent sees its rows.
+    writeFileSync(path, JSON.stringify(STARTER_POLICY));
+    const added = await run(["agent", "add", "carol", dir, "--assign-to", "bob", "--client", "claude-code"]);
+    expect(added, added.err).toMatchObject({ code: 0 });
+    expect(added.err).toContain("the server has confirmed it: carol can connect now");
+    expect([await edges(readFileSync(tokenFile("carol"), "utf8").trim()), await ready()]).toEqual([["send:assign bob", ...CARDS], ["C1"]]);
+  });
+
   test("keeps the last token list while the file is bad, says so without its text, and locks everyone out on []", async () => {
     const dir = scratch();
     const { board } = ticket((await run(["init", dir, "--url", URL_GIVEN])).out);
@@ -1836,6 +1874,29 @@ describe.skipIf(!built)("a change that another program undoes while the command 
     expect(added.err).not.toContain("can connect now");
     expect(added.err).not.toContain("run this again");
   });
+
+  // None of these is what the command would say of the old token.
+  for (const [what, edit] of [
+    ["has lost its end", ({ expires_at: _, ...entry }: any) => [entry]],
+    ["has a later end", (entry: any) => [{ ...entry, expires_at: entry.expires_at + 60_000 }]],
+    ["is gone from the list", () => []],
+  ] as const) {
+    test(`is no success of token rotate when the old token ${what}`, async () => {
+      const dir = scratch();
+      await run(["init", dir]);
+      expect(await run(["agent", "add", "alice", dir])).toMatchObject({ code: 0 });
+      const path = join(dir, "tokens.json");
+      const rotated = await undone(dir, ["token", "rotate", "alice", dir, "--keep-old", "1h"], () => {
+        const [old, ...others] = tokensOf(dir);
+        expect([typeof old!.expires_at, others.length]).toEqual(["number", 1]);
+        writeFileSync(path, JSON.stringify([...edit(old), ...others]));
+      });
+      expect(rotated).toMatchObject({ code: 1, out: `${tokenFile("alice")}\n` });
+      expect(rotated.err).toContain(`${path} was changed again since, and no longer says what this command wrote.`);
+      expect(rotated.err).not.toContain("the server has confirmed it");
+      expect(rotated.err).not.toContain("works until");
+    });
+  }
 
   test("is reported by a second token revoke when the token has come back, without the name", async () => {
     for (const option of [false, true]) {

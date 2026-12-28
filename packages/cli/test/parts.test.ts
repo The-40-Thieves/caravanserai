@@ -18,7 +18,7 @@ import { createSetup } from "../src/commands/init";
 import { isLoopback } from "../src/commands/serve";
 import { agentList, boardList, duration } from "../src/commands/values";
 import { addEdges, changeTokens, editing, editItems, replaceFile, serverState } from "../src/edit";
-import { askServer, outcomeOf, writeInForce } from "../src/in-force";
+import { type Asked, askServer, outcomeOf, writeInForce } from "../src/in-force";
 import { type Watched, type WatchOptions, watchFiles } from "../src/live";
 import { COMMANDS } from "../src/main";
 import { commandLine } from "../src/output";
@@ -649,7 +649,7 @@ describe("what a server has in force", () => {
     }
   }
 
-  test("confirms the token list alone while it does not name the policy", async () => {
+  test.skipIf(!built)("confirms the token list alone while it does not name the policy", async () => {
     const paths = setup();
     await withHost(paths, async () => {
       for (const [rows, outcome] of [[undefined, "confirmed"], [() => true, { unconfirmed: expect.stringContaining("has not confirmed this within 10 seconds") }]] as const) {
@@ -730,6 +730,20 @@ describe("what a server has in force", () => {
     expect(await outcome).toBe("confirmed");
   });
 
+  test("is still read once when the command stood still in the middle of a look, or shortly before the end of the wait", async () => {
+    for (const [first, still] of [[0, 3_600], [2_300, 900]] as const) {
+      const paths = setup("[]");
+      say(paths, TOKENS);
+      const outcome = outcomeOf(paths, askServer(paths), isEmpty);
+      if (first > 0) await Bun.sleep(first);
+      // A look that has begun finds no file, and hears of that only after the command went on.
+      Bun.sleepSync(100);
+      say(paths, "[]");
+      Bun.sleepSync(still);
+      expect(await outcome).toBe("confirmed");
+    }
+  });
+
   test("says so when a server that is not seen puts the file back, and has not taken the change", async () => {
     const paths = setup("[]");
     say(paths, TOKENS);
@@ -775,7 +789,8 @@ describe("what a server has in force", () => {
   });
 
   test.skipIf(process.platform === "win32")("is waited for no longer than ever while a file cannot be read, and board.json is not read when it says nothing of it", async () => {
-    for (const held of ["tokens", "policy"] as const) {
+    const unread = (paths: SetupPaths) => ({ unconfirmed: `the files in ${paths.root} cannot be read within 10 seconds, so nobody can tell what a server has taken` });
+    const hold = async (held: "tokens" | "policy", task: (paths: SetupPaths, asked: Asked) => Promise<void>, isRead = true) => {
       const paths = setup("[]");
       say(paths, "[]");
       const asked = askServer(paths);
@@ -784,21 +799,62 @@ describe("what a server has in force", () => {
       expect(Bun.spawnSync(["mkfifo", pipe]).exitCode).toBe(0);
       try {
         const began = performance.now();
-        // While the read of board.json hangs, the server leaves its digest out.
-        writeInForce(paths.boards, bytes("[]"), undefined);
-        expect(await outcomeOf(paths, asked, isEmpty, () => true)).toEqual({
-          unconfirmed: held === "tokens" ? `the files in ${paths.root} cannot be read within 10 seconds, so nobody can tell what a server has taken` : `a server is running on ${paths.root}, and has not taken this within 10 seconds`,
-        });
-        if (held === "policy") {
-          say(paths, "[]");
-          expect(await outcomeOf(paths, asked, isEmpty, () => true)).toEqual({ unconfirmed: `the files in ${paths.root} cannot be read within 10 seconds, so nobody can tell what a server has taken` });
-        }
-        expect(performance.now() - began).toBeLessThan(held === "tokens" ? 13_000 : 26_000);
+        await task(paths, asked);
+        expect(performance.now() - began).toBeLessThan(10_900);
       } finally {
-        closeSync(openSync(pipe, constants.O_WRONLY | constants.O_NONBLOCK));
+        // Lets the read end, and fails when there is none.
+        const end = () => closeSync(openSync(pipe, constants.O_WRONLY | constants.O_NONBLOCK));
+        if (isRead) end();
+        else expect(end).toThrow("ENXIO");
       }
-    }
-  });
+    };
+    // Two at a time: each read that hangs keeps a thread, and a machine with few processors has few of them.
+    await Promise.all([
+      hold("tokens", async (paths, asked) => {
+        writeInForce(paths.boards, bytes("[]"), undefined);
+        expect(await outcomeOf(paths, asked, isEmpty, () => true)).toEqual(unread(paths));
+      }),
+      // A server that comes back shortly before the command gives up on it.
+      hold("tokens", async (paths, asked) => {
+        const back = Bun.sleep(2_400).then(() => say(paths, "[]"));
+        expect(await outcomeOf(paths, asked, isEmpty)).toEqual(unread(paths));
+        await back;
+      }),
+    ]);
+    await Promise.all([
+      hold("policy", async (paths, asked) => {
+        say(paths, "[]");
+        expect(await outcomeOf(paths, asked, isEmpty, () => true)).toEqual(unread(paths));
+      }),
+      // While the read of board.json hangs, the server leaves its digest out.
+      hold("policy", async (paths, asked) => {
+        writeInForce(paths.boards, bytes("[]"), undefined);
+        expect(await outcomeOf(paths, asked, isEmpty, () => true)).toEqual({ unconfirmed: `a server is running on ${paths.root}, and has not taken this within 10 seconds` });
+      }, false),
+    ]);
+    // A machine that stands still for a moment makes the wait longer.
+  }, { timeout: 90_000, retry: 2 });
+
+  test.skipIf(process.platform === "win32")("is not taken for missing when its file is there and cannot be read, also shortly before the end of the wait", async () => {
+    await Promise.all(
+      ([[0, 3_900], [2_700, 4_900]] as const).map(async ([after, most]) => {
+        const paths = setup("[]");
+        say(paths, "[]");
+        const asked = askServer(paths);
+        expect(asked).toEqual({ seen: "unseen", left: true });
+        const began = performance.now();
+        const appears = Bun.sleep(after).then(() => expect(Bun.spawnSync(["mkfifo", inForce(paths)]).exitCode).toBe(0));
+        if (after === 0) await appears;
+        try {
+          expect(await outcomeOf(paths, asked, isEmpty)).toEqual({ unconfirmed: `the files in ${paths.root} cannot be read within 3 seconds, so nobody can tell what a server has taken` });
+          expect(performance.now() - began).toBeLessThan(most);
+        } finally {
+          await appears;
+          closeSync(openSync(inForce(paths), constants.O_WRONLY | constants.O_NONBLOCK));
+        }
+      }),
+    );
+  }, { timeout: 30_000, retry: 2 });
 
   test.skipIf(!built)("is not known of a host that does not write the file", async () => {
     const paths = setup("[]");

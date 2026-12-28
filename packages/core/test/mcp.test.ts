@@ -1,4 +1,4 @@
-// The MCP tool surface: the nine tools over Streamable HTTP on a real
+// The MCP tool surface: the eleven tools over Streamable HTTP on a real
 // BoardHost, driven by the SDK's own client (which also checks every result
 // against the tool's outputSchema). Each result is checked against the spec's
 // full schemas too. Needs the release wasm build.
@@ -90,7 +90,7 @@ describe.skipIf(!present)("MCP tools over HTTP", () => {
     };
   }
 
-  test("lists exactly the nine tools, each schema standing alone", async () => {
+  test("lists exactly the eleven tools, each schema standing alone", async () => {
     const c = new Client({ name: "test", version: "1" });
     await c.connect(new StreamableHTTPClientTransport(url, { requestInit: { headers: { Authorization: "Bearer tok-alice" } } }));
     const { tools } = await c.listTools();
@@ -99,8 +99,8 @@ describe.skipIf(!present)("MCP tools over HTTP", () => {
       expect(JSON.stringify(t.inputSchema)).not.toContain("$ref");
       expect(JSON.stringify(t.outputSchema)).not.toContain("$ref");
       expect(t.inputSchema.type).toBe("object");
-      // Only these three change nothing; a client may run them without asking.
-      expect(t.annotations?.readOnlyHint).toBe(["inbox", "ready", "get_card"].includes(t.name));
+      // Only these five change nothing; a client may run them without asking.
+      expect(t.annotations?.readOnlyHint).toBe(["inbox", "ready", "get_card", "list_cards", "whoami"].includes(t.name));
     }
     await c.close();
   });
@@ -120,6 +120,26 @@ describe.skipIf(!present)("MCP tools over HTTP", () => {
     const bound = (boards: string[]) => mcpHandler({ host, authenticate: (t) => ({ agent: TOKENS[t]!, boards }) });
     expect(await connect(bound([board]))).toBe(serverInstructions("alice", board));
     expect(await connect(bound([board, "01ARZ3NDEKTSV4RRFFQ69G5FAV"]))).toBe(serverInstructions("alice"));
+  });
+
+  test("each handler announces its own server name, after the token check", async () => {
+    const authenticate = (t: string) => TOKENS[t];
+    const announced = async (handle: (req: Request) => Promise<Response>) => {
+      const c = new Client({ name: "test", version: "1" });
+      const fetch = (input: string | URL, init?: RequestInit) => handle(new Request(String(input), init));
+      await c.connect(new StreamableHTTPClientTransport(url, { fetch, requestInit: { headers: { Authorization: "Bearer tok-alice" } } }));
+      const server = c.getServerVersion();
+      await c.close();
+      return server;
+    };
+    const other = (await host.create()).board;
+    const release = mcpHandler({ host, board, name: "release-board", authenticate });
+    expect(await announced(release)).toEqual({ name: "release-board", version: "1" });
+    expect(await announced(mcpHandler({ host, board: other, name: "docs-board", authenticate }))).toEqual({ name: "docs-board", version: "1" });
+    expect(await announced(mcpHandler({ host, board, authenticate }))).toEqual({ name: "caravanserai", version: "1" });
+    const refused = await release(new Request(url.href, { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) }));
+    expect(refused.status).toBe(401);
+    expect(await refused.text()).not.toContain("release-board");
   });
 
   test("send, inbox and ack: a message end to end", async () => {
@@ -210,6 +230,37 @@ describe.skipIf(!present)("MCP tools over HTTP", () => {
     await bob.close();
   });
 
+  test("whoami: the agent, its inbox position, and that this policy cannot list its edges", async () => {
+    const bob = await client("tok-bob");
+    const who = await bob.call("whoami", { board });
+    expect(who).toMatchObject({ error: false, out: { agent: "bob", board, edges: [], complete: false } });
+    expect(who.out.inbox.cursor).toBeGreaterThanOrEqual(0);
+    // No argument names another agent.
+    expect(await bob.call("whoami", { board, agent: "alice" })).toMatchObject({ error: true, out: { error: "bad_request", details: { path: "agent" } } });
+    await bob.close();
+  });
+
+  test("list_cards: an agent's cards by role and state, in pages", async () => {
+    const [alice, bob] = [await client("tok-alice"), await client("tok-bob")];
+    const own = (await alice.call("list_cards", { board, role: "owner", state: "submitted", limit: 1 })).out;
+    expect(own.cards).toEqual([{ id: expect.any(String), state: "submitted", generation: expect.any(Number), title: expect.any(String), owner: "alice" }]);
+    const all: string[] = [];
+    for (let after: string | undefined, more = true; more; ) {
+      const { out } = await alice.call("list_cards", { board, limit: 1, ...(after && { after }) });
+      all.push(...out.cards.map((c: Structured) => c.id));
+      after = out.next;
+      more = after !== undefined;
+    }
+    expect(all).toEqual([...new Set(all)].sort());
+    expect(all).toContain("A");
+    // Nothing in the query replaces the agent or the operation.
+    const listed = await host.listCards(board, "bob", { agent: "alice", op: "ready" } as never);
+    expect(listed).toEqual({ ok: (await bob.call("list_cards", { board })).out });
+    expect(listed).not.toEqual({ ok: (await alice.call("list_cards", { board })).out });
+    await alice.close();
+    await bob.close();
+  });
+
   test("bad inputs: bad_request for calls that never become an envelope, bad_envelope for ones that do", async () => {
     const alice = await client("tok-alice");
     expect(await alice.call("inbox", { board, limit: 0 })).toMatchObject({ error: true, out: { error: "bad_request", details: { path: "limit" } } });
@@ -281,7 +332,7 @@ describe("MCP handler", () => {
     const errors: unknown[] = [];
     const fail = async () => ({ host_error: "disk full at /srv/boards/x.sqlite" });
     const handle = mcpHandler({
-      host: { send: fail, inbox: fail, ack: fail, ready: fail, getCard: fail },
+      host: { send: fail, inbox: fail, ack: fail, ready: fail, getCard: fail, listCards: fail, whoami: fail },
       authenticate: () => "alice",
       onError: (e, during) => errors.push([String(e), during]),
     });
@@ -309,6 +360,8 @@ describe("tool layer", () => {
       ack: async () => ({ ok: {} }),
       ready: async () => ({ ok: {} }),
       getCard: async () => ({ ok: {} }),
+      listCards: async () => ({ ok: {} }),
+      whoami: async () => ({ ok: {} }),
     };
     return { host, sent };
   }
@@ -350,6 +403,48 @@ describe("tool layer", () => {
     expect(asked).toHaveLength(2);
   });
 
+  test("list_cards refuses a bad argument without a call to the host, and passes on the good ones", async () => {
+    const asked: unknown[] = [];
+    const host: ToolHost = { ...recorder().host, listCards: async (_board, _agent, query) => (asked.push(query), { ok: {} }) };
+    const role = "role must be owner, reviewer, holder or ready";
+    const state = "state must be a card state";
+    const after = "after is not a card ID";
+    const limit = "limit must be an integer from 1 to 200";
+    for (const [path, message, args] of [
+      ["limit", limit, { limit: 0, role: "all" }],
+      ["limit", limit, { limit: 201 }],
+      ["limit", limit, { limit: "5" }],
+      ["role", role, { role: "all", state: "lost" }],
+      ["role", role, { role: 5 }],
+      ["role", role, { role: null }],
+      ["state", state, { state: "lost", after: "a b" }],
+      ["state", state, { state: null }],
+      ["after", after, { after: "a b" }],
+      ["after", after, { after: "" }],
+      ["after", after, { after: 1 }],
+      ["agent", "unknown argument agent", { agent: "alice" }],
+    ] as const) {
+      // Before a board this handler does not serve too, as at the daemon.
+      for (const to of [host, onlyBoards(host, ["A"])]) {
+        const { structuredContent } = await callTool(to, "bob", "list_cards", { board: "B", ...args });
+        expect(structuredContent).toEqual({ error: "bad_request", message, details: { path, retry: "changed" } });
+      }
+    }
+    expect(asked).toEqual([]);
+    const query = { role: "ready", state: "submitted", after: "T1", limit: 200 };
+    await callTool(host, "bob", "list_cards", { board: "B" });
+    await callTool(host, "bob", "list_cards", { board: "B", ...query });
+    expect(asked).toEqual([{}, query]);
+  });
+
+  test("whoami and list_cards on a board this handler does not serve are refused", async () => {
+    const host = onlyBoards(recorder().host, ["A"]);
+    for (const tool of ["whoami", "list_cards"]) {
+      expect(await callTool(host, "bob", tool, { board: "A" })).toMatchObject({ structuredContent: {} });
+      expect(await callTool(host, "bob", tool, { board: "B" })).toMatchObject({ isError: true, structuredContent: { error: "wrong_board" } });
+    }
+  });
+
   test("a host failure throws instead of posing as a refusal", async () => {
     const host: ToolHost = {
       send: async () => ({ host_error: "disk full" }),
@@ -357,6 +452,8 @@ describe("tool layer", () => {
       ack: async () => ({}),
       ready: async () => ({}),
       getCard: async () => ({}),
+      listCards: async () => ({}),
+      whoami: async () => ({}),
     };
     await expect(callTool(host, "a", "inbox", { board: "B" })).rejects.toThrow("disk full");
     await expect(callTool(host, "a", "claim", { board: "B", message_id: "m", card_id: "C", generation: 1 })).rejects.toThrow("disk full");
@@ -423,7 +520,7 @@ describe("tool layer", () => {
   });
 
   test("tool definitions match the spec's tool list", () => {
-    expect(TOOL_DEFINITIONS.map((t) => t.name)).toEqual(["send", "inbox", "ack", "ready", "get_card", "claim", "heartbeat", "transition", "link"]);
+    expect(TOOL_DEFINITIONS.map((t) => t.name)).toEqual(["send", "inbox", "ack", "ready", "get_card", "list_cards", "claim", "heartbeat", "transition", "link", "whoami"]);
   });
 
   // Claude Code before 2.1.296 cuts server instructions and tool descriptions at 2,048 characters each.
@@ -450,7 +547,7 @@ describe("tool layer", () => {
   // Every session of every agent pays for these bytes. The limit leaves little
   // room on purpose: raising it is a decision, for the change that needs it.
   test("the tool list stays under its size limit", () => {
-    expect(Buffer.byteLength(JSON.stringify(TOOL_DEFINITIONS))).toBeLessThan(31_500);
+    expect(Buffer.byteLength(JSON.stringify(TOOL_DEFINITIONS))).toBeLessThan(36_000);
   });
 
   test("every tool's outputSchema takes every refusal, one with a code or a member it does not know too", () => {

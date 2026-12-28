@@ -622,6 +622,81 @@ async fn conformance_22_inbox_ack_ready_and_get_card_through_query_frames_end_to
     assert_eq!(drain(&bob).await, ["late"]);
 }
 
+/// What an agent's own session gets through its daemon is what the home's MCP
+/// server says, `complete` included; and a policy that cannot list its edges
+/// fails that one call (section 11).
+#[tokio::test]
+async fn conformance_22_the_reads_through_the_daemon_are_the_homes_own_answers() {
+    use caravanserai_daemon::federation::mcp::{IrohMcp, LocalMcp};
+    if !ready() {
+        return;
+    }
+    let n = net().await;
+    let session = |machine: &Arc<Federation>, board: &str, agent: &str| {
+        let api = IrohBoardApi::new(machine.clone(), n.home.key_id(), board, &n.host.key, agent);
+        IrohMcp::new(api)
+    };
+    let tool = |name: &str, args: Value| {
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": name, "arguments": args } })
+    };
+    let ask = async |mcp: &IrohMcp, name: &str, args: Value| {
+        let said = mcp.message(tool(name, args)).await.unwrap();
+        said["result"]["structuredContent"].clone()
+    };
+    let direct = async |name: &str, args: Value| {
+        let r = reqwest::Client::new()
+            .post(&n.host.mcp)
+            .header("authorization", "Bearer bob-token")
+            .header("accept", "application/json, text/event-stream")
+            .json(&tool(name, args))
+            .send()
+            .await
+            .unwrap();
+        let said: Value = r.json().await.unwrap();
+        said["result"]["structuredContent"].clone()
+    };
+    let board = json!({ "board": n.host.board });
+
+    let bob = session(&n.client, &n.host.board, "bob");
+    let who = ask(&bob, "whoami", board.clone()).await;
+    assert_eq!(
+        who,
+        json!({
+            "agent": "bob", "board": n.host.board, "inbox": {"cursor": 0, "waiting": 4},
+            "edges": [{"action": "send:card.claim", "resource": "@board"}], "complete": true,
+        })
+    );
+    assert_eq!(who, direct("whoami", board.clone()).await);
+    let ready = json!({ "board": n.host.board, "role": "ready", "limit": 1 });
+    let list = ask(&bob, "list_cards", ready.clone()).await;
+    assert_eq!(
+        list,
+        json!({"cards": [{
+            "id": "T1", "state": "submitted", "generation": 1, "title": "T1", "owner": "bob",
+        }]})
+    );
+    assert_eq!(list, direct("list_cards", ready).await);
+
+    // A machine that does not speak for bob, and a board that is gone.
+    let stranger = session(&n.stranger, &n.host.board, "bob");
+    let elsewhere = session(&n.client, &n.host.moved, "bob");
+    for name in ["whoami", "list_cards"] {
+        let denied = ask(&stranger, name, board.clone()).await;
+        assert_eq!(denied["error"], "unauthenticated", "{denied}");
+        let gone = ask(&elsewhere, name, json!({ "board": n.host.moved })).await;
+        assert_eq!(gone["error"], "moved", "{gone}");
+    }
+
+    // The policy throws when it is asked for alice's edges.
+    let alice = session(&n.client, &n.host.board, "alice");
+    let failed = ask(&alice, "whoami", board.clone()).await;
+    assert_eq!(failed["error"], "home_unreachable", "{failed}");
+    assert_eq!(failed["details"]["retry"], "same");
+    let list = ask(&alice, "list_cards", board).await;
+    assert_eq!(list, json!({"cards": []}));
+}
+
 /// A home without a read tool says so, to a machine peer policy allows only
 /// (sections 12.5 and 15.2): anyone else gets what it gets for any tool.
 #[tokio::test]
@@ -642,18 +717,18 @@ async fn conformance_22_a_tool_the_home_does_not_have_is_refused_end_to_end() {
         to_json(reply.reply().expect("an answer").unwrap_err()).unwrap()
     };
 
-    let refused = ask(&n.client, board, "whoami").await;
+    let refused = ask(&n.client, board, "later_tool").await;
     assert_eq!(refused["error"], "bad_request", "{refused}");
     assert_eq!(refused["details"], json!({"path": "tool"}));
     // As a known tool with a wrong argument, it makes the machine no reader.
     assert!(n.service.readers(board, "bob").is_empty());
 
-    let denied = ask(&n.stranger, board, "whoami").await;
+    let denied = ask(&n.stranger, board, "later_tool").await;
     assert_eq!(denied["error"], "unauthenticated", "{denied}");
     assert_eq!(denied, ask(&n.stranger, board, "inbox").await);
 
     for machine in [&n.client, &n.stranger] {
-        let gone = ask(machine, moved, "whoami").await;
+        let gone = ask(machine, moved, "later_tool").await;
         assert_eq!(gone["error"], "moved", "{gone}");
         let next = format!("https://next.example/boards/{moved}");
         assert_eq!(gone["details"]["home"], next);
@@ -661,7 +736,7 @@ async fn conformance_22_a_tool_the_home_does_not_have_is_refused_end_to_end() {
 
     // A reader stays one, whatever tool it asks for next.
     n.api(&n.client, "bob").inbox(Some(1)).await.unwrap();
-    ask(&n.client, board, "whoami").await;
+    ask(&n.client, board, "later_tool").await;
     assert_eq!(n.service.readers(board, "bob"), [n.client.key_id()]);
 
     // None of it is worth a line in the home's log.

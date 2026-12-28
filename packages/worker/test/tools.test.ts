@@ -24,6 +24,8 @@ function stub(fail?: Error) {
       ack: () => answer("ack"),
       ready: () => answer("ready"),
       getCard: (agent: string, card: string) => answer(`getCard ${agent} ${card}`),
+      listCards: (agent: string, query: object) => answer(`listCards ${agent} ${JSON.stringify(query)}`),
+      whoami: (agent: string) => answer(`whoami ${agent}`),
     },
   };
 }
@@ -36,10 +38,14 @@ describe("boardTools", () => {
     expect(await tools.ack(OTHER, "bob", "e", 1)).toMatchObject({ error: "wrong_board" });
     expect(await tools.ready(OTHER, "bob")).toMatchObject({ error: "wrong_board" });
     expect(await tools.getCard(OTHER, "bob", "T1")).toMatchObject({ error: "wrong_board" });
+    expect(await tools.listCards(OTHER, "bob", {})).toMatchObject({ error: "wrong_board" });
+    expect(await tools.whoami(OTHER, "bob")).toMatchObject({ error: "wrong_board" });
     expect(s.calls).toEqual([]);
     await tools.inbox(BOARD, "bob");
     await tools.getCard(BOARD, "bob", "T1");
-    expect(s.calls).toEqual(["inbox", "getCard bob T1"]);
+    await tools.listCards(BOARD, "bob", { role: "holder" });
+    await tools.whoami(BOARD, "bob");
+    expect(s.calls).toEqual(["inbox", "getCard bob T1", 'listCards bob {"role":"holder"}', "whoami bob"]);
   });
 
   test("a failed RPC reaches onError in full and the client as a fixed message", async () => {

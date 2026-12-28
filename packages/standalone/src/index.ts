@@ -3,12 +3,15 @@
 // integrates with Reliquary-TC replaces these (THE-1925).
 //
 //   Interface         Default
-//   token check       staticTokens (hashed key list, read by loadTokens), liveTokens
+//   token check       staticTokens (hashed key list, read by loadTokens, or a function
+//                     that gives it, for the Durable Object host), liveTokens
 //                     (the same, replaceable while the Bun host runs) or jwtTokens
 //                     (any OAuth issuer, with an optional revocation list)
 //   edge-kind policy  a config file of AuthZEN-shaped rows (loadConfig, configEvaluator),
 //                     in a standalonePolicy, or a livePolicy (the same, replaceable
-//                     while the Bun host runs, with its limits and peers)
+//                     while the Bun host runs, with its limits and peers), or a
+//                     storedPolicy (the same, read again from a store while the
+//                     Durable Object host runs)
 //   admission         Admission with the threat model's limits (THE-2002)
 //   approval gate     allow all, or deny listed kinds (approvalGate)
 //   peer policy       config `peers` rows: machine key_id to agent ids or
@@ -61,6 +64,12 @@
 //     authorizationServers: () => [ISSUER],
 //     validateToken: () => validate,
 //   });
+//
+//   Or keep both in a store, here a KV namespace bound as STORE. Then neither
+//   needs a deploy to change:
+//
+//   policy: storedPolicy((_board, env) => env.STORE.get("board.json"), { hosted: true })
+//   validateToken: (env) => resourceValidator(staticTokens(async () => loadTokens((await env.STORE.get("tokens.json")) ?? "")))
 
 export * from "./policy";
 export * from "./tokens";

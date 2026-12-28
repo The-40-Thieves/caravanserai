@@ -57,6 +57,7 @@ describe("the programs in the guides", () => {
     ["docs/hosts/bun.mdx", "server.ts", "tsconfig.json", []],
     ["docs/connect.mdx", "agent.ts", "tsconfig.json", []],
     ["docs/hosts/durable-object.mdx", "main.ts", "packages/worker/tsconfig.json", ["packages/worker/test/fixture/wasm.d.ts"]],
+    ["docs/hosts/durable-object.mdx", "stored.ts", "packages/worker/tsconfig.json", ["packages/worker/test/fixture/wasm.d.ts"]],
   ] as const) {
     test(`${name} of ${page} runs from the repository root`, () => {
       const code = example(page, name);
