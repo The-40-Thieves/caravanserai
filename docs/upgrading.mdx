@@ -78,6 +78,7 @@ See [the Bun host](/hosts/bun).
 - `onError` of `boardWorker` now also hears of a token check that failed (`during: "token check"`). Before, the request got its 503 and nothing was logged.
 - The policy and the list of static tokens can now change without a deploy: see [Change tokens and the policy without a deploy](/hosts/durable-object#change-tokens-and-the-policy-without-a-deploy). A policy function and a list in your code work as before.
 - `boardObject` has a return type, `BoardObjectClass`. A class of yours that extends it sees the methods of `BoardRpc` and `DurableObject` only.
+- `boardWorker`'s `name` can now be a function, to give [each board its own server name](/hosts/durable-object#server-names). A string works as before, and without the option the name is still `caravanserai`. In VS Code's older local agent a new name changes the names of the tools, so change prompts and settings that name them too. In the other clients we checked, the name in front of the tools comes from the client's own config and stays. Before you go back to an older build, replace the function with a string: that build would announce no name at all, and MCP clients then refuse to connect.
 
 See [the Durable Object host](/hosts/durable-object).
 
