@@ -710,6 +710,8 @@ impl Daemon {
         let mut stopping = false;
         let mut end = None;
         let mut refusals = Refusals::default();
+        // The log already says that the token cannot be read.
+        let mut unread = false;
         loop {
             tokio::select! {
                 biased;
@@ -721,6 +723,7 @@ impl Daemon {
                     None => break,
                     Some(event) => {
                         refusals.observe(&event, board, &agent.id);
+                        unread = token_unread(&event, unread, board, agent);
                         if let Some(e) = self.on_event(event, board, home, &agent.id, &handle, wake).await {
                             end = Some(e);
                         }
@@ -810,6 +813,48 @@ impl Daemon {
         {
             tracing::warn!(%board, %agent, error = %e, "cannot store the wake cursor");
         }
+    }
+}
+
+/// Whether the agent's token cannot be read, as far as `event` shows, given
+/// that `unread` was the answer before it. The first time it logs an error,
+/// and `debug` until a token was read again.
+///
+/// The client reports a connect that failed because of the token as it does
+/// any other that failed, and its own log has the reason at `debug` only. An
+/// open stream that closes would then leave the agent without wakes, and the
+/// log without a word: no event arrives to start an inbox read, which would
+/// fail with the same reason. So the token is read here once more.
+fn token_unread(
+    event: &ClientEvent<Box<RawValue>>,
+    unread: bool,
+    board: &str,
+    agent: &AgentConfig,
+) -> bool {
+    match event {
+        ClientEvent::Status(Status::Waiting {
+            retry_in,
+            last_code: None,
+            ..
+        }) => match agent.token.read() {
+            Ok(_) => false,
+            Err(e) if unread => {
+                tracing::debug!(%board, agent = %agent.id, error = %e, ?retry_in, "still cannot read this agent's token");
+                true
+            }
+            Err(e) => {
+                tracing::error!(
+                    %board, agent = %agent.id, error = %e,
+                    "cannot read this agent's token, so its wake stream stays closed; trying again until the token can be read"
+                );
+                true
+            }
+        },
+        // The home answered, so the connect had a token.
+        ClientEvent::Status(
+            Status::Open | Status::Unauthorized { .. } | Status::Waiting { .. },
+        ) => false,
+        _ => unread,
     }
 }
 

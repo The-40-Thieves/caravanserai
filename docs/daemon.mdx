@@ -243,6 +243,8 @@ It follows moves: a wake socket closed with 4403, or a call refused with `moved`
 
 A wake socket refused with 4401 reads the token again before the next try, so a rotated token file is picked up. After 10 refusals in a row, with no stream opened in between, the daemon logs one error naming the agent and board: the token is probably revoked or expired. A home also closes an open stream with 4401 when its token expires; the next one starts a new count. It keeps retrying, at most 30 seconds apart, so a fixed token needs no restart.
 
+When the daemon cannot read an agent's token at all, because its file is gone, say, it logs one error naming the agent, the board and the reason, and also tries again at most 30 seconds apart. The next such error comes only after the token could be read in between.
+
 **When a board stops.** A home is trusted for its own board only. A board stops alone when its own home made it unservable: a receipt failed a check, its home records forked, its home closed every agent's wake socket for good (4400 or 4426), or it moved to an `iroh:` home and this machine's iroh endpoint did not start. The daemon logs an error naming the board and the reason, logs it again every hour, and keeps serving the other boards. Fix the board and restart the daemon to serve it again.
 
 A `fork`, `prev` or `seq` check that fails on a board that was fine until then has two likely causes. Either the board's home was restored from a backup, or someone else has the board's key or changed its history. The daemon cannot tell them apart, so it stops both times. A restore takes the board back to an older receipt, and from there it uses `seq`s and `dseq`s again that this machine may have seen with other receipts. The signs are:

@@ -402,6 +402,65 @@ async fn a_refused_token_is_read_again_and_a_reset_is_stored() {
     assert_eq!(rig.stop().await, BoardEnd::Shutdown);
 }
 
+/// An open stream closes and the token cannot be read for the next one. No
+/// wake event comes then to start an inbox read, whose failure would show, so
+/// the wake stream says it itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_token_that_cannot_be_read_is_reported_once_and_then_used() {
+    if !common::in_child(
+        "a_token_that_cannot_be_read_is_reported_once_and_then_used",
+        |_| {},
+    ) {
+        return;
+    }
+    let log = common::Log::keep();
+    let reports = |level: &str| -> Vec<String> {
+        log.text()
+            .lines()
+            .filter(|l| l.contains(level) && l.contains("cannot read this agent's token"))
+            .map(str::to_owned)
+            .collect()
+    };
+    let (_, key) = board_key(7);
+    let (port, mut conns) = server().await;
+    let rig = start(home(port), &key);
+    let mut conn = next(&mut conns).await;
+    conn.hello("3.0").await;
+
+    std::fs::remove_file(&rig.token).unwrap();
+    conn.close(4401).await;
+    // One error, however many connects fail after it.
+    eventually("ten more tries", || reports("DEBUG").len() >= 10).await;
+    let errors = reports("ERROR");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    for part in [B, AGENT, "cannot read token file"] {
+        assert!(errors[0].contains(part), "{part}: {errors:?}");
+    }
+
+    common::write_token(&rig.token, "second-token");
+    let mut conn = next(&mut conns).await;
+    assert_eq!(conn.auth.as_deref(), Some("Bearer second-token"));
+    conn.hello("3.0").await;
+
+    // The next time counts as new, although no connect failed in between.
+    std::fs::remove_file(&rig.token).unwrap();
+    conn.close(4401).await;
+    eventually("a second error", || reports("ERROR").len() == 2).await;
+    common::write_token(&rig.token, "third-token");
+    let conn = next(&mut conns).await;
+    assert_eq!(conn.auth.as_deref(), Some("Bearer third-token"));
+
+    // A stream that ends while the token is good is no such failure.
+    drop(conn);
+    next(&mut conns).await;
+    assert_eq!(reports("ERROR").len(), 2);
+    let text = log.text();
+    for token in ["secret-token", "second-token", "third-token"] {
+        assert!(!text.contains(token), "{text}");
+    }
+    assert_eq!(rig.stop().await, BoardEnd::Shutdown);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_4403_without_a_move_is_retried_after_a_wait() {
     let (k, key) = board_key(7);
