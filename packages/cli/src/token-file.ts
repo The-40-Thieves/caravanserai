@@ -2,7 +2,7 @@
 // owner can open, and nowhere else: tokens.json gets its hash. The file is
 // closed to others before the token is in it, or no token is written.
 
-import { closeSync, fchmodSync, fchownSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, rmSync, type Stats, writeFileSync } from "node:fs";
+import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, rmSync, type Stats, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve, toNamespacedPath } from "node:path";
 import { makeDirs, syncDir } from "./edit";
@@ -56,14 +56,29 @@ export function tokenFile(agent: string, given: string | undefined): TokenFile {
 /** Whether there is anything at the path of `file`. */
 export const isThere = (file: TokenFile): boolean => look(file.path, file.folder) !== undefined;
 
-/** The token in `file`, or undefined when there is no such file. */
-export function tokenIn(file: TokenFile): string | undefined {
+/** A file with a token as it was when it was read. */
+export interface Held {
+  token: string;
+  /** Its owner, and who may open it. Both mean nothing on Windows. */
+  uid: number;
+  mode: number;
+}
+
+/** What `file` holds, or undefined when there is no such file. */
+export function tokenIn(file: TokenFile): Held | undefined {
   const stat = look(file.path, file.folder);
   if (!stat) return undefined;
   if (stat.isSymbolicLink()) throw new CliError(`${file.name} is a link. Give the real path with --token-file`);
   if (!stat.isFile()) throw new CliError(`${file.name} is not a file`);
   try {
-    return readFileSync(file.path, "utf8").trim();
+    // Open once, so that the owner and the mode are of the file that this token is in, whatever is put at its path meanwhile. Windows does not know the flag.
+    const opened = openSync(file.path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    try {
+      const { uid, mode } = fstatSync(opened);
+      return { token: readFileSync(opened, "utf8").trim(), uid, mode };
+    } finally {
+      closeSync(opened);
+    }
   } catch (e) {
     throw new CliError(`${file.name} cannot be read (${errorCode(e) ?? reason(e)})`);
   }
@@ -80,19 +95,19 @@ export function removeToken(file: TokenFile): void {
 
 const failed = (file: TokenFile, why: string) => new CliError(`the token file cannot be made in ${file.folder}, and no token was written: ${why}`);
 
-/** Write `token` to a new file for its owner only, and flush it. On failure there is no file. `instead` is the file whose place it will take, and whose owner it gets. */
-export function writeToken(file: TokenFile, token: string, instead?: TokenFile): void {
+/** Write `token` to a new file for its owner only, and flush it. On failure there is no file. */
+export function writeToken(file: TokenFile, token: string): void {
   try {
     makeDirs(dirname(file.path), []);
     if (process.platform === "win32") writeOnWindows(file, token);
-    else writeOnUnix(file, token, instead);
+    else writeOnUnix(file, token);
     syncDir(dirname(file.path));
   } catch (e) {
     throw e instanceof CliError ? e : failed(file, errorCode(e) ?? reason(e));
   }
 }
 
-function writeOnUnix(file: TokenFile, token: string, instead: TokenFile | undefined): void {
+function writeOnUnix(file: TokenFile, token: string): void {
   // This refuses a link too, also one that points nowhere.
   const opened = openSync(file.path, "wx", 0o600);
   try {
@@ -107,9 +122,6 @@ function writeOnUnix(file: TokenFile, token: string, instead: TokenFile | undefi
     // A Windows drive under WSL is such a file system. Not so a Windows folder
     // in Docker Desktop: it keeps the mode, which means nothing on Windows.
     if (made.mode & 0o077) throw failed(file, "its file system keeps no file modes, so other users could read it. Say another place with --token-file");
-    // Root replaces the token of the user that the agent runs as.
-    const owner = instead && lstatSync(instead.path);
-    if (owner && owner.uid !== made.uid) fchownSync(opened, owner.uid, owner.gid);
     writeFileSync(opened, `${token}\n`);
     fsyncSync(opened);
   } catch (e) {

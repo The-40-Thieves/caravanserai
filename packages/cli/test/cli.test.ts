@@ -8,7 +8,7 @@ import { hashToken, standalonePolicy } from "@caravanserai/standalone";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, chownSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { userInfo } from "node:os";
 import { join } from "node:path";
 import { STARTER_POLICY } from "../src/commands/init";
@@ -1523,6 +1523,51 @@ describe.skipIf(!built)("token rotate", () => {
     expect(beside.err).toContain("are locked out once the server is restarted, and need the new one");
   });
 
+  test.skipIf(process.getuid?.() !== 0)("as root, leaves the file of another user alone and changes nothing, and replaces a file of root", async () => {
+    const { dir, old } = await withAlice();
+    const file = tokenFile("alice");
+    const before = both(dir);
+    chownSync(file, 1001, 1001);
+    for (const keep of [[], ["--keep-old", "1h"]]) {
+      const refused = await run(["token", "rotate", "alice", dir, ...keep]);
+      expectLines(refused, 1);
+      expect(refused.out).toBe("");
+      expect(refused.err).toContain(`${file} belongs to another user`);
+      expect(refused.err).toContain("Run this as that user, or name a new file with --token-file");
+      expect(both(dir)).toEqual(before);
+      expect(tokenIn(file)).toBe(old);
+      expect(statSync(file).uid).toBe(1001);
+      expect(readdirSync(join(home(), ".config", "caravanserai"))).toEqual(["alice.token"]);
+    }
+    chownSync(file, 0, 0);
+    expect(await run(["token", "rotate", "alice", dir])).toMatchObject({ code: 0, out: `${file}\n` });
+    expect(tokensOf(dir)[0]!.sha256).toBe(await hashToken(tokenIn(file)));
+
+    // The other way out.
+    chownSync(file, 1001, 1001);
+    const path = join(home(), "new.token");
+    expect(await run(["token", "rotate", "alice", dir, "--token-file", path])).toMatchObject({ code: 0, out: `${path}\n` });
+    expect(statSync(path).uid).toBe(0);
+    expectPrivate(path);
+  });
+
+  test.skipIf(process.platform === "win32")("says so when other users could open the old file, as they cannot open the new one", async () => {
+    const { dir } = await withAlice();
+    const file = tokenFile("alice");
+    for (const options of [[], ["--keep-old", "1h", "--id"]]) {
+      for (const mode of [0o640, 0o600]) {
+        chmodSync(file, mode);
+        const which = options.length > 0 ? [await idFor(tokenIn(file))] : [];
+        const rotated = await run(["token", "rotate", "alice", dir, ...options, ...which]);
+        expect(rotated, rotated.err).toMatchObject({ code: 0, out: `${file}\n` });
+        const says = `the old file was open to other users (mode 640), and the new one is not. If one of them needs the token, such as a daemon that runs as another user, let that user read ${file} again`;
+        expect(rotated.err.includes(says), rotated.err).toBe(mode === 0o640);
+        expect(rotated.err.includes("open to other users")).toBe(mode === 0o640);
+        expectPrivate(file);
+      }
+    }
+  });
+
   // Windows has no such mode, and root enters every folder.
   test.skipIf(process.platform === "win32" || process.getuid?.() === 0)("repeats no first argument that it does not know when the folder of the tokens cannot be entered, and nor does agent add", async () => {
     const { dir } = await withAlice();
@@ -1619,7 +1664,8 @@ describe.skipIf(!built)("token rotate", () => {
   test("when a file cannot be written, keeps the old token, or says where the new one is", async () => {
     const { dir, old } = await withAlice();
     const before = both(dir);
-    for (const failing of process.platform === "win32" ? ["torn 1", "write 1", "rename 1", "everyone 1"] : ["write 1", "write 2", "rename 1", "modes 1"]) {
+    // The first modes are those of the old file.
+    for (const failing of process.platform === "win32" ? ["torn 1", "write 1", "rename 1", "everyone 1"] : ["write 1", "write 2", "rename 1", "modes 2"]) {
       const refused = await run(["token", "rotate", "alice", dir], { failing });
       expectLines(refused, 1);
       expect(refused.out).toBe("");

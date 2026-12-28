@@ -61,7 +61,7 @@ function entryToReplace(paths: SetupPaths, tokens: readonly StaticToken[], agent
 async function refuseLeft(paths: SetupPaths, tokens: readonly StaticToken[], file: TokenFile, next: TokenFile): Promise<void> {
   const left = tokenIn(next);
   if (left === undefined) return;
-  const sha256 = await hashToken(left);
+  const sha256 = await hashToken(left.token);
   const entry = tokens.find((one) => one.sha256 === sha256);
   if (entry && !ended(entry)) {
     throw new CliError(`${next.name} is left from a rotation that was cut short. It holds the token ${idOf(sha256)} of ${entry.agent}, which is in ${paths.tokens}. Move it to ${file.name}`);
@@ -114,14 +114,19 @@ may still take it.`,
         throw new CliError(`the token ${idOf(old.sha256)} has an end, so say when the new one ends with --expires-in`);
       }
       const held = tokenIn(file);
-      if (held !== undefined && (await hashToken(held)) !== old.sha256) {
+      if (held !== undefined && (await hashToken(held.token)) !== old.sha256) {
         throw new CliError(`${file.name} does not hold the token ${idOf(old.sha256)}, and is left as it is. If what it holds is of no use any more, remove it. If not, say where the new token goes with --token-file`);
+      }
+      // A new file of this user would lock that one out. It is not handed over
+      // either: someone who can change the folder could have put the file there.
+      if (held !== undefined && process.platform !== "win32" && held.uid !== process.geteuid?.()) {
+        throw new CliError(`${file.name} belongs to another user, and is left as it is. Run this as that user, or name a new file with --token-file`);
       }
 
       const token = newToken();
       const sha256 = await hashToken(token);
       const at = held === undefined ? file : next;
-      writeToken(at, token, held === undefined ? undefined : file);
+      writeToken(at, token);
       const until = keep === undefined ? undefined : Math.min(Date.now() + keep, old.expires_at ?? Infinity);
       const changed = new Map<number, StaticToken | undefined>(endedOf(agent, tokens.value).map((i) => [i, undefined]));
       changed.set(tokens.value.indexOf(old), until === undefined ? undefined : { ...old, expires_at: until });
@@ -153,6 +158,10 @@ may still take it.`,
       if (held === undefined) {
         const when = until !== undefined ? "when that one ends" : note !== undefined ? "once the server is restarted" : "now";
         say(`${file.name} was not there, so it is new. Programs that read the old token from another file are locked out ${when}, and need the new one`);
+      }
+      // With no advice on the mode: `caravanserai-stdio` refuses the file of its own user when others can open it.
+      if (held !== undefined && process.platform !== "win32" && (held.mode & 0o077) !== 0) {
+        say(`the old file was open to other users (mode ${(held.mode & 0o777).toString(8)}), and the new one is not. If one of them needs the token, such as a daemon that runs as another user, let that user read ${file.name} again`);
       }
       if (note !== undefined && until === undefined) failed.push(note);
       else say(note ?? unseenNote(paths.root));

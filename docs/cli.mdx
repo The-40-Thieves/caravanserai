@@ -135,7 +135,7 @@ The ID is the start of the token's SHA-256. To find which token a string is, has
 bun packages/cli/src/main.ts token rotate alice ../team-board
 ```
 
-`token rotate` makes a new token for the agent, good on the same boards. It puts the token in the same file, in place of the old one, and prints the path of the file. If the token's file is not in the default place, name it with `--token-file`. If there is no file at the path it uses, the command makes a new one and says so: the programs that read the old token from another file are then locked out, and need the new one. It leaves a file with anything else in it alone. The new file is closed to others as [`agent add`](#agent-add) closes it.
+`token rotate` makes a new token for the agent, good on the same boards. It puts the token in the same file, in place of the old one, and prints the path of the file. If the token's file is not in the default place, name it with `--token-file`. If there is no file at the path it uses, the command makes a new one and says so: the programs that read the old token from another file are then locked out, and need the new one. It leaves a file with anything else in it alone. The new file is closed to others as [`agent add`](#agent-add) closes it, so give any other user that read the old one access again. On Linux and macOS the command does not replace a file that belongs to another user: run it as that user, or name a new file with `--token-file`.
 
 - **If the token may have leaked**, run it as shown. The old token is out of the list at once.
 - **If the token has to be carried to another machine first**, add `--keep-old 24h`, and both work for that time. Do not use it for a token that someone else may have.
