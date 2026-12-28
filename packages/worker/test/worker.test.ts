@@ -750,4 +750,55 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
     });
     expect(await listed.json()).toEqual({ jsonrpc: "2.0", id: 1, result: { tasks: [], nextPageToken: "", pageSize: 50, totalSize: 0 } });
   });
+
+  test("each board can announce a server name of its own, and only to a caller with a token", async () => {
+    const announced = async (b: string, prefix: string) => {
+      const c = new Client({ name: "test", version: "1" });
+      await c.connect(new StreamableHTTPClientTransport(mcpUrl(b, prefix), { requestInit: { headers: { Authorization: "Bearer tok-alice" } } }));
+      const { tools } = await c.listTools();
+      expect(tools.length).toBeGreaterThan(0);
+      const server = c.getServerVersion();
+      await c.close();
+      return server;
+    };
+    const post = (b: string, prefix: string, token?: string) =>
+      fetch(mcpUrl(b, prefix), {
+        method: "POST",
+        headers: { ...(token && { authorization: `Bearer ${token}` }), "content-type": "application/json", accept: "application/json, text/event-stream" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      });
+
+    // Home B names each board after its id; home A sets no name.
+    const own = (b: string) => `b-${b.slice(-8).toLowerCase()}`;
+    const { board: x } = await newBoard("/b");
+    const { board: y } = await newBoard("/b");
+    expect(await announced(x, "/b")).toEqual({ name: own(x), version: "1" });
+    expect(await announced(y, "/b")).toEqual({ name: own(y), version: "1" });
+    expect(own(x)).not.toBe(own(y));
+    expect(await announced((await newBoard()).board, "")).toEqual({ name: "caravanserai", version: "1" });
+
+    // Without a token nobody sees a name, whether or not the board exists.
+    for (const b of [x, ulid()]) {
+      const refused = await post(b, "/b");
+      expect(refused.status).toBe(401);
+      const body = await refused.text();
+      expect(body).toBe('{"error":"unauthenticated","message":"token refused"}');
+      expect(body + JSON.stringify([...refused.headers])).not.toContain(own(b));
+    }
+    const meta = await fetch(new URL(`/b/.well-known/oauth-protected-resource/boards/${x}`, base));
+    expect(((await meta.json()) as Structured).resource_name).toBe(`caravanserai board ${x}`);
+
+    // Home S's function throws: the board is served under the default name, the
+    // failure is reported, and a refused caller does not reach the function.
+    const { board: p } = await newBoard("/s");
+    const { board: q } = await newBoard("/s");
+    expect((await post(p, "/s")).status).toBe(401);
+    expect((await post(p, "/s", "tok-board")).status).toBe(401);
+    expect(await announced(q, "/s")).toEqual({ name: "caravanserai", version: "1" });
+    const reported = () => wrangler.log().includes(`board ${q}: server name failed`) && wrangler.log().includes("no names today");
+    for (let waited = 0; !reported() && waited < 10_000; waited += 50) await Bun.sleep(50);
+    expect(wrangler.log()).toContain(`board ${q}: server name failed`);
+    expect(wrangler.log()).toContain("no names today");
+    expect(wrangler.log()).not.toContain(`board ${p}: server name failed`);
+  });
 });

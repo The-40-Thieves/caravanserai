@@ -39,6 +39,8 @@
 //
 // Home B signs its boards' A2A Agent Cards with CARD_KEY, a test-only key
 // that is no board's key (spec section 8.3); home A serves them unsigned.
+// Home B also gives each board a server name of its own, and home S has a
+// `name` function that throws; home A sets no name.
 //
 // An operator call the board object refuses answers 409
 // `{ refused: <refusal>, during }`; any other failure is thrown.
@@ -48,7 +50,7 @@ import { type Span, type SpanOptions, trace, type Tracer } from "@opentelemetry/
 import wasm from "../../../../target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm";
 import { boardTokenOf, type Knobs, THROWING_TOKEN, TOKENS, testPolicy } from "@caravanserai/conformance/policy";
 import { Admission, type HostLimits, type Limits } from "@caravanserai/core/admission";
-import { boardObject, boardWorker, createBoard, parseRefusal, type BoardRpc } from "../../src";
+import { boardObject, boardWorker, createBoard, parseRefusal, type BoardRpc, type ServerNameOption } from "../../src";
 import { resourceValidator } from "../../../standalone/src/tokens";
 import { checkJwt } from "./jwt";
 import { hostSigner } from "./signer";
@@ -232,10 +234,11 @@ export const Board = testBoard();
 export const BoardB = testBoard();
 type TestBoard = InstanceType<typeof Board>;
 
-const worker = (boards: (env: Env) => Namespace, origin: string | undefined, signCards = false) =>
+const worker = (boards: (env: Env) => Namespace, origin: string | undefined, signCards = false, name?: ServerNameOption<Env>) =>
   boardWorker<Env, { broken?: boolean }>({
     boards,
     origin: () => origin,
+    ...(name !== undefined && { name }),
     ...(signCards && {
       cardSigner: () => ({ kid: "test-card-key", sign: (message: Uint8Array) => new Uint8Array(sign(null, message, cardKey)) }),
     }),
@@ -280,9 +283,11 @@ const HOMES = {
 };
 const apps = {
   a: worker(HOMES.a.boards, HOMES.a.origin),
-  b: worker(HOMES.b.boards, HOMES.b.origin, true),
+  b: worker(HOMES.b.boards, HOMES.b.origin, true, (_env, board) => `b-${board.slice(-8).toLowerCase()}`),
   c: worker(HOMES.c.boards, undefined),
-  s: worker(HOMES.s.boards, HOMES.s.origin),
+  s: worker(HOMES.s.boards, HOMES.s.origin, false, () => {
+    throw new Error("no names today");
+  }),
 };
 
 export default {

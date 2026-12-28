@@ -28,6 +28,7 @@ import { createMcpHandler } from "agents/mcp/server";
 import { CHANNEL, CLOSE } from "@caravanserai/core/hub";
 import { AGENT_HEADER, type BoardRpc, closedSocket, EXPIRES_HEADER, movedRefusal } from "./object";
 import { toolServer } from "./mcp";
+import { serverName, type ServerNameOption } from "./name";
 import { type OriginOption, originOf, type ServedAt } from "./origin";
 import { boardTasks, boardTools } from "./tools";
 
@@ -78,12 +79,24 @@ export interface BoardWorkerOptions<Env, Props> {
   requiredScopes?: string[];
   /**
    * Called for failures the Worker handles on its own: a board RPC that
-   * failed (the client gets a fixed message) or an `identify` that threw.
-   * Default: console.error.
+   * failed (the client gets a fixed message), an `identify` that threw, or
+   * a `name` function that threw or returned a bad name (the board gets the
+   * default name). Default: console.error.
    */
   onError?: (error: unknown, context: { board: string; during: string }) => void;
-  /** Server name and version reported in the MCP handshake. */
-  name?: string;
+  /**
+   * Server name reported in the MCP handshake: one for every board, or a
+   * function that gives each board its own. Default: "caravanserai".
+   *
+   * Most clients put the key from the user's own config in front of the tool
+   * names, not this name. What the function returns must be a letter, then up
+   * to 31 letters, digits or hyphens, or undefined for the default. If it
+   * throws or returns anything else, `onError` is told and the board gets the
+   * default. It runs on each MCP request, after the token check, so keep it
+   * cheap. Everyone with a token for the board sees the name.
+   */
+  name?: ServerNameOption<Env>;
+  /** Server version reported in the MCP handshake. Default: "1". */
   version?: string;
   /**
    * Signs a board's A2A Agent Card. Not the board key, which signs receipts,
@@ -115,7 +128,7 @@ function isUpgrade(request: Request): boolean {
 export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown>(
   options: BoardWorkerOptions<Env, Props>,
 ): ExportedHandler<Env> {
-  const info = { name: options.name ?? "caravanserai", version: options.version ?? "1" };
+  const version = options.version ?? "1";
   const identify = options.identify ?? ((auth: OAuthResourceAuth) => auth.userId);
   const report = options.onError ?? ((e, c) => console.error(`board ${c.board}: ${c.during} failed`, e));
   const servedAt = originOf(options.origin);
@@ -204,7 +217,10 @@ export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown
 
       if (rest === "/mcp") {
         const host = boardTools(board, stub, (e) => report(e, { board, during: "board rpc" }));
-        const mcp = createMcpHandler((mctx) => toolServer(host, mctx.authInfo, info), {
+        const mcp = createMcpHandler((mctx) => {
+          const name = serverName(options.name, env, board, (e) => report(e, { board, during: "server name" }));
+          return toolServer(host, mctx.authInfo, { name, version });
+        }, {
           route: "/mcp",
           responseMode: "json",
           // Requests without an Origin (agents, daemons) always pass; browser

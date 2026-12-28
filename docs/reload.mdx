@@ -69,7 +69,7 @@ The board checks the token on every request and keeps no MCP session. So the cli
 
 A client that starts [`caravanserai-stdio`](/cli#caravanserai-stdio) with a `--token-file` needs no restart for a new token: the command reads the file again when the board refuses the old one. A new URL needs one.
 
-A client reads the tool list and the [server instructions](/reference/tools#server-instructions) when it connects. After you update the host, or the daemon for an `iroh:` home, a session that is already open goes on with the old ones.
+A client reads the server's name, the tool list and the [server instructions](/reference/tools#server-instructions) when it connects. After you update the host, or the daemon for an `iroh:` home, a session that is already open goes on with the old ones.
 
 If the config takes the token from an environment variable, as in [these examples](/connect#keep-the-token-out-of-files), a program that is running does not see a new value. Restart it from a place where the new value is set.
 
