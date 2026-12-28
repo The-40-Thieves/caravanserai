@@ -912,9 +912,9 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
     await home.policy(b, P1);
     expect(await home.tryCreate(b)).toMatchObject({ board: b });
     expect(await home.send(b, "m1")).toMatchObject(SENT);
-    // Made twice at once: one is refused.
+    // Made twice at once, both while the policy is read: one is refused.
     const c = ulid();
-    await home.policy(c, P1);
+    await home.policy(c, `!slow ${P1}`);
     const twice = await Promise.all([home.tryCreate(c), home.tryCreate(c)]);
     expect(twice.filter((r) => "key" in r)).toHaveLength(1);
     expect(twice.filter((r) => String(r.error).includes("already exists"))).toHaveLength(1);

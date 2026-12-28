@@ -17,10 +17,11 @@
 // Under `/l` and `/h` are two homes, at `https://l.home.test` and
 // `https://h.home.test`, whose token list and policies are in the KV namespace
 // CONFIG and change while they run: key `tokens`, and `policy:{board}` for
-// each board. The value `!throw` makes a read of it throw, and `!hang` makes
-// it never end. Their wake streams end after 3 seconds, and 25 under `/h`,
-// which is long enough for the object to hibernate first. Their `onError`
-// always throws, once it has kept what it heard.
+// each board. The value `!throw` makes a read of it throw, `!hang` makes it
+// never end, and a value after `!slow ` comes half a second late. Their wake
+// streams end after 3 seconds, and 25 under `/h`, which is long enough for the
+// object to hibernate first. Their `onError` always throws, once it has kept
+// what it heard.
 // Test-only routes, per home (prefixed with `/b` for home B):
 //
 //   POST /test/boards                 create a board, with the id of `?id=` if given;
@@ -276,6 +277,10 @@ async function config(env: Env, key: string): Promise<string | null> {
   const value = await env.CONFIG.get(key);
   if (value === "!throw") throw new Error("the store is down");
   if (value === "!hang") return new Promise(() => {});
+  if (value?.startsWith("!slow ")) {
+    await scheduler.wait(500);
+    return value.slice("!slow ".length);
+  }
   return value;
 }
 
