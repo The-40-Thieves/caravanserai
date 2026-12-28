@@ -1125,7 +1125,13 @@ describe.skipIf(!built)("agent add", () => {
     const refused = await run(add);
     expectLines(refused, 1);
     // It is run as it is, and gets as far as the name of the file, which this ID cannot be.
-    expect((await inShell(/run: (.+)$/m.exec(refused.err)![1]!)).err).toContain("this agent ID cannot be a file name");
+    const line = /run: (.+)$/m.exec(refused.err)![1]!;
+    expect((await inShell(line)).err).toContain("this agent ID cannot be a file name");
+    // Where npm installed it, PowerShell passes the words on through a script.
+    if (process.platform === "win32") {
+      expect(line).toStartWith(PROGRAM);
+      expect((await inShell(`& { ${PROGRAM} $args }${line.slice(PROGRAM.length)}`)).err).toContain("this agent ID cannot be a file name");
+    }
     const [token, rotate, ...rest] = shown(refused.err);
     expect(await run([token!, rotate!, "--token-file", path, ...rest])).toMatchObject({ code: 0, out: `${path}\n` });
     expect(tokensOf(dir)).toMatchObject([{ agent }]);

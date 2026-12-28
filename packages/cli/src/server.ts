@@ -133,7 +133,11 @@ export async function startServer(options: ServerOptions): Promise<Running> {
     /** The requests that have no answer yet. */
     const running = new Set<Promise<unknown>>();
 
-    options.signal?.throwIfAborted();
+    if (options.signal) {
+      // Nothing above waits for the system, so an order to stop that came meanwhile is heard only now.
+      await new Promise((heard) => setImmediate(heard));
+      options.signal.throwIfAborted();
+    }
     let server: Bun.Server<WakeData>;
     try {
       server = Bun.serve<WakeData>({

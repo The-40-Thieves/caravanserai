@@ -360,6 +360,27 @@ describe.skipIf(!built)("a set-up", () => {
     expect(serverState(join(dir, "boards"))).toBe("unseen");
   });
 
+  test("is not served either when it was told to stop while it opens the boards", async () => {
+    const dir = scratch();
+    await createSetup(dir, "https://a.example", readWasm());
+    const { config, ...setup } = loadSetup(dir);
+    const stop = new AbortController();
+    let opening = false;
+    // The host asks for the policy when it opens a board, and nothing waits from there to the start of the server.
+    const told = {
+      ...config,
+      get edges() {
+        if (!opening) setImmediate(() => stop.abort());
+        opening = true;
+        return config.edges;
+      },
+    };
+    const start = startServer({ ...setup, config: told, wasm: readWasm(), hostname: "127.0.0.1", port: 0, log: () => {}, signal: stop.signal });
+    // Were it to listen, it would have to be stopped for the next test.
+    const ended = await start.then((server) => server.stop().then(() => "served"), (e: Error) => e.name);
+    expect({ opening, ended }).toEqual({ opening: true, ended: "AbortError" });
+  });
+
   test("is served to the last answer: a request that is still coming in when the server stops gets one", async () => {
     const dir = scratch();
     await createSetup(dir, "https://a.example", readWasm());

@@ -41,10 +41,10 @@ export function quote(arg: string): string {
 /** What starts this command: its name where a package manager put it, or Bun and the source file in a clone, which puts nothing on the PATH. */
 export const PROGRAM = /[\\/]node_modules[\\/]/.test(import.meta.dir) ? "caravanserai" : `bun ${quote(join(import.meta.dir, "main.ts"))}`;
 
-/** The command `name` with its arguments, for the user to run, which a shell takes as it is. The options go first: after `--`, which an agent ID that starts with a dash needs, there are none. */
+/** The command `name` with its arguments, for the user to run, which a shell takes as it is. The options go first: after `--`, which an agent ID that starts with a dash needs, there are none. That one is quoted on Windows: npm starts a program there through a script, and PowerShell takes a bare `--` out of what it gives a script. */
 export function commandLine(name: string, positionals: readonly string[], options: Readonly<Record<string, string>> = {}): string {
   const given = Object.entries(options).flatMap(([option, value]) => [`--${option}`, quote(value)]);
-  return [PROGRAM, name, ...given, ...(positionals.some((arg) => arg.startsWith("-")) ? ["--"] : []), ...positionals.map(quote)].join(" ");
+  return [PROGRAM, name, ...given, ...(positionals.some((arg) => arg.startsWith("-")) ? [process.platform === "win32" ? '"--"' : "--"] : []), ...positionals.map(quote)].join(" ");
 }
 
 /** A failure the command explains itself, one line for each thing that is wrong. */
