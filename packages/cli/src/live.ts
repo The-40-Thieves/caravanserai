@@ -31,8 +31,13 @@ export interface WatchOptions {
   /** In the order they are applied. The first one is looked at and applied whatever the reads of the others do. */
   files: readonly Watched[];
   log: (line: string) => void;
-  /** After each look, with the bytes in force, in the order of `files`. */
-  after?: (inForce: readonly Uint8Array[]) => void | Promise<void>;
+  /**
+   * After each look, with the bytes in force, in the order of `files`. It gets
+   * undefined for a file after the first while a read of it is under way: that
+   * read may have begun before a change, and its end can still put the version
+   * from before the change in force.
+   */
+  after?: (inForce: readonly (Uint8Array | undefined)[]) => void | Promise<void>;
   /** Milliseconds between looks. Default 500. For tests. */
   every?: number;
   /** Milliseconds until an error is said again. Default 60_000. For tests. */
@@ -56,9 +61,12 @@ class State {
   inForce: Uint8Array;
   /** Whether a read is under way. */
   reading = false;
+  /** When the last read ended. */
+  ended = -Infinity;
   /** What the next look judges: what the read saw, or that it is over its limit, for as long as it is. */
   seen: Seen | undefined;
   #last: Seen;
+  #timer: ReturnType<typeof setTimeout> | undefined;
   /** What is wrong with the file, until it is right again. */
   #error: { seen: Seen; line: string; at: number } | undefined;
 
@@ -70,25 +78,36 @@ class State {
     this.inForce = this.#last = file.bytes;
   }
 
+  /** Whether a read is under way that can still put something in force. One over its limit cannot. */
+  get open(): boolean {
+    return this.reading && this.seen === undefined;
+  }
+
   /** Begin a read, unless one is still under way: each that hangs keeps a thread. `ready` is called once there is something to judge. */
   begin(read: (path: string) => Promise<Uint8Array>, limit: number, ready: () => void): void {
     if (this.reading || this.seen !== undefined) return;
     this.reading = true;
     const { path } = this.file;
     let late = false;
-    const timer = setTimeout(() => {
+    this.#timer = setTimeout(() => {
       late = true;
       this.seen = `${path} cannot be read within ${limit / 1_000} seconds`;
       ready();
     }, limit);
     const ended = (seen: Seen) => {
-      clearTimeout(timer);
+      clearTimeout(this.#timer);
       this.reading = false;
+      this.ended = performance.now();
       // What a late read saw is old. The next look reads the file again.
       this.seen = late ? undefined : seen;
       ready();
     };
     read(path).then(ended, (e: unknown) => ended(unreadable(path, e).message));
+  }
+
+  /** Wait for the limit of a read no more, so that it does not keep the program from ending. */
+  leave(): void {
+    clearTimeout(this.#timer);
   }
 
   /** Judge what there is to judge, if anything. */
@@ -180,9 +199,12 @@ export function watchFiles({ files, log, after, every = 500, again = 60_000, lim
       }
       // From here to `after` nothing waits, so nothing is taken once `stop` was called.
       for (const other of others) other.judge();
-      await after?.(states.map(({ inForce }) => inForce));
-      // Counted from the first file, so that no other one makes its looks rarer.
-      await until(() => false, judged + every - performance.now());
+      await after?.(states.map((state) => (state.open ? undefined : state.inForce)));
+      // Counted from the end of the last read, because two reads right after
+      // each other can both find the same half of a file. One that has not
+      // ended does not count, so a read that hangs makes no look rarer.
+      const last = Math.max(judged, ...others.map(({ ended }) => ended));
+      await until(() => false, last + every - performance.now());
     }
   };
   const ended = looks();
@@ -190,6 +212,7 @@ export function watchFiles({ files, log, after, every = 500, again = 60_000, lim
   return {
     stop() {
       stopped = true;
+      for (const state of states) state.leave();
       wake?.();
       return ended;
     },

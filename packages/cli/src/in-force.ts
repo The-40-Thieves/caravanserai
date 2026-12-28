@@ -39,8 +39,13 @@ function remove(path: string): boolean {
   }
 }
 
-/** What the server says at the end of a look. Throws when it cannot: the next look tries again. */
-export function writeInForce(boards: string, tokens: Uint8Array, policy: Uint8Array): void {
+/**
+ * What the server says at the end of a look. Without `policy` it cannot tell
+ * yet which one stays in force. It then says "", which no file has as its
+ * digest, so it confirms the token list alone. Throws when it cannot write:
+ * the next look tries again.
+ */
+export function writeInForce(boards: string, tokens: Uint8Array, policy: Uint8Array | undefined): void {
   const next = `${fileIn(boards)}.new`;
   // A server that was killed can have left one.
   remove(next);
@@ -52,7 +57,7 @@ export function writeInForce(boards: string, tokens: Uint8Array, policy: Uint8Ar
       const { uid, gid } = statSync(boards);
       if (process.getuid?.() === 0) fchownSync(file, uid, gid);
     }
-    writeFileSync(file, `${JSON.stringify({ v: 1, tokens: sha256(tokens), policy: sha256(policy) })}\n`);
+    writeFileSync(file, `${JSON.stringify({ v: 1, tokens: sha256(tokens), policy: policy ? sha256(policy) : "" })}\n`);
   } finally {
     closeSync(file);
   }

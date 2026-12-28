@@ -98,19 +98,21 @@ const AGAIN_MS = 60_000;
 
 /**
  * What to do after each look: say in `boards` what is in force, when that is
- * new or a command has removed the file to ask. A failure is over at the next
- * look when a program was only reading the file, so it is logged from the
- * second in a row on.
+ * new or a command has removed the file to ask. While a read of the policy is
+ * under way, what the file says of the policy may stay: a command believes
+ * only a file that was written after it removed the one before. A failure is
+ * over at the next look when a program was only reading the file, so it is
+ * logged from the second in a row on.
  */
-function sayInForce(boards: string, log: (line: string) => void): (inForce: readonly Uint8Array[]) => void {
-  let said: readonly Uint8Array[] = [];
+function sayInForce(boards: string, log: (line: string) => void): (inForce: readonly (Uint8Array | undefined)[]) => void {
+  let said: readonly (Uint8Array | undefined)[] = [];
   let failures = 0;
   let logged = -Infinity;
   return ([tokens, policy]) => {
-    if (tokens === said[0] && policy === said[1] && existsSync(join(boards, "in-force.json"))) return;
+    if (tokens === said[0] && (policy === undefined || policy === said[1]) && existsSync(join(boards, "in-force.json"))) return;
     try {
-      writeInForce(boards, tokens!, policy!);
-      said = [tokens!, policy!];
+      writeInForce(boards, tokens!, policy);
+      said = [tokens, policy];
       failures = 0;
       logged = -Infinity;
     } catch (e) {
