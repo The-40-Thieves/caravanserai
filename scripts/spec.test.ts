@@ -200,6 +200,19 @@ describe("the schemas follow section 15", () => {
     }
   });
 
+  // An agent that reads only one of them must not give up a call that may still pass.
+  test("the spec, the docs and the server instructions say when a call with `no` may be sent again", () => {
+    const bullet = (text: string) => /^- `no`: .*(?:\n {2}- .*)*/m.exec(text)![0];
+    const entries = [...bullet(section("10")).matchAll(/^ {2}- (.*?):/gm)].map(([, entry]) => [...entry!.matchAll(/`(\w+)`/g)].map((m) => m[1]!));
+    expect(entries).toEqual([["moved"], ["rate_limited", "limit", "stored_bytes", "stored_bytes_per_sender"], ["stale_lease"]]);
+    expect(bullet(section("10"))).toContain("Three entries do:");
+    const docs = bullet(read("docs/reference/errors.mdx"));
+    for (const name of ["moved", "stored_bytes", "stored_bytes_per_sender", "stale_lease"]) expect(docs).toContain(`\`${name}\``);
+    // `stale_lease` is not here: an agent that has read no more than this stops work.
+    const instructions = (JSON.parse(read("spec/tool-text.json")) as { instructions: string[] }).instructions.join("\n");
+    for (const name of ["moved", "stored_bytes"]) expect(instructions).toMatch(new RegExp(`\`${name}\`[^(.]*\\([^)]+\\)`));
+  });
+
   test("the exceptions to a code's class of retry name values that exist", () => {
     const { codes, unless } = JSON.parse(read("spec/error-retry.json")) as { codes: Record<string, string>; unless: Record<string, Record<string, Record<string, string>>> };
     for (const [code, members] of Object.entries(unless)) {

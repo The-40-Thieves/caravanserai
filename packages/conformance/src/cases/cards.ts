@@ -265,9 +265,11 @@ export default function (driver: () => HostDriver): void {
     await claimAnd(b, bob, "P1", 1, "completed");
     const p2 = ok(await bob.call("claim", { board: b.board, message_id: "claim-P2", card_id: "P2", generation: 1 }));
     expect(await readyIds(b, bob)).toEqual([]);
-    refused(await bob.call("claim", { board: b.board, message_id: "cd1", card_id: "D", generation: 1 }), "not_ready");
+    const early = { board: b.board, message_id: "cd1", card_id: "D", generation: 1 };
+    refused(await bob.call("claim", early), "not_ready", { blocked_by: ["P2"], retry: "changed" });
 
-    // P2 completed: D is ready, at its unchanged generation.
+    // P2 completed: D is ready, at its unchanged generation. So the board has
+    // changed, and the claim it refused passes with identical bytes (section 10).
     ok(
       await bob.call("transition", {
         board: b.board,
@@ -279,7 +281,7 @@ export default function (driver: () => HostDriver): void {
       }),
     );
     expect(ok(await bob.call("ready", { board: b.board })).cards).toEqual([{ id: "D", generation: 1, title: "D", owner: "alice" }]);
-    ok(await bob.call("claim", { board: b.board, message_id: "cd2", card_id: "D", generation: 1 }));
+    ok(await bob.call("claim", early));
     await alice.close();
     await bob.close();
   });
