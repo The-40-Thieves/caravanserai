@@ -288,14 +288,14 @@ describe("the looks at files that change", () => {
     return { path, bytes: readFileSync(path), take, kept: "The old one stays" };
   }
 
-  /** Look until `after` has run `count` times, or answers true. It gets the number of each look, from 1, and what it changes the next look sees. */
+  /** Look until `after` has run `count` times, or answers true. It gets the number of each look, from 1, and what it changes the next look sees. What is in force is "not sure" while a read can still change it. */
   async function looks(files: Watched[], count: number, after: (look: number, inForce: string[]) => boolean | void, options: Partial<WatchOptions> = {}): Promise<string[]> {
     const log: string[] = [];
     let look = 0;
     let watch: ReturnType<typeof watchFiles> | undefined;
     await new Promise<void>((done) => {
       const each: WatchOptions["after"] = (inForce) => {
-        const over = after(++look, inForce.map((bytes) => Buffer.from(bytes).toString()));
+        const over = after(++look, inForce.map((bytes) => (bytes ? Buffer.from(bytes).toString() : "not sure")));
         if (over === true || look === count) done();
       };
       watch = watchFiles({ files, log: (line) => void log.push(line), after: each, every: 10, again: 100, ...options });
@@ -507,6 +507,78 @@ describe("the looks at files that change", () => {
     }
   });
 
+  test("do not say that a version stays in force while a read from before can still end with another one", async () => {
+    const taken: string[] = [];
+    const files = [watched("a", taken), watched("b", taken)];
+    const { path } = files[1]!;
+    const said: string[] = [];
+    let held: (() => void) | undefined;
+    let hold = false;
+    const read = async (from: string) => {
+      const bytes = await readFile(from);
+      if (from !== path || !hold) return bytes;
+      hold = false;
+      await new Promise<void>((done) => (held = done));
+      return bytes;
+    };
+    await looks(files, Infinity, (look, [, b]) => {
+      said.push(b!);
+      if (look === 1) writeFileSync(path, "new");
+      // The next read finds the new version for the second time, and ends only after the file is as it was.
+      if (look === 2) hold = true;
+      if (look === 3) {
+        writeFileSync(path, "old");
+        held!();
+      }
+      return look > 3 && b === "old";
+    }, { read });
+    expect(taken).toEqual(["b new", "b old"]);
+    expect(said.slice(0, 4)).toEqual(["old", "old", "not sure", "new"]);
+  });
+
+  test("say what is in force beside a read that is over its limit: nothing of it is taken any more", async () => {
+    const files = [watched("a", []), watched("b", [])];
+    const slow = slowReads();
+    slow.hung.add(files[1]!.path);
+    const said: string[] = [];
+    await looks(files, Infinity, (_, [, b]) => {
+      said.push(b!);
+      return b === "old";
+    }, { read: slow.read, limit: 700 });
+    expect(new Set(said)).toEqual(new Set(["not sure", "old"]));
+    expect(slow.under(files[1]!.path)).toBe(1);
+  });
+
+  test("let the time between two looks pass between two reads of a file, also when they are slow", async () => {
+    const files = [watched("a", []), watched("b", [])];
+    const gaps: number[] = [];
+    let ended: number | undefined;
+    const read = async (from: string) => {
+      if (from !== files[1]!.path) return readFile(from);
+      if (ended !== undefined) gaps.push(performance.now() - ended);
+      const bytes = await readFile(from);
+      await Bun.sleep(180);
+      ended = performance.now();
+      return bytes;
+    };
+    await looks(files, 5, () => {}, { read, every: 200 });
+    expect(gaps.length).toBeGreaterThan(2);
+    // A timer can end a little early.
+    expect(Math.min(...gaps)).toBeGreaterThan(190);
+  });
+
+  test("leave no timer behind that keeps the program from ending", async () => {
+    const live = pathToFileURL(join(import.meta.dir, "../src/live.ts")).href;
+    const script = `
+      import { watchFiles } from ${JSON.stringify(live)};
+      const file = { path: "a", bytes: new Uint8Array(), take: () => "", kept: "" };
+      const watch = watchFiles({ files: [file, file], log: () => {}, read: () => new Promise(() => {}), limit: 60_000 });
+      await Bun.sleep(20);
+      await watch.stop();`;
+    const program = Bun.spawn([process.execPath, "-e", script], { stdin: "ignore", stdout: "ignore", stderr: "pipe", timeout: 10_000 });
+    expect({ code: await program.exited, err: await new Response(program.stderr).text() }).toEqual({ code: 0, err: "" });
+  }, 20_000);
+
   test.skipIf(process.platform === "win32")("take the first file while another one is a pipe that nobody writes to", async () => {
     const taken: string[] = [];
     const files = [watched("a", taken), watched("b", taken), watched("c", taken)];
@@ -551,6 +623,17 @@ describe("what a server has in force", () => {
       await host.close();
     }
   }
+
+  test("confirms the token list alone while it does not name the policy", async () => {
+    const paths = setup();
+    await withHost(paths, async () => {
+      for (const [policyToo, outcome] of [[false, "confirmed"], [true, { unconfirmed: expect.stringContaining("has not confirmed this within 10 seconds") }]] as const) {
+        const asked = askServer(paths);
+        writeInForce(paths.boards, bytes("[]"), undefined);
+        expect(await outcomeOf(paths, asked, isEmpty, policyToo)).toEqual(outcome);
+      }
+    });
+  });
 
   test("is written as two digests, over one that is there, for its owner only whatever the umask", () => {
     const paths = setup();
