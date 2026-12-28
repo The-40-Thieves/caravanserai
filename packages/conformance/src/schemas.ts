@@ -45,9 +45,15 @@ export function inputCheck(list: readonly { name: string; inputSchema: object }[
   };
 }
 
-/** Throw unless a tool's structuredContent is what the spec says the tool returns: its output, or a refusal. */
+/**
+ * Throw unless a tool's structuredContent is what the spec says the tool
+ * returns: its output, or a refusal that says whether to repeat the call.
+ */
 export function checkResult(tool: string, isError: boolean, structured: unknown): void {
   const ref = isError ? error.$id : `${tools.$id}#/$defs/${tool}_output`;
   const { valid, errorMessage } = check(ref, () => ({ $defs: files, $ref: ref }))(structured);
   if (!valid) throw new Error(`${tool}: ${isError ? "the refusal" : "the output"} does not fit the spec's schema: ${errorMessage}`);
+  // The schema leaves `retry` open, for a value that a later version adds.
+  const { details } = structured as { details?: { retry?: unknown } };
+  if (isError && !["same", "changed", "no"].includes(details?.retry as string)) throw new Error(`${tool}: the refusal has no details.retry (section 10)`);
 }

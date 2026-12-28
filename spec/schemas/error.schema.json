@@ -48,7 +48,13 @@
       "type": "string"
     },
     "details": {
-      "type": "object"
+      "type": "object",
+      "properties": {
+        "retry": {
+          "type": "string",
+          "description": "What the agent does next: `same`, `changed` or `no`. Whoever answers the MCP call adds it (section 10)."
+        }
+      }
     }
   },
   "allOf": [

@@ -497,7 +497,11 @@ async fn an_inbox_call_with_an_argument_the_daemon_does_not_know_is_not_sent() {
         let body = &m["result"]["structuredContent"];
         assert_eq!(m["result"]["isError"], true, "{m}");
         assert_eq!(body["error"], "bad_request", "{m}");
-        assert_eq!(body["details"], json!({ "path": name }), "{m}");
+        assert_eq!(
+            body["details"],
+            json!({ "path": name, "retry": "changed" }),
+            "{m}"
+        );
         let text = m["result"]["content"][0]["text"].as_str().unwrap();
         assert_eq!(&serde_json::from_str::<Value>(text).unwrap(), body);
     };

@@ -210,7 +210,7 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
     const created = await fetch(new URL("/test/boards", base), { method: "POST" });
     const other = ((await created.json()) as { board: string }).board;
     const alice = await client("tok-alice");
-    expect(await alice.call("inbox", { board: other })).toMatchObject({ error: true, out: { error: "wrong_board" } });
+    expect(await alice.call("inbox", { board: other })).toMatchObject({ error: true, out: { error: "wrong_board", details: { retry: "changed" } } });
     const sent = await alice.call("send", {
       envelope: { v: 1, board: other, message_id: "x", recipient: "bob", kind: "message", payload: {} },
     });

@@ -14,11 +14,17 @@ const receipt = {
 const stale = { error: "stale_generation", message: "card A is at generation 8" };
 
 test("a refusal without what its code requires, or with a code that is not in the spec, does not pass", () => {
-  checkResult("claim", true, { ...stale, details: { current: 8 } });
+  checkResult("claim", true, { ...stale, details: { current: 8, retry: "changed" } });
   expect(() => checkResult("claim", true, stale)).toThrow("claim: the refusal does not fit");
   expect(() => checkResult("claim", true, { ...stale, details: {} })).toThrow("current");
   expect(() => checkResult("claim", true, { error: "rate_limited", message: "m", details: {} })).toThrow("retry_after_ms");
   expect(() => checkResult("claim", true, { error: "no_such_code", message: "m" })).toThrow();
+});
+
+test("a refusal that does not say whether to repeat the call does not pass", () => {
+  expect(() => checkResult("claim", true, { ...stale, details: { current: 8 } })).toThrow("claim: the refusal has no details.retry");
+  expect(() => checkResult("claim", true, { ...stale, details: { current: 8, retry: "later" } })).toThrow("details.retry");
+  expect(() => checkResult("claim", true, { error: "no_edge", message: "m" })).toThrow("details.retry");
 });
 
 test("an inbox page passes only with whole envelopes", () => {
@@ -56,7 +62,7 @@ test("a case's client fails a call whose result or arguments do not fit, whateve
   });
   const agent = await mcpAgent(new URL(`http://127.0.0.1:${server.port}/mcp`), "token-of-alice");
   try {
-    const refusal = { ...stale, details: { current: 8 } };
+    const refusal = { ...stale, details: { current: 8, retry: "changed" } };
     answer = { isError: true, structuredContent: refusal };
     expect((await agent.call("claim", {})).out).toEqual(refusal);
     answer = { isError: true, structuredContent: stale };

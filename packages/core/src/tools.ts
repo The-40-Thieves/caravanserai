@@ -1,13 +1,15 @@
 // The nine MCP tools of spec section 11, independent of any transport: the
 // tool list (names, descriptions and annotations from spec/tool-text.json,
 // JSON Schemas from spec/schemas), the server instructions, and one call
-// function that turns tool arguments into board calls. A transport
+// function that turns tool arguments into board calls and says after each
+// refusal whether to repeat the call (spec/error-retry.json). A transport
 // (mcp.ts for Bun, the Durable Object host for Workers) authenticates the
 // caller and passes the agent id in.
 
 import common from "../../../spec/schemas/common.schema.json";
 import receipt from "../../../spec/schemas/receipt.schema.json";
 import tools from "../../../spec/schemas/tools.schema.json";
+import retries from "../../../spec/error-retry.json";
 import text from "../../../spec/tool-text.json";
 import { refuseBoardless } from "./board";
 import { type Telemetry, traceTool } from "./telemetry";
@@ -196,16 +198,45 @@ const KEYS: Record<ToolName, { required: string[]; optional: string[] }> = {
   link: { required: ["board", "message_id", "card_id", "generation", "prerequisite"], optional: ["on_failure"] },
 };
 
-function badRequest(path: string, message: string): ToolResult {
-  return { isError: true, structuredContent: { error: "bad_request", message, details: { path } } };
+/** What an agent does after a refusal (spec section 10): repeat the call, correct it first, or not send it again. */
+export type Retry = "same" | "changed" | "no";
+const RETRIES: readonly unknown[] = ["same", "changed", "no"] satisfies Retry[];
+
+/** An own member only: a policy chooses the name of a limit, and may call it `constructor`. */
+function own<T>(from: Record<string, T> | undefined, name: string): T | undefined {
+  return from !== undefined && Object.hasOwn(from, name) ? from[name] : undefined;
 }
 
-/** A refusal from the board: the spec error object (section 10), without the shell's HTTP status. */
-function refused(res: Json): ToolResult {
-  const { error: code, message, details } = res;
+/** The class of a refusal, or undefined for a code that section 10 does not have. */
+export function retryClass(code: string, details?: Json): Retry | undefined {
+  const unless = own(retries.unless as unknown as Record<string, Record<string, Record<string, Retry>>>, code);
+  for (const [member, values] of Object.entries(unless ?? {})) {
+    const value = details?.[member];
+    const other = typeof value === "string" ? own(values, value) : undefined;
+    if (other !== undefined) return other;
+  }
+  return own(retries.codes as Record<string, Retry>, code);
+}
+
+/**
+ * A refusal as a tool result: the spec error object (section 10), with
+ * `details.retry`. One of the three classes that is there already stays, as
+ * the home knows its own refusal best. The details given are not written to:
+ * a host may answer with the same object again.
+ */
+function refusal(code: string, message: unknown, details: unknown): ToolResult {
   const body: Json = { error: code, message };
   if (details !== undefined) body.details = details;
+  if (details === undefined || (details !== null && typeof details === "object" && !Array.isArray(details))) {
+    const given = details as Json | undefined;
+    const retry = retryClass(code, given);
+    if (retry !== undefined && !RETRIES.includes(given?.retry)) body.details = { ...given, retry };
+  }
   return { isError: true, structuredContent: body };
+}
+
+function badRequest(path: string, message: string): ToolResult {
+  return refusal("bad_request", message, { path });
 }
 
 function isInt(v: unknown): v is number {
@@ -222,7 +253,8 @@ function receiptResult(res: Json): ToolResult {
 
 /** Map a core response whose success is already the tool output. */
 function plain(res: Json): ToolResult {
-  if (typeof res.error === "string") return refused(res);
+  // Without the shell's HTTP status, which `res` has beside the error object.
+  if (typeof res.error === "string") return refusal(res.error, res.message, res.details);
   if ("ok" in res && res.ok !== null && typeof res.ok === "object") return { structuredContent: res.ok as Json };
   throw new HostFailure(typeof res.host_error === "string" ? res.host_error : `unexpected board response: ${JSON.stringify(res)}`);
 }

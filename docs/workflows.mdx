@@ -842,7 +842,7 @@ The board does not tell `bob` about the decision. `bob` repeats the identical ca
 
 ## Recover from a refusal
 
-A refused call changes nothing, except that one refused with `home_unreachable` may have been committed. The error says what to do next. Here `bob` claims `docs-10` at the generation it had before the link:
+A refused call changes nothing, except that one refused with `home_unreachable` may have been committed. `details.retry` says what to do next: `same`, repeat the identical call later; `changed`, correct it first; `no`, do not send it again. Here `bob` claims `docs-10` at the generation it had before the link:
 
 ```json bob calls claim
 {
@@ -854,7 +854,7 @@ A refused call changes nothing, except that one refused with `home_unreachable` 
 ```
 
 ```json Refused
-{ "error": "stale_generation", "details": { "current": 2 } }
+{ "error": "stale_generation", "details": { "current": 2, "retry": "changed" } }
 ```
 
 A card that changed may not be ready any more, so `bob` looks again instead of claiming at generation 2:
@@ -866,6 +866,8 @@ A card that changed may not be ready any more, so `bob` looks again instead of c
 ```json Answer
 { "cards": [{ "id": "docs-9", "generation": 1, "title": "Rename the wake page", "owner": "alice" }] }
 ```
+
+The table says more about each:
 
 | Refusal | What to do |
 | -- | -- |

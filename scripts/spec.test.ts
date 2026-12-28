@@ -180,6 +180,41 @@ describe("the schemas follow section 15", () => {
     expect(Object.keys(refusal.properties)).toEqual(Object.keys(full.properties));
   });
 
+  test("every error code has one class of retry, the same in the table, the spec and the docs", () => {
+    const text = read("spec/error-retry.json");
+    const { codes, unless } = JSON.parse(text) as { codes: Record<string, string>; unless: Schema };
+    const { error } = schema("error").properties as { error: { enum: string[] } };
+    expect(Object.keys(codes).sort()).toEqual([...error.enum].sort());
+    // JSON.parse keeps the last of two members with one name, and says nothing.
+    const block = /"codes": \{([^}]*)\}/.exec(text)![1]!;
+    expect([...block.matchAll(/"(\w+)":/g)]).toHaveLength(Object.keys(codes).length);
+    expect([...new Set(Object.values(codes))].sort()).toEqual(["changed", "no", "same"]);
+
+    const docs = /^## Codes$[\s\S]*?(?=^## )/m.exec(read("docs/reference/errors.mdx"))![0];
+    for (const table of [section("10"), docs]) {
+      const [head, , ...rows] = table.match(/^\|.*\|$/gm)!.map((row) => row.split("|").slice(1, -1).map((cell) => cell.trim()));
+      const at = head!.indexOf("Retry");
+      const shown = rows.map((row) => [row[0]!.replaceAll("`", ""), /^`(\w+)`(, see below)?$/.exec(row[at] ?? "")] as const);
+      expect(Object.fromEntries(shown.map(([code, cell]) => [code, cell?.[1]]))).toEqual(codes);
+      expect(shown.filter(([, cell]) => cell?.[2]).map(([code]) => code).sort()).toEqual(Object.keys(unless).sort());
+    }
+  });
+
+  test("the exceptions to a code's class of retry name values that exist", () => {
+    const { codes, unless } = JSON.parse(read("spec/error-retry.json")) as { codes: Record<string, string>; unless: Record<string, Record<string, Record<string, string>>> };
+    for (const [code, members] of Object.entries(unless)) {
+      for (const other of Object.values(members).flatMap((values) => Object.values(values))) {
+        expect(["same", "changed", "no"].filter((c) => c !== codes[code])).toContain(other);
+      }
+    }
+    const reasons = /`reason`: ([^|]+)/.exec(section("10"))![1]!;
+    for (const reason of Object.keys(unless.invalid_reply!.reason!)) expect(reasons).toContain(`\`${reason}\``);
+    const { terminal_status } = schema("common").$defs as { terminal_status: { enum: string[] } };
+    expect(Object.keys(unless.illegal_transition!.from!)).toEqual(terminal_status.enum);
+    const admission = read("packages/core/src/admission.ts");
+    for (const limit of Object.keys(unless.rate_limited!.limit!)) expect(admission).toContain(`limit: "${limit}"`);
+  });
+
   test("the error codes are the ones in the core", () => {
     const { error } = schema("error").properties as { error: { enum: string[] } };
     const table = /pub const CODES: [^=]+= \[([\s\S]*?)\n\];/.exec(read("crates/core/src/error.rs"))?.[1] ?? "";

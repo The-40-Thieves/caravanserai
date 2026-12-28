@@ -15,6 +15,7 @@ import { join } from "node:path";
 import { BoardHost } from "../src/host";
 import envelopeSchema from "../../../spec/schemas/envelope.schema.json";
 import errorSchema from "../../../spec/schemas/error.schema.json";
+import retries from "../../../spec/error-retry.json";
 import text from "../../../spec/tool-text.json";
 import { mcpHandler } from "../src/mcp";
 import { callTool, onlyBoards, serverInstructions, TOOL_DEFINITIONS, TOOL_NAMES, type ToolHost } from "../src/tools";
@@ -359,6 +360,62 @@ describe("tool layer", () => {
     };
     await expect(callTool(host, "a", "inbox", { board: "B" })).rejects.toThrow("disk full");
     await expect(callTool(host, "a", "claim", { board: "B", message_id: "m", card_id: "C", generation: 1 })).rejects.toThrow("disk full");
+  });
+
+  /** What an MCP client gets when the host answers every send with `answer`. */
+  async function refusedWith(answer: Structured): Promise<Structured> {
+    const { isError, structuredContent } = await callTool({ ...recorder().host, send: async () => answer }, "a", "send", { envelope: {} });
+    expect(isError).toBe(true);
+    return structuredContent as Structured;
+  }
+
+  test("every refusal says whether to repeat the call", async () => {
+    const retry = async (error: string, details?: Structured) => (await refusedWith({ error, message: "m", details, status: 400 })).details.retry;
+    for (const code of errorSchema.properties.error.enum) {
+      const expected = (retries.codes as Record<string, string>)[code];
+      expect([code, await retry(code), await retry(code, { added_later: 1 })]).toEqual([code, expected, expected]);
+    }
+    for (const [code, members] of Object.entries(retries.unless)) {
+      for (const [member, values] of Object.entries(members)) {
+        for (const [value, expected] of Object.entries(values)) expect([code, value, await retry(code, { [member]: value })]).toEqual([code, value, expected]);
+      }
+    }
+    // A few beside the table, so that a mistake in it shows.
+    expect(await retry("home_unreachable", { retry_after_ms: 1000 })).toBe("same");
+    expect(await retry("stale_generation", { current: 8 })).toBe("changed");
+    expect(await retry("stale_lease", { current: 2 })).toBe("no");
+    expect(await retry("rate_limited", { retry_after_ms: 60_000, limit: "stored_bytes" })).toBe("no");
+    // A host's own policy names the limit: one that every object has a member of is no exception.
+    for (const limit of ["constructor", "toString", "__proto__", 7, null]) expect(await retry("rate_limited", { retry_after_ms: 1, limit })).toBe("same");
+  });
+
+  test("a retry that is there already stays, and nothing else in details changes", async () => {
+    const details = Object.freeze({ retry: "same", extra: 1 });
+    expect(await refusedWith({ error: "no_edge", message: "m", details })).toEqual({ error: "no_edge", message: "m", details: { retry: "same", extra: 1 } });
+    // Frozen, as a host may answer with one object many times: a write to it would throw.
+    for (const retry of ["later", 1, null, ["same"]]) {
+      const other = Object.freeze({ retry, extra: 1 });
+      expect((await refusedWith({ error: "no_edge", message: "m", details: other })).details).toEqual({ retry: "no", extra: 1 });
+    }
+    // Not in section 10, or not an object: left as it is.
+    for (const error of ["new_code", "constructor"]) expect(await refusedWith({ error, message: "m" })).toEqual({ error, message: "m" });
+    for (const odd of ["text", null, [1]]) expect((await refusedWith({ error: "no_edge", message: "m", details: odd })).details).toEqual(odd);
+  });
+
+  test("a refusal the tools make themselves has a retry too", async () => {
+    const { host } = recorder();
+    const refusals = [
+      await callTool(host, "a", "drop_table", {}),
+      await callTool(host, "a", "inbox", { board: "B", added_later: 1 }),
+      await callTool(host, "a", "inbox", {}),
+      await callTool(onlyBoards(host, ["A"]), "a", "inbox", { board: "B" }),
+    ];
+    expect(refusals.map(({ structuredContent: { error, details } }) => [error, details])).toEqual([
+      ["bad_request", { path: "name", retry: "changed" }],
+      ["bad_request", { path: "added_later", retry: "changed" }],
+      ["bad_request", { path: "board", retry: "changed" }],
+      ["wrong_board", { retry: "changed" }],
+    ]);
   });
 
   test("an unknown tool is a bad_request", async () => {
