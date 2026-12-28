@@ -103,7 +103,7 @@ The directory that holds `state` must be private to the daemon's user. By defaul
 On Unix, a token file that the daemon's user owns must be closed to everyone else. This holds for the `token_file` of an agent and for that of an [`a2a`](#a2a) or [`webhook`](#webhook) wake. When its group or others can open it, the daemon does not use it and logs the fix:
 
 ```text
-token file /home/ada/caravanserai/tokens/codex is open to other users (mode 644), so make it private: chmod 600 /home/ada/caravanserai/tokens/codex
+token file /home/ada/caravanserai/tokens/codex is open to other users (mode 644), so make it private (on a read-only mount, use a private copy instead): chmod 600 '/home/ada/caravanserai/tokens/codex'
 ```
 
 Until then the daemon opens no new wake stream and no new connection to the board with it: the agent gets no wakes, and its claims and pushes fail. In an [ACP session](#acp) that is already running, every call to the board fails, `heartbeat` included, so a lease it holds may end. With the token file of an `a2a` or `webhook` wake, only the wakes stop.

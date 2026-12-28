@@ -397,8 +397,10 @@ fn check_access(path: &Path, meta: &std::fs::Metadata) -> Result<(), String> {
     match token_file_access(mode, meta.uid(), nix::unistd::geteuid().as_raw()) {
         Access::Private => Ok(()),
         Access::Refused => Err(format!(
-            "token file {p} is open to other users (mode {mode:o}), so make it private: chmod 600 {p}",
-            p = path.display()
+            "token file {p} is open to other users (mode {mode:o}), so make it private (on a read-only mount, use a private copy instead): chmod 600 '{quoted}'",
+            p = path.display(),
+            // For a POSIX shell.
+            quoted = path.display().to_string().replace('\'', r"'\''")
         )),
         Access::OpenToAll => {
             let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());

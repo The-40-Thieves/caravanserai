@@ -435,7 +435,7 @@ fn a_token_file_other_users_can_open_is_refused_until_it_is_private() {
         assert_eq!(
             source.read().unwrap_err(),
             format!(
-                "token file {p} is open to other users (mode {mode:o}), so make it private: chmod 600 {p}",
+                "token file {p} is open to other users (mode {mode:o}), so make it private (on a read-only mount, use a private copy instead): chmod 600 '{p}'",
                 p = path.display()
             )
         );
@@ -445,6 +445,21 @@ fn a_token_file_other_users_can_open_is_refused_until_it_is_private() {
         common::set_mode(&path, 0o600);
         assert_eq!(source.read().unwrap().secret(), "made-up-token");
     }
+
+    // The command works as it stands, whatever is in the path. Should the
+    // quotes fail, no word in it names a file outside `dir`.
+    let odd = dir.join("Ada's $0 \"tokens\" #1");
+    common::write_token(&odd, "made-up-token");
+    common::set_mode(&odd, 0o644);
+    let source = TokenSource::File(odd);
+    let err = source.read().unwrap_err();
+    let command = &err[err.find("chmod 600 ").unwrap()..];
+    let sh = std::process::Command::new("sh")
+        .args(["-c", command, "zero"])
+        .current_dir(&dir)
+        .status();
+    assert!(sh.unwrap().success(), "{command}");
+    assert_eq!(source.read().unwrap().secret(), "made-up-token");
 
     // Behind a link the file itself counts, as a link has no mode that says
     // anything.
