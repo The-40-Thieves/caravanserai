@@ -649,7 +649,7 @@ describe("what a server has in force", () => {
     }
   }
 
-  test("confirms the token list alone while it does not name the policy", async () => {
+  test.skipIf(!built)("confirms the token list alone while it does not name the policy", async () => {
     const paths = setup();
     await withHost(paths, async () => {
       for (const [rows, outcome] of [[undefined, "confirmed"], [() => true, { unconfirmed: expect.stringContaining("has not confirmed this within 10 seconds") }]] as const) {

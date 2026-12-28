@@ -173,8 +173,11 @@ and a server may still take it.`,
       return { asked, failed, file, isNew: held === undefined, old, sha256, until };
     });
 
-    const listed = (list: readonly StaticToken[], hash: string) => list.some((entry) => entry.sha256 === hash);
-    const outcome = await outcomeOf(paths, asked, (list) => listed(list, sha256) && (until !== undefined || !listed(list, old.sha256)));
+    const outcome = await outcomeOf(paths, asked, (list) => {
+      const before = list.find((entry) => entry.sha256 === old.sha256);
+      // With no end, or another one, the old token would not work until the time that is named below.
+      return list.some((entry) => entry.sha256 === sha256) && (until === undefined ? before === undefined : before?.expires_at === until);
+    });
     if (typeof outcome === "object" && "undone" in outcome) throw new CliError([...failed, undoneNote(outcome.undone)]);
     const note = typeof outcome === "string" ? undefined : unconfirmedNote(outcome.unconfirmed, "it may take the old token and refuse the new one, and so every program that reads the file");
     if (outcome === "confirmed") say(`the server has confirmed it: the new token works${until === undefined ? ", and the old one is refused" : ""}`);

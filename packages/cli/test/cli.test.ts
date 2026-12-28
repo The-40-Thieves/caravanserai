@@ -1727,6 +1727,29 @@ describe.skipIf(!built)("a change that another program undoes while the command 
     expect(added.err).not.toContain("run this again");
   });
 
+  // None of these is what the command would say of the old token.
+  for (const [what, edit] of [
+    ["has lost its end", ({ expires_at: _, ...entry }: any) => [entry]],
+    ["has a later end", (entry: any) => [{ ...entry, expires_at: entry.expires_at + 60_000 }]],
+    ["is gone from the list", () => []],
+  ] as const) {
+    test(`is no success of token rotate when the old token ${what}`, async () => {
+      const dir = scratch();
+      await run(["init", dir]);
+      expect(await run(["agent", "add", "alice", dir])).toMatchObject({ code: 0 });
+      const path = join(dir, "tokens.json");
+      const rotated = await undone(dir, ["token", "rotate", "alice", dir, "--keep-old", "1h"], () => {
+        const [old, ...others] = tokensOf(dir);
+        expect([typeof old!.expires_at, others.length]).toEqual(["number", 1]);
+        writeFileSync(path, JSON.stringify([...edit(old), ...others]));
+      });
+      expect(rotated).toMatchObject({ code: 1, out: `${tokenFile("alice")}\n` });
+      expect(rotated.err).toContain(`${path} was changed again since, and no longer says what this command wrote.`);
+      expect(rotated.err).not.toContain("the server has confirmed it");
+      expect(rotated.err).not.toContain("works until");
+    });
+  }
+
   test("is reported by a second token revoke when the token has come back, without the name", async () => {
     for (const option of [false, true]) {
       const dir = scratch();
