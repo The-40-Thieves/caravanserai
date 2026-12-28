@@ -75,7 +75,7 @@ When several rules fail in step 8, the board reports the first in this order:
 
 | Response | When |
 | -- | -- |
-| HTTP 503 | The token check failed without deciding (an unreachable JWKS, say). The body is host-defined: the Bun host sends `{ "error": "unavailable", ... }`. Do not discard your token. |
+| HTTP 503 | The token check failed without deciding (an unreachable JWKS or revocation list, say). The body is host-defined: the Bun host sends `{ "error": "unavailable", ... }`. Do not discard your token. |
 | HTTP 413 | The request body is over the endpoint's limit. The Bun host sends `too_large` with `limit` in `details`, and the Durable Object host's MCP route a JSON-RPC error. A body over the web server's own limit (`Bun.serve`'s `maxRequestBodySize`) gets an empty 413, or a closed connection. |
 | HTTP 405 | A method other than `GET` or `HEAD` on `/boards/{board}/home`. |
 | WebSocket close 4400 | Malformed wake stream request. |

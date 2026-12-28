@@ -1,8 +1,9 @@
 // A test deployment of the Durable Object host: a static token table in
-// place of a real authorization server, and a fixture-only route that
-// creates boards, plus the conformance hooks (policy knobs and a store
-// dump), and a second board class whose receipts a host signer signs. Run
-// by worker.test.ts and conformance.test.ts under local workerd.
+// place of a real authorization server, JWTs signed with a test key (jwt.ts),
+// and a fixture-only route that creates boards, plus the conformance hooks
+// (policy knobs and a store dump), and a second board class whose receipts a
+// host signer signs. Run by worker.test.ts and conformance.test.ts under
+// local workerd.
 //
 // It serves two homes of the same kind, for moving boards (section 12.4):
 // home A at the root, with its public origin `https://a.home.test`, and
@@ -48,6 +49,8 @@ import wasm from "../../../../target/wasm32-unknown-unknown/release/caravanserai
 import { boardTokenOf, type Knobs, THROWING_TOKEN, TOKENS, testPolicy } from "@caravanserai/conformance/policy";
 import { Admission, type HostLimits, type Limits } from "@caravanserai/core/admission";
 import { boardObject, boardWorker, createBoard, parseRefusal, type BoardRpc } from "../../src";
+import { resourceValidator } from "../../../standalone/src/tokens";
+import { checkJwt } from "./jwt";
 import { hostSigner } from "./signer";
 
 type Namespace = DurableObjectNamespace<BoardRpc & Rpc.DurableObjectBranded>;
@@ -258,6 +261,8 @@ const worker = (boards: (env: Env) => Namespace, origin: string | undefined, sig
         const audience = resource.slice(0, resource.lastIndexOf("/") + 1) + bound.board;
         return { props: {}, audience, userId: bound.agent, clientId: "test-client", scope: [] };
       }
+      // Three parts: a JWT, for the standalone package's own check.
+      if (token.split(".").length === 3) return resourceValidator(checkJwt)(resource, token);
       // `{token}~{seconds}`: the token, expiring at that Unix time.
       const [name, exp] = token.split("~") as [string, string?];
       const agent = TOKENS[name];
