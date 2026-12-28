@@ -8,10 +8,13 @@ import { basename, dirname, join, resolve, toNamespacedPath } from "node:path";
 import { makeDirs, syncDir } from "./edit";
 import { CliError, errorCode, reason, say } from "./output";
 
-/** A new token: 256 random bits. The prefix says what the string is, to a person and to a scanner that looks for leaked secrets. Nothing may depend on it. */
+/** A new token: 256 random bits. The prefix says what the string is, to a person and to a scanner that looks for leaked secrets. No check of a token may depend on it. */
 export function newToken(): string {
   return `cvsr_${Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url")}`;
 }
+
+/** Whether `text` has the form of such a token, given where something else goes. */
+export const isToken = (text: string): boolean => /^cvsr_[A-Za-z0-9_-]{43}$/.test(text);
 
 /** The ID of a token: the start of its SHA-256. It is plain in tokens.json, and does not change when other entries go. */
 export const idOf = (sha256: string): string => sha256.slice(0, 8);

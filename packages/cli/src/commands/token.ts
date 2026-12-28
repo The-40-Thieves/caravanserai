@@ -24,7 +24,7 @@ import { changeTokens, editing, renameOver, serverNote, serverState, syncDir, un
 import { CliError, commandLine, errorCode, reason, result, say } from "../output";
 import { readTokens, type SetupPaths } from "../setup";
 import { idOf, newToken, removeToken, tokenFile, type TokenFile, tokenIn, writeToken } from "../token-file";
-import { ended, endedOf } from "./agent";
+import { endedOf, works } from "./agent";
 import { agentGiven, duration, endOf, setupGiven } from "./values";
 
 const ids = (entries: readonly StaticToken[]): string => entries.map(({ sha256 }) => idOf(sha256)).join(", ");
@@ -50,20 +50,24 @@ function entriesOf(paths: SetupPaths, tokens: readonly StaticToken[], agent: str
 
 /** The entry that a rotation replaces. */
 function entryToReplace(paths: SetupPaths, tokens: readonly StaticToken[], agent: string, id: string | undefined): StaticToken {
-  const working = entriesOf(paths, tokens, agent, id).filter((entry) => !ended(entry));
+  const working = entriesOf(paths, tokens, agent, id).filter(works);
   const [entry] = working;
   if (!entry) throw new CliError(`${agent} has no ${id === undefined ? "token" : "token with that ID"} that still works. To give it one, run: ${commandLine("agent add", [agent, paths.root])}`);
   if (working.length > 1) throw new CliError(`${agent} has ${working.length} tokens that work: ${ids(working)}. Say which one to replace with --id`);
   return entry;
 }
 
-/** Throw if a rotation that was cut short left its file at `next`. */
-async function refuseLeft(paths: SetupPaths, tokens: readonly StaticToken[], file: TokenFile, next: TokenFile): Promise<void> {
+/** Throw if something is at `next`, such as what a rotation of `agent` that was cut short left there. */
+async function refuseLeft(paths: SetupPaths, tokens: readonly StaticToken[], agent: string, file: TokenFile, next: TokenFile): Promise<void> {
   const left = tokenIn(next);
   if (left === undefined) return;
   const sha256 = await hashToken(left.token);
   const entry = tokens.find((one) => one.sha256 === sha256);
-  if (entry && !ended(entry)) {
+  if (entry && works(entry)) {
+    // Someone chose that name for it, and in the place of this file it would be lost.
+    if (entry.agent !== agent) {
+      throw new CliError(`${next.name} holds the token ${idOf(sha256)} of ${entry.agent}, which works, and is left as it is. A rotation needs that name for its new file, so move this one elsewhere first, and tell the programs that read it`);
+    }
     throw new CliError(`${next.name} is left from a rotation that was cut short. It holds the token ${idOf(sha256)} of ${entry.agent}, which is in ${paths.tokens}. Move it to ${file.name}`);
   }
   // Two setups can have an agent of one name, and its token in the same place.
@@ -107,7 +111,7 @@ may still take it.`,
       const file = tokenFile(agent, options["token-file"]);
       const next: TokenFile = { ...file, path: `${file.path}.new`, name: options["token-file"] === undefined ? `${file.path}.new` : `${file.name}, with .new after its name,` };
       // Before the rest: what a kill has left also gets in the way of the checks below.
-      await refuseLeft(paths, tokens.value, file, next);
+      await refuseLeft(paths, tokens.value, agent, file, next);
       const old = entryToReplace(paths, tokens.value, agent, id);
       if (old.expires_at !== undefined && options["expires-in"] === undefined) {
         // The same end would make this useless, and none is more than the person had allowed.

@@ -17,17 +17,21 @@ const CARDS = new Map([["claim", CLAIM], ["create", CREATE], ["claim,create", [.
 /** Whether an entry of the token list has ended. */
 export const ended = ({ expires_at }: StaticToken): boolean => expires_at !== undefined && Date.now() >= expires_at;
 
+/** Whether the token of an entry is good on some board now. An empty `boards` is for none. */
+export const works = (entry: StaticToken): boolean => !ended(entry) && entry.boards?.length !== 0;
+
 /** The numbers of the entries of `agent` that have ended. They go when it gets a new one, or they would pile up. */
 export const endedOf = (agent: string, tokens: readonly StaticToken[]): number[] => tokens.flatMap((entry, i) => (entry.agent === agent && ended(entry) ? [i] : []));
 
-/** The boards that a token is for: those `asked` for, or the only one. Throws when one of them cannot take a token. */
+/** The boards that a token is for: those `asked` for, or the only one. Throws when one of them cannot take a token, or when nobody can tell which is the only one. */
 function boardsFor(paths: SetupPaths, asked: string[] | undefined): string[] {
   const { places, failed } = readPlaces(paths.boards);
-  if (failed.size > 0) throw new CliError([...failed].map(([board, why]) => `board ${board} cannot be read, so nothing was changed: ${why}`));
-  if (places.length === 0) throw new CliError(`there is no board in ${paths.boards}`);
+  const unread = [...failed].filter(([board]) => asked === undefined || asked.includes(board));
+  if (unread.length > 0) throw new CliError(unread.map(([board, why]) => `board ${board} cannot be read, so nothing was changed: ${why}`));
+  if (places.length + failed.size === 0) throw new CliError(`there is no board in ${paths.boards}`);
   const live = places.filter(({ movedTo }) => movedTo === undefined);
-  if (live.length === 0) throw new CliError(`each board in ${paths.boards} has moved away: ${places.map(({ board }) => board).join(", ")}`);
-  const ids = live.map(({ board }) => board).join(", ");
+  if (live.length + failed.size === 0) throw new CliError(`each board in ${paths.boards} has moved away: ${places.map(({ board }) => board).join(", ")}`);
+  const ids = [...live.map(({ board }) => board), ...failed.keys()].join(", ");
   if (asked === undefined && live.length > 1) throw new CliError(`${paths.boards} has ${live.length} boards, so say which the token is for with --board: ${ids}`);
   const chosen = asked === undefined ? live : live.filter(({ board }) => asked.includes(board));
   if (asked !== undefined && chosen.length < asked.length) throw new CliError(`--board names a board that is not in ${paths.boards}. It has: ${ids}`);
@@ -57,10 +61,11 @@ export const agentAdd: Command = {
 can open it, and on Windows also administrators and the system itself.
 tokens.json gets the token's hash. "dir" is the current directory by default.
 
-An agent that board.json does not name yet may claim cards, and nothing else.
-It can then read the title and body of every card it may claim. If it has a
-shell or write tools, let only agents you run create cards or send it an
-assign.
+An agent that board.json does not name yet gets the rows to claim cards and to
+finish or release those it holds. The same rows let it cancel or reject a card
+that it owns, and approve or send back one that it reviews. It can read the
+title and body of every card it may claim. If it has a shell or write tools,
+let only agents you run create cards or send it an assign.
 
 A server that is running has to be restarted.`,
   options: {
@@ -73,8 +78,8 @@ A server that is running has to be restarted.`,
   },
   async run({ positionals, options }) {
     const agent = agentGiven(positionals[0], agentAdd);
-    // Both are IDs, but whoever writes them has left the agent out.
-    if (/^[./]/.test(agent)) throw usage("the first argument reads as a path, not as an agent ID", agentAdd);
+    // Both are IDs, but whoever writes one alone has left the agent out.
+    if (positionals[1] === undefined && /^[./]/.test(agent)) throw usage("the first argument reads as a path, not as an agent ID. If it is an ID, give the directory after it", agentAdd);
     const cards = options.cards === undefined ? undefined : CARDS.get(options.cards);
     if (options.cards !== undefined && !cards) throw usage("--cards must be claim, create, claim,create or none", agentAdd);
     const assign = (option: "assign-from" | "assign-to"): string[] => {
@@ -94,9 +99,15 @@ A server that is running has to be restarted.`,
       const policy = readPolicy(paths);
       const tokens = readTokens(paths);
       const boards = boardsFor(paths, asked);
-      const working = tokens.value.filter((entry) => entry.agent === agent && !ended(entry));
-      const covering = working.find((entry) => entry.boards === undefined || entry.boards.some((board) => boards.includes(board)));
+      const working = tokens.value.filter((entry) => entry.agent === agent && works(entry));
+      const covers = (entry: StaticToken, board: string) => entry.boards === undefined || entry.boards.includes(board);
+      const covering = working.find((entry) => boards.some((board) => covers(entry, board)));
       if (covering) {
+        const open = boards.filter((board) => !working.some((entry) => covers(entry, board)));
+        if (open.length > 0) {
+          const taken = boards.filter((board) => !open.includes(board));
+          throw new CliError(`${agent} already has a token for board ${taken.join(", ")}, and no token gets more boards later. For a second token, run this again with --board ${open.join(",")} and a file of its own, which --token-file names`);
+        }
         const which = working.length > 1 ? { id: idOf(covering.sha256) } : undefined;
         throw new CliError(`${agent} already has a token for ${covering.boards === undefined ? "every board" : `board ${covering.boards.join(", ")}`}. If the file with that token is not in the default place, name it with --token-file. To replace the token, run: ${commandLine("token rotate", [agent, paths.root], which)}`);
       }
@@ -106,14 +117,14 @@ A server that is running has to be restarted.`,
         ...from.map((subject) => ({ subject, action: "send:assign", resource: agent })),
         ...to.map((resource) => ({ subject: agent, action: "send:assign", resource })),
       ];
-      const rows = wanted.filter((row) => !edges.some(same(row)));
+      const rows = wanted.filter((row, i) => !edges.some(same(row)) && wanted.findIndex(same(row)) === i);
       const file = tokenFile(agent, options["token-file"]);
       if (isThere(file)) {
         throw new CliError(`${file.name} already exists, and is left as it is. A second token of an agent needs a file of its own: say where with --token-file. If the token in this one is of no use any more, remove the file`);
       }
 
       // The file first. Killed before the last step, this leaves a token that
-      // works nowhere, and rows for an agent that nobody can be.
+      // works nowhere, and rows that are of use only to another token of the agent.
       const token = newToken();
       const sha256 = await hashToken(token);
       writeToken(file, token);
@@ -124,7 +135,10 @@ A server that is running has to be restarted.`,
         changeTokens(tokens, new Map(endedOf(agent, tokens.value).map((i) => [i, undefined])), [{ agent, sha256, boards, ...end }]);
       } catch (e) {
         removeToken(file);
-        if (added && e instanceof CliError) throw new CliError([...e.lines, `the new rows are in board.json already. They do nothing until ${agent} has a token`]);
+        if (added && e instanceof CliError) {
+          const count = working.length > 0 ? `${agent} has a token that works, so they count for that one from the next start of a server. Take them out if they should not` : `${agent} can do nothing with them until it has a token`;
+          throw new CliError([...e.lines, `the new rows are in board.json already. ${count}`]);
+        }
         throw e;
       }
 
@@ -155,8 +169,9 @@ export const agentListed: Command = {
   most: 1,
   summary: "Print the agents that have a token or a row in the policy",
   about: `Prints one line for each token: the agent, the token's ID, the boards it is for
-(* for all) and when it ends, with tabs between. An agent that only the rows of
-board.json name has "-" there. "dir" is the current directory by default.
+(* for all, - for none) and when it ends, with tabs between. An agent that only
+the rows of board.json name has "-" in all three. "dir" is the current directory
+by default.
 
 It shows the files. A server that is running uses them as they were when it
 started.`,
@@ -166,7 +181,7 @@ started.`,
     const tokens = readTokens(paths).value;
     for (const entry of tokens) {
       const end = entry.expires_at === undefined ? "never" : ended(entry) ? "expired" : new Date(entry.expires_at).toISOString();
-      result([entry.agent, idOf(entry.sha256), entry.boards?.join(",") ?? "*", end].join("\t"));
+      result([entry.agent, idOf(entry.sha256), entry.boards === undefined ? "*" : entry.boards.join(",") || "-", end].join("\t"));
     }
     // After the tokens: a mistake in the policy does not hide them.
     const named = new Set(readPolicy(paths).value.edges.flatMap(({ subject, resource }) => [subject, resource]));

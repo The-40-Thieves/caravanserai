@@ -141,10 +141,11 @@ export function syncDir(dir: string): void {
   }
 }
 
-/** Rename over a file that is there. On Windows that fails while another program has it open, which is mostly over in a moment. */
-export function renameOver(from: string, to: string): void {
+/** Rename over a file that is there. On Windows that fails while another program has it open, which is mostly over in a moment. `check` runs before each try, and stops it when it throws. */
+export function renameOver(from: string, to: string, check?: () => void): void {
   for (const end = performance.now() + 1_000; ; Bun.sleepSync(50)) {
     try {
+      check?.();
       return renameSync(from, to);
     } catch (e) {
       const passes = process.platform === "win32" && ["EPERM", "EACCES", "EBUSY"].includes(errorCode(e) ?? "");
@@ -180,9 +181,12 @@ export function replaceFile(file: Read<unknown>, text: string): void {
     } finally {
       closeSync(opened);
     }
-    if (!readFileSync(target).equals(file.bytes)) throw new CliError(`${file.path} changed while this ran, so it is left as it is. Run this again`);
+    // A program that does not take the lock, such as an editor, can still write between this and the rename.
+    const unchanged = () => {
+      if (!readFileSync(target).equals(file.bytes)) throw new CliError(`${file.path} changed while this ran, so it is left as it is. Run this again`);
+    };
     try {
-      renameOver(path, target);
+      renameOver(path, target, unchanged);
     } catch (e) {
       // A network file system can say so of a rename that it made.
       if (readFileSync(target, "utf8") !== text) throw e;
@@ -236,7 +240,7 @@ function arrayIn(text: string, member: string | undefined): { open: number; clos
   throw new Error("no such array");
 }
 
-/** `text` with items of its array replaced, or removed for undefined, and others added at the end. Every other character stays. */
+/** `text` with items of its array replaced, or removed for undefined, and others added at the end. Every other character stays, but for the comma and the blanks next to one that is removed. */
 export function editItems(text: string, member: string | undefined, changed: ReadonlyMap<number, string | undefined>, added: readonly string[]): string {
   let { open, close, items } = arrayIn(text, member);
   const splice = (from: number, to: number, by: string) => {

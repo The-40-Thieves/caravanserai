@@ -5,6 +5,7 @@ import { isAgentId } from "@caravanserai/standalone";
 import { type Command, usage } from "../args";
 import { CliError } from "../output";
 import { requireSetup, type SetupPaths, setupPaths } from "../setup";
+import { isToken } from "../token-file";
 
 const UNITS: Record<string, number> = { m: 60_000, h: 3_600_000, d: 86_400_000 };
 
@@ -14,10 +15,10 @@ export function duration(text: string): number | undefined {
   return count === undefined ? undefined : Number(count) * UNITS[unit!]! || undefined;
 }
 
-/** Agent IDs with commas between, each once, or undefined when one is no ID. No ID has a comma in it. */
+/** Agent IDs with commas between, each once, or undefined when one is no ID, or a token. No ID has a comma in it. */
 export function agentList(text: string): string[] | undefined {
   const agents = text.split(",");
-  return agents.every(isAgentId) ? [...new Set(agents)] : undefined;
+  return agents.every((agent) => isAgentId(agent) && !isToken(agent)) ? [...new Set(agents)] : undefined;
 }
 
 /** Board IDs with commas between, each once, or undefined when one is no ID. */
@@ -29,6 +30,8 @@ export function boardList(text: string): string[] | undefined {
 /** The agent that `command` is given. */
 export function agentGiven(agent: string | undefined, command: Command): string {
   if (!isAgentId(agent)) throw usage("the first argument must be an agent ID: 1 to 256 letters, digits and . _ : @ / + -, and no @ at the start", command);
+  // It has the form of an ID too, and would be printed and kept as one.
+  if (isToken(agent)) throw usage("the first argument is a token, not an agent ID", command);
   return agent;
 }
 

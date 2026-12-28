@@ -13,7 +13,7 @@ import { publicOrigin } from "../src/address";
 import { choose, type Command, parse } from "../src/args";
 import { createSetup } from "../src/commands/init";
 import { isLoopback } from "../src/commands/serve";
-import { agentList, duration } from "../src/commands/values";
+import { agentList, boardList, duration } from "../src/commands/values";
 import { addEdges, changeTokens, editing, editItems, replaceFile, serverState } from "../src/edit";
 import { COMMANDS } from "../src/main";
 import { commandLine } from "../src/output";
@@ -135,6 +135,8 @@ test("a time is a whole number of minutes, hours or days, and a list is agent ID
   expect(agentList("alice")).toEqual(["alice"]);
   expect(agentList("alice,team/bob,alice")).toEqual(["alice", "team/bob"]);
   for (const bad of ["", "a,,b", "a,", "*", "@board", "a b", "a, b"]) expect(agentList(bad), bad).toBeUndefined();
+  const [one, two] = ["01JF3Q2Z8X5V7W9Y0A1B2C3D4E", "01JF3Q2Z8X5V7W9Y0A1B2C3D4F"];
+  expect(boardList(`${one},${two},${one}`)).toEqual([one, two]);
 });
 
 describe("an edit of a list", () => {
