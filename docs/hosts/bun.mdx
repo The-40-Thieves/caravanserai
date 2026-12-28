@@ -83,31 +83,38 @@ import { homeHandler } from "@caravanserai/core/home";
 import { BoardHost } from "@caravanserai/core/host";
 import { MAX_BODY_BYTES, mcpHandler } from "@caravanserai/core/mcp";
 import { wakeHandler } from "@caravanserai/core/wake";
-import { authenticate, liveTokens, loadConfig, loadTokens, standalonePolicy } from "@caravanserai/standalone";
+import { authenticate, livePolicy, liveTokens, loadConfig, loadTokens } from "@caravanserai/standalone";
 
 // The public origin agents reach this server at. Home locators must be https.
 const origin = "https://boards.example.com";
 const locator = (board: string) => `${origin}/boards/${board}`;
 
-const config = loadConfig(readFileSync("board.json", "utf8"));
 const readTokens = () => loadTokens(readFileSync("tokens.json", "utf8"));
+const readPolicy = () => loadConfig(readFileSync("board.json", "utf8"));
 const tokens = liveTokens(readTokens());
-// `kill -USR2 <process ID>` puts a changed tokens.json in force. A file with a mistake changes nothing.
-process.on("SIGUSR2", () => {
+// `tokens` lets the policy warn about subject "*" rows that the tokens do not make safe.
+const live = livePolicy(readPolicy(), { tokens: tokens.check });
+
+// `kill -USR2 <process ID>` puts changed files in force. A mistake in one file leaves
+// its last good version in force, and does not hold up the other file.
+function reload(file: string, replace: () => void) {
   try {
-    tokens.replace(readTokens());
-    console.log("tokens.json: the new list is in force");
+    replace();
+    console.log(`${file}: the version just read is in force`);
   } catch (e) {
-    console.error("tokens.json: not loaded, the last good list stays in force:", (e as Error).message);
+    console.error(`${file}: not loaded, the last good version stays in force:`, (e as Error).message);
   }
+}
+process.on("SIGUSR2", () => {
+  reload("tokens.json", () => tokens.replace(readTokens()));
+  reload("board.json", () => live.replace(readPolicy()));
 });
 console.log(`process ID ${process.pid}`);
 
 const host = await BoardHost.start({
   dir: "boards",
   wasm: readFileSync("target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm"),
-  // `tokens` lets the policy warn about subject "*" rows that the tokens do not make safe.
-  policy: () => standalonePolicy(config, { tokens: tokens.check }),
+  policy: live.policy,
   locator,
 });
 
@@ -168,7 +175,7 @@ Serve the host over HTTPS: put it behind a TLS-terminating reverse proxy, or use
 
 `authenticate(tokens.check)`, without a resource, is for one MCP handler that serves every board. It does not know which board a request is for, so a static token restricted with `boards` is refused there.
 
-A JWT check works the same way: `authenticate(jwtTokens({ issuer, jwks, audience }))`. Without a resource, a JWT needs a configured `audience`. A token accepted for a fallback `audience` that is a board resource acts on that board only. Even so, `standalonePolicy` does not count a check with a fallback `audience` as board-restricted, so do not pair it with subject `*` policy rows. Keep the agent ID in `sub`, which the issuer sets. See [JWT tokens](/standalone#jwt-tokens).
+A JWT check works the same way: `authenticate(jwtTokens({ issuer, jwks, audience }))`. Without a resource, a JWT needs a configured `audience`. A token accepted for a fallback `audience` that is a board resource acts on that board only. Even so, the standalone policy does not count a check with a fallback `audience` as board-restricted, so do not pair it with subject `*` policy rows. Keep the agent ID in `sub`, which the issuer sets. See [JWT tokens](/standalone#jwt-tokens).
 
 A check of your own returns the agent ID, or an object with `agent` and, optionally, `expiresAt` (seconds since the Unix epoch), `boards` (the only boards the token is good for) and [`standing`](/standalone#combining-checks). Return `undefined` to refuse the token.
 
@@ -176,13 +183,15 @@ When the token check throws (a JWKS that cannot be fetched, say), the handler an
 
 ### Change the token list
 
-The example reads the policy once, at the start. It reads the token list at the start, and again when it gets the signal `SIGUSR2`. So change `tokens.json`, then send the signal:
+The example reads `tokens.json` and `board.json` at the start, and again when it gets the signal `SIGUSR2`. So change `tokens.json`, then send the signal:
 
 ```bash
 kill -USR2 <process ID>
 ```
 
 The server prints its process ID when it starts, and has a new one after a restart. If a service manager or a container runs the server, use its own way to send a signal, and send it to the server's process only. `SIGUSR2` ends a program that does not handle it, such as a shell that started the server. So do not pick the process by its command line, with `pkill -f`: that can match the shell too.
+
+The server takes each file on its own, the token list first, and logs one line for each. So a mistake in the policy never keeps a token from being revoked.
 
 The server calls `tokens.replace` with the whole new list:
 
@@ -192,9 +201,25 @@ The server calls `tokens.replace` with the whole new list:
 
 A call whose token was accepted before the change may still finish. An empty list, `[]`, refuses every token at once.
 
-Look for `the new list is in force` in the server's output before you rely on the change. Windows has no `SIGUSR2` to send. There, restart the server, or call the same function from a trigger of your own, such as a line on the server's standard input.
+Look for `tokens.json: the version just read is in force` in the server's output before you rely on the change. Windows has no `SIGUSR2` to send. There, restart the server, or do the same from a trigger of your own, such as a line on the server's standard input.
 
-See [When a change takes effect](/reload#bun-host) for the other files, and for how to [revoke a token](/reload#on-a-bun-host).
+See [When a change takes effect](/reload#bun-host) for what else you can change, and for how to [revoke a token](/reload#on-a-bun-host).
+
+## Change the policy
+
+[The same signal](#change-the-token-list) puts a changed `board.json` in force. The server calls `live.replace` with the whole new config:
+
+1. The config is checked first. If the file has a mistake, the server logs it, and the last good policy stays in force, whole. A row you removed from the file still counts then.
+2. The new edges, approval gate, [limits](/standalone#replace-the-policy-while-the-host-runs) and peers take the place of the old ones together, on every board. Each call that a board has not begun by then is judged by them. No write is judged half by one policy and half by the other.
+
+Look for `board.json: the version just read is in force` in the server's output before you rely on the change.
+
+A new policy decides on new calls. What the boards have taken already stays:
+
+- **Messages.** Every write that was accepted stays, with its receipt, and stays in the inbox of its recipient.
+- **Open assigns.** An answer is a write of its own. If you remove the `assign` row from alice to bob, bob still has the assigns he got, but he can no longer send a `result` for them, and alice can no longer cancel them. Remove the row once they are answered, or leave bob a row for `send:result` to alice.
+- **Claims.** An agent keeps a card it has claimed until its lease ends. Without a `card.heartbeat` row it cannot renew the lease, and without a `card.transition` row it cannot finish the card. Another agent can claim the card once the lease has ended.
+- **Wake streams.** They stay open, also when there are more of them than a new `wakeConnections` allows. To close an agent's streams, [take its token off the list](#change-the-token-list).
 
 ## The wake stream
 
@@ -233,7 +258,7 @@ On Windows the host does not apply these file modes: a file inherits the ACL of 
 | -- | -- |
 | `dir` | Directory holding every board's files. Created if missing. |
 | `wasm` | The compiled core, or its bytes. |
-| `policy` | `(board) => Policy`. Standalone default: `standalonePolicy(config, { tokens })`, where `tokens` is the token check. |
+| `policy` | `(board) => Policy`. Standalone default: `standalonePolicy(config, { tokens })`, where `tokens` is the token check, or the `policy` of a [`livePolicy`](/standalone#replace-the-policy-while-the-host-runs). |
 | `locator` | `(board) => string`, this host's home locator for a board. Needed to sign a board's first home record. |
 | `keys` | Where board seeds live, a `KeyStore`. Default: `<board>.key` files in `dir`. A store belongs to one host: see the warning below. |
 | `signer` | `(board) => Signer`, when the host holds board keys itself. The signer must return the same key for a board every time. |

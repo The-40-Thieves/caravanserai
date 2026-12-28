@@ -315,7 +315,7 @@ export function staticTokens(entries: StaticToken[]): TokenCheck {
 
 /** A static token list that can be replaced while the host runs. */
 export interface LiveTokens {
-  /** The token check over the list in force: for `authenticate`, and for standalonePolicy's `tokens`. */
+  /** The token check over the list in force: for `authenticate`, and for the `tokens` of standalonePolicy or livePolicy. */
   readonly check: TokenCheck;
   /**
    * Put another list in force, in place of the whole one before. A malformed
@@ -335,12 +335,12 @@ export interface LiveTokens {
  *
  * `warn` hears of a new list that breaks what a policy with subject `*`
  * rows relies on: such rows are safe only while every token names its
- * `boards` (threat model F-05). standalonePolicy looks at that when it is
- * built, so it cannot say it of a later list.
+ * `boards` (threat model F-05). A policy looks at that when its rows come
+ * in force, so it cannot say it of a later list.
  */
 export function liveTokens(entries: StaticToken[], options: { warn?: Warn } = {}): LiveTokens {
   let table = tableOf(entries);
-  let wildcard = false;
+  const wildcards = new Set<() => boolean>();
   const listeners = new Set<() => void>();
   const warn = (message: string) => {
     try {
@@ -374,7 +374,7 @@ export function liveTokens(entries: StaticToken[], options: { warn?: Warn } = {}
       const verified = row && accept(row, resource);
       return verified && { ...verified, standing: standing(row!, resource, verified.expiresAt) };
     },
-    { restricted: () => allBound(table), wildcard: () => void (wildcard = true) },
+    { restricted: () => allBound(table), wildcard: (inForce) => void wildcards.add(inForce) },
   );
 
   return {
@@ -390,7 +390,7 @@ export function liveTokens(entries: StaticToken[], options: { warn?: Warn } = {}
           warn("liveTokens: a listener given to a token's onChange threw, so what it guards may still be open. The new list is in force.");
         }
       }
-      if (wildcard && hasUnbound(table) && !hasUnbound(before)) {
+      if (hasUnbound(table) && !hasUnbound(before) && [...wildcards].some((inForce) => inForce())) {
         warn(
           "liveTokens: the new list has tokens without `boards`, and a policy built with this check has rows with subject \"*\", which now grant those tokens on every board. " +
             'Use "*" only with static tokens that all name `boards` (threat model F-05).',

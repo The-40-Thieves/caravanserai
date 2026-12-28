@@ -4,7 +4,7 @@
 // Workers APIs, so both hosts run this file unchanged.
 
 import { Admission, DEFAULT_LIMITS, HOSTED_LIMITS, type Limits, type Rate } from "@caravanserai/core/admission";
-import type { Policy } from "@caravanserai/core/board";
+import { inWrite, type Policy } from "@caravanserai/core/board";
 import { parse, PlainJsonError } from "@caravanserai/jcs";
 import { RESTRICTIONS } from "./restriction";
 import { boardRestricted, isAgentId, type TokenCheck, type Warn } from "./tokens";
@@ -430,26 +430,40 @@ const consoleWarn: Warn = (message) => console.warn(message);
  */
 const WARNED = new WeakMap<object, WeakMap<Warn, Set<string>>>();
 
-/** The F-05 warning for a subject `*` row, or undefined when the tokens make it safe. */
-function wildcardWarning(c: StandaloneConfig, tokens: TokenCheck | undefined): string | undefined {
+const hasWildcard = (c: StandaloneConfig) => c.edges.some((e) => e.subject === "*");
+
+/** What liveTokens asks of a config that is never replaced and has a subject `*` row: one function, so that it is kept once. */
+const always = () => true;
+
+/** The F-05 warning of the policy `by` for subject `*` rows, or undefined when the tokens make them safe. */
+function wildcardWarning(by: string, c: StandaloneConfig, tokens: TokenCheck | undefined): string | undefined {
   const rows = c.edges.flatMap((e, i) => (e.subject === "*" ? [`edges[${i}]`] : []));
   if (rows.length === 0) return undefined;
-  // This is asked once, and a liveTokens list can change later: its check
-  // then warns by itself, now that it knows of the rows.
-  if (tokens !== undefined) RESTRICTIONS.get(tokens)?.wildcard?.();
   const restricted = tokens === undefined ? undefined : boardRestricted(tokens);
   if (restricted === true) return undefined;
   const why =
     restricted === false
       ? "the token check accepts tokens that are not restricted to one board"
       : tokens === undefined
-        ? "no token check was given to standalonePolicy (pass `tokens`) to show its tokens are restricted to one board"
+        ? `no token check was given to ${by} (pass \`tokens\`) to show its tokens are restricted to one board`
         : "the token check was not built by staticTokens, liveTokens or jwtTokens, so whether its tokens are restricted to one board is unknown";
   return (
-    `standalonePolicy: ${rows.join(", ")} has subject "*", which grants every token the check accepts, and ${why}. ` +
+    `${by}: ${rows.join(", ")} has subject "*", which grants every token the check accepts, and ${why}. ` +
     'Use "*" only with board-restricted tokens: static tokens that all name `boards`, or jwtTokens without a fallback `audience` (threat model F-05).'
   );
 }
+
+/** The parts of a policy that a config decides, limits aside. Each works on a copy of its rows. */
+const rulesOf = (c: StandaloneConfig) => ({
+  edge: edgePolicy(configEvaluator(c.edges)),
+  approve: approvalGate(c.approval),
+  peer: peerPolicy(c.peers ?? []),
+});
+
+/** Every limit of a config: its own over the defaults. */
+const limitsOf = (c: StandaloneConfig, hosted: boolean | undefined): Limits => ({ ...(hosted ? HOSTED_LIMITS : DEFAULT_LIMITS), ...c.limits });
+
+const wallClock = () => Date.now();
 
 /**
  * The standalone policy: config edges, the config approval gate, the
@@ -458,7 +472,8 @@ function wildcardWarning(c: StandaloneConfig, tokens: TokenCheck | undefined): s
  * the wall clock, each replaceable through `options`. The config is
  * validated again here, so one built in code is held to the same rules as
  * one read from a file. Call it once per board: the limits keep their
- * counts per board either way.
+ * counts per board either way. For a config that can change while the host
+ * runs, see livePolicy.
  */
 export function standalonePolicy(config: StandaloneConfig, options: PolicyOptions = {}): Policy & { admission?: Admission } {
   const c = parseConfig(config);
@@ -469,7 +484,10 @@ export function standalonePolicy(config: StandaloneConfig, options: PolicyOption
   if (options.now !== undefined && options.admission) {
     throw new ConfigError("now", "not applied to a given `admission`, which keeps its own clock; pass the clock to its constructor instead");
   }
-  const warning = wildcardWarning(c, options.tokens);
+  // This looks at the tokens once, and a liveTokens list can change later:
+  // its check then warns by itself, now that it knows of the rows.
+  if (options.tokens !== undefined && hasWildcard(c)) RESTRICTIONS.get(options.tokens)?.wildcard?.(always);
+  const warning = wildcardWarning("standalonePolicy", c, options.tokens);
   if (warning !== undefined) {
     const sink = options.warn ?? consoleWarn;
     let sinks = WARNED.get(config);
@@ -481,17 +499,112 @@ export function standalonePolicy(config: StandaloneConfig, options: PolicyOption
       sink(warning);
     }
   }
-  const now = options.now ?? (() => Date.now());
+  const now = options.now ?? wallClock;
   const admission =
     options.admission === false
       ? undefined
-      : (options.admission ?? (options.admit ? undefined : new Admission({ ...(options.hosted ? HOSTED_LIMITS : DEFAULT_LIMITS), ...c.limits }, now)));
+      : (options.admission ?? (options.admit ? undefined : new Admission(limitsOf(c, options.hosted), now)));
   return {
     now,
-    edge: edgePolicy(configEvaluator(c.edges)),
+    ...rulesOf(c),
     admit: options.admit ?? (admission ? (request) => admission.admit(request) : admitAll),
-    approve: approvalGate(c.approval),
-    peer: peerPolicy(c.peers ?? []),
     admission,
+  };
+}
+
+/**
+ * Options for livePolicy. Those of standalonePolicy, without the two that
+ * take the limits out of the config: a new config could not change them.
+ * Given one all the same, livePolicy throws a ConfigError.
+ */
+export type LivePolicyOptions = Omit<PolicyOptions, "admit" | "admission">;
+
+/** A standalone policy whose config can be replaced while the host runs. */
+export interface LivePolicy {
+  /**
+   * For BoardHost's `policy` option: the policy of one board, over the
+   * config in force. Each board has limits of its own, counted apart, and
+   * keeps its counts if it is opened again.
+   */
+  readonly policy: (board: string) => Policy & { admission: Admission };
+  /**
+   * Put another config in force, in place of the whole one before: edges,
+   * approval, limits and peers together, on every board, before this
+   * returns. A malformed one throws a ConfigError and changes nothing. A
+   * member the config leaves out has its default, as in a first config.
+   *
+   * It counts for every call a board has not begun. What the boards have
+   * taken stays: messages, claims with their leases, open wake streams. New
+   * limits hand out no fresh allowance (Admission.replace).
+   *
+   * A policy must not change in the middle of a write (spec section 12.5),
+   * so a call from inside one, by a signer or a policy function of your own,
+   * throws an Error and changes nothing.
+   */
+  replace(config: StandaloneConfig): void;
+}
+
+/**
+ * standalonePolicy over a config that can be replaced. The first config is
+ * held to the same rules, so a malformed one throws here. Hand out `policy`
+ * and keep `replace` for the code that may change the rules.
+ *
+ * `warn` hears of subject `*` rows as in standalonePolicy: in the first
+ * config, and in a later one that has such a row which the config before it
+ * did not. With liveTokens' check as `tokens`, a new token list that makes
+ * the rows in force unsafe is told by that check.
+ */
+export function livePolicy(config: StandaloneConfig, options: LivePolicyOptions = {}): LivePolicy {
+  // The type leaves these out, but a variable of type PolicyOptions still carries them here.
+  const { admit, admission }: PolicyOptions = options;
+  if (admit !== undefined || admission !== undefined) {
+    throw new ConfigError(admit !== undefined ? "admit" : "admission", "not taken by livePolicy, since a new config could not change it; put the limits in the config's `limits` instead");
+  }
+  const read = (value: StandaloneConfig) => {
+    const c = parseConfig(value);
+    return { config: c, limits: limitsOf(c, options.hosted), ...rulesOf(c) };
+  };
+  let current = read(config);
+  const now = options.now ?? wallClock;
+  const sink = options.warn ?? consoleWarn;
+  /** By board, to change them all. A board that has left the host keeps its own, for when it comes back. */
+  const admissions = new Map<string, Admission>();
+
+  if (options.tokens !== undefined) RESTRICTIONS.get(options.tokens)?.wildcard?.(() => hasWildcard(current.config));
+  const warning = wildcardWarning("livePolicy", current.config, options.tokens);
+  if (warning !== undefined) sink(warning);
+
+  return {
+    policy(board) {
+      let admission = admissions.get(board);
+      if (admission === undefined) admissions.set(board, (admission = new Admission(current.limits, now)));
+      const own = admission;
+      // The host takes these functions once, when it opens the board.
+      return {
+        now,
+        edge: (sender, recipient, action) => current.edge(sender, recipient, action),
+        admit: (request) => own.admit(request),
+        approve: (stored) => current.approve(stored),
+        peer: (machine, agent) => current.peer(machine, agent),
+        admission: own,
+      };
+    },
+    replace(value) {
+      if (inWrite()) {
+        throw new Error("livePolicy: replace was called in the middle of a write, by a policy function or a signer. Nothing has changed; call it once the write is over.");
+      }
+      const next = read(value);
+      const before = new Set(current.config.edges.map((e) => key(e.subject, e.action, e.resource)));
+      for (const admission of admissions.values()) admission.replace(next.limits);
+      current = next;
+      if (!next.config.edges.some((e) => e.subject === "*" && !before.has(key(e.subject, e.action, e.resource)))) return;
+      const brought = wildcardWarning("livePolicy", next.config, options.tokens);
+      if (brought === undefined) return;
+      try {
+        sink(brought);
+      } catch {
+        // The config is in force: a broken sink must not make it look refused.
+      }
+    },
   };
 }

@@ -8,7 +8,7 @@ The host interfaces of [spec section 14](https://github.com/The-40-Thieves/carav
 | Interface | Standalone default |
 | -- | -- |
 | Token check | `staticTokens` (a hashed list), `liveTokens` (one you can replace while the Bun host runs) or `jwtTokens` (any OAuth issuer) |
-| Edge-kind policy | A config file of AuthZEN-shaped rows (`loadConfig`, `standalonePolicy`) |
+| Edge-kind policy | A config file of AuthZEN-shaped rows (`loadConfig`), used by `standalonePolicy` or `livePolicy` (one you can replace while the Bun host runs) |
 | Admission | `Admission` with the threat model's limits (`DEFAULT_LIMITS`, or `HOSTED_LIMITS` for hosted boards), tuned by the config's `limits` |
 | Approval gate | Allow every kind, or deny the kinds you list |
 | Receipt signer | The board's own Ed25519 seed, kept by the host. No code needed. |
@@ -60,7 +60,7 @@ Each row in `edges` allows one thing. Anything no row allows is denied.
 - `card.notify` is needed to name another agent as a card's owner, reviewer or handoff target.
 
 <Warning>
-A subject `*` row grants every token the token check accepts. Use it only when tokens are restricted to their board: static tokens that all name `boards`, or `jwtTokens` without a fallback `audience`, so each token's `aud` must name the board. Otherwise every token the issuer signs for any board gets the row. Pass the check as `standalonePolicy`'s `tokens` option: the policy then warns at load when a `*` row meets tokens that are not board-restricted. Without `tokens` it warns that it cannot tell. The policy looks at this once. A list you replace later is watched by [`liveTokens`](#replace-the-list-while-the-host-runs) itself.
+A subject `*` row grants every token the token check accepts. Use it only when tokens are restricted to their board: static tokens that all name `boards`, or `jwtTokens` without a fallback `audience`, so each token's `aud` must name the board. Otherwise every token the issuer signs for any board gets the row. Pass the check as `standalonePolicy`'s `tokens` option: the policy then warns at load when a `*` row meets tokens that are not board-restricted. Without `tokens` it warns that it cannot tell. The policy looks at this once for each config. A list you replace later is watched by [`liveTokens`](#replace-the-list-while-the-host-runs) itself.
 </Warning>
 
 ### Agents that run tools
@@ -159,6 +159,35 @@ A refusal is `rate_limited` with `retry_after_ms` and `limit`, the name of the l
 
 The policy runs inside the write transaction. It must stay synchronous and do no I/O. To plug in another evaluator (Cedar or OpenFGA, say), write an `AccessEvaluator` and wrap it with `edgePolicy(evaluate)`.
 
+### Replace the policy while the host runs
+
+`livePolicy(config, options)` makes the same policy over a config that you can replace:
+
+```ts
+import { livePolicy, loadConfig } from "@caravanserai/standalone";
+
+const live = livePolicy(loadConfig(readFileSync("board.json", "utf8")), { tokens }); // with liveTokens: tokens.check
+// Give `live.policy` to `BoardHost.start` as its `policy` option.
+
+// Later, with a changed file:
+live.replace(loadConfig(readFileSync("board.json", "utf8")));
+```
+
+`replace` takes a whole config. A member you leave out has its default again. A config with a mistake throws a `ConfigError`, and the one before stays in force, whole. Otherwise the new edges, approval gate, limits and peers are in force together, on every board, when `replace` returns. See [Change the policy](/hosts/bun#change-the-policy) for what it does not undo.
+
+**Limits.** Each board counts for itself, and goes on from its counts, so a new config gives no agent a fresh allowance:
+
+- When a rate or a burst changes, an agent keeps what it has left, cut to the new burst, and gains more at the new rate. The same goes for `createsPerHour`.
+- While a rate limit is `null`, nothing is counted. Turned on again, the limit goes on with what each agent had left when it was turned off.
+- The other limits hold for each new call as it comes. A lease that is longer than a new `leaseMsMax` runs to its end, and a lower `wakeConnections` closes no open stream.
+- Cascades that wait for their turn follow a new `cascades` rate from the next call to the board, or when their old wait is over.
+
+**Options.** They are those of [`standalonePolicy`](#validation), without `admission` and `admit`: a new config could not change limits that are not in the config. Given one of these two, `livePolicy` throws a `ConfigError`. `warn` hears of subject `*` rows in the first config, and again when a new config brings one that the config before it did not have.
+
+**From inside a write.** A policy [must not change in the middle of a write](https://github.com/The-40-Thieves/caravanserai/blob/main/spec/v1.md#125-federation-envelope). So `replace` throws, and changes nothing, when a signer or a policy function of your own calls it. A listener of the host's `subscribe` may call it.
+
+This is for the Bun host only, for now. On a Durable Object host the policy changes with a [deploy](/reload#durable-object-host).
+
 ## Static tokens
 
 For solo use. The list holds SHA-256 hashes only, so the file is not a secret.
@@ -224,7 +253,7 @@ tokens.replace(loadTokens(readFileSync("tokens.json", "utf8")));
 
 `replace` takes a whole list. A list with a mistake throws, and the one before stays in force, whole. Otherwise the new list is in force when `replace` returns, and every open wake stream on the Bun host whose token it does not accept is closed. See [Change the token list](/hosts/bun#change-the-token-list) for what clients see.
 
-If a policy with subject `*` rows was built with `tokens.check`, a new list that brings in a token without `boards` logs a warning, because those rows now grant that token on every board. The list is in force all the same. `liveTokens(entries, { warn })` sends the warning elsewhere than `console.warn`.
+If a policy that was given `tokens.check` has subject `*` rows, a new list that brings in a token without `boards` logs a warning, because those rows now grant that token on every board. The list is in force all the same. `liveTokens(entries, { warn })` sends the warning elsewhere than `console.warn`.
 
 This is for the Bun host only, for now. On a Durable Object host `replace` would reach one Worker instance and close no stream: there, [redeploy](/reload#durable-object-host).
 
@@ -286,7 +315,7 @@ Pass `resource` on, or the inner checks cannot tell which board the token is for
 
 `standing` is how the Bun host learns that a token was revoked. `liveTokens` sets it. `standing.current()` gives what the check says of the token now, or `undefined`, and `standing.onChange(listener)` tells of each change. It knows the token by its hash, so the host keeps no token to check an open stream again. A check of your own can set it too, to have its wake streams closed with 4401. Give it the same `expiresAt` as the answer it goes with, if there is one. A check that wraps `liveTokens` can answer with an earlier `expiresAt` of its own: the stream then ends at that time, whatever a new list says. A check that does not set it works as before.
 
-A check may also answer with the agent ID alone, as a string. The host then takes the token to have no expiry, no board restriction and no standing: its wake streams stay open after the token expires or is revoked, and an endpoint that serves every board accepts it for all of them. `standalonePolicy` cannot tell whether a check it did not build is board-restricted, so it warns about subject `*` rows.
+A check may also answer with the agent ID alone, as a string. The host then takes the token to have no expiry, no board restriction and no standing: its wake streams stay open after the token expires or is revoked, and an endpoint that serves every board accepts it for all of them. The standalone policy cannot tell whether a check it did not build is board-restricted, so it warns about subject `*` rows.
 
 ## Receipt signer
 
