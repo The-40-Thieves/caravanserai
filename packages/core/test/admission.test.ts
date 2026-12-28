@@ -339,6 +339,20 @@ describe("Admission.replace", () => {
     expect(pacer.wait()).toBe(0);
   });
 
+  test("writes made while a limit is off spend none of what is left", () => {
+    const a = only({ writesPerSender: slow, writesPerBoard: { perSecond: 0.001, burst: 4 } }, { t: 0 });
+    expect(commit(a, request())).toBeUndefined();
+    a.replace(alone({}));
+    expect(spree(a, "alice")).toBe(50);
+    // The board has 3 left, whoever writes.
+    a.replace(alone({ writesPerBoard: { perSecond: 0.001, burst: 4 } }));
+    expect(["bob", "carol", "dora"].map((sender) => commit(a, request({ sender })))).toEqual([undefined, undefined, undefined]);
+    expect(commit(a, request({ sender: "erin" }))?.limit).toBe("writes_per_board");
+    // Alice has 2 left.
+    a.replace(alone({ writesPerSender: slow }));
+    expect(spree(a, "alice")).toBe(2);
+  });
+
   test("a limit that was off from the start begins with its burst", () => {
     const a = only({}, { t: 0 });
     expect(spree(a, "alice")).toBe(50);

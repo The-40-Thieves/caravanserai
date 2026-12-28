@@ -166,7 +166,7 @@ The policy runs inside the write transaction. It must stay synchronous and do no
 ```ts
 import { livePolicy, loadConfig } from "@caravanserai/standalone";
 
-const live = livePolicy(loadConfig(readFileSync("board.json", "utf8")), { tokens: tokens.check });
+const live = livePolicy(loadConfig(readFileSync("board.json", "utf8")), { tokens }); // with liveTokens: tokens.check
 // Give `live.policy` to `BoardHost.start` as its `policy` option.
 
 // Later, with a changed file:
