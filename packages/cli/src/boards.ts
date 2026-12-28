@@ -17,6 +17,15 @@ export interface Place {
   movedTo?: string;
 }
 
+/** The names in the directory of the boards. */
+export function namesIn(dir: string): string[] {
+  try {
+    return readdirSync(dir);
+  } catch (e) {
+    throw new CliError(`${dir} cannot be read (${errorCode(e) ?? reason(e)})`);
+  }
+}
+
 /**
  * The place of every board in `dir`, in the order of their ids, and the
  * boards whose store cannot be read. It changes nothing and takes no lock on
@@ -25,13 +34,7 @@ export interface Place {
 export function readPlaces(dir: string): { places: Place[]; failed: Map<string, string> } {
   const places: Place[] = [];
   const failed = new Map<string, string>();
-  let names: string[];
-  try {
-    names = readdirSync(dir);
-  } catch (e) {
-    throw new CliError(`${dir} cannot be read (${errorCode(e) ?? reason(e)})`);
-  }
-  const boards = names.flatMap((name) => /^([0-9A-HJKMNP-TV-Z]{26})\.sqlite$/.exec(name)?.[1] ?? []);
+  const boards = namesIn(dir).flatMap((name) => /^([0-9A-HJKMNP-TV-Z]{26})\.sqlite$/.exec(name)?.[1] ?? []);
   for (const board of boards.sort((a, b) => (a < b ? -1 : 1))) {
     try {
       if (existsSync(join(dir, `${board}.importing`))) throw new Error("its import here is not finished");
