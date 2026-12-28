@@ -3,7 +3,7 @@
 #![allow(dead_code)]
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -24,16 +24,39 @@ pub const B: &str = "01JF3Q2Z8X5V7W9Y0A1B2C3D4E";
 pub const EPOCH: &str = "01JF3Q2Z8X5V7W9Y0A1B2C3D4F";
 pub const EPOCH2: &str = "01JF3Q2Z8X5V7W9Y0A1B2C3D4G";
 
-/// A fresh directory under the system temp dir.
+/// A fresh directory under the system temp dir, by its absolute path, so that
+/// a program started in another directory finds it too.
 pub fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "caravanserai-daemon-{name}-{}-{}",
         std::process::id(),
         ulid::Ulid::new()
     ));
+    let dir = std::path::absolute(dir).unwrap();
     // Private, as the daemon requires of its state directory.
     caravanserai_daemon::store::private_dir(&dir).unwrap();
     dir
+}
+
+/// Make the token file `path` as its owner should: on Unix with mode 0600
+/// before the token is in it.
+pub fn write_token(path: &Path, token: &str) {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path).unwrap();
+    // A file that was there kept its mode.
+    #[cfg(unix)]
+    set_mode(path, 0o600);
+    std::io::Write::write_all(&mut file, token.as_bytes()).unwrap();
+}
+
+/// Give the file `path` the mode `mode`.
+#[cfg(unix)]
+pub fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
 /// Run this binary's test `name` again in a process of its own, as `setup`

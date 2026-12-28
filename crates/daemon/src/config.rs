@@ -18,6 +18,7 @@
 //! Tokens are never written in the config. Each agent names exactly one of
 //! `token_file` or `token_env`, and the daemon reads the token again on every
 //! connect and every new MCP client, so a rotated token file is picked up.
+//! On Unix a token file that the daemon's user owns must be private to it.
 //! Relative paths are relative to the config file's directory.
 //!
 //! A home on this machine served without TLS (a Bun host on a loopback
@@ -299,7 +300,8 @@ fn env_key(name: &str) -> String {
 /// Where an agent's token comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenSource {
-    /// A file holding the token. Surrounding whitespace is ignored.
+    /// A file holding the token. Surrounding whitespace is ignored. On Unix
+    /// one that the daemon's user owns must be private to it.
     File(PathBuf),
     /// An environment variable holding the token.
     Env(String),
@@ -329,8 +331,7 @@ impl TokenSource {
     /// Read the token now. The error names the source, never the value.
     pub fn read(&self) -> Result<Token, String> {
         let raw = match self {
-            TokenSource::File(path) => std::fs::read_to_string(path)
-                .map_err(|e| format!("cannot read token file {}: {e}", path.display()))?,
+            TokenSource::File(path) => read_token_file(path)?,
             TokenSource::Env(name) => std::env::var(name)
                 .map_err(|_| format!("{} is not set or not UTF-8", self.describe()))?,
             TokenSource::None => {
@@ -361,6 +362,86 @@ impl TokenSource {
             }
             TokenSource::None => "no token (an iroh home)".into(),
         }
+    }
+}
+
+/// Read the token file at `path`. On Unix one that the daemon's user owns
+/// and other users can open is refused. One of root or another user is used,
+/// with one warning when every user can open it: a secret mounted into a
+/// container looks like that, and this user often cannot change its mode.
+fn read_token_file(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let unread = |e: std::io::Error| format!("cannot read token file {}: {e}", path.display());
+    let mut file = std::fs::File::open(path).map_err(unread)?;
+    // Read first: a directory must be reported as one, not as a file open to others.
+    let mut text = String::new();
+    file.read_to_string(&mut text).map_err(unread)?;
+    // The open file, so that the file checked is the file read.
+    #[cfg(unix)]
+    check_access(path, &file.metadata().map_err(unread)?)?;
+    Ok(text)
+}
+
+/// Refuse the token file at `path`, or warn about it, by who can open it. On
+/// Windows the directory's ACL decides.
+#[cfg(unix)]
+fn check_access(path: &Path, meta: &std::fs::Metadata) -> Result<(), String> {
+    use std::collections::BTreeSet;
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::Mutex;
+    /// The files already warned about. One is read on every connect, and for
+    /// an ACP session on every request.
+    static WARNED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+    let mode = meta.mode() & 0o777;
+    match token_file_access(mode, meta.uid(), nix::unistd::geteuid().as_raw()) {
+        Access::Private => Ok(()),
+        Access::Refused => Err(format!(
+            "token file {p} is open to other users (mode {mode:o}), so make it private (on a read-only mount, use a private copy instead): chmod 600 '{quoted}'",
+            p = path.display(),
+            // For a POSIX shell.
+            quoted = path.display().to_string().replace('\'', r"'\''")
+        )),
+        Access::OpenToAll => {
+            let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
+            if warned.insert(path.to_owned()) {
+                tracing::warn!(
+                    file = %path.display(), mode = %format!("{mode:o}"),
+                    "every user of this machine can open this token file. It is used because it belongs to root or to another user, as a secret mounted into a container does. On a machine that others use, make it private with chmod 600, or give the daemon's user its own copy with mode 600, and replace the token"
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+/// What to do with a token file.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Access {
+    /// Use it: only those its owner chose can open it.
+    Private,
+    /// Its owner is the daemon's user, who can close it to others.
+    Refused,
+    /// Use it with a warning.
+    OpenToAll,
+}
+
+/// `owner` is the file's user ID and `me` the daemon's effective one.
+///
+/// Root's files are never refused, not even to a daemon that runs as root: in
+/// a container it owns its read-only secret mount and cannot change it. And
+/// group access to a file of someone else is how they let the daemon in.
+#[cfg(unix)]
+fn token_file_access(mode: u32, owner: u32, me: u32) -> Access {
+    if mode & 0o077 == 0 {
+        Access::Private
+    } else if owner == me && owner != 0 {
+        Access::Refused
+    } else if mode & 0o007 != 0 {
+        Access::OpenToAll
+    } else {
+        Access::Private
     }
 }
 
@@ -1049,5 +1130,46 @@ fn resolve(base: &Path, path: &str) -> PathBuf {
         p.to_owned()
     } else {
         base.join(p)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_token_file_is_judged_by_its_mode_and_owner() {
+        const ME: u32 = 1000;
+        const OTHER: u32 = 1001;
+        const ROOT: u32 = 0;
+        for (mode, owner, me, access) in [
+            (0o600, ME, ME, Access::Private),
+            (0o400, ME, ME, Access::Private),
+            (0o644, ME, ME, Access::Refused),
+            (0o640, ME, ME, Access::Refused),
+            (0o604, ME, ME, Access::Refused),
+            (0o620, ME, ME, Access::Refused),
+            // A container's secret given to the daemon's own user.
+            (0o444, ME, ME, Access::Refused),
+            (0o440, ME, ME, Access::Refused),
+            // systemd credentials, and Kubernetes secrets with an fsGroup.
+            (0o440, ROOT, ME, Access::Private),
+            (0o640, ROOT, ME, Access::Private),
+            (0o640, OTHER, ME, Access::Private),
+            // The default secret of Docker and of Kubernetes.
+            (0o444, ROOT, ME, Access::OpenToAll),
+            (0o644, ROOT, ME, Access::OpenToAll),
+            (0o644, OTHER, ME, Access::OpenToAll),
+            (0o600, ROOT, ROOT, Access::Private),
+            (0o440, ROOT, ROOT, Access::Private),
+            (0o644, ROOT, ROOT, Access::OpenToAll),
+            (0o644, OTHER, ROOT, Access::OpenToAll),
+        ] {
+            assert_eq!(
+                token_file_access(mode, owner, me),
+                access,
+                "mode {mode:o}, owner {owner}, daemon {me}"
+            );
+        }
     }
 }

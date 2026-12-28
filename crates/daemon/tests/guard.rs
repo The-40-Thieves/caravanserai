@@ -724,7 +724,7 @@ async fn a_push_whose_receipt_contradicts_one_seen_before_is_refused() {
         )
         .replace("\"none\"", "\"token\"");
     std::fs::write(dir.join("daemon.toml"), config).unwrap();
-    std::fs::write(dir.join("token"), "t").unwrap();
+    common::write_token(&dir.join("token"), "t");
     let store = Store::open(&dir.join("state/daemon.sqlite")).unwrap();
     store.record_pickup(&held).unwrap();
     let line = format!("refs/heads/work {SHA} refs/heads/work {ZERO}\n");
