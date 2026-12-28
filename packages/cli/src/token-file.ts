@@ -24,13 +24,13 @@ export interface TokenFile {
   folder: string;
 }
 
-/** What is at `path`, or undefined when there is nothing. `name` is for the error. */
-function look(path: string, name: string): Stats | undefined {
+/** What is at `path`, or undefined when there is nothing. An error names only the `folder`: the name of the file has the agent in it, and that could be a token, typed in the wrong place. */
+function look(path: string, folder: string): Stats | undefined {
   try {
     return lstatSync(path);
   } catch (e) {
     if (errorCode(e) === "ENOENT") return undefined;
-    throw new CliError(`${name} cannot be read (${errorCode(e) ?? reason(e)})`);
+    throw new CliError(`${folder} cannot be read (${errorCode(e) ?? reason(e)})`);
   }
 }
 
@@ -54,11 +54,11 @@ export function tokenFile(agent: string, given: string | undefined): TokenFile {
 }
 
 /** Whether there is anything at the path of `file`. */
-export const isThere = (file: TokenFile): boolean => look(file.path, file.name) !== undefined;
+export const isThere = (file: TokenFile): boolean => look(file.path, file.folder) !== undefined;
 
 /** The token in `file`, or undefined when there is no such file. */
 export function tokenIn(file: TokenFile): string | undefined {
-  const stat = look(file.path, file.name);
+  const stat = look(file.path, file.folder);
   if (!stat) return undefined;
   if (stat.isSymbolicLink()) throw new CliError(`${file.name} is a link. Give the real path with --token-file`);
   if (!stat.isFile()) throw new CliError(`${file.name} is not a file`);
@@ -101,7 +101,8 @@ function writeOnUnix(file: TokenFile, token: string, instead: TokenFile | undefi
     // There a folder can pass on a list of who else may read, which counts whatever the mode.
     if (process.platform === "darwin") ask(file, "/bin/chmod", "-N", file.path);
     const made = fstatSync(opened);
-    // A Windows drive under WSL is such a file system.
+    // A Windows drive under WSL is such a file system. Not so a Windows folder
+    // in Docker Desktop: it keeps the mode, which means nothing on Windows.
     if (made.mode & 0o077) throw failed(file, "its file system keeps no file modes, so other users could read it. Say another place with --token-file");
     // Root replaces the token of the user that the agent runs as.
     const owner = instead && lstatSync(instead.path);
@@ -169,19 +170,32 @@ const SHORT: Record<string, string> = { [SYSTEM]: "SY", [ADMINISTRATORS]: "BA", 
 const short = (sid: string): string => SHORT[sid] ?? (/^S-1-5-21-.*-500$/.test(sid) ? "LA" : sid);
 
 /**
+ * Whether the rights in `list`, as Windows writes them, let only the user
+ * `me`, the system and administrators in, and pass nothing on from the
+ * folder. The Administrator of this machine is LA there, and the one of a
+ * domain a whole SID, so `me` may have either form. But only one of them: the
+ * other would be another account.
+ */
+export function onlyFor(list: string, me: string): boolean {
+  // D, P for "nothing from the folder", and an entry for each account.
+  const entries = /^D:P(?:AI)?((?:\(A;(?:OICI)?;FA;;;[^;()]+\))+)$/.exec(list)?.[1] ?? "";
+  const who = [...entries.matchAll(/;([^;()]+)\)/g)].map((m) => m[1]!);
+  const mine = who.find((one) => one === me || one === short(me));
+  return mine !== undefined && who.every((one) => [mine, short(SYSTEM), short(ADMINISTRATORS)].includes(one));
+}
+
+/**
  * Let only the user `me`, the system and administrators open `path`, whatever
  * its folder allows, and read that back. `scratch` is a folder for the answer:
  * what icacls prints has the names of accounts in the language of the system,
  * and what it saves has their SIDs.
  */
 function closeToOthers(file: TokenFile, path: string, scratch: string, me: string, rights: string): void {
-  const allowed = [me, SYSTEM, ADMINISTRATORS];
-  ask(file, ofWindows("icacls.exe"), path, "/inheritance:r", "/grant:r", ...allowed.map((sid) => `*${sid}:${rights}`));
+  ask(file, ofWindows("icacls.exe"), path, "/inheritance:r", "/grant:r", ...[me, SYSTEM, ADMINISTRATORS].map((sid) => `*${sid}:${rights}`));
   const saved = join(scratch, "rights");
   ask(file, ofWindows("icacls.exe"), path, "/save", saved);
-  // The name of the file, and then its list: D, P for "nothing from the folder", and an entry for each account.
-  const list = /^D:P(?:AI)?((?:\(A;(?:OICI)?;FA;;;[^;()]+\))+)$/.exec(readFileSync(saved, "utf16le").trimEnd().split(/\r?\n/).at(-1)!)?.[1];
+  // The name of the file, and then its list.
+  const list = readFileSync(saved, "utf16le").trimEnd().split(/\r?\n/).at(-1)!;
   rmSync(saved);
-  const who = [...(list ?? "").matchAll(/;([^;()]+)\)/g)].map((m) => m[1]!);
-  if (!who.includes(short(me)) || !who.every((one) => one === me || allowed.map(short).includes(one))) throw failed(file, "Windows does not say that it is closed to other users");
+  if (!onlyFor(list, me)) throw failed(file, "Windows does not say that it is closed to other users");
 }

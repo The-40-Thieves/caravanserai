@@ -56,6 +56,14 @@ function expectLines(refused: Result, lines: number) {
   for (const line of said) expect(line).toStartWith("caravanserai: ");
 }
 
+/** Run a command line as the user's shell does. */
+async function inShell(line: string): Promise<{ out: string; err: string }> {
+  const shell = process.platform === "win32" ? ["powershell", "-NoProfile", "-NonInteractive", "-Command"] : ["sh", "-c"];
+  const child = Bun.spawn([...shell, line], { stdin: "ignore", stdout: "pipe", stderr: "pipe", env: { ...process.env, HOME: home(), USERPROFILE: home() } });
+  const [out, err] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
+  return { out: out.replaceAll("\r", ""), err };
+}
+
 /** Call one tool of a board as the holder of `token`. */
 async function call(origin: string, board: string, token: string, name: string, args: Record<string, unknown>) {
   const client = new Client({ name: "test", version: "1" });
@@ -398,7 +406,7 @@ describe.skipIf(!built)("init", () => {
     expect(refused.err).toContain("permanent");
     expect(readdirSync(dir).sort()).toEqual(["board.json", "boards", "server.json", "tokens.json"]);
     const again = shown(refused.err);
-    expect(again).toEqual(["init", dir, "--url", URL_GIVEN]);
+    expect(again).toEqual(["init", "--url", URL_GIVEN, dir]);
     const finished = await run(again);
     expect(finished).toMatchObject({ code: 0 });
     expect(ticket(finished.out).home).toStartWith(`${URL_GIVEN}/`);
@@ -419,11 +427,9 @@ describe.skipIf(!built)("init", () => {
     const root = scratch();
     const dir = join(root, "it's $HOME & `co` (1)");
     const printed = /run: (.+)$/m.exec((await run(["init", dir])).err)![1]!.replace("https://<host>", URL_GIVEN);
-    const shell = process.platform === "win32" ? ["powershell", "-NoProfile", "-NonInteractive", "-Command"] : ["sh", "-c"];
-    const child = Bun.spawn([...shell, printed], { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
-    const [out, err] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
-    expect(ticket(out.replaceAll("\r", "")).home, err).toStartWith(URL_GIVEN);
-    expect((await run(["ticket", dir])).out).toBe(out.replaceAll("\r", ""));
+    const { out, err } = await inShell(printed);
+    expect(ticket(out).home, err).toStartWith(URL_GIVEN);
+    expect((await run(["ticket", dir])).out).toBe(out);
   });
 
   test("prints commands that work as they are, also for a path with a space", async () => {
@@ -434,7 +440,7 @@ describe.skipIf(!built)("init", () => {
     const made = await run(nowhere);
     expect(made).toMatchObject({ code: 0 });
     const [finish, next] = made.err.split("\n").filter((line) => line.includes("run:")).map(shown);
-    expect(finish).toEqual(["init", dir, "--url", "https://<host>"]);
+    expect(finish).toEqual(["init", "--url", "https://<host>", dir]);
     expect(next).toEqual(["serve", dir]);
     expect(shown((await run(["ticket", dir])).err)).toEqual(finish!);
     const finished = await run(finish!.map((arg) => arg.replace("https://<host>", URL_GIVEN)));
@@ -589,6 +595,22 @@ describe.skipIf(!built)("serve", () => {
     });
     const server = await starting!;
     expect((await call(server.origin, board, ALICE, "inbox", { board })).isError ?? false).toBe(false);
+  });
+
+  // Windows has no signal to send another process.
+  test.skipIf(process.platform === "win32")("stops at one signal while it waits for such a command, and does not start", async () => {
+    const dir = scratch();
+    await run(["init", dir, "--url", URL_GIVEN]);
+    const asked = performance.now();
+    await (await serve(dir)).end();
+    // Well past the start of the wait, and well before it is over.
+    const stopAfter = Math.min(6_000, Math.max(2_000, 3 * (performance.now() - asked)));
+    await editing(setupPaths(dir), async () => {
+      const began = performance.now();
+      const stopped = await run(["serve", dir, "--port", "0"], { stopAfter });
+      expect(stopped).toEqual({ code: 0, out: "", err: "caravanserai: stopped\n" });
+      expect(performance.now() - began - stopAfter).toBeLessThan(2_000);
+    });
   });
 
   test("warns about an address other machines can reach", async () => {
@@ -961,13 +983,16 @@ describe.skipIf(!built)("agent add", () => {
     if (process.platform === "win32") return;
     for (const [i, umask] of [0, 0o777].entries()) {
       const agent = `carol${i}`;
+      const lock = join(dir, "boards", "edit.lock");
       rmSync(join(home(), ".config"), { recursive: true });
+      // This command makes the lock again.
+      rmSync(lock);
       const added = await run(["agent", "add", agent, dir], { umask });
       expect(added.code, added.err).toBe(0);
       expectPrivate(tokenFile(agent));
       for (const made of [join(home(), ".config"), join(home(), ".config", "caravanserai")]) expect(statSync(made).mode & 0o777).toBe(0o700);
       // The next command has to open the lock.
-      expect(statSync(join(dir, "boards", "edit.lock")).mode & 0o777).toBe(0o600);
+      expect(statSync(lock).mode & 0o777).toBe(0o600);
     }
   });
 
@@ -976,8 +1001,9 @@ describe.skipIf(!built)("agent add", () => {
     await run(["init", dir]);
     const before = both(dir);
     const folder = scratch();
-    // On Windows: who the user is, and then to close and to read back the folder, and the file.
-    const failures = process.platform === "win32" ? [1, 2, 3, 4, 5].map((n) => `spawn ${n}`) : ["modes 1", ...(process.platform === "darwin" ? ["spawn 1"] : [])];
+    openToAll(folder);
+    // On Windows: who the user is, and then to close and to read back the folder, and the file. What closes one can also say that it did, and not have.
+    const failures = process.platform === "win32" ? [...[1, 2, 3, 4, 5].map((n) => `spawn ${n}`), "skip 2", "skip 4"] : ["modes 1", ...(process.platform === "darwin" ? ["spawn 1"] : [])];
     for (const failing of failures) {
       const refused = await run(["agent", "add", "carol", dir, "--token-file", join(folder, "carol.token")], { failing });
       expectLines(refused, 1);
@@ -1077,11 +1103,33 @@ describe.skipIf(!built)("agent add", () => {
     await run(["init", dir]);
     await run(["agent", "add", "alice", dir]);
     const before = both(dir);
-    const refused = await run(["agent", "add", "alice", dir, "--token-file", join(scratch(), "second.token")]);
+    const path = join(scratch(), "second.token");
+    const refused = await run(["agent", "add", "alice", dir, "--token-file", path]);
     expectLines(refused, 1);
     expect(refused.err).toContain("alice already has a token");
+    expect(refused.err).toContain("If the file with that token is not in the default place, name it with --token-file");
+    expect(refused.err).not.toContain(path);
     expect(shown(refused.err)).toEqual(["token", "rotate", "alice", dir]);
     expect(both(dir)).toEqual(before);
+  });
+
+  test("prints commands that work for an agent whose ID starts with a dash", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    // PowerShell takes such a word apart at the dot, unless it is quoted.
+    const agent = "-bob.x:y";
+    const path = join(scratch(), "bob.token");
+    const add = ["agent", "add", "--token-file", path, "--", agent, dir];
+    expect(await run(add)).toMatchObject({ code: 0, out: `${path}\n` });
+    const old = tokensOf(dir)[0]!.sha256;
+    const refused = await run(add);
+    expectLines(refused, 1);
+    // It is run as it is, and gets as far as the name of the file, which this ID cannot be.
+    expect((await inShell(/run: (.+)$/m.exec(refused.err)![1]!)).err).toContain("this agent ID cannot be a file name");
+    const [token, rotate, ...rest] = shown(refused.err);
+    expect(await run([token!, rotate!, "--token-file", path, ...rest])).toMatchObject({ code: 0, out: `${path}\n` });
+    expect(tokensOf(dir)).toMatchObject([{ agent }]);
+    expect(tokensOf(dir)[0]!.sha256).not.toBe(old);
   });
 
   test("takes the place of a token that has expired", async () => {
@@ -1328,6 +1376,7 @@ describe.skipIf(!built)("token rotate", () => {
     for (const secret of [old, token]) expect(rotated.err).not.toContain(secret);
     expect(rotated.err).toContain(`the old one, ${await idFor(old)}, is out of tokens.json`);
     expect(rotated.err).toContain(`no server was seen on ${dir}`);
+    expect(rotated.err).not.toContain("another file");
 
     writeFileSync(join(dir, "board.json"), '{"edges":[]}');
     const server = await serve(dir);
@@ -1349,7 +1398,7 @@ describe.skipIf(!built)("token rotate", () => {
     expect([await letIn(server.origin, board, old), await letIn(server.origin, board, token)]).toEqual([true, true]);
     await server.end();
     const revoke = shown(rotated.err);
-    expect(revoke).toEqual(["token", "revoke", "alice", dir, "--id", await idFor(old)]);
+    expect(revoke).toEqual(["token", "revoke", "--id", await idFor(old), "alice", dir]);
     expect(await run(revoke)).toMatchObject({ code: 0, out: "" });
     expect(tokensOf(dir)).toEqual([second!]);
   });
@@ -1375,7 +1424,7 @@ describe.skipIf(!built)("token rotate", () => {
     expect(kept.err).not.toMatch(/works until|\d{4}-\d\d-\d\dT/);
   });
 
-  test("makes the file when there is none, and leaves one with any other content", async () => {
+  test("makes the file when there is none and says who is locked out, and leaves one with any other content", async () => {
     const { dir, old } = await withAlice();
     const path = join(home(), "new.token");
     writeFileSync(path, "mine\n");
@@ -1389,9 +1438,41 @@ describe.skipIf(!built)("token rotate", () => {
     expect(existsSync(`${path}.new`)).toBe(false);
 
     rmSync(path);
-    expect(await run(["token", "rotate", "alice", dir, "--token-file", path])).toMatchObject({ code: 0, out: `${path}\n` });
+    const rotated = await run(["token", "rotate", "alice", dir, "--token-file", path]);
+    expect(rotated, rotated.err).toMatchObject({ code: 0, out: `${path}\n` });
     expect(tokensOf(dir)[0]!.sha256).toBe(await hashToken(tokenIn(path)));
     expectPrivate(path);
+    // The file with the old one is still where it was, and what it holds is dead.
+    expect(tokenIn(tokenFile("alice"))).toBe(old);
+    expect(rotated.err).toContain("the file that --token-file names was not there, so it is new. Programs that read the old token from another file are locked out now, and need the new one");
+    expect(rotated.err).not.toContain(path);
+
+    // With an overlap, or beside a server, that comes later.
+    rmSync(path);
+    const kept = await run(["token", "rotate", "alice", dir, "--token-file", path, "--keep-old", "1h"]);
+    expect(kept.err).toContain("are locked out when that one ends, and need the new one");
+    writeFileSync(join(dir, "tokens.json"), JSON.stringify(tokensOf(dir).slice(1)));
+    rmSync(path);
+    await serve(dir);
+    const beside = await run(["token", "rotate", "alice", dir, "--token-file", path]);
+    expect(beside.code).toBe(1);
+    expect(beside.err).toContain("are locked out once the server is restarted, and need the new one");
+  });
+
+  // Windows has no such mode, and root enters every folder.
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)("repeats no first argument that it does not know when the folder of the tokens cannot be entered, and nor does agent add", async () => {
+    const { dir } = await withAlice();
+    const folder = join(home(), ".config", "caravanserai");
+    chmodSync(folder, 0);
+    const [unknown, known, added] = [await run(["token", "rotate", "made-up-value", dir]), await run(["token", "rotate", "alice", dir]), await run(["agent", "add", "made-up-value", dir])];
+    chmodSync(folder, 0o700);
+    for (const refused of [unknown, known, added]) {
+      expectLines(refused, 1);
+      expect(refused.err).not.toContain("made-up-value");
+    }
+    // The list comes first.
+    expect(unknown.err).toContain("that agent has no token in");
+    for (const { err } of [known, added]) expect(err).toContain(`${folder} cannot be read (EACCES)`);
   });
 
   test("asks which token when several work, and repeats no ID that it does not know", async () => {

@@ -15,10 +15,13 @@ import { createSetup } from "../src/commands/init";
 import { isLoopback } from "../src/commands/serve";
 import { agentList, duration } from "../src/commands/values";
 import { addEdges, changeTokens, editing, editItems, replaceFile, serverState } from "../src/edit";
+import { COMMANDS } from "../src/main";
+import { commandLine } from "../src/output";
 import { startServer } from "../src/server";
 import { loadSetup, readPolicy, readTokens, setupPaths } from "../src/setup";
+import { onlyFor } from "../src/token-file";
 import { readWasm } from "../src/wasm";
-import { built, cleanUp, scratch } from "./run";
+import { built, cleanUp, scratch, shown } from "./run";
 
 setDefaultTimeout(60_000);
 afterEach(cleanUp);
@@ -109,6 +112,37 @@ describe("a command of two words", () => {
     expect(parse(commands[1]!, ["bob"])).toEqual({ positionals: ["bob"], options: {} });
     expect(parse(commands[1]!, ["--help"])).toBe("help");
   });
+});
+
+test("a command that a message prints is read as it was meant, also for an agent ID that starts with a dash", () => {
+  for (const [name, positionals, options] of [
+    ["token rotate", ["-bob", "/a b"], {}],
+    ["token rotate", ["--id", "/a"], { id: "0123abcd" }],
+    ["token revoke", ["-bob.x:y", "/a"], { id: "0123abcd" }],
+    ["agent add", ["-h", "/a"], {}],
+    ["agent add", ["bob", "/a"], {}],
+    ["init", ["/a"], { url: "https://a.example" }],
+  ] as [string, string[], Record<string, string>][]) {
+    const chosen = choose(COMMANDS, shown(`run: ${commandLine(name, positionals, options)}`));
+    if ("help" in chosen) throw new Error(`no command for ${name}`);
+    expect(chosen.command.name).toBe(name);
+    expect(parse(chosen.command, chosen.rest)).toEqual({ positionals, options });
+  }
+});
+
+test("a list of rights is good only when it names the user, in either form, and nobody else but the system and administrators", () => {
+  const list = (...who: string[]) => `D:PAI${who.map((one) => `(A;;FA;;;${one})`).join("")}`;
+  const [user, admin] = ["S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-500"];
+  // Windows writes LA for the Administrator of this machine, and the whole SID for the one of a domain.
+  for (const [me, name] of [[user, user], [admin, "LA"], [admin, admin]] as const) {
+    expect(onlyFor(list(name, "SY", "BA"), me), name).toBe(true);
+    for (const other of ["WD", "BU", "S-1-5-21-1-2-3-1002", "S-1-5-21-4-5-6-500", name === "LA" ? admin : "LA"]) expect(onlyFor(list(name, "SY", "BA", other), me), `${name} ${other}`).toBe(false);
+  }
+  expect(onlyFor(list("SY", "BA"), "S-1-5-18")).toBe(true);
+  expect(onlyFor(list("SY", "BA"), user)).toBe(false);
+  expect(onlyFor(list("LA", "SY", "BA"), user)).toBe(false);
+  // Open to what the folder passes on, or not a list of who may open it.
+  for (const bad of ["D:AI(A;ID;FA;;;SY)", list(user).replace("D:PAI", "D:AI"), list(user).replace("(A;", "(D;"), "D:P", ""]) expect(onlyFor(bad, user), bad).toBe(false);
 });
 
 test("a time is a whole number of minutes, hours or days, and a list is agent IDs with commas between", () => {
@@ -313,6 +347,17 @@ describe.skipIf(!built)("a set-up", () => {
       await expect(fetch(home)).rejects.toThrow();
       expect(readdirSync(join(dir, "boards")).filter((f) => f.endsWith("-journal"))).toEqual([]);
     }
+  });
+
+  test("is not served when it was told to stop before it listens, and lets the directory go", async () => {
+    const dir = scratch();
+    await createSetup(dir, "https://a.example", readWasm());
+    // Were it to listen first, it would say that this port is taken.
+    const taken = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+    const start = startServer({ ...loadSetup(dir), wasm: readWasm(), hostname: "127.0.0.1", port: taken.port!, log: () => {}, signal: AbortSignal.abort() });
+    await expect(start).rejects.toMatchObject({ name: "AbortError" });
+    await taken.stop(true);
+    expect(serverState(join(dir, "boards"))).toBe("unseen");
   });
 
   test("is served to the last answer: a request that is still coming in when the server stops gets one", async () => {

@@ -26,6 +26,8 @@ interface RunOptions {
   failing?: string;
   /** The umask it runs under. Not on Windows. */
   umask?: number;
+  /** Send it SIGINT after so many milliseconds. Not on Windows. */
+  stopAfter?: number;
 }
 
 let homeDir: string | undefined;
@@ -45,6 +47,7 @@ const spawn = (args: string[], { cwd, failing, umask }: RunOptions = {}) =>
 export async function run(args: string[], options?: RunOptions): Promise<Result> {
   const child = spawn(args, options);
   const timer = setTimeout(() => child.kill(), START_MS);
+  if (options?.stopAfter !== undefined) setTimeout(() => child.kill("SIGINT"), options.stopAfter);
   const [code, out, err] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
   clearTimeout(timer);
   return { code, out, err };

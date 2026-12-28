@@ -197,7 +197,7 @@ async function giveAddress({ paths, config, tokens }: Setup, url: string, wasm: 
     throw new CliError([
       `cannot give the board in ${paths.root} its address: ${reason(e)}${signed ? "" : ". Nothing was signed"}`,
       // Before that, it is the reason that has to go first: the same command may only fail again.
-      ...(signing && signed ? [`it is already signed for ${url} all the same, and that is permanent. To finish, run: ${commandLine("init", paths.root, "--url", url)}`] : []),
+      ...(signing && signed ? [`it is already signed for ${url} all the same, and that is permanent. To finish, run: ${commandLine("init", [paths.root], { url })}`] : []),
     ]);
   } finally {
     await host?.close();
@@ -233,7 +233,7 @@ it one.`,
     const there = present(paths);
     if (there.length === 4 && loadSettings(paths).url === undefined) {
       if (url === undefined) {
-        throw new CliError(`${paths.root} already has a board. It has no public address yet. To give it one, run: ${commandLine("init", paths.root, "--url", "https://<host>")}`);
+        throw new CliError(`${paths.root} already has a board. It has no public address yet. To give it one, run: ${commandLine("init", [paths.root], { url: "https://<host>" })}`);
       }
       // For its errors. What counts is read again, once no other command changes it.
       loadSetup(paths.root);
@@ -249,10 +249,10 @@ it one.`,
     if (ticket !== undefined) result(ticket);
     else {
       say("it has no public address, so it has no ticket yet. The first address it is given is permanent");
-      say(`to give it one, run: ${commandLine("init", paths.root, "--url", "https://<host>")}`);
+      say(`to give it one, run: ${commandLine("init", [paths.root], { url: "https://<host>" })}`);
     }
     if (process.platform === "win32") say(`${paths.boards} holds the board's key, and has the permissions of the directory it is in. Keep it where only you can read`);
-    say(`next, say in board.json who may do what, and let each agent in with: ${commandLine("agent add", "<agent>", paths.root)}`);
-    say(`then run: ${commandLine("serve", paths.root)}`);
+    say(`next, say in board.json who may do what, and let each agent in with: ${commandLine("agent add", ["<agent>", paths.root])}`);
+    say(`then run: ${commandLine("serve", [paths.root])}`);
   },
 };

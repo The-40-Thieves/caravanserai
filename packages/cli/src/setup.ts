@@ -66,7 +66,7 @@ function requireParts(paths: SetupPaths): void {
       const code = errorCode(e);
       if (code !== "ENOENT") throw new CliError(`${paths.root} cannot be read (${code ?? reason(e)})`);
     }
-    throw new CliError(`there is no board in ${paths.root}. Make one with: ${commandLine("init", paths.root)}`);
+    throw new CliError(`there is no board in ${paths.root}. Make one with: ${commandLine("init", [paths.root])}`);
   }
 }
 

@@ -9,10 +9,14 @@
 //                       when there was none
 //   before the move     the new token works, and is in <file>.new
 //
-// The next run names what is left. A revoke changes the list alone, in one
-// step: killed before it, nothing has changed. Killed after it, only the
-// output is missing, and the next run finds no token and says what a server
-// that runs still takes.
+// The next run names either file. It does not name what a kill leaves while
+// one is being made: on Windows a folder <file>.<random ID>, or for a rotation
+// <file>.new.<random ID>, and on any system tokens.json.<random ID>.new. None
+// of them holds a token that works, and none gets in the way.
+//
+// A revoke changes the list alone, in one step: killed before it, nothing has
+// changed. Killed after it, only the output is missing, and the next run finds
+// no token and says what a server that runs still takes.
 
 import { dirname } from "node:path";
 import { hashToken, type StaticToken } from "@caravanserai/standalone";
@@ -49,7 +53,7 @@ function entriesOf(paths: SetupPaths, tokens: readonly StaticToken[], agent: str
 function entryToReplace(paths: SetupPaths, tokens: readonly StaticToken[], agent: string, id: string | undefined): StaticToken {
   const working = entriesOf(paths, tokens, agent, id).filter((entry) => !ended(entry));
   const [entry] = working;
-  if (!entry) throw new CliError(`${agent} has no ${id === undefined ? "token" : "token with that ID"} that still works. To give it one, run: ${commandLine("agent add", agent, paths.root)}`);
+  if (!entry) throw new CliError(`${agent} has no ${id === undefined ? "token" : "token with that ID"} that still works. To give it one, run: ${commandLine("agent add", [agent, paths.root])}`);
   if (working.length > 1) throw new CliError(`${agent} has ${working.length} tokens that work: ${ids(working)}. Say which one to replace with --id`);
   return entry;
 }
@@ -99,9 +103,11 @@ may still take it.`,
 
     await editing(paths, async () => {
       const tokens = readTokens(paths);
+      // Before any file, whose name has the agent in it: a token may have been given there.
+      entriesOf(paths, tokens.value, agent, undefined);
       const file = tokenFile(agent, options["token-file"]);
       const next: TokenFile = { ...file, path: `${file.path}.new`, name: options["token-file"] === undefined ? `${file.path}.new` : `${file.name}, with .new after its name,` };
-      // Before anything else: what a kill has left also gets in the way of the checks below.
+      // Before the rest: what a kill has left also gets in the way of the checks below.
       await refuseLeft(paths, tokens.value, file, next);
       const old = entryToReplace(paths, tokens.value, agent, id);
       if (old.expires_at !== undefined && options["expires-in"] === undefined) {
@@ -143,8 +149,12 @@ may still take it.`,
       const note = serverNote(state, paths.root, "it takes the old token and refuses the new one, and so every program that reads the file");
       if (until === undefined) say(`the old one, ${idOf(old.sha256)}, is out of tokens.json`);
       // A server that runs has read no end, so there is no time to name.
-      else if (note === undefined) say(`the old one, ${idOf(old.sha256)}, works until ${new Date(until).toISOString()}. To end it now, run: ${commandLine("token revoke", agent, paths.root, "--id", idOf(old.sha256))}`);
+      else if (note === undefined) say(`the old one, ${idOf(old.sha256)}, works until ${new Date(until).toISOString()}. To end it now, run: ${commandLine("token revoke", [agent, paths.root], { id: idOf(old.sha256) })}`);
       else say(`the old one, ${idOf(old.sha256)}, has an end in tokens.json, which a server knows once it is restarted`);
+      if (held === undefined) {
+        const when = until !== undefined ? "when that one ends" : note !== undefined ? "once the server is restarted" : "now";
+        say(`${file.name} was not there, so it is new. Programs that read the old token from another file are locked out ${when}, and need the new one`);
+      }
       if (note !== undefined && until === undefined) failed.push(note);
       else say(note ?? unseenNote(paths.root));
       if (failed.length > 0) throw new CliError(failed);

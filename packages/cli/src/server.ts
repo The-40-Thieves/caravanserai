@@ -24,6 +24,8 @@ export interface ServerOptions extends Setup {
   port: number;
   /** Gets each warning and each failure the server handles on its own, as one line. */
   log: (line: string) => void;
+  /** When it is aborted before the server listens, the start throws its reason. */
+  signal?: AbortSignal;
 }
 
 export interface Running {
@@ -43,7 +45,7 @@ function checkNoAddress(setup: Setup): void {
     throw new CliError(
       origin === undefined
         ? `the home record of board ${board} names ${record.home}, a home this command does not serve`
-        : `${setup.paths.settings} has no url, but board ${board} is signed for ${origin}. Finish with: ${commandLine("init", setup.paths.root, "--url", origin)}`,
+        : `${setup.paths.settings} has no url, but board ${board} is signed for ${origin}. Finish with: ${commandLine("init", [setup.paths.root], { url: origin })}`,
     );
   }
 }
@@ -131,6 +133,7 @@ export async function startServer(options: ServerOptions): Promise<Running> {
     /** The requests that have no answer yet. */
     const running = new Set<Promise<unknown>>();
 
+    options.signal?.throwIfAborted();
     let server: Bun.Server<WakeData>;
     try {
       server = Bun.serve<WakeData>({

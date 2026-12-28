@@ -28,11 +28,12 @@ export function errorCode(e: unknown): string | undefined {
 /**
  * `arg` as one word of a command line, just as it is. On Windows that is for
  * PowerShell, where a double-quoted `$` or backtick still means something.
- * What has neither gets double quotes, which cmd takes too.
+ * What has neither gets double quotes, which cmd takes too. PowerShell also
+ * takes a word that starts with a dash apart at a dot or a colon.
  */
 export function quote(arg: string): string {
   if (process.platform !== "win32") return /^[\w.:/+-]+$/.test(arg) ? arg : `'${arg.replaceAll("'", "'\\''")}'`;
-  if (/^[\w.:\\/+~-]+$/.test(arg)) return arg;
+  if (/^(?!-.*[.:])[\w.:\\/+~-]+$/.test(arg)) return arg;
   // PowerShell takes the curly quotes for the straight ones.
   return /[$`"\u201c-\u201e]/.test(arg) ? `'${arg.replace(/['\u2018-\u201b]/g, "$&$&")}'` : `"${arg}"`;
 }
@@ -40,9 +41,10 @@ export function quote(arg: string): string {
 /** What starts this command: its name where a package manager put it, or Bun and the source file in a clone, which puts nothing on the PATH. */
 export const PROGRAM = /[\\/]node_modules[\\/]/.test(import.meta.dir) ? "caravanserai" : `bun ${quote(join(import.meta.dir, "main.ts"))}`;
 
-/** The command `name` with its arguments, for the user to run, which a shell takes as it is. */
-export function commandLine(name: string, ...args: string[]): string {
-  return [PROGRAM, name, ...args.map(quote)].join(" ");
+/** The command `name` with its arguments, for the user to run, which a shell takes as it is. The options go first: after `--`, which an agent ID that starts with a dash needs, there are none. */
+export function commandLine(name: string, positionals: readonly string[], options: Readonly<Record<string, string>> = {}): string {
+  const given = Object.entries(options).flatMap(([option, value]) => [`--${option}`, quote(value)]);
+  return [PROGRAM, name, ...given, ...(positionals.some((arg) => arg.startsWith("-")) ? ["--"] : []), ...positionals.map(quote)].join(" ");
 }
 
 /** A failure the command explains itself, one line for each thing that is wrong. */

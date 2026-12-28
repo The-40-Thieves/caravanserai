@@ -53,9 +53,9 @@ export const agentAdd: Command = {
   least: 1,
   most: 2,
   summary: "Let an agent in: make its token, and its rows in the policy",
-  about: `Prints the path of a new file with the agent's token. Only you can open the
-file. tokens.json gets the token's hash. "dir" is the current directory by
-default.
+  about: `Prints the path of a new file with the agent's token. On this system only you
+can open it. tokens.json gets the token's hash. "dir" is the current directory
+by default.
 
 An agent that board.json does not name yet may claim cards, and nothing else.
 It can then read the title and body of every card it may claim. If it has a
@@ -97,8 +97,8 @@ A server that is running has to be restarted.`,
       const working = tokens.value.filter((entry) => entry.agent === agent && !ended(entry));
       const covering = working.find((entry) => entry.boards === undefined || entry.boards.some((board) => boards.includes(board)));
       if (covering) {
-        const which = working.length > 1 ? ["--id", idOf(covering.sha256)] : [];
-        throw new CliError(`${agent} already has a token for ${covering.boards === undefined ? "every board" : `board ${covering.boards.join(", ")}`}. To replace it, run: ${commandLine("token rotate", agent, paths.root, ...which)}`);
+        const which = working.length > 1 ? { id: idOf(covering.sha256) } : undefined;
+        throw new CliError(`${agent} already has a token for ${covering.boards === undefined ? "every board" : `board ${covering.boards.join(", ")}`}. If the file with that token is not in the default place, name it with --token-file. To replace the token, run: ${commandLine("token rotate", [agent, paths.root], which)}`);
       }
       const { edges } = policy.value;
       const wanted = [
@@ -173,6 +173,6 @@ started.`,
     for (const agent of named) {
       if (agent !== "*" && agent !== "@board" && !tokens.some((entry) => entry.agent === agent)) result([agent, "-", "-", "-"].join("\t"));
     }
-    if (tokens.length === 0) say(`nobody has a token yet. To let an agent in, run: ${commandLine("agent add", "<agent>", paths.root)}`);
+    if (tokens.length === 0) say(`nobody has a token yet. To let an agent in, run: ${commandLine("agent add", ["<agent>", paths.root])}`);
   },
 };

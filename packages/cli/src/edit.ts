@@ -66,8 +66,9 @@ function makeLock(path: string, boards: string): void {
  * Run `task` while no other command changes the setup and no server starts on
  * it. The lock is SQLite's, on a file nothing is ever written to: the system
  * drops it when the process ends, however it ends, so none is ever left over.
+ * The wait for it ends when `signal` does, with its reason.
  */
-export async function editing<T>(paths: SetupPaths, task: () => Promise<T>): Promise<T> {
+export async function editing<T>(paths: SetupPaths, task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
   // First, for the error of a directory that cannot be read.
   namesIn(paths.boards);
   const path = join(paths.boards, "edit.lock");
@@ -81,6 +82,7 @@ export async function editing<T>(paths: SetupPaths, task: () => Promise<T>): Pro
       // No second file beside it, also after a kill.
       db.run("PRAGMA journal_mode = MEMORY");
       for (const end = performance.now() + LOCK_MS; ; await Bun.sleep(50)) {
+        signal?.throwIfAborted();
         try {
           db.run("BEGIN IMMEDIATE");
           break;
@@ -89,6 +91,7 @@ export async function editing<T>(paths: SetupPaths, task: () => Promise<T>): Pro
         }
       }
     } catch (e) {
+      signal?.throwIfAborted();
       const code = errorCode(e) ?? reason(e);
       throw new CliError(code.startsWith("SQLITE_BUSY") ? `another command is changing ${paths.root}. Run this again when it is done` : `${path} cannot be used (${code})`);
     }
