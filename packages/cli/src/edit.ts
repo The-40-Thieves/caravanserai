@@ -109,9 +109,9 @@ export const unconfirmedNote = (why: string, until: string): string =>
 export const unseenNote = (root: string): string =>
   `no server was seen on ${root}. One in WSL, in a container or on another machine may not show here. It takes the change by itself, and its log says so. If it is of an older build, restart it`;
 
-/** What to say when the token list no longer has a change that was made a moment ago. */
-export const undoneNote = (tokens: string): string =>
-  `${tokens} was changed again since, and no longer says what this command wrote. An editor that saves an old copy does that. Look at the file, then run this again`;
+/** What to say when `file` no longer has a change that was made a moment ago, and what to do once the person has looked at it. */
+export const undoneNote = (file: string, then = "Look at the file, then run this again"): string =>
+  `${file} was changed again since, and no longer says what this command wrote. An editor that saves an old copy does that. ${then}`;
 
 /** Make `dir` and each directory above it that is missing, for its owner only whatever the umask. Puts each one it makes in `made`, the innermost first, also when a later one fails. */
 export function makeDirs(dir: string, made: string[]): void {
@@ -159,6 +159,15 @@ export function renameOver(from: string, to: string, check?: () => void): void {
   });
 }
 
+/** Remove a file that was to replace another one, if it is there. One that stays holds no secret, and nothing reads it. So this never fails: that would call a change that was made a failure. */
+function drop(path: string): void {
+  try {
+    rmSync(path, { force: true });
+  } catch {
+    // It stays.
+  }
+}
+
 /** Put `text` in place of what `file` was read from. When that cannot be done, or the file has changed since, it throws, and the file is as it was. */
 export function replaceFile(file: Read<unknown>, text: string): void {
   let next: string | undefined;
@@ -195,16 +204,12 @@ export function replaceFile(file: Read<unknown>, text: string): void {
     } catch (e) {
       // A network file system can say so of a rename that it made.
       if (readFileSync(target, "utf8") !== text) throw e;
+      // It is still there when another program wrote the same text.
+      drop(path);
     }
     syncDir(dirname(target));
   } catch (e) {
-    if (next !== undefined) {
-      try {
-        rmSync(next, { force: true });
-      } catch {
-        // It holds no secret, and nothing reads it.
-      }
-    }
+    if (next !== undefined) drop(next);
     if (e instanceof CliError) throw e;
     throw new CliError(`${file.path} cannot be replaced (${errorCode(e) ?? reason(e)}), so it is left as it is`);
   }

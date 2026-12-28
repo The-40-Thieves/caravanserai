@@ -2,7 +2,7 @@
 // owner can open, and nowhere else: tokens.json gets its hash. The file is
 // closed to others before the token is in it, or no token is written.
 
-import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, rmSync, type Stats, writeFileSync } from "node:fs";
+import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, rmSync, statSync, type Stats, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve, toNamespacedPath } from "node:path";
 import { makeDirs, syncDir } from "./edit";
@@ -37,8 +37,15 @@ function look(path: string, folder: string): Stats | undefined {
   }
 }
 
-/** Where the token of `agent` goes: the file `given` on the command line, or the one that docs/connect.mdx names. Throws when its folder will not do. */
-export function tokenFile(agent: string, given: string | undefined): TokenFile {
+/** Whether both paths lead to one folder, however they are written: through a link, or in capitals where those are the same. */
+function sameFolder(a: string, b: string): boolean {
+  const [one, other] = [statSync(a, { bigint: true }), statSync(b, { bigint: true })];
+  // Some file systems number nothing.
+  return resolve(a) === resolve(b) || (one.ino !== 0n && one.ino === other.ino && one.dev === other.dev);
+}
+
+/** Where the token of `agent` goes: the file `given` on the command line, or the one that docs/connect.mdx names. Throws when its folder will not do, such as `boards`, where the server removes files. */
+export function tokenFile(agent: string, given: string | undefined, boards: string): TokenFile {
   let file: TokenFile;
   if (given !== undefined) file = { path: resolve(given), name: "the file that --token-file names", folder: "the folder of the file that --token-file names" };
   else {
@@ -53,6 +60,8 @@ export function tokenFile(agent: string, given: string | undefined): TokenFile {
   if (!folder && given !== undefined) throw new CliError(`${file.folder} does not exist`);
   // Such as a config folder kept in a repository.
   if (folder?.isSymbolicLink()) throw new CliError(`${file.folder} is a link, so the token could end up in another place. Give the real path with --token-file`);
+  // Also a name that nothing there has now: a later version may take it.
+  if (folder && sameFolder(dirname(file.path), boards)) throw new CliError(`${file.folder} is where the boards are, and the server and the commands remove files there. Say another place with --token-file`);
   return file;
 }
 

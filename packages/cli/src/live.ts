@@ -66,6 +66,8 @@ class State {
   /** What the next look judges: what the read saw, or that it is over its limit, for as long as it is. */
   seen: Seen | undefined;
   #last: Seen;
+  /** Whether a look has judged that the read under way is over its limit. */
+  #judged = false;
   #timer: ReturnType<typeof setTimeout> | undefined;
   /** What is wrong with the file, until it is right again. */
   #error: { seen: Seen; line: string; at: number } | undefined;
@@ -87,19 +89,22 @@ class State {
   begin(read: (path: string) => Promise<Uint8Array>, limit: number, ready: () => void): void {
     if (this.reading || this.seen !== undefined) return;
     this.reading = true;
+    this.#judged = false;
     const { path } = this.file;
     let late = false;
     this.#timer = setTimeout(() => {
       late = true;
-      this.seen = `${path} cannot be read within ${limit / 1_000} seconds`;
+      // The next look says so: this has lasted, so it needs no second one.
+      this.#last = this.seen = `${path} cannot be read within ${limit / 1_000} seconds`;
       ready();
     }, limit);
     const ended = (seen: Seen) => {
       clearTimeout(this.#timer);
       this.reading = false;
       this.ended = performance.now();
-      // What a late read saw is old. The next look reads the file again.
-      this.seen = late ? undefined : seen;
+      // What a late read saw is old, and is never judged. That it was late is, once.
+      if (!late) this.seen = seen;
+      else if (this.#judged) this.seen = undefined;
       ready();
     };
     read(path).then(ended, (e: unknown) => ended(unreadable(path, e).message));
@@ -114,7 +119,8 @@ class State {
   judge(): void {
     const now = this.seen;
     if (now === undefined) return;
-    if (!this.reading) this.seen = undefined;
+    if (this.reading) this.#judged = true;
+    else this.seen = undefined;
     if (!same(now, this.#last)) {
       this.#last = now;
       return;

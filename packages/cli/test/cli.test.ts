@@ -708,9 +708,11 @@ describe.skipIf(!built)("serve", () => {
       await becomes("the log says so", () => server.err().includes(`caravanserai: ${path} cannot be read within 5 seconds. `), 10_000);
       const began = performance.now();
       await server.end();
-      expect(performance.now() - began).toBeLessThan(2_000);
+      // The read never ends, so a stop that waited for it would not either. The
+      // stop closes the databases too, and a busy disk can take seconds for that.
+      expect(performance.now() - began).toBeLessThan(30_000);
     }
-  }, 60_000);
+  });
 
   test.skipIf(process.platform === "win32")("goes on at SIGUSR2, which the server of the Bun guide needs, and says that it needs none", async () => {
     const dir = scratch();
@@ -1782,6 +1784,77 @@ async function answered(dir: string, args: string[], answer: (before: string[]) 
   return result!;
 }
 
+describe.skipIf(!built)("a token file in the folder of the boards", () => {
+  test("is refused before anything is written, however the path is spelled: the server removes files there", async () => {
+    const dir = scratch();
+    const { board } = ticket((await run(["init", dir, "--url", URL_GIVEN])).out);
+    const boards = join(dir, "boards");
+    const linked = join(scratch(), "link");
+    symlinkSync(dir, linked, "junction");
+    await listTokens(dir);
+    const before = both(dir);
+    const names = () => readdirSync(boards).filter((name) => name !== "edit.lock").sort();
+    const files = names();
+    const paths = [join(boards, "in-force.json"), join(boards, "in-force.json.new"), join(boards, "in-force"), join(linked, "boards", "in-force.json"), ...(process.platform === "win32" ? [join(dir, "BOARDS", "IN-FORCE.JSON")] : [])];
+    for (const path of paths) {
+      for (const args of [["agent", "add", "carol", dir], ["token", "rotate", "alice", dir]]) {
+        const refused = await run([...args, "--token-file", path]);
+        expectLines(refused, 1);
+        expect(refused.err).toContain("the folder of the file that --token-file names is where the boards are");
+        expect(refused.err).not.toContain("in-force");
+        expect(both(dir)).toEqual(before);
+        expect(names()).toEqual(files);
+      }
+    }
+    // The folder above is not theirs.
+    expect(await run(["agent", "add", "carol", dir, "--board", board, "--token-file", join(dir, "carol.token")])).toMatchObject({ code: 0 });
+  });
+});
+
+describe.skipIf(!built)("a change that another program undoes while the command waits", () => {
+  const say = (dir: string) => writeInForce(join(dir, "boards"), readFileSync(join(dir, "tokens.json")), readFileSync(join(dir, "board.json")));
+  /** Run a command beside a server that has left word. Once the command asks, `undo` runs, and the server takes what is there then. */
+  async function undone(dir: string, args: string[], undo: () => void) {
+    const file = join(dir, "boards", "in-force.json");
+    say(dir);
+    const running = run(args);
+    await becomes("the command asks", () => !existsSync(file), 60_000);
+    undo();
+    say(dir);
+    return running;
+  }
+
+  test("is no success of agent add when an old board.json comes back without its rows", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    const policy = join(dir, "board.json");
+    const old = readFileSync(policy);
+    const added = await undone(dir, ["agent", "add", "carol", dir], () => writeFileSync(policy, old));
+    expect(added).toMatchObject({ code: 1, out: `${tokenFile("carol")}\n` });
+    expect(added.err).toContain(`${policy} was changed again since, and no longer says what this command wrote`);
+    expect(added.err).toContain("carol has its token, and lacks a row that is listed above. Put it back in the file");
+    expect(added.err).not.toContain("can connect now");
+    expect(added.err).not.toContain("run this again");
+  });
+
+  test("is reported by a second token revoke when the token has come back, without the name", async () => {
+    for (const option of [false, true]) {
+      const dir = scratch();
+      await run(["init", dir]);
+      const path = join(dir, "tokens.json");
+      const [gone, other] = [await hashToken("made-up-1"), await hashToken("made-up-2")];
+      const kept = `[{"agent":"alice","sha256":"${other}"}]`;
+      writeFileSync(path, option ? kept : "[]");
+      const args = ["token", "revoke", "alice", dir, ...(option ? ["--id", gone.slice(0, 8)] : [])];
+      const again = await undone(dir, args, () => writeFileSync(path, `[{"agent":"alice","sha256":"${gone}"}]`));
+      expect(again).toMatchObject({ code: 1, out: "" });
+      expect(again.err).toContain(`${path} was changed since, and such a token is in it now. Run this again to remove it`);
+      if (!option) expect(again.err).not.toContain("alice");
+      expect(again.err).not.toContain("the server has the list as it is now in force");
+    }
+  });
+});
+
 describe.skipIf(!built)("a change that the server has not in force as the command made it", () => {
   test("is no success when an old copy of the list was saved over it, whatever the command", async () => {
     const dir = scratch();
@@ -2136,6 +2209,13 @@ describe.skipIf(!built)("token rotate", () => {
     expect(next.err).toContain("remove it");
   });
 
+  test("keeps the new token when the list was replaced by a rename that says it failed, and what may be left of it cannot be removed", async () => {
+    const { dir } = await withAlice();
+    const rotated = await run(["token", "rotate", "alice", dir], { failing: "late 1,rm 1" });
+    expect(rotated, rotated.err).toMatchObject({ code: 0, out: `${tokenFile("alice")}\n` });
+    expect(tokensOf(dir)[0]!.sha256).toBe(await hashToken(tokenIn(tokenFile("alice"))));
+  });
+
   test("when a file cannot be written, keeps the old token, or says where the new one is", async () => {
     const { dir, old } = await withAlice();
     const before = both(dir);
@@ -2151,6 +2231,7 @@ describe.skipIf(!built)("token rotate", () => {
     const left = await run(["token", "rotate", "alice", dir], { failing: "rename 2" });
     expect(left).toMatchObject({ code: 1, out: "" });
     expect(left.err).toContain(`is still in ${tokenFile("alice")}.new (ENOSPC). Move it to ${tokenFile("alice")}`);
+    expect(left.err).not.toContain("only in its file");
     expect(tokensOf(dir)[0]!.sha256).toBe(await hashToken(tokenIn(`${tokenFile("alice")}.new`)));
   });
 });

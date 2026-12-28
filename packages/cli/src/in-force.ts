@@ -10,12 +10,13 @@
 // back. The command would then call a token dead that another server still takes.
 
 import { createHash } from "node:crypto";
-import { closeSync, constants, fchmodSync, fchownSync, fstatSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fchmodSync, fchownSync, openSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { open, readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
-import type { StaticToken } from "@caravanserai/standalone";
+import { type EdgeRule, loadConfig, loadTokens, type StaticToken } from "@caravanserai/standalone";
 import { insist, type ServerState, serverState } from "./edit";
-import { CliError, errorCode, reason, say } from "./output";
-import { type Read, readTokens, type SetupPaths } from "./setup";
+import { errorCode, reason, say } from "./output";
+import { loadBytes, type SetupPaths } from "./setup";
 
 /** How long a command waits for a server that it knows of. */
 const WAIT_MS = 10_000;
@@ -24,6 +25,8 @@ const BACK_MS = 3_000;
 /** When it says that it waits. */
 const SAY_MS = 2_000;
 const POLL_MS = 100;
+/** How much longer a look may take that is under way at the end of the wait, or begins after it. */
+const READ_MS = 1_000;
 
 const fileIn = (boards: string): string => join(boards, "in-force.json");
 const sha256 = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
@@ -99,18 +102,18 @@ export function askServer({ boards }: SetupPaths): Asked {
 const openToOthers = (mode: number): boolean => process.platform !== "win32" && (mode & 0o022) !== 0;
 
 /** What the server says, or undefined while it says nothing that can be believed. */
-function readInForce(boards: string): { tokens: string; policy: string } | undefined {
+async function readInForce(boards: string): Promise<{ tokens: string; policy: string } | undefined> {
   try {
     // Windows does not know the flag.
-    const file = openSync(fileIn(boards), constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    const file = await open(fileIn(boards), constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
     let text: string;
     try {
-      const { uid, mode } = fstatSync(file);
+      const { uid, mode } = await file.stat();
       const isFile = (mode & constants.S_IFMT) === constants.S_IFREG;
-      if (!isFile || openToOthers(mode) || (process.platform !== "win32" && uid !== statSync(boards).uid)) return undefined;
-      text = readFileSync(file, "utf8");
+      if (!isFile || openToOthers(mode) || (process.platform !== "win32" && uid !== (await stat(boards)).uid)) return undefined;
+      text = await file.readFile("utf8");
     } finally {
-      closeSync(file);
+      await file.close();
     }
     const { v, tokens, policy } = JSON.parse(text) as Record<string, unknown>;
     return v === 1 && typeof tokens === "string" && typeof policy === "string" ? { tokens, policy } : undefined;
@@ -119,63 +122,80 @@ function readInForce(boards: string): { tokens: string; policy: string } | undef
   }
 }
 
-/** The token list as it is now, or undefined while it is not one. */
-function listNow(paths: SetupPaths): Read<StaticToken[]> | undefined {
+/** What the file at `path` says now, or undefined while it is not the one with this digest. */
+async function nowIn<T>(path: string, digest: string, loader: (text: string) => T): Promise<T | undefined> {
+  // The server says nothing of it, maybe because no read of it ends.
+  if (digest === "") return undefined;
   try {
-    return readTokens(paths);
-  } catch (e) {
-    if (e instanceof CliError) return undefined;
-    throw e;
+    const bytes = await readFile(path);
+    return sha256(bytes) === digest ? loadBytes(path, bytes, loader).value : undefined;
+  } catch {
+    return undefined;
   }
 }
 
-/** Whether the file at `path` now has this digest. */
-function has(path: string, digest: string): boolean {
-  try {
-    return sha256(readFileSync(path)) === digest;
-  } catch {
-    return false;
-  }
+/** What a command looks for in the files that a server has in force. */
+type Says<T> = (value: T) => boolean;
+
+/**
+ * What came of a change: no server was seen, one has it in force, one has a
+ * file in force that no longer says what the command wrote, or why nobody can
+ * tell.
+ */
+export type Outcome = "unseen" | "confirmed" | { undone: string } | { unconfirmed: string };
+
+/** Look once at what a server says. Returns undefined when that is nothing, and "other" when it is not of the files as they are now. */
+async function look(paths: SetupPaths, says: Says<StaticToken[]>, rows: Says<readonly EdgeRule[]> | undefined): Promise<Outcome | "other" | undefined> {
+  const said = await readInForce(paths.boards);
+  if (!said) return undefined;
+  // Read after the file. What the server took cannot go back to an older
+  // version, so if this is the text it names, it is in force now.
+  const tokens = await nowIn(paths.tokens, said.tokens, loadTokens);
+  if (!tokens) return "other";
+  if (!says(tokens)) return { undone: paths.tokens };
+  if (!rows) return "confirmed";
+  const policy = await nowIn(paths.policy, said.policy, loadConfig);
+  if (!policy) return "other";
+  return rows(policy.edges) ? "confirmed" : { undone: paths.policy };
 }
 
 /**
- * What came of a change: no server was seen, one has it in force, the list no
- * longer says what the command wrote, or why nobody can tell.
+ * Wait for what comes of a change. Not under `editing`, which would keep other
+ * commands waiting. `says` looks at the token list in force. With `rows`,
+ * board.json has to be in force as well, and that looks at its edges. The wait
+ * ends also when a read does not.
  */
-export type Outcome = "unseen" | "confirmed" | "undone" | { unconfirmed: string };
-
-/** Not under `editing`, which would keep other commands waiting. `says` looks at the token list as it is now. With `policyToo`, board.json has to be in force as well. */
-export async function outcomeOf(paths: SetupPaths, { seen, left, failed }: Asked, says: (list: readonly StaticToken[]) => boolean, policyToo = false): Promise<Outcome> {
+export async function outcomeOf(paths: SetupPaths, { seen, left, failed }: Asked, says: Says<StaticToken[]>, rows?: Says<readonly EdgeRule[]>): Promise<Outcome> {
   const { root, boards } = paths;
   if (failed !== undefined) return { unconfirmed: `${fileIn(boards)} cannot be removed (${failed}), so no server can be asked` };
   if (seen === "unseen" && !left) return "unseen";
   // Before anything in it is believed.
   if (openToOthers(statSync(boards).mode)) return { unconfirmed: `other users can write in ${boards}, so nothing there proves what a server does` };
 
+  const late = `within ${WAIT_MS / 1_000} seconds`;
   const began = performance.now();
   let back = false;
-  let told = false;
-  for (;;) {
-    const said = readInForce(boards);
-    if (said) {
-      back = true;
-      // Read after the file. What the server took cannot go back to an older
-      // version, so if this is the text it names, it is in force now.
-      const list = listNow(paths);
-      if (list && sha256(list.bytes) === said.tokens) {
-        if (!says(list.value)) return "undone";
-        if (!policyToo || has(paths.policy, said.policy)) return "confirmed";
-      }
+  const telling = setTimeout(() => say("waiting for the server to confirm it"), SAY_MS);
+  let ending: ReturnType<typeof setTimeout> | undefined;
+  try {
+    for (;;) {
+      // One after the other, so no more than one read ever hangs.
+      const over = new Promise<"hangs">((end) => {
+        // Counted from here: this may have stood still, as with Ctrl-Z, and the files are looked at once more after that.
+        ending = setTimeout(() => end("hangs"), Math.max(WAIT_MS - (performance.now() - began), 0) + READ_MS);
+      });
+      const found = await Promise.race([look(paths, says, rows), over]);
+      clearTimeout(ending);
+      if (found === "hangs") return { unconfirmed: `the files in ${root} cannot be read ${late}, so nobody can tell what a server has taken` };
+      if (found === "other") back = true;
+      else if (found !== undefined) return found;
+      if (performance.now() - began >= (seen === "unseen" && !back ? BACK_MS : WAIT_MS)) break;
+      await Bun.sleep(POLL_MS);
     }
-    const waited = performance.now() - began;
-    if (waited >= (seen === "unseen" && !back ? BACK_MS : WAIT_MS)) break;
-    if (!told && waited >= SAY_MS) {
-      told = true;
-      say("waiting for the server to confirm it");
-    }
-    await Bun.sleep(POLL_MS);
+  } finally {
+    clearTimeout(telling);
+    clearTimeout(ending);
   }
-  const late = `within ${WAIT_MS / 1_000} seconds`;
   if (seen === "open") return { unconfirmed: `a server has ${root} open, and has not confirmed this ${late}` };
   if (seen !== "unseen") return { unconfirmed: `nobody can tell whether a server is running on ${root} (${seen.unknown}), and none has confirmed this ${late}` };
   return back ? { unconfirmed: `a server is running on ${root}, and has not taken this ${late}` } : "unseen";
