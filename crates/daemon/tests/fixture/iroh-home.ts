@@ -18,6 +18,9 @@
 // - three messages to bob of about 200,000 bytes each, more than one
 //   `answer` frame can carry (spec/v1.md section 12.5);
 // - the card T1, owned by bob, ready to claim (bob is notified of it).
+//
+// The policy lists bob's edges, for `whoami`, and throws when it is asked for
+// alice's.
 
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -39,11 +42,17 @@ const dir = mkdtempSync(join(tmpdir(), "cv-iroh-e2e-"));
 const args = JSON.parse(process.argv[2] ?? "") as Args;
 const peers = new Set(args.peers.map(([machine, agent]) => `${machine} ${agent}`));
 
+const edge: Policy["edge"] = (s, r, a) =>
+  (s === "alice" && ((r === "bob" && (a === "message" || a === "card.notify")) || (r === "@board" && a === "card.create"))) ||
+  (s === "bob" && r === "@board" && a === "card.claim");
+edge.list = (agent) => {
+  if (agent === "alice") throw new Error("the policy cannot say");
+  return { edges: agent === "bob" ? [{ action: "send:card.claim", resource: "@board" }] : [], complete: true };
+};
+
 const policy = (): Policy => ({
   now: () => Date.now(),
-  edge: (s, r, a) =>
-    (s === "alice" && ((r === "bob" && (a === "message" || a === "card.notify")) || (r === "@board" && a === "card.create"))) ||
-    (s === "bob" && r === "@board" && a === "card.claim"),
+  edge,
   admit: () => undefined,
   approve: () => ({ approval: "allow" }),
   peer: (machine, agent) => peers.has(`${machine} ${agent}`),

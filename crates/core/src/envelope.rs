@@ -23,6 +23,12 @@ pub const STATES: [&str; 7] = [
     "canceled",
     "rejected",
 ];
+
+/// Whether `state` is a card state.
+pub fn is_card_state(state: &str) -> bool {
+    STATES.contains(&state)
+}
+
 pub const TERMINAL: [&str; 4] = ["completed", "failed", "canceled", "rejected"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -526,7 +532,7 @@ fn payload_shape(kind: Kind, p: &Value) -> Result<(), Refusal> {
         }
         Kind::Transition => {
             only(p, P, &["to", "awaiting", "reason"])?;
-            let to = required(string(p, P, "to", |s| STATES.contains(&s))?, "/payload/to")?;
+            let to = required(string(p, P, "to", is_card_state)?, "/payload/to")?;
             let awaiting = string(p, P, "awaiting", |s| s == "input" || s == "review")?;
             if awaiting.is_some() != (to == "input-required") {
                 return Err(Refusal::bad_envelope(

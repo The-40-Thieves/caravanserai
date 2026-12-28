@@ -10,6 +10,7 @@ import { Board, checkKey, type Committed, movedTo, type Policy, type Store, stor
 import { Core, type Signer, type SqlValue } from "@caravanserai/core";
 import { type HostLimits, rateLimited } from "@caravanserai/core/admission";
 import { exportSize } from "@caravanserai/core/export-size";
+import type { CardListQuery } from "@caravanserai/core/tools";
 import { ULID } from "@caravanserai/core/ulid";
 import { createSealKey, isSealKey, maxExportOf, openSeed, SealError, sealKeyOf, sealSeed, withMaxExport } from "@caravanserai/core/seal";
 import { Lifecycle, type LifecycleJobContext, type LifecycleJobOutcome } from "agents/lifecycle";
@@ -220,6 +221,15 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
 
     async getCard(agent: string, card: string): Promise<Json> {
       return this.#with((o) => this.#limitRead(o, agent) ?? o.board.read({ op: "get_card", agent, card_id: card }));
+    }
+
+    async listCards(agent: string, query: CardListQuery): Promise<Json> {
+      // `query` first, so that nothing in it can replace the agent or the operation.
+      return this.#with((o) => this.#limitRead(o, agent) ?? o.board.read({ ...query, op: "list_cards", agent }));
+    }
+
+    async whoami(agent: string): Promise<Json> {
+      return this.#with((o) => this.#limitRead(o, agent) ?? o.board.read({ op: "whoami", agent }));
     }
 
     async cards(agent: string, query: { card?: string; state?: string; after_updated?: number; after?: string; limit?: number }): Promise<Json> {

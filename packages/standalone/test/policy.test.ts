@@ -234,6 +234,56 @@ describe("edge evaluation", () => {
   });
 });
 
+describe("the list of an agent's edges", () => {
+  const RULES: StandaloneConfig["edges"] = [
+    { subject: "alice", action: "send:message", resource: "bob" },
+    { subject: "bob", action: "send:message", resource: "alice" },
+    { subject: "*", action: "send:card.create", resource: "@board" },
+    { subject: "alice", action: "send:*", resource: "*" },
+    { subject: "bob", action: "send:assign", resource: "carol" },
+  ];
+
+  test("has the agent's rows and those of *, as they are written, and agrees with the check", () => {
+    const e = edge(RULES);
+    const create = { action: "send:card.create", resource: "@board" };
+    expect(e.list?.("alice")).toEqual({
+      edges: [{ action: "send:message", resource: "bob" }, { action: "send:*", resource: "*" }, create],
+      complete: true,
+    });
+    expect(e.list?.("dave")).toEqual({ edges: [create], complete: true });
+    // A subject row of `*` is not an agent of that name.
+    expect(edge([RULES[0]!]).list?.("constructor")).toEqual({ edges: [], complete: true });
+    let checked = 0;
+    for (const agent of ["alice", "bob", "dave"]) {
+      for (const { action, resource } of e.list!(agent)!.edges.filter((r) => !`${r.action}${r.resource}`.includes("*"))) {
+        expect([agent, action, resource, e(agent, resource, action.slice(5))]).toEqual([agent, action, resource, true]);
+        checked++;
+      }
+    }
+    expect(checked).toBe(6);
+  });
+
+  test("is the caller's own: a change to it shows in no later list, of that agent or another", () => {
+    const e = edge(RULES);
+    const [alice, dave] = [structuredClone(e.list!("alice")), structuredClone(e.list!("dave"))];
+    const given = e.list!("alice")!.edges as { action: string; resource: string }[];
+    for (const row of given) row.resource = "mallory";
+    given.length = 1;
+    expect(e.list!("alice")).toEqual(alice);
+    expect(e.list!("dave")).toEqual(dave);
+  });
+
+  test("goes with the edge function it describes", () => {
+    const policy = standalonePolicy({ edges: RULES });
+    expect(policy.edge.list?.("bob")?.edges).toHaveLength(3);
+    expect({ ...policy, edge: () => true }.edge).not.toHaveProperty("list");
+    // An evaluator that cannot list makes a policy that cannot.
+    expect(edgePolicy(() => ({ decision: true })).list).toBeUndefined();
+    const evaluate = Object.assign(() => ({ decision: true }), { list: () => undefined });
+    expect(edgePolicy(evaluate).list?.("bob")).toBeUndefined();
+  });
+});
+
 describe("peer policy", () => {
   const key = (fill: number) => `ed25519:${Buffer.alloc(32, fill).toString("base64url")}`;
   const laptop = key(1);

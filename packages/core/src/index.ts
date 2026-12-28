@@ -8,11 +8,37 @@ export type { AdmitRequest, Limited } from "./admission";
 /** A value bound to or read from SQLite through the host. */
 export type SqlValue = null | number | string;
 
+/**
+ * One row of an agent's edge-kind policy, for `whoami`: `send:<kind>`,
+ * `send:card.notify` or `send:*`, towards an agent ID, `@board` or `*`.
+ */
+export interface Edge {
+  action: string;
+  resource: string;
+}
+
+/** `complete` is true only when the agent has no other edge, implied ones apart. */
+export interface EdgeList {
+  edges: Edge[];
+  complete: boolean;
+}
+
+/** The edge-kind policy (spec/v1.md section 14): may `sender` perform `action` toward `recipient`? */
+export interface EdgeCheck {
+  (sender: string, recipient: string, action: string): boolean;
+  /**
+   * The edges of `agent`, for `whoami`. Optional. They must agree with the
+   * check. Synchronous. undefined when this policy cannot list them. An
+   * answer of any other shape fails the `whoami` call.
+   */
+  list?(agent: string): EdgeList | undefined;
+}
+
 /** What the core asks the shell for. The shell answers every call synchronously. */
 export interface Host {
   sql(statement: string, params: SqlValue[]): SqlValue[][];
   now(): number;
-  edge(sender: string, recipient: string, action: string): boolean;
+  edge: EdgeCheck;
   /**
    * Admission (section 7 step 5): undefined to admit; a retry delay in whole
    * ms, or one with the name of the limit (1 to 64 bytes), to refuse with
@@ -94,6 +120,12 @@ function hostAnswer(host: Host, req: Json): Json {
   if ("edge" in req) {
     const [s, r, a] = req.edge as [string, string, string];
     return { allow: host.edge(s, r, a) };
+  }
+  if ("edges" in req) {
+    const list = host.edge.list?.(req.edges as string);
+    // Only undefined means "cannot list": the core refuses any other answer
+    // that is not a list, null included.
+    return list === undefined ? { edges: [], complete: false } : (list as unknown as Json);
   }
   if ("peer" in req) {
     const [m, a] = req.peer as [string, string];

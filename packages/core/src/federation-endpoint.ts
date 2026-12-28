@@ -5,8 +5,8 @@
 //
 // - `forward`: run the envelope through the write path, with peer policy
 //   in place of the token check.
-// - `query`: `inbox`, `ack`, `ready` or `get_card` for an agent, peer policy
-//   first. The host refuses any other tool, after peer policy too.
+// - `query`: `inbox`, `ack`, `ready`, `get_card`, `list_cards` or `whoami` for an
+//   agent, peer policy first. The host refuses any other tool, after peer policy too.
 // - `home`: the board's newest home record, for a `query` with tool `home`.
 // - `GET /federation/events`: every wake event the host emits, one JSON line
 //   each, for the daemon to push to the machines that read that agent's inbox.

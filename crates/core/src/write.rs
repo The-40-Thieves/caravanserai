@@ -251,7 +251,7 @@ fn sender_stored_bytes(host: &mut dyn Host, sender: &str) -> Result<i64> {
 /// Deliveries to `recipient` past its acknowledged cursor. Each recipient's
 /// dseq counts up from 1 with no gaps, so this is the highest dseq minus
 /// the cursor.
-fn waiting(host: &mut dyn Host, recipient: &str) -> Result<i64> {
+pub(crate) fn waiting(host: &mut dyn Host, recipient: &str) -> Result<i64> {
     let int = |rows: Vec<Vec<Sql>>| {
         rows.first()
             .and_then(|r| r.first())

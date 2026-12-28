@@ -39,16 +39,16 @@ mod write;
 
 pub use caravanserai_jcs as jcs;
 pub use envelope::{
-    BOARD, Envelope, Kind, is_agent_id, is_board_id, is_home_locator, is_id, is_key_id,
-    locator_names_board, parse_envelope,
+    BOARD, Envelope, Kind, is_agent_id, is_board_id, is_card_state, is_home_locator, is_id,
+    is_key_id, locator_names_board, parse_envelope,
 };
 pub use error::Refusal;
 pub use home::{EXPORT_DOMAIN, HOME_DOMAIN};
 pub use json::{Obj, hash, obj};
 pub use locate::{HomeChoice, HomeRecord, TICKET_PREFIX, Ticket, choose_home, verify_home_record};
 pub use read::{
-    Ack, CARD_BYTES, CardQuery, CardView, Cards, FullCard, Inbox, InboxItem, PartyView, ReadyCard,
-    ready_value,
+    Ack, CARD_BYTES, CardList, CardListQuery, CardQuery, CardView, Cards, FullCard, Inbox,
+    InboxItem, ListedCard, PartyView, ReadyCard, Whoami, is_card_role, ready_value,
 };
 pub use receipt::{
     Ed25519Signer, HostSigner, RECEIPT_DOMAIN, Signer, b64url, b64url_decode, verify_chain,
@@ -180,6 +180,23 @@ impl std::fmt::Display for HostError {
 }
 impl std::error::Error for HostError {}
 
+/// One row of the edge-kind policy, without its subject: `action` is `send:`
+/// and a kind a client may send, `card.notify` or `*`; `resource` is an agent
+/// ID, [`BOARD`] or `*`, which means any agent and never [`BOARD`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Edge {
+    pub action: String,
+    pub resource: String,
+}
+
+/// The edges of one agent, as the policy has them.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct EdgeList {
+    pub edges: Vec<Edge>,
+    /// Whether the agent has no other edge, implied ones apart.
+    pub complete: bool,
+}
+
 /// Everything the core needs from its host. All calls are synchronous and
 /// MUST NOT yield (section 14).
 pub trait Host {
@@ -190,6 +207,12 @@ pub trait Host {
     /// Edge-kind policy: may `sender` perform `action` toward `recipient`?
     /// `action` is a kind or `card.notify`. The core adds implied edges.
     fn edge(&mut self, sender: &str, recipient: &str, action: &str) -> bool;
+    /// The edges of `agent`, for `whoami`. They MUST agree with
+    /// [`Host::edge`]. The default is a policy that cannot list them.
+    fn edges(&mut self, agent: &str) -> Result<EdgeList, HostError> {
+        let _ = agent;
+        Ok(EdgeList::default())
+    }
     /// Admission policy: `Err` to refuse with `rate_limited`.
     fn admit(&mut self, request: &Admission) -> Result<(), Limited>;
     /// Approval gate over the stored envelope.

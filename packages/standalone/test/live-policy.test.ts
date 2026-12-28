@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Admission, DEFAULT_LIMITS, HOSTED_LIMITS } from "@caravanserai/core/admission";
 import { BoardHost, type HostOptions, type WakeSocket } from "@caravanserai/core/host";
-import { ConfigError, hashToken, livePolicy, liveTokens, loadConfig, type PolicyOptions, type StandaloneConfig, type StaticToken } from "../src";
+import { ConfigError, edgePolicy, hashToken, livePolicy, liveTokens, loadConfig, type PolicyOptions, type StandaloneConfig, standalonePolicy, type StaticToken } from "../src";
 
 type Json = Record<string, unknown>;
 
@@ -218,6 +218,27 @@ describe.skipIf(!present)("a Bun host on a live policy", () => {
     expect([await s.send(board, "alice message bob"), await s.send(board, "bob message alice")]).toEqual(["ok", "no_edge"]);
     expect(await s.inbox(board, "bob")).toBe(2);
     expect(s.opened).toEqual([board]);
+  });
+
+  test("whoami shows the edges of the policy in force, or that it cannot list them", async () => {
+    const first = edges("alice message bob", "bob message alice", "* assign carol");
+    const s = await serve(first);
+    const board = await s.board();
+    const whoami = async () => ((await s.host.whoami(board, "alice")) as { ok: Json }).ok;
+    const list = (...rows: string[]) => ({ edges: rows.map((r) => (({ subject: _, ...edge }) => edge)(row(`alice ${r}`))), complete: true });
+    expect(await whoami()).toEqual({ agent: "alice", board, inbox: { cursor: 0, waiting: 0 }, ...list("assign carol", "message bob") });
+    s.replace(edges("alice message carol"));
+    expect(await whoami()).toMatchObject(list("message carol"));
+    s.replace({ edges: [] });
+    expect(await whoami()).toMatchObject(list());
+
+    const none = { edges: [], complete: false };
+    const evaluator = edgePolicy(() => ({ decision: true }));
+    for (const edge of [() => true, evaluator]) {
+      const other = await serve(first, { policy: () => ({ ...standalonePolicy(first), edge }) });
+      const id = await other.board();
+      expect(await other.host.whoami(id, "alice")).toMatchObject({ ok: none });
+    }
   });
 
   test("a call still waiting for its turn is judged by the new policy", async () => {

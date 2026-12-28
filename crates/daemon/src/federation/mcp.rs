@@ -6,11 +6,12 @@
 //! endpoint this machine can reach, and the agent has no token there, so the
 //! daemon terminates MCP itself. [`IrohMcp`] answers `initialize`, `ping`,
 //! `tools/list` and `tools/call` for one agent on one board, with the same
-//! nine tools, schemas and results as `packages/core/src/tools.ts`:
+//! eleven tools, schemas and results as `packages/core/src/tools.ts`:
 //!
 //! * `send` and the card tools (`claim`, `heartbeat`, `transition`, `link`)
 //!   are `forward` frames carrying the envelope the home's tool would build.
-//! * `inbox`, `ack`, `ready` and `get_card` are `query` frames.
+//! * `inbox`, `ack`, `ready`, `get_card`, `list_cards` and `whoami` are
+//!   `query` frames.
 //!
 //! The home checks peer policy for this machine and the agent instead of a
 //! token. A call naming another board is refused with `wrong_board`. A home
@@ -24,7 +25,7 @@
 use std::sync::OnceLock;
 
 use caravanserai_core::federation::QueryTool;
-use caravanserai_core::{is_id, jcs};
+use caravanserai_core::{is_card_role, is_card_state, is_id, jcs};
 use serde_json::{Map, Value, json};
 
 use super::client::IrohBoardApi;
@@ -37,16 +38,18 @@ use crate::store::Store;
 pub const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 /// The tool names, in the order `tools.ts` lists them.
-pub const TOOL_NAMES: [&str; 9] = [
+pub const TOOL_NAMES: [&str; 11] = [
     "send",
     "inbox",
     "ack",
     "ready",
     "get_card",
+    "list_cards",
     "claim",
     "heartbeat",
     "transition",
     "link",
+    "whoami",
 ];
 
 /// The server instructions, and each tool's description and annotations: the
@@ -77,6 +80,8 @@ fn keys(tool: &str) -> (&'static [&'static str], &'static [&'static str]) {
         "send" => (&["envelope"], &[]),
         "inbox" | "ready" => (&["board"], &["limit"]),
         "get_card" => (&["board", "card_id"], &[]),
+        "list_cards" => (&["board"], &["role", "state", "after", "limit"]),
+        "whoami" => (&["board"], &[]),
         "ack" => (&["board", "epoch", "through"], &[]),
         "claim" => (
             &["board", "message_id", "card_id", "generation"],
@@ -302,7 +307,7 @@ fn build_tools() -> Result<Value, String> {
     Ok(Value::Array(out))
 }
 
-/// The nine tool definitions, with the spec's schemas inlined.
+/// The eleven tool definitions, with the spec's schemas inlined.
 pub fn tool_definitions() -> &'static Value {
     static TOOLS: OnceLock<Value> = OnceLock::new();
     TOOLS.get_or_init(|| {
@@ -546,6 +551,20 @@ impl IrohMcp {
         if name == "get_card" && !args["card_id"].as_str().is_some_and(is_id) {
             return bad_request("card_id", "card_id is not a card ID");
         }
+        if name == "list_cards" {
+            let bad = |arg: &str, ok: fn(&str) -> bool| {
+                args.get(arg).is_some_and(|v| !v.as_str().is_some_and(ok))
+            };
+            if bad("role", is_card_role) {
+                return bad_request("role", "role must be owner, reviewer, holder or ready");
+            }
+            if bad("state", is_card_state) {
+                return bad_request("state", "state must be a card state");
+            }
+            if bad("after", is_id) {
+                return bad_request("after", "after is not a card ID");
+            }
+        }
         let board = args.get("board").and_then(Value::as_str).unwrap_or("");
         if name != "send" && board != self.api.board() {
             return self.wrong_board(board);
@@ -577,6 +596,11 @@ impl IrohMcp {
                 self.query(QueryTool::GetCard, pick(args, &["card_id"]))
                     .await
             }
+            "list_cards" => {
+                let query = pick(args, &["role", "state", "after", "limit"]);
+                self.query(QueryTool::ListCards, query).await
+            }
+            "whoami" => self.query(QueryTool::Whoami, Map::new()).await,
             "ack" => {
                 if !args["epoch"].is_string() {
                     return bad_request("epoch", "epoch must be a string");
@@ -693,7 +717,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_nine_tools_inline_the_spec_schemas() {
+    fn the_eleven_tools_inline_the_spec_schemas() {
         let tools = tool_definitions().as_array().unwrap();
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names, TOOL_NAMES);

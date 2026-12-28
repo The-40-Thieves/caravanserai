@@ -102,7 +102,7 @@ Each board is one OAuth protected resource, `{origin}/boards/{board}`, where `{o
 
 | Path | Serves |
 | -- | -- |
-| `/boards/{board}/mcp` | The [nine MCP tools](/reference/tools). Needs a token for this board. |
+| `/boards/{board}/mcp` | The [eleven MCP tools](/reference/tools). Needs a token for this board. |
 | `/boards/{board}/partyline/wake/{agent}` | The agent's wake events, partyline v1. Needs a token for this board, whose agent is `{agent}`. |
 | `/boards/{board}/home` | The board's newest home record, no token. 404 for a board not hosted here. |
 | `/boards/{board}/a2a` | The board's cards as A2A tasks: A2A 1.0 over JSON-RPC, `GetTask` and `ListTasks`, read-only. `POST`, with the header `A2A-Version: 1.0`. Needs a token for this board. 404 for a board not hosted here, before the token check. |
