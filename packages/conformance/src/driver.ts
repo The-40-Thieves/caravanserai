@@ -6,7 +6,7 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { AgentName, Knobs } from "./policy";
-import { checkResult } from "./schemas";
+import { checkResult, inputCheck } from "./schemas";
 
 // biome-ignore lint/suspicious/noExplicitAny: tool outputs are checked by the cases.
 export type Out = Record<string, any>;
@@ -124,13 +124,18 @@ export interface HostDriver {
   board(): Promise<BoardHandle>;
 }
 
-/** An MCP client over Streamable HTTP, checking results against the server's own tool list and the spec's full schemas. */
+/**
+ * An MCP client over Streamable HTTP. It checks every result against the
+ * server's tool list and the spec's full schemas, and every call that the
+ * server took against the tool's inputSchema.
+ */
 export async function mcpAgent(url: URL, token: string): Promise<Agent> {
   const c = new Client({ name: "conformance", version: "1" });
+  let checkInput: ReturnType<typeof inputCheck>;
   try {
     await c.connect(new StreamableHTTPClientTransport(url, { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
     // Listing first makes the client check every result against its outputSchema.
-    await c.listTools();
+    checkInput = inputCheck((await c.listTools()).tools);
   } catch (e) {
     await c.close().catch(() => {});
     throw e;
@@ -139,6 +144,7 @@ export async function mcpAgent(url: URL, token: string): Promise<Agent> {
     async call(tool, args) {
       const r = await c.callTool({ name: tool, arguments: args });
       checkResult(tool, r.isError === true, r.structuredContent);
+      if (r.isError !== true) checkInput(tool, args);
       return { error: r.isError === true, out: (r.structuredContent ?? {}) as Out };
     },
     close: () => c.close(),

@@ -9,7 +9,7 @@
 
 import { BoardHost } from "@caravanserai/core/host";
 import { mcpHandler } from "@caravanserai/core/mcp";
-import { callTool } from "@caravanserai/core/tools";
+import { callTool, TOOL_DEFINITIONS } from "@caravanserai/core/tools";
 import { hashToken, loadConfig, loadTokens, standalonePolicy } from "@caravanserai/standalone";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -24,6 +24,7 @@ import { STARTER_POLICY } from "../packages/cli/src/commands/init";
 import { COMMANDS } from "../packages/cli/src/main";
 import { parseSettings } from "../packages/cli/src/setup";
 import { NODE } from "../packages/cli/test/node";
+import { inputCheck } from "../packages/conformance/src/schemas";
 
 const ROOT = resolve(import.meta.dir, "..");
 
@@ -303,12 +304,14 @@ describe.skipIf(!existsSync(WASM))("the workflow guide", () => {
       // What the page writes for the board and an epoch, and what they are here.
       const actual: Record<string, string> = { "01JF3Q2Z8X5V7W9Y0A1B2C3D4E": (await host.create()).board };
       const parse = (json: string) => JSON.parse(json.replace(/[0-9A-HJKMNP-TV-Z]{26}/g, (id) => actual[id] ?? id));
+      const checkInput = inputCheck(TOOL_DEFINITIONS);
       let calls = 0;
       while (blocks.length > 0) {
         const { title, json } = blocks.shift()!;
         const [, agent, tool] = /^(\w+) calls (\w+)$/.exec(title) ?? [];
         if (!agent || !tool) throw new Error(`"${title}" is not a call`);
         now += tool === "heartbeat" ? 200_000 : 1000; // the page says to wait a third of the lease
+        checkInput(tool, parse(json));
         const result = await callTool(host, agent, tool, parse(json));
         const shown = ["Answer", "Refused"].includes(blocks[0]?.title ?? "") ? blocks.shift()! : undefined;
         const at = `${title} (${JSON.parse(json).message_id ?? JSON.parse(json).envelope?.message_id ?? "read"})`;

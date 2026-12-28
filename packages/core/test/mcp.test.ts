@@ -13,6 +13,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BoardHost } from "../src/host";
+import envelopeSchema from "../../../spec/schemas/envelope.schema.json";
 import errorSchema from "../../../spec/schemas/error.schema.json";
 import text from "../../../spec/tool-text.json";
 import { mcpHandler } from "../src/mcp";
@@ -392,7 +393,7 @@ describe("tool layer", () => {
   // Every session of every agent pays for these bytes. The limit leaves little
   // room on purpose: raising it is a decision, for the change that needs it.
   test("the tool list stays under its size limit", () => {
-    expect(Buffer.byteLength(JSON.stringify(TOOL_DEFINITIONS))).toBeLessThan(36_000);
+    expect(Buffer.byteLength(JSON.stringify(TOOL_DEFINITIONS))).toBeLessThan(31_500);
   });
 
   test("every tool's outputSchema takes every refusal, one with a code or a member it does not know too", () => {
@@ -419,6 +420,97 @@ describe("tool layer", () => {
     expect(takes(page)).toBe(true);
     expect(takes({ ...page, added_later: 1 })).toBe(false);
     expect(takes({ ...page, items: [{ ...item, added_later: 1 }] })).toBe(false);
+  });
+
+  const input = (tool: string) => TOOL_DEFINITIONS.find((t) => t.name === tool)!.inputSchema as Structured;
+
+  test("the send schema takes every kind an agent sends, and none that only the board writes", () => {
+    const takes = fits(input("send"));
+    const base = { v: 1, board: "01ARZ3NDEKTSV4RRFFQ69G5FAV", message_id: "m" };
+    const toBob = { ...base, recipient: "bob" };
+    const toBoard = { ...base, recipient: "@board" };
+    const samples: Structured[] = [
+      { ...toBob, kind: "message", reply_to: "a", card: { id: "C" }, payload: { text: "hi", list: [null] } },
+      { ...toBob, kind: "assign", payload: {} },
+      // Free-form, so members of other kinds may have any value here.
+      { ...toBob, kind: "progress", reply_to: "a", payload: { status: "half done", to: 1, target: null } },
+      { ...toBob, kind: "result", reply_to: "a", payload: { status: "completed", more: 1 } },
+      { ...toBob, kind: "cancel", payload: { target: "a", why: "late" } },
+      {
+        ...toBoard,
+        kind: "card.create",
+        card: { id: "C" },
+        payload: { title: "t", owner: "bob", reviewer: "carol", body: { a: null }, prerequisites: [{ card: "D", on_failure: "cancel" }] },
+      },
+      { ...toBoard, kind: "card.claim", card: { id: "C", generation: 1 }, payload: { lease_ms: 1000 } },
+      { ...toBoard, kind: "card.heartbeat", card: { id: "C", lease_epoch: 0 }, payload: {} },
+      { ...toBoard, kind: "card.transition", card: { id: "C", generation: 2, lease_epoch: 1 }, payload: { to: "input-required", awaiting: "review", reason: "r" } },
+      { ...toBoard, kind: "card.link", card: { id: "C", generation: 1 }, payload: { prerequisite: "D", on_failure: "block" } },
+      { ...toBoard, kind: "card.handoff", card: { id: "C", generation: 1 }, payload: { to: "bob" } },
+    ];
+    for (const envelope of samples) {
+      expect([envelope.kind, takes({ envelope })]).toEqual([envelope.kind, true]);
+      expect([envelope.kind, takes({ envelope: { ...envelope, sender: "alice" } })]).toEqual([envelope.kind, true]);
+    }
+    const variants = envelopeSchema.oneOf as { properties: { sender: { const?: string }; kind: { const?: string; enum?: string[] } } }[];
+    const kinds = (byBoard: boolean) =>
+      variants.filter((v) => (v.properties.sender.const === "@board") === byBoard).flatMap(({ properties: { kind } }) => kind.enum ?? [kind.const!]);
+    expect(samples.map((s) => s.kind)).toEqual(kinds(false));
+    expect(input("send").properties.envelope.properties.kind.enum).toEqual(kinds(false));
+    expect(kinds(true)).toHaveLength(3);
+    for (const kind of [...kinds(true), "card.delete"]) {
+      expect([kind, takes({ envelope: { ...toBoard, kind, card: { id: "C" }, payload: {} } })]).toEqual([kind, false]);
+    }
+  });
+
+  test("the schema of send does not decide what send takes", async () => {
+    const { host, sent } = recorder();
+    const envelopes = [{ v: 1, kind: "card.expire" }, { v: 1, kind: "message", added_later: 1 }, '{"v":1,"kind":"message"}'];
+    for (const envelope of envelopes) await callTool(host, "a", "send", { envelope });
+    expect(sent).toEqual(envelopes);
+  });
+
+  // The Claude API refuses a tool with one of the three at the root of its
+  // input schema, and with it the whole request. A client that fills in a
+  // default changes the bytes of the call, so a repeat of it is a `conflict`.
+  test("no input schema has anyOf, oneOf or allOf at its root, or a default anywhere", () => {
+    for (const t of TOOL_DEFINITIONS) {
+      for (const word of ["anyOf", "oneOf", "allOf"]) expect(t.inputSchema).not.toHaveProperty(word);
+      expect(JSON.stringify(t.inputSchema)).not.toContain('"default":');
+    }
+  });
+
+  test("every member of the send envelope says what it is", () => {
+    const silent: string[] = [];
+    const walk = (schema: Structured, path: string) => {
+      for (const [name, p] of Object.entries((schema.properties ?? {}) as Record<string, Structured>)) {
+        if (!p.description) silent.push(`${path}/${name}`);
+        walk(p, `${path}/${name}`);
+      }
+      for (const branch of schema.anyOf ?? []) walk(branch, path);
+      if (schema.items) walk(schema.items, `${path}[]`);
+    };
+    walk(input("send"), "");
+    expect(silent).toEqual([]);
+  });
+
+  // Codex rewrites an input schema of more than 5,000 bytes, and takes every
+  // description out first. It counts its own form of the schema, which this
+  // follows: no limits on values, `enum` for `const`, a `type` with each `enum`
+  // and `properties` in each object.
+  test("the schema of send fits in what Codex keeps", () => {
+    const reduce = (node: unknown): unknown => {
+      if (Array.isArray(node)) return node.map(reduce);
+      if (node === null || typeof node !== "object") return node;
+      const { pattern: _p, minimum: _min, maximum: _max, minLength: _len, const: only, ...rest } = node as Structured;
+      if (only !== undefined) rest.enum = [only];
+      if (rest.enum !== undefined) rest.type ??= "string";
+      if (rest.type === "object") rest.properties ??= {};
+      return Object.fromEntries(Object.entries(rest).map(([k, v]) => [k, reduce(v)]));
+    };
+    // Members that have such a name would be lost: there are none.
+    expect(JSON.stringify(input("send"))).not.toMatch(/"(pattern|minimum|maximum|minLength|const)":\{/);
+    expect(Buffer.byteLength(JSON.stringify(reduce(input("send"))))).toBeLessThan(5_000);
   });
 
   // The daemon builds the same definitions from the same files

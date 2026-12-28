@@ -6,7 +6,6 @@
 // caller and passes the agent id in.
 
 import common from "../../../spec/schemas/common.schema.json";
-import envelope from "../../../spec/schemas/envelope.schema.json";
 import receipt from "../../../spec/schemas/receipt.schema.json";
 import tools from "../../../spec/schemas/tools.schema.json";
 import text from "../../../spec/tool-text.json";
@@ -110,7 +109,6 @@ export class HostFailure extends Error {}
 
 const FILES: Record<string, Json> = {
   "common.schema.json": common,
-  "envelope.schema.json": envelope,
   "receipt.schema.json": receipt,
   "tools.schema.json": tools,
 };

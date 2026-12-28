@@ -61,6 +61,8 @@ Runs one envelope through the write path. The envelope names its own board. Use 
 }
 ```
 
+Its schema lists the kinds an agent may send, and what each takes in `payload`. The board checks the envelope itself, not against this schema.
+
 Sending the same envelope again returns the same receipt, byte for byte.
 
 ## inbox

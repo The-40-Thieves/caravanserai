@@ -1,7 +1,7 @@
 // Tool results against the full schemas in spec/schemas. What a server
 // advertises may say less than these (spec section 11), so an MCP client that
 // checks results against the tool list no longer checks all that the spec asks
-// of them.
+// of them. And a call that a server took against the inputSchema it advertises.
 
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
 import common from "../../../spec/schemas/common.schema.json";
@@ -15,20 +15,39 @@ import tools from "../../../spec/schemas/tools.schema.json";
 const files = { common, envelope, error, receipt, tools };
 type Schema = Parameters<AjvJsonSchemaValidator["getValidator"]>[0];
 type Check = ReturnType<AjvJsonSchemaValidator["getValidator"]>;
+/** Kept, as making one takes much longer than using it, and every case has clients of its own. */
 const checks = new Map<string, Check>();
 
-function check(ref: string): Check {
-  let found = checks.get(ref);
+function check(key: string, schema: () => object): Check {
+  let found = checks.get(key);
   if (found === undefined) {
-    found = new AjvJsonSchemaValidator().getValidator({ $defs: files, $ref: ref } as unknown as Schema);
-    checks.set(ref, found);
+    found = new AjvJsonSchemaValidator().getValidator(schema() as Schema);
+    checks.set(key, found);
   }
   return found;
+}
+
+/**
+ * For a server's tool list, a check that throws unless a call fits the tool's
+ * inputSchema. Some clients check a call before they send it, so a schema that
+ * refuses a call the board takes keeps their agents from making it (section
+ * 11). An envelope given as JSON text is an extra of these hosts, and is not
+ * checked.
+ */
+export function inputCheck(list: readonly { name: string; inputSchema: object }[]): (tool: string, args: Record<string, unknown>) => void {
+  const inputs = new Map(list.map((t) => [t.name, t.inputSchema]));
+  return (tool, args) => {
+    if (typeof args.envelope === "string") return;
+    const input = inputs.get(tool);
+    if (input === undefined) throw new Error(`${tool}: not in the server's tool list`);
+    const { valid, errorMessage } = check(JSON.stringify(input), () => input)(args);
+    if (!valid) throw new Error(`${tool}: the tool's inputSchema refuses the call: ${errorMessage}`);
+  };
 }
 
 /** Throw unless a tool's structuredContent is what the spec says the tool returns: its output, or a refusal. */
 export function checkResult(tool: string, isError: boolean, structured: unknown): void {
   const ref = isError ? error.$id : `${tools.$id}#/$defs/${tool}_output`;
-  const { valid, errorMessage } = check(ref)(structured);
+  const { valid, errorMessage } = check(ref, () => ({ $defs: files, $ref: ref }))(structured);
   if (!valid) throw new Error(`${tool}: ${isError ? "the refusal" : "the output"} does not fit the spec's schema: ${errorMessage}`);
 }

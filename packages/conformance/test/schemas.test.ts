@@ -1,10 +1,16 @@
-// The check of tool results against the spec's full schemas (src/schemas.ts),
-// by itself and in the client that the suite's cases use.
+// The checks of tool calls and results against schemas (src/schemas.ts), by
+// themselves and in the client that the suite's cases use.
 
 import { expect, test } from "bun:test";
 import { mcpAgent } from "../src/driver";
-import { checkResult } from "../src/schemas";
+import { checkResult, inputCheck } from "../src/schemas";
 
+const board = "01JF3Q2Z8X5V7W9Y0A1B2C3D4E";
+const hash = `sha256:${"0".repeat(64)}`;
+const receipt = {
+  v: 1, board, seq: 1, sender: "alice", message_id: "m1", envelope: hash, prev: hash, committed_at: 1,
+  key: `ed25519:${"A".repeat(43)}`, sig: "A".repeat(86),
+};
 const stale = { error: "stale_generation", message: "card A is at generation 8" };
 
 test("a refusal without what its code requires, or with a code that is not in the spec, does not pass", () => {
@@ -16,22 +22,23 @@ test("a refusal without what its code requires, or with a code that is not in th
 });
 
 test("an inbox page passes only with whole envelopes", () => {
-  const board = "01JF3Q2Z8X5V7W9Y0A1B2C3D4E";
   const envelope = { v: 1, board, message_id: "m1", sender: "alice", recipient: "bob", kind: "message", payload: {} };
-  const hash = `sha256:${"0".repeat(64)}`;
-  const receipt = {
-    v: 1, board, seq: 1, sender: "alice", message_id: "m1", envelope: hash, prev: hash, committed_at: 1,
-    key: `ed25519:${"A".repeat(43)}`, sig: "A".repeat(86),
-  };
   const page = (e: object) => ({ epoch: board, cursor: 0, items: [{ dseq: 1, envelope: e, receipt }] });
   checkResult("inbox", false, page(envelope));
   expect(() => checkResult("inbox", false, page({ ...envelope, kind: "nonsense" }))).toThrow("inbox: the output does not fit");
   expect(() => checkResult("inbox", false, page({ ...envelope, extra: 1 }))).toThrow();
 });
 
-test("a case's client fails a call whose result does not fit, whatever the server advertises", async () => {
-  // A server that advertises nothing about its output, and answers every call with one refusal.
-  let details: object | undefined;
+test("a call that a server took has to fit the inputSchema it advertises", () => {
+  const check = inputCheck([{ name: "claim", inputSchema: { type: "object", required: ["board"] } }]);
+  check("claim", { board: "b" });
+  expect(() => check("claim", {})).toThrow("claim: the tool's inputSchema refuses the call");
+  expect(() => check("link", {})).toThrow("link: not in the server's tool list");
+});
+
+test("a case's client fails a call whose result or arguments do not fit, whatever the server says of its output", async () => {
+  // A server that says nothing about its output, and gives every call the same answer.
+  let answer: object = {};
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -39,8 +46,8 @@ test("a case's client fails a call whose result does not fit, whatever the serve
       const { id, method } = (req.method === "POST" ? await req.json() : {}) as { id?: number; method?: string };
       const results: Record<string, unknown> = {
         initialize: { protocolVersion: "2025-11-25", capabilities: { tools: {} }, serverInfo: { name: "test", version: "1" } },
-        "tools/list": { tools: [{ name: "claim", inputSchema: { type: "object" } }] },
-        "tools/call": { isError: true, content: [], structuredContent: { ...stale, details } },
+        "tools/list": { tools: [{ name: "claim", inputSchema: { type: "object", required: ["board"] } }] },
+        "tools/call": { content: [], ...answer },
       };
       if (req.method !== "POST") return new Response(null, { status: 405 });
       if (id === undefined) return new Response(null, { status: 202 });
@@ -49,10 +56,14 @@ test("a case's client fails a call whose result does not fit, whatever the serve
   });
   const agent = await mcpAgent(new URL(`http://127.0.0.1:${server.port}/mcp`), "token-of-alice");
   try {
-    details = { current: 8 };
-    expect((await agent.call("claim", {})).out).toEqual({ ...stale, details });
-    details = undefined;
+    const refusal = { ...stale, details: { current: 8 } };
+    answer = { isError: true, structuredContent: refusal };
+    expect((await agent.call("claim", {})).out).toEqual(refusal);
+    answer = { isError: true, structuredContent: stale };
     await expect(agent.call("claim", {})).rejects.toThrow("claim: the refusal does not fit");
+    answer = { structuredContent: receipt };
+    expect((await agent.call("claim", { board })).out).toEqual(receipt);
+    await expect(agent.call("claim", {})).rejects.toThrow("inputSchema refuses the call");
   } finally {
     await agent.close();
     await server.stop(true);

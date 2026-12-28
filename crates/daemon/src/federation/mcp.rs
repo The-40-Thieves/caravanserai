@@ -129,14 +129,10 @@ pub(crate) fn tool_result(structured: Value, is_error: bool) -> Value {
     result
 }
 
-const SCHEMA_FILES: [(&str, &str); 4] = [
+const SCHEMA_FILES: [(&str, &str); 3] = [
     (
         "common.schema.json",
         include_str!("../../../../spec/schemas/common.schema.json"),
-    ),
-    (
-        "envelope.schema.json",
-        include_str!("../../../../spec/schemas/envelope.schema.json"),
     ),
     (
         "receipt.schema.json",
