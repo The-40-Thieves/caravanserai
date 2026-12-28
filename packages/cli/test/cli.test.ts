@@ -1731,6 +1731,23 @@ describe.skipIf(!built)("token rotate", () => {
     expect(both(dir)).toEqual(before);
   });
 
+  test("leaves a file with .new after its name alone when a second token of the agent is in it", async () => {
+    const { dir, old } = await withAlice();
+    const next = `${tokenFile("alice")}.new`;
+    expect(await run(["agent", "add", "bob", dir, "--token-file", next])).toMatchObject({ code: 0 });
+    // As with a second board: both tokens work, and neither has an end.
+    writeFileSync(join(dir, "tokens.json"), JSON.stringify(tokensOf(dir).map((entry) => ({ ...entry, agent: "alice" }))));
+    const [token, before] = [tokenIn(next), both(dir)];
+    for (const id of [[], ["--id", await idFor(old)]]) {
+      const refused = await run(["token", "rotate", "alice", dir, ...id]);
+      expectLines(refused, 1);
+      expect(refused.err).toContain(`${next} holds the token ${await idFor(token)} of alice, which works, and is left as it is`);
+      expect(refused.err).not.toContain("cut short");
+    }
+    expect([tokenIn(tokenFile("alice")), tokenIn(next)]).toEqual([old, token]);
+    expect(both(dir)).toEqual(before);
+  });
+
   test("asks for an end when the old token has one, and drops the agent's expired entries alone", async () => {
     const { dir, old } = await withAlice("--expires-in", "90d");
     const past = 1_000_000_000_000;

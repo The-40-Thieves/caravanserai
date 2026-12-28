@@ -64,8 +64,12 @@ async function refuseLeft(paths: SetupPaths, tokens: readonly StaticToken[], age
   const sha256 = await hashToken(left.token);
   const entry = tokens.find((one) => one.sha256 === sha256);
   if (entry && works(entry)) {
-    // Someone chose that name for it, and in the place of this file it would be lost.
-    if (entry.agent !== agent) {
+    // A rotation takes the old token out of the list or gives it an end. While
+    // the one in the file works without one, none was cut short: someone chose
+    // that name, and a move would overwrite the token in the file.
+    const held = tokenIn(file);
+    const inPlace = held && (await hashToken(held.token));
+    if (entry.agent !== agent || tokens.some((one) => one.sha256 === inPlace && works(one) && one.expires_at === undefined)) {
       throw new CliError(`${next.name} holds the token ${idOf(sha256)} of ${entry.agent}, which works, and is left as it is. A rotation needs that name for its new file, so move this one elsewhere first, and tell the programs that read it`);
     }
     throw new CliError(`${next.name} is left from a rotation that was cut short. It holds the token ${idOf(sha256)} of ${entry.agent}, which is in ${paths.tokens}. Move it to ${file.name}`);
