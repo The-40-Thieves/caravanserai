@@ -16,7 +16,7 @@ The packages and the daemon are still at version 0.1.0 and change without a new 
 |---|---|
 | Every daemon binary on a machine that uses one state file, the one your [pre-push hook](/daemon#pre-push) runs included | The old one refuses the upgraded state file, so its claims and pushes fail. |
 | The daemon of an [`iroh:` home](/daemon#a-machine-that-is-a-home) and the Bun host behind it | They now sign their requests and answers with the shared secret instead of sending it. An old one and a new one refuse each other. |
-| An `iroh:` home, its daemon included, before the machines that reach it | An older home does not know [`get_card`](/reference/tools#get_card). Agents on a newer machine get `home_unreachable` for it, and would for any read tool added later. A home of this build answers a tool it does not have with `bad_request`, with `tool` as the `path`, so the agent knows not to repeat the call. |
+| An `iroh:` home, its daemon included, before the machines that reach it | An older home does not know [`get_card`](/reference/tools#get_card), [`list_cards`](/reference/tools#list_cards) and [`whoami`](/reference/tools#whoami). Agents on a newer machine get `home_unreachable` for them, and would for any read tool added later. A home of this build answers a tool it does not have with `bad_request`, with `tool` as the `path`, so the agent knows not to repeat the call. |
 | Both homes of a board you move | The new home takes only an export signed with the board's key, which older hosts do not make. An older host cannot read the import key of a new Durable Object home. |
 
 Finish a move before the upgrade, or start it after both homes are updated. An export made earlier has to be made again.
@@ -42,6 +42,8 @@ See [the daemon](/daemon) for each of these.
 - A refusal of a tool call now has `retry` in its `details`: `same`, `changed` or `no`. [Errors](/reference/errors#retries) says what each means. A program that compares `details` as a whole has to allow for it.
 - An agent behind a daemon gets it when the daemon is of this build and the home is an `iroh:` one, whatever the home runs. For an HTTPS home, the home has to be of this build.
 - The tools' schemas are less than half as long. The `outputSchema` no longer lists the error codes, nor the members of the envelopes in an `inbox` page, and the schema of `send` no longer lists the kinds that only the board writes. What the tools take and return is the same. If you generate types from the tool list, use the schemas in [`spec/schemas`](https://github.com/The-40-Thieves/caravanserai/tree/main/spec/schemas) for these.
+- Agents have two new tools that only read. [`whoami`](/reference/tools#whoami) shows an agent its own ID, inbox position and policy edges. [`list_cards`](/reference/tools#list_cards) lists the cards it owns, reviews, holds or may claim, in pages, so it can reach more ready cards than the 200 that `ready` returns. If a client allows tools by name, add them there.
+- `whoami` lists the edges of a config policy. For an `edge` function or an evaluator of your own it answers `complete: false` until you give that function a [`list`](/standalone#edges).
 
 ## Card details
 
@@ -49,7 +51,7 @@ The new [`get_card`](/reference/tools#get_card) tool shows a card's `body` to it
 
 ## Bun host
 
-- A `ToolHost` of your own needs `getCard(board, agent, card)`. A `BoardHost` has it.
+- A `ToolHost` of your own needs `getCard(board, agent, card)`, `listCards(board, agent, query)` and `whoami(board, agent)`. A `BoardHost` has them.
 - `BoardHost.move()` on a host with a `signer` needs `to`, the new home's import key, or `maxExportBytes`, a number or `null`.
 - `a2aHandler` needs a `locator` when it has a `cardSigner`.
 - The MCP and A2A handlers read at most 4 MiB of a request body, and the MCP handler at most 512 KiB of one sent without a token. Set `Bun.serve`'s `maxRequestBodySize` to `2 * MAX_BODY_BYTES`, so that a client gets the `too_large` answer.
@@ -81,6 +83,10 @@ See [the command line](/cli).
 - `boardWorker` requires `origin`, a string or a function of `env`. It no longer gets the request. Set it to the origin that your existing tickets and tokens name: board addresses and token audiences now come from it, whatever hostname a request uses. A function that finds nothing set serves only `localhost`.
 - A policy without an `admission` now gets `HOSTED_LIMITS`. Pass `admission: false` to `boardObject` for none.
 - A home takes, and hands over, exports of up to 8 MiB unless you set `maxExportBytes` on `boardObject`, at most 31 MiB. A larger board can move neither to it nor away from it (`export_too_large`).
+- A wake stream now ends after 10 minutes at most, with close code 1012, and the client connects again with its last cursor. So the stream of a token you removed ends too. The daemon does this by itself. A wake client of your own must reconnect after 1012, as after 1011. Set `wakeStreamMs` on `boardObject` for another time, or `null` for no limit. Streams that are open during the upgrade end the first time their board does something on the new code.
+- `onError` of `boardWorker` now also hears of a token check that failed (`during: "token check"`). Before, the request got its 503 and nothing was logged.
+- The policy and the list of static tokens can now change without a deploy: see [Change tokens and the policy without a deploy](/hosts/durable-object#change-tokens-and-the-policy-without-a-deploy). A policy function and a list in your code work as before.
+- `boardObject` has a return type, `BoardObjectClass`. A class of yours that extends it sees the methods of `BoardRpc` and `DurableObject` only.
 
 See [the Durable Object host](/hosts/durable-object).
 
@@ -91,13 +97,13 @@ See [the Durable Object host](/hosts/durable-object).
 - `staticTokens` throws on a list with a member other than `agent`, `sha256`, `boards` and `expires_at`, so the server does not start. Before, the member was ignored: a comment did no harm, but a token with `board` in place of `boards` was valid on every board. Check your list before the upgrade. Where `boards` is misspelt, correct the name, with an array of board IDs as its value, and replace the token, because it has been valid on every board. Do not just delete the misspelt member: an entry without `boards` is valid on every board. Remove any other extra member.
 - Read `tokens.json` with `staticTokens(loadTokens(text))`, not `staticTokens(JSON.parse(text))`. [`loadTokens`](/standalone#static-tokens) also refuses an entry that has the same member name twice, where `JSON.parse` keeps only the last.
 - A token entry may have an [`expires_at`](/standalone#static-tokens). Add it only once every host that reads the file runs a build that knows it. A build that refuses unknown members, but does not know this one, refuses the file, so it does not start and lets nobody in. A build older than that ignores the member, and the token never expires there. Before you go back to such a build, remove the tokens that should have expired.
-- On the Bun host, [`liveTokens`](/hosts/bun#change-the-token-list) takes a new token list without a restart, and closes the wake streams of tokens you removed. `staticTokens` still reads its list once. To change over, use `liveTokens` in its place, pass `tokens.check` where you passed `tokens`, and call `tokens.replace` when the file has changed.
+- On the Bun host, [`liveTokens`](/hosts/bun#change-the-token-list) takes a new token list without a restart, and closes the wake streams of tokens you removed. `staticTokens` with a list still reads it once. With a function in place of the list it asks at every check, but closes no wake stream of a token you removed. To change over, use `liveTokens` in its place, pass `tokens.check` where you passed `tokens`, and call `tokens.replace` when the file has changed.
 - On the Bun host, [`livePolicy`](/standalone#replace-the-policy-while-the-host-runs) takes a new policy, with its limits and peers, without a restart. `standalonePolicy` still reads its config once. To change over, call `livePolicy` once with the config and the options, except `admit` and `admission`, which it does not take. Give its `policy` to the host in place of your function, and call `replace` when the file has changed.
 - `authenticate()` of the standalone package, and the checks `staticTokens` and `jwtTokens` make, resolve to `{ agent, expiresAt?, boards? }`, not to the agent's name alone, and to `undefined` for a refused token. Code that wraps one reads `.agent` and returns the whole object, or the expiry and the board limit are lost. With `liveTokens`, and with a JWT [revocation list](/standalone#revoke-a-jwt) that is not a function, the object also has `standing`, without which a revoked token keeps its wake streams.
 - `authenticate(check, resource)` throws unless `resource` is a board resource, `https://{host}/boards/{board}`, and its endpoint then serves that board only. If you call it for each request, a wrong resource shows as a `503` on every request, not at startup. For one endpoint with several boards leave `resource` out.
 - A JWT taken through `jwtTokens`' own `audience` option acts on one board only when that audience is a board resource. For one endpoint with several boards use an audience that names no board.
 - `jwtTokens` can take a [revocation list](/standalone#revoke-a-jwt), with the option `revocations`. Without it nothing changes. An older build has no `liveRevocations` or `loadRevocations`, so a server that imports them does not start there, and it ignores the option itself. If you go back to one, revoked JWTs are good there until their `exp`.
-- Wake streams close with code `4401` when the token they were opened with expires: at a JWT's `exp`, at a static token's `expires_at`, or at the `expiresAt` your own check returns. A client of your own must then reconnect with a new token and its last cursor. The daemon does this itself. A token without an expiry keeps its stream open.
+- Wake streams close with code `4401` when the token they were opened with expires: at a JWT's `exp`, at a static token's `expires_at`, or at the `expiresAt` your own check returns. A client of your own must then reconnect with a new token and its last cursor. The daemon does this itself. On the Bun host, a token without an expiry keeps its stream open.
 
 See [the standalone policy](/standalone) and [backends](/backends).
 

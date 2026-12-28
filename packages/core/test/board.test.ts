@@ -1,6 +1,6 @@
 // The board shell around the wasm core: calls made from inside a write, the
 // answers it takes from admission policy, recovery after a core call throws,
-// and the size limits on envelope text. Needs the release wasm build (see
+// the arguments of `list_cards`, and the size limits on envelope text. Needs the release wasm build (see
 // smoke.test.ts).
 
 import { Database } from "bun:sqlite";
@@ -248,6 +248,27 @@ describe.skipIf(!present)("after a core call throws", () => {
     expect(second.ok.seq).toBe(2);
     expect(JSON.parse(second.ok.receipt).key).toBe(JSON.parse(first.ok.receipt).key);
     expect(board.read({ op: "inbox", agent: "bob" })).toMatchObject({ ok: { items: [{ dseq: 1 }, { dseq: 2 }] } });
+  });
+});
+
+describe.skipIf(!present)("list_cards", () => {
+  test("a bad argument is refused with its path, never dropped", () => {
+    const { board } = setup();
+    const card = { v: 1, board: BOARD, message_id: "c1", recipient: "@board", kind: "card.create", card: { id: "T1" }, payload: { title: "one" } };
+    expect(board.send("alice", card)).toHaveProperty("ok");
+    const list = (query: Json) => board.read({ op: "list_cards", agent: "alice", ...query });
+    const page = { ok: { cards: [{ id: "T1", state: "submitted", generation: 1, title: "one", owner: "alice" }] } };
+    expect(list({})).toEqual(page);
+    expect(list({ role: "owner", state: "submitted", after: "T0", limit: 1 })).toEqual(page);
+    const bad: [string, unknown[]][] = [
+      ["role", [5, null, "all", ""]],
+      ["state", [null, 1, "lost"]],
+      ["after", [1, null, "", "not a card"]],
+      ["limit", ["5", null, 1.5, 0, 201]],
+    ];
+    for (const [path, values] of bad) {
+      for (const value of values) expect(list({ [path]: value })).toMatchObject({ error: "bad_request", details: { path }, status: 400 });
+    }
   });
 });
 

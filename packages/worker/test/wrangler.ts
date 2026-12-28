@@ -105,7 +105,7 @@ export function partyline(url: string, onFrame?: (f: Frame) => void) {
  * A partyline client on a bare socket, for when the server closes it: a
  * WebSocket client reports a close only once the connection ends, which
  * local workerd leaves for 10 seconds. `opened` settles at the first frame,
- * `closed` when the server's close frame arrives.
+ * `closed` when the server's close frame arrives; `frames` grows as they come.
  */
 export function rawPartyline(url: string) {
   const { hostname, port, pathname, search, host } = new URL(url);
@@ -115,9 +115,13 @@ export function rawPartyline(url: string) {
   );
   const opened = Promise.withResolvers<void>();
   const closed = Promise.withResolvers<{ code: number; reason: string; at: number }>();
+  const frames: Frame[] = [];
   let data = Buffer.alloc(0);
   let upgraded = false;
   socket.on("error", closed.reject);
+  // Whoever waits for the close still sees the error. Where nobody does, it
+  // must not fail the test file that runs next.
+  closed.promise.catch(() => {});
   socket.on("data", (chunk: Buffer) => {
     data = Buffer.concat([data, chunk]);
     if (!upgraded) {
@@ -135,9 +139,12 @@ export function rawPartyline(url: string) {
       if (data.length < end) return;
       const body = data.subarray(start, end);
       if ((data[0]! & 0x0f) === 8) closed.resolve({ code: body.readUInt16BE(0), reason: body.subarray(2).toString(), at: Date.now() });
-      else opened.resolve();
+      else {
+        frames.push(JSON.parse(body.toString()) as Frame);
+        opened.resolve();
+      }
       data = data.subarray(end);
     }
   });
-  return { opened: opened.promise, closed: closed.promise, end: () => socket.destroy() };
+  return { opened: opened.promise, closed: closed.promise, frames, end: () => socket.destroy() };
 }

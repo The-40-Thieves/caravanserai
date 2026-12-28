@@ -8,13 +8,18 @@
       { "name": "BOARDS", "class_name": "Board" },
       { "name": "BOARDS_B", "class_name": "BoardB" },
       { "name": "SIGNED", "class_name": "SignedBoard" },
-      { "name": "UNLIMITED", "class_name": "UnlimitedBoard" }
+      { "name": "UNLIMITED", "class_name": "UnlimitedBoard" },
+      { "name": "LIVE", "class_name": "LiveBoard" },
+      { "name": "SLEEPY", "class_name": "SleepyBoard" }
     ]
   },
+  "kv_namespaces": [{ "binding": "CONFIG", "id": "caravanserai-test-config" }],
   "migrations": [
     { "tag": "v1", "new_sqlite_classes": ["Board"] },
     { "tag": "v2", "new_sqlite_classes": ["SignedBoard"] },
     { "tag": "v3", "new_sqlite_classes": ["BoardB"] },
-    { "tag": "v4", "new_sqlite_classes": ["UnlimitedBoard"] }
+    { "tag": "v4", "new_sqlite_classes": ["UnlimitedBoard"] },
+    { "tag": "v5", "new_sqlite_classes": ["LiveBoard"] },
+    { "tag": "v6", "new_sqlite_classes": ["SleepyBoard"] }
   ]
 }

@@ -103,7 +103,7 @@ describe.skipIf(!present)("federation at the Bun host", () => {
     expect(calls).toEqual([]);
   });
 
-  test("query answers inbox, ack, ready and get_card for an allowed machine", async () => {
+  test("query answers inbox, ack, ready, get_card, list_cards and whoami for an allowed machine", async () => {
     const host = await start();
     const { board } = await host.create();
     await host.forward(LAPTOP, "alice", env(board, "m1"));
@@ -117,6 +117,12 @@ describe.skipIf(!present)("federation at the Bun host", () => {
     expect(await host.query(board, LAPTOP, "bob", "get_card", { card_id: "T1" })).toMatchObject({ error: "unknown_card", status: 404 });
     expect(await host.query(board, LAPTOP, "bob", "get_card")).toMatchObject({ error: "bad_request", details: { path: "card_id" } });
     expect(await host.query(board, LAPTOP, "bob", "get_card", { card_id: "T1", board })).toMatchObject({ error: "bad_request" });
+    expect(await host.query(board, LAPTOP, "bob", "list_cards", { role: "holder" })).toEqual({ ok: { cards: [] } });
+    for (const [path, value] of [["role", 5], ["state", null], ["after", 1], ["limit", "5"], ["agent", "alice"]] as const) {
+      expect(await host.query(board, LAPTOP, "bob", "list_cards", { [path]: value })).toMatchObject({ error: "bad_request", details: { path } });
+    }
+    expect(await host.query(board, LAPTOP, "bob", "whoami")).toEqual({ ok: { agent: "bob", board, inbox: { cursor: 1, waiting: 0 }, edges: [], complete: false } });
+    expect(await host.query(board, LAPTOP, "bob", "whoami", { agent: "alice" })).toMatchObject({ error: "bad_request", details: { path: "agent" } });
     expect(await host.query(board, LAPTOP, "bob", "inbox", { nope: 1 })).toMatchObject({ error: "bad_request" });
     expect(await host.query(board, LAPTOP, "bob", "home")).toMatchObject({ error: "bad_request" });
   });
@@ -143,14 +149,14 @@ describe.skipIf(!present)("federation at the Bun host", () => {
     const denied = await host.query(board, STRANGER, "bob", "inbox");
     expect(denied).toMatchObject({ error: "unauthenticated" });
     // A later version's tool, and those of this one that no query runs.
-    for (const tool of ["whoami", "send", "home"]) {
+    for (const tool of ["later_tool", "send", "home"]) {
       expect(await host.query(board, LAPTOP, "bob", tool, { limit: 1 })).toMatchObject({ error: "bad_request", details: { path: "tool" } });
       expect(await host.query(board, STRANGER, "bob", tool, { limit: 1 })).toEqual(denied);
     }
     await host.home(board);
     await host.move(board, at("next")(board), (await createSealKey()).publicKey);
     for (const machine of [LAPTOP, STRANGER]) {
-      expect(await host.query(board, machine, "bob", "whoami")).toMatchObject({ error: "moved", details: { home: at("next")(board) } });
+      expect(await host.query(board, machine, "bob", "later_tool")).toMatchObject({ error: "moved", details: { home: at("next")(board) } });
     }
   });
 
@@ -186,8 +192,8 @@ describe.skipIf(!present)("federation at the Bun host", () => {
     expect(await host.query(board, LAPTOP, "bob", "inbox")).toMatchObject({ error: "rate_limited" });
     // A call for a tool the board does not have counts as a read too, as one
     // with a wrong argument does.
-    expect(await host.query(board, LAPTOP, "bob", "whoami")).toMatchObject({ error: "rate_limited" });
-    expect(await host.query(board, LAPTOP, "alice", "whoami")).toMatchObject({ error: "bad_request" });
+    expect(await host.query(board, LAPTOP, "bob", "later_tool")).toMatchObject({ error: "rate_limited" });
+    expect(await host.query(board, LAPTOP, "alice", "later_tool")).toMatchObject({ error: "bad_request" });
     expect(await host.query(board, LAPTOP, "alice", "inbox")).toMatchObject({ error: "rate_limited" });
   });
 
@@ -269,7 +275,7 @@ describe.skipIf(!present)("federation endpoint", () => {
     });
     // Which tools there are is the host's to say, once it has asked peer policy.
     const unknown = async (machine: string) => {
-      const res = await handle(post({ op: "query", board, machine, agent: "bob", tool: "whoami", args: {} }));
+      const res = await handle(post({ op: "query", board, machine, agent: "bob", tool: "later_tool", args: {} }));
       return [res.status, await res.json()];
     };
     expect(await unknown(LAPTOP)).toMatchObject([200, { error: "bad_request", details: { path: "tool" } }]);

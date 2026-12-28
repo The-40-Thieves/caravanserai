@@ -17,6 +17,20 @@ type Json = Record<string, unknown>;
  */
 export type Policy = Omit<Host, "sql"> & { admission?: HostLimits };
 
+/** A policy document kept outside the host, for a board object that reads it again while it runs. */
+export interface PolicySource<Env> {
+  /** The document's text for one board. Anything but a string is a failure, null included. */
+  read(board: string, env: Env): string | null | undefined | Promise<string | null | undefined>;
+  /**
+   * A policy over the document `text`. Throws for one with a mistake.
+   * `replace` puts another document in force on that same policy; when it
+   * throws, it has changed nothing.
+   */
+  open(text: string, board: string): { policy: Policy; replace(text: string): void };
+  /** How old the last read may be when a call comes, in milliseconds. Default 30,000. 0 reads at every call. */
+  maxAgeMs?: number;
+}
+
 /** The SQLite store a board runs on. Both calls are synchronous. */
 export interface Store {
   /** Run one statement and return its rows as arrays of values. */
@@ -318,10 +332,10 @@ export class Board {
   }
 
   /**
-   * Serve a federated `query` frame: `inbox`, `ack`, `ready` or `get_card`
-   * for `agent`, asked by machine `machine`. Peer policy runs first, then
-   * any other tool is a `bad_request`. Every answer stays within the frame
-   * limit.
+   * Serve a federated `query` frame: `inbox`, `ack`, `ready`, `get_card`,
+   * `list_cards` or `whoami` for `agent`, asked by machine `machine`. Peer
+   * policy runs first, then any other tool is a `bad_request`. Every answer
+   * stays within the frame limit.
    */
   query(machine: string, agent: string, tool: string, args: Json = {}): Json {
     return this.write({ op: "query", machine, agent, tool, args });

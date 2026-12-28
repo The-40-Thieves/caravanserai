@@ -645,6 +645,37 @@ describe.skipIf(!built)("serve", () => {
     expect(server.err()).toContain(`${join(dir, "board.json")}: the version just read is in force\n`);
   });
 
+  test("whoami and list_cards follow board.json while it runs, and a bad file changes neither", async () => {
+    const dir = scratch();
+    const { board } = ticket((await run(["init", dir, "--url", URL_GIVEN])).out);
+    const [alice, bob] = [ALICE, "made-up-token-of-bob"];
+    writeFileSync(join(dir, "tokens.json"), JSON.stringify([{ agent: "alice", sha256: await hashToken(alice) }, { agent: "bob", sha256: await hashToken(bob) }]));
+    const server = await serve(dir);
+    const ask = async (token: string, name: string, args: object = {}) => (await call(server.origin, board, token, name, { board, ...args })).structuredContent as any;
+    const edges = async (token: string) => (await ask(token, "whoami")).edges.map((e: any) => `${e.action} ${e.resource}`);
+    const ready = async () => (await ask(bob, "list_cards", { role: "ready" })).cards.map((c: any) => c.id);
+    const CARDS = ["send:card.claim @board", "send:card.heartbeat @board", "send:card.transition @board"];
+
+    expect(await ask(alice, "whoami")).toEqual({
+      agent: "alice",
+      board,
+      inbox: { cursor: 0, waiting: 0 },
+      edges: [{ action: "send:assign", resource: "bob" }, { action: "send:card.create", resource: "@board" }],
+      complete: true,
+    });
+    const card = { v: 1, board, message_id: "c1", recipient: "@board", kind: "card.create", card: { id: "C1" }, payload: { title: "Count the pages" } };
+    expect(await ask(alice, "send", { board: undefined, envelope: card })).toMatchObject({ sender: "alice" });
+    expect([await edges(bob), await ready()]).toEqual([CARDS, ["C1"]]);
+
+    const path = join(dir, "board.json");
+    writeFileSync(path, JSON.stringify({ edges: STARTER_POLICY.edges.filter((e) => e.action !== "send:card.claim") }));
+    await becomes("the row is gone", async () => (await edges(bob)).length === 2);
+    expect([await edges(bob), await ready()]).toEqual([CARDS.slice(1), []]);
+    writeFileSync(path, JSON.stringify({ edges: [...STARTER_POLICY.edges, { subject: "bob", action: "send:mesage", resource: "alice" }] }));
+    await becomes("the log has the mistake", () => server.err().includes("so a row you took out of the file still counts"));
+    expect([await edges(bob), await ready()]).toEqual([CARDS.slice(1), []]);
+  });
+
   test("keeps the last token list while the file is bad, says so without its text, and locks everyone out on []", async () => {
     const dir = scratch();
     const { board } = ticket((await run(["init", dir, "--url", URL_GIVEN])).out);

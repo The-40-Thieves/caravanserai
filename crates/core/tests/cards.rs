@@ -1,12 +1,17 @@
 //! `cards`: the card view behind the outward A2A projection (spec/v1.md
 //! section 13). It shows an agent exactly the cards the read tools already
 //! show it: its own cards as a party, and its `ready` list. And `get_card`
-//! (section 11, section 16 item 23), which shows one of those cards whole.
+//! (section 11, section 16 item 23), which shows one of those cards whole,
+//! `list_cards` (item 26), which lists them, and `whoami` (item 25), which shows
+//! an agent its own edges and inbox position.
 
 mod common;
 
 use caravanserai_core::jcs::Value;
-use caravanserai_core::{CARD_BYTES, CardQuery, CardView, Error, Refusal};
+use caravanserai_core::{
+    Admission, Approval, CARD_BYTES, CardListQuery, CardQuery, CardView, Edge, EdgeList, Error,
+    Host, HostError, Limited, Refusal, Sql,
+};
 use common::*;
 
 fn canonical(v: &Value) -> String {
@@ -439,4 +444,625 @@ fn get_card_reads_no_more_prerequisites_than_an_answer_could_hold() {
             assert!(read < 12_000 * (width + 5), "{read} bytes read");
         }
     }
+}
+
+// ---- whoami (section 11) ----
+
+/// What `whoami` answers, or why it does not.
+fn whoami(f: &mut Fixture, agent: &str) -> Result<Value, Error> {
+    let board = &f.board;
+    tx(&mut f.host, |h| Ok(board.whoami(h, agent)?.to_value()))
+}
+
+fn listed(rows: &[(&str, &str)], complete: bool) -> Option<EdgeList> {
+    let edges = rows
+        .iter()
+        .map(|(action, resource)| Edge {
+            action: (*action).to_owned(),
+            resource: (*resource).to_owned(),
+        })
+        .collect();
+    Some(EdgeList { edges, complete })
+}
+
+#[test]
+fn whoami_returns_the_edges_that_fit_and_says_when_some_do_not() {
+    let mut f = Fixture::new();
+    let names: Vec<String> = (0..10_000).map(|i| format!("a{i:0>4}")).collect();
+    let rows: Vec<(&str, &str)> = names.iter().map(|n| ("send:message", n.as_str())).collect();
+    f.host.listed = listed(&rows, true);
+    let got = whoami(&mut f, A).unwrap();
+    let Value::Array(edges) = get(&got, &["edges"]) else {
+        panic!("{got:?}")
+    };
+    assert_eq!(edges.len(), 8_371);
+    assert_eq!(text(get(&edges[8_370], &["resource"])), "a8370");
+    assert_eq!(get(&got, &["complete"]), &Value::Bool(false));
+    assert_eq!(canonical(&got).len(), 376_809);
+
+    // One more than fits, and exactly as many: only the last is complete.
+    for (n, complete) in [(8_372, false), (8_371, true)] {
+        f.host.listed = listed(&rows[..n], true);
+        let got = whoami(&mut f, A).unwrap();
+        assert_eq!(get(&got, &["complete"]), &Value::Bool(complete), "{n}");
+        assert!(canonical(&got).len() <= CARD_BYTES);
+    }
+}
+
+#[test]
+fn whoami_lists_each_edge_once_in_order_and_as_the_policy_has_it() {
+    let mut f = Fixture::new();
+    f.host.listed = listed(
+        &[
+            ("send:message", "bob"),
+            ("send:*", "*"),
+            ("send:message", "Bob"),
+            ("send:card.claim", "@board"),
+            ("send:message", "bob"),
+            ("send:assign", "carol"),
+            ("send:*", "*"),
+        ],
+        true,
+    );
+    let whole = format!(
+        r#"{{"agent":"alice","board":"{BOARD_ID}","inbox":{{"cursor":0,"waiting":0}},"complete":true,"edges":[{{"action":"send:*","resource":"*"}},{{"action":"send:assign","resource":"carol"}},{{"action":"send:card.claim","resource":"@board"}},{{"action":"send:message","resource":"Bob"}},{{"action":"send:message","resource":"bob"}}]}}"#
+    );
+    let got = whoami(&mut f, A).unwrap();
+    assert_eq!(canonical(&got), canonical(&parse(&whole)));
+}
+
+/// A host that leaves out every optional call.
+struct Plain(TestHost);
+
+impl Host for Plain {
+    fn sql(&mut self, statement: &str, params: &[Sql]) -> Result<Vec<Vec<Sql>>, HostError> {
+        self.0.sql(statement, params)
+    }
+    fn now(&mut self) -> i64 {
+        self.0.now()
+    }
+    fn edge(&mut self, sender: &str, recipient: &str, action: &str) -> bool {
+        self.0.edge(sender, recipient, action)
+    }
+    fn admit(&mut self, request: &Admission) -> Result<(), Limited> {
+        self.0.admit(request)
+    }
+    fn approve(&mut self, stored: &Value) -> Approval {
+        self.0.approve(stored)
+    }
+}
+
+#[test]
+fn a_host_that_cannot_list_edges_shows_none_and_says_so() {
+    let f = Fixture::new();
+    let mut host = Plain(f.host);
+    let got = f.board.whoami(&mut host, A).unwrap().to_value();
+    assert_eq!(get(&got, &["edges"]), &Value::Array(vec![]));
+    assert_eq!(get(&got, &["complete"]), &Value::Bool(false));
+}
+
+#[test]
+fn whoami_shows_the_cursor_and_what_waits_after_it() {
+    let mut f = board();
+    f.host.allow(A, B, "message");
+    for id in ["m1", "m2", "m3"] {
+        f.send(A, &env(id, B, "message", "", "{}")).receipt();
+    }
+    let inbox = |f: &mut Fixture, agent: &str| {
+        let got = whoami(f, agent).unwrap();
+        assert_eq!(text(get(&got, &["agent"])), agent);
+        (
+            num(get(&got, &["inbox", "cursor"])),
+            num(get(&got, &["inbox", "waiting"])),
+        )
+    };
+    assert_eq!(inbox(&mut f, B), (0, 3));
+    let board = &f.board;
+    tx(&mut f.host, |h| {
+        let epoch = board.inbox(h, B, None)?.epoch;
+        board.ack(h, B, &epoch, 1)
+    })
+    .unwrap();
+    assert_eq!(inbox(&mut f, B), (1, 2));
+    assert_eq!(inbox(&mut f, "erin"), (0, 0));
+}
+
+#[test]
+fn whoami_refuses_a_list_that_is_not_edges() {
+    let mut f = board();
+    let long = "x".repeat(257);
+    for (action, resource) in [
+        ("message", "bob"),
+        ("send:", "bob"),
+        ("send:card.expire", "@board"),
+        ("send:card.cascade", "@board"),
+        ("send:board.move", "@board"),
+        ("send:lunch", "bob"),
+        ("Send:message", "bob"),
+        ("send:message", ""),
+        ("send:message", "@bob"),
+        ("send:message", "a b"),
+        ("send:message", "**"),
+        ("send:message", long.as_str()),
+    ] {
+        // After a good row, so that every row is looked at.
+        f.host.listed = listed(&[("send:message", "bob"), (action, resource)], true);
+        let malformed = HostError("host sent a malformed edge list".to_owned());
+        assert_eq!(
+            whoami(&mut f, A).unwrap_err(),
+            Error::Host(malformed),
+            "{action} {resource}"
+        );
+    }
+}
+
+#[test]
+fn whoami_checks_the_home_and_the_agent_first() {
+    let mut f = board();
+    f.host.listed = listed(&[("lunch", "")], true);
+    let refused = |f: &mut Fixture, agent: &str| match whoami(f, agent).unwrap_err() {
+        Error::Refused(r) => r.code,
+        Error::Host(e) => panic!("{e}"),
+    };
+    assert_eq!(refused(&mut f, "@board"), "unauthenticated");
+    let board = &f.board;
+    tx(&mut f.host, |h| {
+        board.move_to(h, &format!("https://b.test/boards/{BOARD_ID}"), None)
+    })
+    .unwrap();
+    assert_eq!(refused(&mut f, A), "moved");
+}
+
+// ---- list_cards (section 11) ----
+
+/// What `list_cards` answers, or its refusal.
+fn list(f: &mut Fixture, agent: &str, query: CardListQuery<'_>) -> Result<Value, Refusal> {
+    let board = &f.board;
+    tx(&mut f.host, |h| {
+        Ok(board.list_cards(h, agent, query)?.to_value())
+    })
+    .map_err(|e| match e {
+        Error::Refused(r) => r,
+        Error::Host(h) => panic!("{h}"),
+    })
+}
+
+fn role(role: &str) -> CardListQuery<'_> {
+    CardListQuery {
+        role: Some(role),
+        ..CardListQuery::default()
+    }
+}
+
+/// The cards of a page, and its `next`.
+fn page(v: &Value) -> (Vec<Value>, Option<String>) {
+    let Value::Array(cards) = get(v, &["cards"]) else {
+        panic!("{v:?}")
+    };
+    let next = match get(v, &["next"]) {
+        Value::Null => None,
+        next => Some(text(next).to_owned()),
+    };
+    (cards.clone(), next)
+}
+
+/// The card IDs of a page, and its `next`.
+fn page_ids(v: &Value) -> (Vec<String>, Option<String>) {
+    let (cards, next) = page(v);
+    let id = |c: &Value| text(get(c, &["id"])).to_owned();
+    (cards.iter().map(id).collect(), next)
+}
+
+/// Every ID of a walk, page by page.
+fn walk(f: &mut Fixture, agent: &str, query: CardListQuery<'_>) -> Vec<Vec<String>> {
+    let mut pages = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let query = CardListQuery {
+            after: after.as_deref(),
+            ..query
+        };
+        let got = list(f, agent, query).unwrap();
+        assert!(canonical(&got).len() <= CARD_BYTES);
+        let (ids, next) = page_ids(&got);
+        if next.is_some() {
+            assert_eq!(next.as_ref(), ids.last());
+        }
+        pages.push(ids);
+        match next {
+            Some(next) => after = Some(next),
+            None => return pages,
+        }
+    }
+}
+
+fn claim(f: &mut Fixture, agent: &str, id: &str, lease_ms: i64) {
+    f.send(
+        agent,
+        &card_env(
+            &format!("claim-{id}"),
+            "card.claim",
+            &format!(r#"{{"id":"{id}","generation":1}}"#),
+            &format!(r#"{{"lease_ms":{lease_ms}}}"#),
+        ),
+    )
+    .receipt();
+}
+
+#[test]
+fn list_cards_reaches_the_ready_cards_that_ready_has_no_room_for() {
+    let mut f = board();
+    let all: Vec<String> = (0..250).map(|i| format!("T{i:0>3}")).collect();
+    for id in &all {
+        create(&mut f, id, r#"{"title":"t"}"#);
+    }
+    let query = CardListQuery {
+        limit: Some(200),
+        ..role("ready")
+    };
+    let first = list(&mut f, B, query).unwrap();
+    let (ids, next) = page_ids(&first);
+    assert_eq!((ids.len(), next.as_deref()), (200, Some("T199")));
+    let pages = walk(&mut f, B, query);
+    assert_eq!(pages.iter().map(Vec::len).collect::<Vec<_>>(), [200, 50]);
+    assert_eq!(pages.concat(), all);
+    let board = &f.board;
+    let ready = board.ready(&mut f.host, B, Some(200)).unwrap();
+    assert_eq!((ready.len(), ready[199].id.as_str()), (200, "T199"));
+}
+
+/// A board with a card of every kind: whose, in which state, seen by whom.
+fn mixed() -> Fixture {
+    let mut f = board();
+    f.host.allow(B, A, "card.notify");
+    f.host.allow(B, C, "card.notify");
+    create(&mut f, "blocked", r#"{"title":"p"}"#);
+    create(&mut f, "open", r#"{"title":"\"o\""}"#);
+    create(&mut f, "reviewed", r#"{"title":"r","reviewer":"carol"}"#);
+    create(&mut f, "held", r#"{"title":"h","reviewer":"carol"}"#);
+    create(&mut f, "passed", r#"{"title":"x"}"#);
+    create(
+        &mut f,
+        "passed-reviewed",
+        r#"{"title":"x","reviewer":"carol"}"#,
+    );
+    create(&mut f, "asking", r#"{"title":"a"}"#);
+    create(&mut f, "canceled", r#"{"title":"c"}"#);
+    f.host
+        .db
+        .execute(
+            "INSERT INTO card_edges (card, prerequisite, on_failure) VALUES ('blocked', 'open', 'block')",
+            [],
+        )
+        .unwrap();
+    f.send(
+        B,
+        &card_env(
+            "bobs",
+            "card.create",
+            r#"{"id":"bobs"}"#,
+            r#"{"title":"b","reviewer":"alice"}"#,
+        ),
+    )
+    .receipt();
+    for id in ["passed", "passed-reviewed"] {
+        claim(&mut f, B, id, 1_000);
+    }
+    f.host.now += 1_000;
+    for id in ["held", "asking"] {
+        claim(&mut f, B, id, 60_000);
+    }
+    f.send(
+        B,
+        &card_env(
+            "ask",
+            "card.transition",
+            r#"{"id":"asking","generation":2,"lease_epoch":1}"#,
+            r#"{"to":"input-required","awaiting":"input"}"#,
+        ),
+    )
+    .receipt();
+    f.send(
+        A,
+        &card_env(
+            "cancel",
+            "card.transition",
+            r#"{"id":"canceled","generation":1}"#,
+            r#"{"to":"canceled"}"#,
+        ),
+    )
+    .receipt();
+    f
+}
+
+#[test]
+fn list_cards_shows_exactly_the_cards_that_get_card_shows() {
+    let mut f = mixed();
+    let every = f.query_all("SELECT id FROM cards ORDER BY id");
+    let every: Vec<String> = every
+        .iter()
+        .map(|r| r[0].text().unwrap().to_owned())
+        .collect();
+    assert_eq!(every.len(), 9);
+    let mut counts = Vec::new();
+    for agent in [A, B, C, D] {
+        let (cards, next) = page(&list(&mut f, agent, CardListQuery::default()).unwrap());
+        assert_eq!(next, None);
+        let mut expected = Vec::new();
+        for id in &every {
+            if let Ok(Value::Object(card)) = read(&mut f, agent, id) {
+                // The same members and values, less what only `get_card` has.
+                let drop = ["body", "lease_epoch", "lease_expires_at", "prerequisites"];
+                let kept = card
+                    .into_iter()
+                    .filter(|(k, _)| !drop.contains(&k.as_str()))
+                    .collect();
+                expected.push(canonical(&Value::Object(kept)));
+            }
+        }
+        let got: Vec<String> = cards.iter().map(canonical).collect();
+        assert_eq!(got, expected, "{agent}");
+        counts.push(got.len());
+    }
+    // Alice is on every card. Bob does not see the blocked and the canceled
+    // one, Carol neither those nor the ones Bob holds and she does not review.
+    assert_eq!(counts, [9, 7, 6, 0]);
+}
+
+#[test]
+fn list_cards_by_role_and_state() {
+    let mut f = mixed();
+    let mut ids = |agent: &str, role: Option<&str>, state: Option<&str>| {
+        let query = CardListQuery {
+            role,
+            state,
+            ..CardListQuery::default()
+        };
+        page_ids(&list(&mut f, agent, query).unwrap()).0
+    };
+    let (owner, reviewer, holder) = (Some("owner"), Some("reviewer"), Some("holder"));
+    let ready = Some("ready");
+    assert_eq!(ids(B, owner, None), ["bobs"]);
+    assert_eq!(ids(A, reviewer, None), ["bobs"]);
+    assert_eq!(
+        ids(C, reviewer, None),
+        ["held", "passed-reviewed", "reviewed"]
+    );
+    assert_eq!(ids(B, holder, None), ["asking", "held"]);
+    assert_eq!(ids(B, holder, Some("working")), ["held"]);
+    assert_eq!(ids(A, owner, Some("canceled")), ["canceled"]);
+    assert_eq!(ids(A, owner, Some("input-required")), ["asking"]);
+    assert_eq!(
+        ids(B, ready, None),
+        ["bobs", "open", "passed", "passed-reviewed", "reviewed"]
+    );
+    // A ready card is `submitted`, and no other state has one.
+    assert_eq!(ids(B, ready, Some("submitted")).len(), 5);
+    assert!(ids(B, ready, Some("working")).is_empty());
+    // Not the cards Carol reviews, and not her own rule but that of `ready`.
+    assert_eq!(ids(C, ready, None), ["bobs", "open", "passed"]);
+    // Alice owns it and may claim it: once in the whole list, and in both views.
+    assert_eq!(
+        ids(A, ready, None),
+        ["open", "passed", "passed-reviewed", "reviewed"]
+    );
+    let all = ids(A, None, None);
+    assert_eq!(all.iter().filter(|id| *id == "open").count(), 1);
+    for agent in [A, B, C, D] {
+        let board = &f.board;
+        let theirs = board.ready(&mut f.host, agent, None).unwrap();
+        let theirs: Vec<&str> = theirs.iter().map(|c| c.id.as_str()).collect();
+        let listed = page_ids(&list(&mut f, agent, role("ready")).unwrap()).0;
+        assert_eq!(listed, theirs, "{agent}");
+    }
+}
+
+#[test]
+fn list_cards_shows_a_passed_lease_as_released() {
+    let mut f = board();
+    create(&mut f, "T1", r#"{"title":"one"}"#);
+    claim(&mut f, B, "T1", 1_000);
+    let (held, _) = page_ids(&list(&mut f, B, role("holder")).unwrap());
+    assert_eq!(held, ["T1"]);
+    let before = f.query_all("SELECT * FROM cards");
+
+    f.host.now += 1_000;
+    let empty = r#"{"cards":[]}"#;
+    let holder = list(&mut f, B, role("holder")).unwrap();
+    assert_eq!(canonical(&holder), empty);
+    let state = |state| CardListQuery {
+        state: Some(state),
+        ..role("owner")
+    };
+    let working = list(&mut f, A, state("working")).unwrap();
+    assert_eq!(canonical(&working), empty);
+    let submitted = list(&mut f, A, state("submitted")).unwrap();
+    let whole = r#"{"cards":[{"id":"T1","state":"submitted","generation":3,"title":"one","owner":"alice"}]}"#;
+    assert_eq!(canonical(&submitted), canonical(&parse(whole)));
+    assert_eq!(f.query_all("SELECT * FROM cards"), before);
+}
+
+#[test]
+fn list_cards_returns_a_card_once_while_others_change() {
+    let mut f = board();
+    for id in ["T1", "T2", "T3", "T4", "T5"] {
+        create(&mut f, id, r#"{"title":"t"}"#);
+    }
+    let at = |after| CardListQuery {
+        after,
+        limit: Some(2),
+        ..CardListQuery::default()
+    };
+    let next = |id: &str| Some(id.to_owned());
+    let pages = |f: &mut Fixture, after| page_ids(&list(f, A, at(after)).unwrap());
+    assert_eq!(
+        pages(&mut f, None),
+        (vec!["T1".into(), "T2".into()], next("T2"))
+    );
+    for id in ["T1", "T4"] {
+        claim(&mut f, B, id, 60_000);
+    }
+    create(&mut f, "T0", r#"{"title":"t"}"#);
+    assert_eq!(
+        pages(&mut f, Some("T2")),
+        (vec!["T3".into(), "T4".into()], next("T4"))
+    );
+    assert_eq!(pages(&mut f, Some("T4")), (vec!["T5".into()], None));
+}
+
+#[test]
+fn list_cards_ends_a_page_before_it_is_too_long() {
+    for (letter, sizes) in [("x", vec![3, 3, 3, 1]), (r#"\""#, vec![1; 10])] {
+        let mut f = board();
+        let title = letter.repeat(100_000);
+        for i in 0..10 {
+            create(
+                &mut f,
+                &format!("T{i}"),
+                &format!(r#"{{"title":"{title}"}}"#),
+            );
+        }
+        let pages = walk(&mut f, A, CardListQuery::default());
+        assert_eq!(pages.iter().map(Vec::len).collect::<Vec<_>>(), sizes);
+        assert_eq!(pages.concat().len(), 10);
+    }
+}
+
+#[test]
+fn list_cards_reads_no_more_titles_than_a_page_could_hold() {
+    let mut f = board();
+    let title = "x".repeat(100_000);
+    for i in 0..10 {
+        create(
+            &mut f,
+            &format!("T{i}"),
+            &format!(r#"{{"title":"{title}"}}"#),
+        );
+    }
+    f.host.sql_bytes = 0;
+    list(&mut f, A, CardListQuery::default()).unwrap();
+    assert!(f.host.sql_bytes < 301_000, "{}", f.host.sql_bytes);
+}
+
+#[test]
+fn list_cards_counts_next_in_the_size_of_a_page() {
+    let mut f = board();
+    let (first, second) = (
+        format!("a{}", "1".repeat(119)),
+        format!("b{}", "2".repeat(119)),
+    );
+    let last = format!("c{}", "3".repeat(119));
+    // Two cards that fit without `next`, and not with it.
+    let title = |n: usize| format!(r#"{{"title":"{}"}}"#, "x".repeat(n));
+    create(&mut f, &first, &title(200_000));
+    create(&mut f, &second, &title(1));
+    let bytes = canonical(&list(&mut f, A, CardListQuery::default()).unwrap()).len();
+    let pad = 1 + CARD_BYTES - bytes;
+    let mut f = board();
+    create(&mut f, &first, &title(200_000));
+    create(&mut f, &second, &title(pad));
+    let whole = list(&mut f, A, CardListQuery::default()).unwrap();
+    assert_eq!(canonical(&whole).len(), CARD_BYTES);
+    assert_eq!(page_ids(&whole).1, None);
+    create(&mut f, &last, &title(1));
+    let pages = walk(&mut f, A, CardListQuery::default());
+    assert_eq!(pages, [vec![first], vec![second, last]]);
+}
+
+#[test]
+fn list_cards_tells_nothing_of_the_cards_it_does_not_show() {
+    let mut f = board();
+    for id in ["T1", "T3"] {
+        create(&mut f, id, r#"{"title":"t"}"#);
+    }
+    f.host.revoke(C, "@board", "card.claim");
+    let empty = r#"{"cards":[]}"#;
+    let ready = list(&mut f, C, role("ready")).unwrap();
+    assert_eq!(canonical(&ready), empty);
+    // Without the edge no card is read. The arguments and the home still are.
+    let calls = f.host.sql_calls;
+    list(&mut f, C, role("ready")).unwrap();
+    let ready_calls = f.host.sql_calls - calls;
+    let calls = f.host.sql_calls;
+    list(&mut f, C, role("owner")).unwrap();
+    assert!(ready_calls < f.host.sql_calls - calls);
+    let bad = CardListQuery {
+        state: Some("lost"),
+        ..role("ready")
+    };
+    assert_eq!(list(&mut f, C, bad).unwrap_err().code, "bad_request");
+
+    // `T3` is hidden from Bob while Carol's cards are held; `T2` is no card.
+    claim(&mut f, A, "T3", 60_000);
+    create(&mut f, "T4", r#"{"title":"t"}"#);
+    assert_unknown(&mut f, B, "T3");
+    let after = |after| CardListQuery {
+        after: Some(after),
+        ..CardListQuery::default()
+    };
+    let hidden = list(&mut f, B, after("T3")).unwrap();
+    let none = list(&mut f, B, after("T2")).unwrap();
+    assert_eq!(page_ids(&hidden).0, ["T4"]);
+    assert_eq!(canonical(&hidden), canonical(&none));
+}
+
+#[test]
+fn list_cards_checks_its_arguments_the_agent_and_the_home() {
+    let mut f = board();
+    let q = CardListQuery::default();
+    for (path, message, query) in [
+        (
+            "role",
+            "role must be owner, reviewer, holder or ready",
+            role("Owner"),
+        ),
+        (
+            "state",
+            "state must be a card state",
+            CardListQuery {
+                state: Some("auth-required"),
+                ..q
+            },
+        ),
+        (
+            "after",
+            "after is not a card ID",
+            CardListQuery {
+                after: Some("not a card"),
+                ..q
+            },
+        ),
+        (
+            "limit",
+            "limit must be from 1 to 200",
+            CardListQuery {
+                limit: Some(0),
+                ..q
+            },
+        ),
+        (
+            "limit",
+            "limit must be from 1 to 200",
+            CardListQuery {
+                limit: Some(201),
+                role: Some("x"),
+                ..q
+            },
+        ),
+    ] {
+        let r = list(&mut f, A, query).unwrap_err();
+        assert_eq!((r.code, r.message.as_str()), ("bad_request", message));
+        assert_eq!(
+            r.details,
+            [("path".to_owned(), Value::String(path.to_owned()))]
+        );
+    }
+    let refused = |f: &mut Fixture, agent| list(f, agent, q).unwrap_err().code;
+    assert_eq!(refused(&mut f, "@board"), "unauthenticated");
+    let board = &f.board;
+    tx(&mut f.host, |h| {
+        board.move_to(h, &format!("https://b.test/boards/{BOARD_ID}"), None)
+    })
+    .unwrap();
+    assert_eq!(refused(&mut f, A), "moved");
 }
