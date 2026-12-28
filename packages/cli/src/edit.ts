@@ -6,7 +6,7 @@
 // The rest is a person's text, and stays as it is written.
 
 import { Database } from "bun:sqlite";
-import { closeSync, existsSync, fchmodSync, fchownSync, fsyncSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, fchmodSync, fchownSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { type EdgeRule, loadConfig, loadTokens, type StandaloneConfig, type StaticToken } from "@caravanserai/standalone";
 import { namesIn } from "./boards";
@@ -95,6 +95,28 @@ export async function editing<T>(paths: SetupPaths, task: () => Promise<T>): Pro
     return await task();
   } finally {
     db?.close();
+  }
+}
+
+/**
+ * What a change means for a server on the setup, or undefined when none was
+ * seen. `until` is what one that runs does until it is restarted: it read its
+ * files when it started.
+ */
+export function serverNote(state: ServerState, root: string, until: string): string | undefined {
+  if (state === "unseen") return undefined;
+  if (state === "open") return `a server or another caravanserai command has ${root} open. A server reads its files when it starts, so restart it now: until then ${until}`;
+  return `nobody can tell whether a server is running on ${root} (${state.unknown}). If one is, restart it now: until then ${until}`;
+}
+
+/** Make `dir` and each directory above it that is missing, for its owner only whatever the umask. Puts each one it makes in `made`, the innermost first, also when a later one fails. */
+export function makeDirs(dir: string, made: string[]): void {
+  const missing: string[] = [];
+  for (let at = dir; !existsSync(at) && dirname(at) !== at; at = dirname(at)) missing.unshift(at);
+  for (const path of missing) {
+    mkdirSync(path, { mode: 0o700 });
+    made.unshift(path);
+    chmodSync(path, 0o700);
   }
 }
 

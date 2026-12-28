@@ -8,13 +8,14 @@ import { hashToken, standalonePolicy } from "@caravanserai/standalone";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { STARTER_POLICY } from "../src/commands/init";
 import { editing } from "../src/edit";
+import { COMMANDS } from "../src/main";
 import { PROGRAM } from "../src/output";
 import { setupPaths } from "../src/setup";
-import { built, cleanUp, type Result, run, scratch, serve, shown } from "./run";
+import { built, cleanUp, home, type Result, run, scratch, serve, shown } from "./run";
 
 // Each test starts the command several times, which takes seconds on a busy machine.
 setDefaultTimeout(240_000);
@@ -865,16 +866,454 @@ describe.skipIf(!built)("ticket", () => {
   });
 });
 
+/** A SHA-256, as tokens.json has it. */
+const HASH = /[0-9a-f]{64}/;
+interface Entry {
+  agent: string;
+  sha256: string;
+  boards?: string[];
+  expires_at?: number;
+}
+const tokensOf = (dir: string) => JSON.parse(readFileSync(join(dir, "tokens.json"), "utf8")) as Entry[];
+const edgesOf = (dir: string) => (JSON.parse(readFileSync(join(dir, "board.json"), "utf8")) as typeof STARTER_POLICY).edges;
+const both = (dir: string) => [readFileSync(join(dir, "board.json"), "utf8"), readFileSync(join(dir, "tokens.json"), "utf8")];
+const tokenFile = (agent: string) => join(home(), ".config", "caravanserai", `${agent}.token`);
+/** The token in a file that a command made. */
+function tokenIn(path: string): string {
+  const text = readFileSync(path, "utf8");
+  expect(text).toMatch(/^cvsr_[A-Za-z0-9_-]{43}\n$/);
+  return text.trimEnd();
+}
+/** Whether the server lets the holder of `token` in. */
+const letIn = async (origin: string, board: string, token: string) => {
+  try {
+    return !(await call(origin, board, token, "inbox", { board })).isError;
+  } catch (e) {
+    expect(e).toMatchObject({ code: 401 });
+    return false;
+  }
+};
+/** The text that Windows has for who may open `path`, with a SID or a fixed abbreviation for each. */
+function aclOf(path: string): string {
+  const saved = join(scratch(), "acl");
+  expect(Bun.spawnSync([join(process.env.SystemRoot!, "System32", "icacls.exe"), path, "/save", saved]).exitCode).toBe(0);
+  return readFileSync(saved, "utf16le").trimEnd().split("\r\n").at(-1)!;
+}
+/** Give everyone all rights to `dir` and to what is made in it. */
+const openToAll = (dir: string) => {
+  if (process.platform !== "win32") return chmodSync(dir, 0o777);
+  expect(Bun.spawnSync([join(process.env.SystemRoot!, "System32", "icacls.exe"), dir, "/grant", "*S-1-1-0:(OI)(CI)F"]).exitCode).toBe(0);
+};
+/** Expect that only the user can open the file, and on Windows the system and administrators, whatever its folder allows. */
+function expectPrivate(path: string) {
+  if (process.platform !== "win32") return expect(statSync(path).mode & 0o777).toBe(0o600);
+  const acl = aclOf(path);
+  // Protected from the rights of the folder, and three entries: the user, SYSTEM and Administrators.
+  expect(acl).toMatch(/^D:P(AI)?(\(A;;FA;;;[^;()]+\)){3}$/);
+  expect(acl).toContain(";;;SY)");
+  expect(acl).toContain(";;;BA)");
+  expect(acl).not.toContain(";;;WD)");
+}
+
+describe.skipIf(!built)("agent add", () => {
+  test("lets alice and bob in on a new setup, and a card goes from one to the other", async () => {
+    const dir = scratch();
+    const { board } = ticket((await run(["init", dir, "--url", URL_GIVEN])).out);
+    const [policy] = both(dir);
+    for (const agent of ["alice", "bob"]) {
+      const added = await run(["agent", "add", agent, dir]);
+      // The path is the whole result.
+      expect(added, added.err).toMatchObject({ code: 0, out: `${tokenFile(agent)}\n` });
+      expect(added.err).toContain(board);
+      // No rows were added, but it is good to know whose cards bob reads.
+      expect(added.err).not.toContain("board.json");
+      expect(added.err.includes("Agents that may create cards: alice")).toBe(agent === "bob");
+      // The token is in its file and nowhere else, and the list has its hash.
+      const token = tokenIn(tokenFile(agent));
+      expect(added.out + added.err + both(dir).join("")).not.toContain(token);
+      expect(tokensOf(dir).at(-1)).toEqual({ agent, sha256: await hashToken(token), boards: [board] });
+    }
+    expect(both(dir)[0]).toBe(policy!);
+
+    const server = await serve(dir);
+    const send = (agent: string, id: string, kind: string, card: unknown, payload: unknown) =>
+      call(server.origin, board, tokenIn(tokenFile(agent)), "send", { envelope: { v: 1, board, message_id: id, recipient: "@board", kind, card, payload } });
+    expect((await send("alice", "m1", "card.create", { id: "pages-1" }, { title: "Count the pages" })).structuredContent).toMatchObject({ sender: "alice" });
+    expect((await send("bob", "m2", "card.claim", { id: "pages-1", generation: 1 }, { lease_ms: 60_000 })).structuredContent).toMatchObject({ sender: "bob" });
+  });
+
+  test("makes a file that only its owner can open, in a folder that is open to all, and under any umask", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    const folder = scratch();
+    openToAll(folder);
+    const path = join(folder, "alice.token");
+    expect(await run(["agent", "add", "alice", dir, "--token-file", path])).toMatchObject({ code: 0, out: `${path}\n` });
+    expectPrivate(path);
+    // Nothing of the making is left beside it.
+    expect(readdirSync(folder)).toEqual(["alice.token"]);
+    expect(await run(["agent", "add", "bob", dir])).toMatchObject({ code: 0 });
+    expectPrivate(tokenFile("bob"));
+
+    if (process.platform === "win32") return;
+    for (const [i, umask] of [0, 0o777].entries()) {
+      const agent = `carol${i}`;
+      rmSync(join(home(), ".config"), { recursive: true });
+      const added = await run(["agent", "add", agent, dir], { umask });
+      expect(added.code, added.err).toBe(0);
+      expectPrivate(tokenFile(agent));
+      for (const made of [join(home(), ".config"), join(home(), ".config", "caravanserai")]) expect(statSync(made).mode & 0o777).toBe(0o700);
+      // The next command has to open the lock.
+      expect(statSync(join(dir, "boards", "edit.lock")).mode & 0o777).toBe(0o600);
+    }
+  });
+
+  test("writes no token to a file that others could open", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    const before = both(dir);
+    const folder = scratch();
+    // On Windows: who the user is, and then to close and to read back the folder, and the file.
+    for (const failing of process.platform === "win32" ? [1, 2, 3, 4, 5].map((n) => `spawn ${n}`) : ["modes 1"]) {
+      const refused = await run(["agent", "add", "carol", dir, "--token-file", join(folder, "carol.token")], { failing });
+      expectLines(refused, 1);
+      expect(refused.out).toBe("");
+      expect(refused.err).toContain("no token was written");
+      expect([failing, ...readdirSync(folder)]).toEqual([failing]);
+      expect(both(dir)).toEqual(before);
+    }
+  });
+
+  test("writes over nothing, and through no link", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    const before = both(dir);
+    const refuse = async (path: string, says: string) => {
+      const refused = await run(["agent", "add", "carol", dir, "--token-file", path]);
+      expectLines(refused, 1);
+      expect(refused.out).toBe("");
+      expect(refused.err).toContain(says);
+      // It could be a token, typed in the wrong place.
+      expect(refused.err).not.toContain(path);
+      expect(both(dir)).toEqual(before);
+    };
+    const folder = scratch();
+    const file = join(folder, "mine");
+    writeFileSync(file, "mine");
+    await refuse(file, "already exists");
+    expect(readFileSync(file, "utf8")).toBe("mine");
+    await refuse(folder, "already exists");
+    await refuse(join(folder, "nowhere", "carol.token"), "does not exist");
+    // A junction on Windows, where anyone can make one.
+    const linked = join(scratch(), "linked");
+    symlinkSync(folder, linked, "junction");
+    await refuse(join(linked, "carol.token"), "is a link");
+    if (process.platform !== "win32") {
+      const dangling = join(folder, "dangling");
+      symlinkSync(join(folder, "target"), dangling);
+      await refuse(dangling, "already exists");
+    }
+    expect(existsSync(join(folder, "target"))).toBe(false);
+
+    // The path that is not from the command line is named.
+    mkdirSync(join(home(), ".config", "caravanserai"), { recursive: true });
+    writeFileSync(tokenFile("carol"), "mine");
+    const there = await run(["agent", "add", "carol", dir]);
+    expectLines(there, 1);
+    expect(there.err).toContain(`${tokenFile("carol")} already exists`);
+    expect(there.err).toContain("--token-file");
+  });
+
+  test("gives a new agent the rows to claim cards, and says whose cards it reads", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    const added = await run(["agent", "add", "carol", dir]);
+    expect(added, added.err).toMatchObject({ code: 0 });
+    const rows = ["send:card.claim", "send:card.heartbeat", "send:card.transition"].map((action) => ({ subject: "carol", action, resource: "@board" }));
+    expect(edgesOf(dir)).toEqual([...STARTER_POLICY.edges, ...rows]);
+    expect(added.err).toContain("added to board.json: carol send:card.claim @board, ");
+    expect(added.err).toContain("Agents that may create cards: alice.");
+  });
+
+  test("gives what the options say, and no row twice", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    const options = ["--cards", "claim,create", "--assign-from", "alice,dave", "--assign-to", "bob"];
+    const added = await run(["agent", "add", "carol", dir, ...options]);
+    expect(added, added.err).toMatchObject({ code: 0 });
+    const board = (action: string) => ({ subject: "carol", action, resource: "@board" });
+    const edges = [
+      ...STARTER_POLICY.edges,
+      ...["send:card.claim", "send:card.heartbeat", "send:card.transition", "send:card.create"].map(board),
+      { subject: "alice", action: "send:assign", resource: "carol" },
+      { subject: "dave", action: "send:assign", resource: "carol" },
+      { subject: "carol", action: "send:assign", resource: "bob" },
+    ];
+    expect(edgesOf(dir)).toEqual(edges);
+    // Nobody has heard of dave.
+    expect(added.err).toContain("an agent that --assign-from names has no token and no other row");
+    expect(added.err).not.toContain("--assign-to names");
+
+    // With the rows there already, the policy is not even written.
+    writeFileSync(join(dir, "tokens.json"), "[]");
+    rmSync(tokenFile("carol"));
+    const again = await run(["agent", "add", "carol", dir, ...options], { failing: "rename 2" });
+    expect(again, again.err).toMatchObject({ code: 0 });
+    expect(again.err).not.toContain("added to board.json");
+    expect(edgesOf(dir)).toEqual(edges);
+
+    const none = await run(["agent", "add", "erin", dir, "--cards", "none"]);
+    expect(none, none.err).toMatchObject({ code: 0 });
+    expect(edgesOf(dir)).toEqual(edges);
+    expect(none.err).not.toContain("create cards");
+  });
+
+  test("refuses a second token for the same board, and prints the command that replaces the first", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    await run(["agent", "add", "alice", dir]);
+    const before = both(dir);
+    const refused = await run(["agent", "add", "alice", dir, "--token-file", join(scratch(), "second.token")]);
+    expectLines(refused, 1);
+    expect(refused.err).toContain("alice already has a token");
+    expect(shown(refused.err)).toEqual(["token", "rotate", "alice", dir]);
+    expect(both(dir)).toEqual(before);
+  });
+
+  test("takes the place of a token that has expired", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    const sha256 = "a".repeat(64);
+    writeFileSync(join(dir, "tokens.json"), JSON.stringify([{ agent: "alice", sha256, expires_at: 1_000_000_000_000 }, { agent: "bob", sha256: "b".repeat(64), expires_at: 1_000_000_000_000 }]));
+    expect(await run(["agent", "add", "alice", dir])).toMatchObject({ code: 0 });
+    // Only the agent's own go.
+    expect(tokensOf(dir).map(({ agent }) => agent)).toEqual(["bob", "alice"]);
+    expect(tokensOf(dir)[1]!.sha256).not.toBe(sha256);
+  });
+
+  test("binds the token to the board, asks which when there are several, and gives a second one for another", async () => {
+    const dir = scratch();
+    await run(["init", dir, "--url", URL_GIVEN]);
+    const first = boardIn(dir);
+    let second = "";
+    await withHost(dir, async (host) => (second = (await host.create()).board));
+    const asks = await run(["agent", "add", "alice", dir]);
+    expectLines(asks, 1);
+    for (const board of [first, second]) expect(asks.err).toContain(board);
+    expect(asks.err).toContain("--board");
+    const unknown = "01JF3Q2Z8X5V7W9Y0A1B2C3D4E";
+    const wrong = await run(["agent", "add", "alice", dir, "--board", unknown]);
+    expectLines(wrong, 1);
+    expect(wrong.err).toContain(first);
+    expect(wrong.err).not.toContain(unknown);
+    expect(tokensOf(dir)).toEqual([]);
+
+    expect(await run(["agent", "add", "alice", dir, "--board", first])).toMatchObject({ code: 0 });
+    // The first token's file is in the way, and the error says what a second one needs.
+    const inTheWay = await run(["agent", "add", "alice", dir, "--board", second]);
+    expectLines(inTheWay, 1);
+    expect(inTheWay.err).toContain("--token-file");
+    const path = join(home(), "alice-2.token");
+    expect(await run(["agent", "add", "alice", dir, "--board", second, "--token-file", path])).toMatchObject({ code: 0 });
+    expect(tokensOf(dir).map(({ boards }) => boards)).toEqual([[first], [second]]);
+    expect(await run(["agent", "add", "bob", dir, "--board", `${second},${first}`])).toMatchObject({ code: 0 });
+    expect(tokensOf(dir)[2]!.boards).toEqual([second, first]);
+
+    const server = await serve(dir);
+    expect([await letIn(server.origin, first, tokenIn(tokenFile("alice"))), await letIn(server.origin, second, tokenIn(tokenFile("alice")))]).toEqual([true, false]);
+    expect([await letIn(server.origin, first, tokenIn(path)), await letIn(server.origin, second, tokenIn(path))]).toEqual([false, true]);
+  });
+
+  test("stops before it writes when a board cannot take a token", async () => {
+    // One whose agents have none.
+    const iroh = scratch();
+    await run(["init", iroh]);
+    const key = Buffer.from(await crypto.subtle.exportKey("raw", ((await crypto.subtle.generateKey("Ed25519", true, ["sign"])) as CryptoKeyPair).publicKey)).toString("base64url");
+    await withHost(iroh, (host) => host.home(boardIn(iroh)), () => `iroh:ed25519:${key}`);
+    // One that is gone, and one that nobody can read.
+    const empty = scratch();
+    await run(["init", empty]);
+    for (const name of readdirSync(join(empty, "boards"))) rmSync(join(empty, "boards", name));
+    const broken = scratch();
+    await run(["init", broken]);
+    writeFileSync(join(broken, "boards", "01JF3Q2Z8X5V7W9Y0A1B2C3D4E.sqlite"), "not a database, but as long as this line of text is".repeat(100));
+    const moved = scratch();
+    await run(["init", moved, "--url", URL_GIVEN]);
+    const other = await BoardHost.start({ dir: join(scratch(), "boards"), wasm: readFileSync(wasmUrl), policy: () => standalonePolicy({ edges: [] }), warn: () => {} });
+    const id = boardIn(moved);
+    await withHost(moved, async (host) => host.move(id, `https://new.example.com/boards/${id}`, await other.prepareImport(id)));
+    await other.close();
+
+    for (const [dir, says] of [
+      [iroh, '"peers"'],
+      [empty, "there is no board in"],
+      [broken, "board 01JF3Q2Z8X5V7W9Y0A1B2C3D4E cannot be read"],
+      [moved, `moved away: ${id}`],
+    ] as const) {
+      const before = both(dir);
+      const refused = await run(["agent", "add", "carol", dir]);
+      expectLines(refused, 1);
+      expect(refused.err).toContain(says);
+      expect(both(dir)).toEqual(before);
+      expect(existsSync(tokenFile("carol"))).toBe(false);
+    }
+  });
+
+  test("ends the token when it is told to, and needs a file name for an agent that makes none", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    expect(await run(["agent", "add", "alice", dir, "--expires-in", "90d"])).toMatchObject({ code: 0 });
+    expect(Math.abs(tokensOf(dir)[0]!.expires_at! - (Date.now() + 90 * 86_400_000))).toBeLessThan(60_000);
+    expect(await run(["agent", "add", "bob", dir, "--expires-in", "never"])).toMatchObject({ code: 0 });
+    expect(tokensOf(dir)[1]).not.toHaveProperty("expires_at");
+
+    const refused = await run(["agent", "add", "team/carol", dir]);
+    expectLines(refused, 1);
+    expect(refused.err).toContain("--token-file");
+    expect(refused.err).not.toContain("carol");
+    expect(await run(["agent", "add", "team/carol", dir, "--token-file", join(home(), "carol")])).toMatchObject({ code: 0 });
+  });
+
+  test("when it is killed, leaves no token that works, and the next run says what is in the way", async () => {
+    // At the rename of board.json, and at that of tokens.json.
+    for (const failing of ["kill 1", "kill 2"]) {
+      const dir = scratch();
+      await run(["init", dir]);
+      expect((await run(["agent", "add", "carol", dir], { failing })).code).toBe(137);
+      expect(tokensOf(dir)).toEqual([]);
+      const refused = await run(["agent", "add", "carol", dir]);
+      expectLines(refused, 1);
+      expect(refused.err).toContain(tokenFile("carol"));
+      rmSync(tokenFile("carol"));
+      expect(await run(["agent", "add", "carol", dir])).toMatchObject({ code: 0 });
+      expect(edgesOf(dir)).toHaveLength(STARTER_POLICY.edges.length + 3);
+      expect(tokensOf(dir)[0]!.sha256).toBe(await hashToken(tokenIn(tokenFile("carol"))));
+      rmSync(tokenFile("carol"));
+    }
+  });
+
+  test("when a file cannot be written, leaves no token and says which rows are there", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    const [policy, tokens] = both(dir);
+    // The token, board.json and tokens.json.
+    for (const failing of ["write 1", "write 2", "rename 1", "write 3", "rename 2"]) {
+      const refused = await run(["agent", "add", "carol", dir], { failing });
+      const rows = failing === "write 3" || failing === "rename 2";
+      expectLines(refused, rows ? 2 : 1);
+      expect(refused.out).toBe("");
+      expect(refused.err).toContain("ENOSPC");
+      expect(refused.err.includes("do nothing until carol has a token")).toBe(rows);
+      expect(existsSync(tokenFile("carol"))).toBe(false);
+      expect(readdirSync(dir).sort()).toEqual(["board.json", "boards", "server.json", "tokens.json"]);
+      expect(both(dir)[1]).toBe(tokens!);
+      if (rows) writeFileSync(join(dir, "board.json"), policy!);
+      else expect(both(dir)[0]).toBe(policy!);
+    }
+  });
+
+  test("keeps every entry when eight run at once", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    const agents = Array.from({ length: 8 }, (_, i) => `agent-${i}`);
+    const all = await Promise.all(agents.map((agent) => run(["agent", "add", agent, dir])));
+    expect(all.map(({ code, err }) => [code, err.includes("another command")])).toEqual(agents.map(() => [0, false]));
+    expect(tokensOf(dir).map(({ agent }) => agent).sort()).toEqual(agents);
+    for (const { agent, sha256 } of tokensOf(dir)) expect(await hashToken(tokenIn(tokenFile(agent)))).toBe(sha256);
+    expect(edgesOf(dir)).toHaveLength(STARTER_POLICY.edges.length + 24);
+  });
+
+  test("says that a running server refuses the token until it is restarted", async () => {
+    const dir = scratch();
+    const { board } = ticket((await run(["init", dir, "--url", URL_GIVEN])).out);
+    const first = await serve(dir);
+    const added = await run(["agent", "add", "alice", dir]);
+    expect(added, added.err).toMatchObject({ code: 0, out: `${tokenFile("alice")}\n` });
+    expect(added.err).toContain(`has ${dir} open`);
+    expect(added.err).toContain("restart it now: until then it refuses this token");
+    const token = tokenIn(tokenFile("alice"));
+    expect(await letIn(first.origin, board, token)).toBe(false);
+    await first.end();
+    expect(await letIn((await serve(dir)).origin, board, token)).toBe(true);
+  });
+});
+
+describe.skipIf(!built)("agent list", () => {
+  test("prints a line for each token, and for each agent that only board.json names", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    const board = boardIn(dir);
+    const hash = (digit: string) => digit.repeat(64);
+    writeFileSync(
+      join(dir, "tokens.json"),
+      JSON.stringify([
+        { agent: "alice", sha256: hash("a"), boards: [board], expires_at: 4_000_000_000_000 },
+        { agent: "alice", sha256: hash("b"), boards: [board, "01JF3Q2Z8X5V7W9Y0A1B2C3D4E"] },
+        { agent: "carol", sha256: hash("c"), expires_at: 1_000_000_000_000 },
+      ]),
+    );
+    writeFileSync(
+      join(dir, "board.json"),
+      JSON.stringify({
+        edges: [...STARTER_POLICY.edges, { subject: "*", action: "send:message", resource: "*" }, { subject: "alice", action: "send:message", resource: "dave" }],
+        peers: [{ machine: `ed25519:${"A".repeat(43)}`, agents: ["erin"] }],
+      }),
+    );
+    const listed = await run(["agent", "list", dir]);
+    expect(listed).toEqual({
+      code: 0,
+      err: "",
+      out: [
+        `alice\taaaaaaaa\t${board}\t2096-10-02T07:06:40.000Z`,
+        `alice\tbbbbbbbb\t${board},01JF3Q2Z8X5V7W9Y0A1B2C3D4E\tnever`,
+        "carol\tcccccccc\t*\texpired",
+        "bob\t-\t-\t-",
+        "dave\t-\t-\t-",
+        "",
+      ].join("\n"),
+    });
+    expect(listed.out).not.toMatch(HASH);
+    // It only reads, and says nothing of a server.
+    await withHost(dir, async () => expect(await run(["agent", "list"], { cwd: dir })).toEqual(listed));
+    expect(existsSync(join(dir, "boards", "edit.lock"))).toBe(false);
+  });
+
+  test("prints the tokens when board.json is bad, and then fails", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    await listTokens(dir);
+    writeFileSync(join(dir, "board.json"), "{");
+    const listed = await run(["agent", "list", dir]);
+    expectLines(listed, 1);
+    expect(listed.out).toStartWith("alice\t");
+    expect(listed.err).toContain(join(dir, "board.json"));
+  });
+
+  test("on an empty list says how to add an agent", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    writeFileSync(join(dir, "board.json"), '{"edges":[]}');
+    const listed = await run(["agent", "list", dir]);
+    expect(listed).toMatchObject({ code: 0, out: "" });
+    expect(shown(listed.err)).toEqual(["agent", "add", "<agent>", dir]);
+  });
+});
+
 describe("the command line", () => {
   test("has help for the command and for each subcommand, on stdout", async () => {
     const all = await run(["--help"]);
     expect(all).toMatchObject({ code: 0, err: "" });
-    for (const name of ["init", "serve", "ticket"]) {
-      expect(all.out).toContain(name);
-      const one = await run([name, "--help"]);
+    for (const { name, takes } of COMMANDS) {
+      expect(all.out).toContain(`${name} ${takes}`);
+      const one = await run([...name.split(" "), "--help"]);
       expect(one).toMatchObject({ code: 0, err: "" });
-      expect(one.out).toContain(`caravanserai ${name} [dir]`);
+      expect(one.out).toContain(`caravanserai ${name} ${takes}`);
     }
+    const agent = await run(["agent", "--help"]);
+    expect(agent).toMatchObject({ code: 0, err: "" });
+    expect(agent.out).toContain("agent add");
+    expect(agent.out).toContain("agent list");
+    expect(agent.out).not.toContain("ticket");
   });
 
   test("refuses what it does not know with exit code 2, and repeats no value it was given", async () => {
@@ -882,6 +1321,19 @@ describe("the command line", () => {
     for (const args of [
       [],
       ["agent"],
+      ["agent", "made-up-value"],
+      ["agent", "add"],
+      ["agent", "add", ""],
+      ["agent", "add", "."],
+      ["agent", "add", "../team-board"],
+      ["agent", "add", "@made-up-value"],
+      ["agent", "add", "carol", dir, "made-up-value"],
+      ["agent", "add", "carol", dir, "--cards", "made-up-value"],
+      ["agent", "add", "carol", dir, "--assign-from", "alice,*"],
+      ["agent", "add", "carol", dir, "--assign-to", "@board"],
+      ["agent", "add", "carol", dir, "--board", "made-up-value"],
+      ["agent", "add", "carol", dir, "--expires-in", "made-up-value"],
+      ["agent", "list", dir, "made-up-value"],
       ["init", dir, "--tokn=made-up-value"],
       ["init", dir, "--url"],
       ["init", dir, "--url", "https://a.example", "--url", "https://b.example"],
@@ -896,10 +1348,14 @@ describe("the command line", () => {
       expect(refused.err).toStartWith("caravanserai: ");
       expect(refused.err).not.toContain("made-up-value");
       // A command that works in a clone, where no `caravanserai` is on the PATH.
-      const command = args.length > 0 && args[0] !== "agent" ? ` ${args[0]}` : "";
-      expect(refused.err).toEndWith(`run: ${PROGRAM}${command} --help\n`);
+      const command = COMMANDS.find(({ name }) => args.join(" ").startsWith(name));
+      expect(refused.err).toEndWith(`run: ${PROGRAM}${command ? ` ${command.name}` : ""} --help\n`);
       expect(PROGRAM).toStartWith("bun ");
     }
+    // A failure repeats no value either: someone may give a token where a directory goes.
+    const nowhere = await run(["agent", "add", "carol", "made-up-value"], { cwd: dir });
+    expectLines(nowhere, 1);
+    expect(nowhere.err).not.toContain("made-up-value");
     expect(readdirSync(dir)).toEqual([]);
   });
 });

@@ -3,6 +3,8 @@
 // between: `write 2` is the second file written, which is created and stays
 // empty, `mkdir 1` the first directory made, `rename 1` the first file renamed
 // and `rm 1` the first one removed. `kill 1` ends the program at the first rename.
+// `spawn 1` is the first program started, which then fails, and `modes 1` the
+// first open file that says other users can read it, whatever was asked.
 
 const fs = require("node:fs") as typeof import("node:fs");
 
@@ -15,7 +17,7 @@ function due(call: string): boolean {
 }
 const full = (call: string) => Object.assign(new Error(`ENOSPC: no space left on device, ${call}`), { code: "ENOSPC" });
 
-const { closeSync, mkdirSync, openSync, renameSync, rmSync, writeFileSync } = fs;
+const { closeSync, fstatSync, mkdirSync, openSync, renameSync, rmSync, writeFileSync } = fs;
 fs.writeFileSync = (file, data, options) => {
   if (!due("write")) return writeFileSync(file, data, options);
   if (typeof file !== "number") {
@@ -38,3 +40,10 @@ fs.rmSync = (path, options) => {
   if (due("rm")) throw full("rm");
   rmSync(path, options);
 };
+fs.fstatSync = ((file: number) => {
+  const stat = fstatSync(file);
+  if (due("modes")) stat.mode |= 0o077;
+  return stat;
+}) as typeof fstatSync;
+const { spawnSync } = Bun;
+Bun.spawnSync = ((...args: Parameters<typeof spawnSync>) => (due("spawn") ? { ...spawnSync(...args), exitCode: 5 } : spawnSync(...args))) as typeof spawnSync;

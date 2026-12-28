@@ -19,7 +19,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import ts from "typescript";
 import { parse as parseYaml } from "yaml";
-import { parse as parseArgs } from "../packages/cli/src/args";
+import { choose, parse as parseArgs } from "../packages/cli/src/args";
 import { STARTER_POLICY } from "../packages/cli/src/commands/init";
 import { COMMANDS } from "../packages/cli/src/main";
 import { parseSettings } from "../packages/cli/src/setup";
@@ -70,17 +70,17 @@ describe("the command line page", () => {
   const block = (text: string, title: string) => new RegExp(`^ *\`\`\`json ${title}\\n([\\s\\S]*?)^ *\`\`\`$`, "m").exec(text)![1]!;
 
   test("shows only commands that the command takes, and each of them", () => {
-    const shown = [...page.matchAll(/^ *bun packages\/cli\/src\/main\.ts (\S+)(.*)$/gm)];
-    for (const [, name, rest] of shown) {
-      const command = COMMANDS.find((c) => c.name === name);
-      if (!command) throw new Error(`there is no command ${name}`);
-      expect(parseArgs(command, rest!.split(" ").filter(Boolean))).not.toBe("help");
-    }
-    expect([...new Set(shown.map((m) => m[1]!))].sort()).toEqual(COMMANDS.map((c) => c.name).sort());
+    const shown = [...page.matchAll(/^ *bun packages\/cli\/src\/main\.ts (.*)$/gm)].map((m) => {
+      const chosen = choose(COMMANDS, m[1]!.split(" ").filter(Boolean));
+      if ("help" in chosen) throw new Error(`no command in ${m[0]}`);
+      expect(parseArgs(chosen.command, chosen.rest)).not.toBe("help");
+      return chosen.command.name;
+    });
+    expect([...new Set(shown)].sort()).toEqual(COMMANDS.map((c) => c.name).sort());
   });
 
   test("lists every option", () => {
-    const listed = [...page.matchAll(/^\| `(\w+)` \| `--(\w+)[^`]*` \|/gm)].map((m) => `${m[1]} ${m[2]}`);
+    const listed = [...page.matchAll(/^\| `([\w ]+)` \| `--([\w-]+)[^`]*` \|/gm)].map((m) => `${m[1]} ${m[2]}`);
     expect(listed).toEqual(COMMANDS.flatMap((c) => Object.keys(c.options).map((option) => `${c.name} ${option}`)));
   });
 

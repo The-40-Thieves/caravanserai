@@ -4,13 +4,14 @@
 // command line is wrong.
 
 import { choose, type Command, commandHelp, parse } from "./args";
+import { agentAdd, agentListed } from "./commands/agent";
 import { init } from "./commands/init";
 import { serve } from "./commands/serve";
 import { ticket } from "./commands/ticket";
 import { CliError, errorCode, reason, result, say } from "./output";
 
 /** Every command, in the order the help lists them. */
-export const COMMANDS: readonly Command[] = [init, serve, ticket];
+export const COMMANDS: readonly Command[] = [init, agentAdd, agentListed, serve, ticket];
 
 async function main(argv: string[]): Promise<void> {
   const chosen = choose(COMMANDS, argv);

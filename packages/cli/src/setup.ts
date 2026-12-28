@@ -3,7 +3,8 @@
 //   server.json      what the server needs to know: { "url": "https://..." },
 //                    or {} while the board has no public address
 //   board.json       the policy file (loadConfig)
-//   tokens.json      the token list, hashes only (loadTokens)
+//   tokens.json      the token list, hashes only (loadTokens). The commands
+//                    `agent` and `token` write it, and so may a person
 //   boards/          the BoardHost directory: stores, keys and its lock, and
 //                    edit.lock, held while a command changes the setup or a
 //                    server starts on it (edit.ts)

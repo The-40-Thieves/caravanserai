@@ -6,13 +6,13 @@
 // signed.
 
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import type { BoardHost, HostOptions } from "@caravanserai/core/host";
 import { type StandaloneConfig, standalonePolicy, staticTokens } from "@caravanserai/standalone";
 import { isHomeAt, locatorOf, originOf, publicOrigin, ticketOf } from "../address";
 import { type Command, usage } from "../args";
 import { openHost, readPlaces } from "../boards";
-import { editing } from "../edit";
+import { editing, makeDirs } from "../edit";
 import { CliError, commandLine, reason, result, say } from "../output";
 import { checkBoards, signRecords } from "../server";
 import { loadSettings, loadSetup, present, refuseUnfinished, type Setup, type SetupPaths, setupPaths } from "../setup";
@@ -62,16 +62,6 @@ function undo(files: string[], dirs: string[]): string[] {
   return [];
 }
 
-/** Make the directory of a setup, for its owner only. Puts each one it makes in `made`, the innermost first, also when a later one fails. */
-function makeRoot(root: string, made: string[]): void {
-  const missing: string[] = [];
-  for (let dir = root; !existsSync(dir) && dirname(dir) !== dir; dir = dirname(dir)) missing.unshift(dir);
-  for (const dir of missing) {
-    mkdirSync(dir, { mode: 0o700 });
-    made.unshift(dir);
-  }
-}
-
 /**
  * Make a setup with one board in `dir`, which must hold no part of one. With
  * `url`, the board signs its home record for it, and has a ticket. A failure
@@ -93,7 +83,7 @@ export async function createSetup(dir: string, url: string | undefined, wasm: Ui
     }
   };
   try {
-    makeRoot(paths.root, dirs);
+    makeDirs(paths.root, dirs);
     write(paths.unfinished, "caravanserai init makes this file first and removes it last.\n");
     mkdirSync(paths.boards, { mode: 0o700 });
     files.unshift(paths.boards);
@@ -262,6 +252,7 @@ it one.`,
       say(`to give it one, run: ${commandLine("init", paths.root, "--url", "https://<host>")}`);
     }
     if (process.platform === "win32") say(`${paths.boards} holds the board's key, and has the permissions of the directory it is in. Keep it where only you can read`);
-    say(`next, edit board.json and tokens.json there, then run: ${commandLine("serve", paths.root)}`);
+    say(`next, say in board.json who may do what, and let each agent in with: ${commandLine("agent add", "<agent>", paths.root)}`);
+    say(`then run: ${commandLine("serve", paths.root)}`);
   },
 };

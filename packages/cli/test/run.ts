@@ -24,14 +24,20 @@ interface RunOptions {
   cwd?: string;
   /** The file calls that fail, as fail-fs.ts takes them. */
   failing?: string;
+  /** The umask it runs under. Not on Windows. */
+  umask?: number;
 }
 
-const spawn = (args: string[], { cwd, failing }: RunOptions = {}) =>
-  Bun.spawn([process.execPath, ...(failing === undefined ? [] : ["--preload", join(import.meta.dir, "fail-fs.ts")]), MAIN, ...args], {
+let homeDir: string | undefined;
+/** The home folder of every command that this test runs, so that none touches the tokens of whoever runs the tests. */
+export const home = (): string => (homeDir ??= scratch());
+
+const spawn = (args: string[], { cwd, failing, umask }: RunOptions = {}) =>
+  Bun.spawn([...(umask === undefined ? [] : ["sh", "-c", `umask ${umask.toString(8)}; exec "$@"`, "sh"]), process.execPath, ...(failing === undefined ? [] : ["--preload", join(import.meta.dir, "fail-fs.ts")]), MAIN, ...args], {
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
-    env: { ...process.env, FAIL_FS: failing },
+    env: { ...process.env, HOME: home(), USERPROFILE: home(), FAIL_FS: failing },
     ...(cwd !== undefined && { cwd }),
   });
 
@@ -112,6 +118,7 @@ export async function cleanUp(): Promise<void> {
     await child.exited;
   }
   serving.clear();
+  homeDir = undefined;
   // Windows keeps a file for a moment after the program that had it open has ended.
   for (const dir of made.splice(0)) rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 }

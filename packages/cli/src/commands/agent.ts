@@ -1,0 +1,178 @@
+// caravanserai agent: let an agent in, and list who is let in.
+
+import { type EdgeRule, hashToken, type StandaloneConfig, type StaticToken } from "@caravanserai/standalone";
+import { type Command, usage } from "../args";
+import { readPlaces } from "../boards";
+import { addEdges, changeTokens, editing, serverNote, serverState } from "../edit";
+import { CliError, commandLine, result, say } from "../output";
+import { readPolicy, readTokens, type SetupPaths } from "../setup";
+import { idOf, isThere, newToken, removeToken, tokenFile, writeToken } from "../token-file";
+import { agentGiven, agentList, boardList, endOf, setupGiven } from "./values";
+
+/** What an agent that works on cards sends. */
+const CLAIM = ["send:card.claim", "send:card.heartbeat", "send:card.transition"];
+const CREATE = ["send:card.create"];
+const CARDS = new Map([["claim", CLAIM], ["create", CREATE], ["claim,create", [...CLAIM, ...CREATE]], ["create,claim", [...CLAIM, ...CREATE]], ["none", []]]);
+
+/** Whether an entry of the token list has ended. */
+export const ended = ({ expires_at }: StaticToken): boolean => expires_at !== undefined && Date.now() >= expires_at;
+
+/** The numbers of the entries of `agent` that have ended. They go when it gets a new one, or they would pile up. */
+export const endedOf = (agent: string, tokens: readonly StaticToken[]): number[] => tokens.flatMap((entry, i) => (entry.agent === agent && ended(entry) ? [i] : []));
+
+/** The boards that a token is for: those `asked` for, or the only one. Throws when one of them cannot take a token. */
+function boardsFor(paths: SetupPaths, asked: string[] | undefined): string[] {
+  const { places, failed } = readPlaces(paths.boards);
+  if (failed.size > 0) throw new CliError([...failed].map(([board, why]) => `board ${board} cannot be read, so nothing was changed: ${why}`));
+  if (places.length === 0) throw new CliError(`there is no board in ${paths.boards}`);
+  const live = places.filter(({ movedTo }) => movedTo === undefined);
+  if (live.length === 0) throw new CliError(`each board in ${paths.boards} has moved away: ${places.map(({ board }) => board).join(", ")}`);
+  const ids = live.map(({ board }) => board).join(", ");
+  if (asked === undefined && live.length > 1) throw new CliError(`${paths.boards} has ${live.length} boards, so say which the token is for with --board: ${ids}`);
+  const chosen = asked === undefined ? live : live.filter(({ board }) => asked.includes(board));
+  if (asked !== undefined && chosen.length < asked.length) throw new CliError(`--board names a board that is not in ${paths.boards}. It has: ${ids}`);
+  for (const { board, record } of chosen) {
+    if (record?.home.startsWith("iroh:")) {
+      throw new CliError(`board ${board} has an iroh: home, where agents have no token. Name their machine in the "peers" of board.json instead: https://docs.the40thieves.dev/caravanserai/standalone#peers`);
+    }
+  }
+  return asked ?? chosen.map(({ board }) => board);
+}
+
+const same = (a: EdgeRule) => (b: EdgeRule) => a.subject === b.subject && a.action === b.action && a.resource === b.resource;
+const names = (agent: string) => ({ subject, resource }: EdgeRule) => subject === agent || resource === agent;
+
+/** Who may send `action` to the board: agent IDs, or `*`. */
+const allowed = ({ edges }: StandaloneConfig, action: string): string[] => [
+  ...new Set(edges.filter((row) => row.resource === "@board" && (row.action === action || row.action === "send:*")).map(({ subject }) => subject)),
+];
+
+export const agentAdd: Command = {
+  name: "agent add",
+  takes: "<agent> [dir]",
+  least: 1,
+  most: 2,
+  summary: "Let an agent in: make its token, and its rows in the policy",
+  about: `Prints the path of a new file with the agent's token. Only you can open the
+file. tokens.json gets the token's hash. "dir" is the current directory by
+default.
+
+An agent that board.json does not name yet may claim cards, and nothing else.
+It can then read the title and body of every card it may claim. If it has a
+shell or write tools, let only agents you run create cards or send it an
+assign.
+
+A server that is running has to be restarted.`,
+  options: {
+    cards: { value: "claim,create", help: 'What it may do with cards: claim, create, both with a comma between, or none. Default: "claim" for an agent that board.json does not name yet' },
+    "assign-from": { value: "agents", help: "The agents that may send it an assign, with commas between" },
+    "assign-to": { value: "agents", help: "The agents it may send an assign to, with commas between" },
+    board: { value: "boards", help: "The boards the token is for, with commas between. Needed when there are several" },
+    "expires-in": { value: "time", help: "When the token ends: a time such as 90d, 12h or 30m, or never. Default: never" },
+    "token-file": { value: "path", help: "The new file for the token. Default: ~/.config/caravanserai/<agent>.token" },
+  },
+  async run({ positionals, options }) {
+    const agent = agentGiven(positionals[0], agentAdd);
+    // Both are IDs, but whoever writes them has left the agent out.
+    if (/^[./]/.test(agent)) throw usage("the first argument reads as a path, not as an agent ID", agentAdd);
+    const cards = options.cards === undefined ? undefined : CARDS.get(options.cards);
+    if (options.cards !== undefined && !cards) throw usage("--cards must be claim, create, claim,create or none", agentAdd);
+    const assign = (option: "assign-from" | "assign-to"): string[] => {
+      const text = options[option];
+      const agents = text === undefined ? [] : agentList(text);
+      if (!agents) throw usage(`--${option} must be agent IDs with commas between`, agentAdd);
+      return agents;
+    };
+    const [from, to] = [assign("assign-from"), assign("assign-to")];
+    const asked = options.board === undefined ? undefined : boardList(options.board);
+    if (options.board !== undefined && !asked) throw usage("--board must be board IDs with commas between", agentAdd);
+    const end = endOf(options["expires-in"], agentAdd);
+    const paths = setupGiven(positionals[1]);
+
+    await editing(paths, async () => {
+      // All that can be refused is refused before the first write.
+      const policy = readPolicy(paths);
+      const tokens = readTokens(paths);
+      const boards = boardsFor(paths, asked);
+      const working = tokens.value.filter((entry) => entry.agent === agent && !ended(entry));
+      const covering = working.find((entry) => entry.boards === undefined || entry.boards.some((board) => boards.includes(board)));
+      if (covering) {
+        const which = working.length > 1 ? ["--id", idOf(covering.sha256)] : [];
+        throw new CliError(`${agent} already has a token for ${covering.boards === undefined ? "every board" : `board ${covering.boards.join(", ")}`}. To replace it, run: ${commandLine("token rotate", agent, paths.root, ...which)}`);
+      }
+      const { edges } = policy.value;
+      const wanted = [
+        ...(cards ?? (edges.some(names(agent)) ? [] : CLAIM)).map((action) => ({ subject: agent, action, resource: "@board" })),
+        ...from.map((subject) => ({ subject, action: "send:assign", resource: agent })),
+        ...to.map((resource) => ({ subject: agent, action: "send:assign", resource })),
+      ];
+      const rows = wanted.filter((row) => !edges.some(same(row)));
+      const file = tokenFile(agent, options["token-file"]);
+      if (isThere(file)) {
+        throw new CliError(`${file.name} already exists, and is left as it is. A second token of an agent needs a file of its own: say where with --token-file. If the token in this one is of no use any more, remove the file`);
+      }
+
+      // The file first. Killed before the last step, this leaves a token that
+      // works nowhere, and rows for an agent that nobody can be.
+      const token = newToken();
+      const sha256 = await hashToken(token);
+      writeToken(file, token);
+      let added = false;
+      try {
+        if (rows.length > 0) addEdges(policy, rows);
+        added = rows.length > 0;
+        changeTokens(tokens, new Map(endedOf(agent, tokens.value).map((i) => [i, undefined])), [{ agent, sha256, boards, ...end }]);
+      } catch (e) {
+        removeToken(file);
+        if (added && e instanceof CliError) throw new CliError([...e.lines, `the new rows are in board.json already. They do nothing until ${agent} has a token`]);
+        throw e;
+      }
+
+      result(file.path);
+      const until = end.expires_at === undefined ? "" : `, until ${new Date(end.expires_at).toISOString()}`;
+      say(`${agent} has a token for board ${boards.join(", ")}${until}, with the ID ${idOf(sha256)}. It is only in the file above`);
+      if (rows.length > 0) say(`added to board.json: ${rows.map(({ subject, action, resource }) => `${subject} ${action} ${resource}`).join(", ")}`);
+      const now = { ...policy.value, edges: [...edges, ...rows] };
+      const claimers = allowed(now, "send:card.claim");
+      if (claimers.includes(agent) || claimers.includes("*")) {
+        const creators = allowed(now, "send:card.create");
+        const who = creators.includes("*") ? "every agent" : creators.join(", ") || "none yet";
+        say(`${agent} can read every card it may claim. Agents that may create cards: ${who}. If ${agent} has a shell or write tools, let only agents you run create cards`);
+      }
+      for (const [option, agents] of [["--assign-from", from], ["--assign-to", to]] as const) {
+        const known = (one: string) => one === agent || tokens.value.some((entry) => entry.agent === one) || edges.some(names(one));
+        if (!agents.every(known)) say(`an agent that ${option} names has no token and no other row. Check its ID in board.json`);
+      }
+      const note = serverNote(serverState(paths.boards), paths.root, "it refuses this token");
+      if (note !== undefined) say(note);
+    });
+  },
+};
+
+export const agentListed: Command = {
+  name: "agent list",
+  takes: "[dir]",
+  most: 1,
+  summary: "Print the agents that have a token or a row in the policy",
+  about: `Prints one line for each token: the agent, the token's ID, the boards it is for
+(* for all) and when it ends, with tabs between. An agent that only the rows of
+board.json name has "-" there. "dir" is the current directory by default.
+
+It shows the files. A server that is running uses them as they were when it
+started.`,
+  options: {},
+  async run({ positionals }) {
+    const paths = setupGiven(positionals[0]);
+    const tokens = readTokens(paths).value;
+    for (const entry of tokens) {
+      const end = entry.expires_at === undefined ? "never" : ended(entry) ? "expired" : new Date(entry.expires_at).toISOString();
+      result([entry.agent, idOf(entry.sha256), entry.boards?.join(",") ?? "*", end].join("\t"));
+    }
+    // After the tokens: a mistake in the policy does not hide them.
+    const named = new Set(readPolicy(paths).value.edges.flatMap(({ subject, resource }) => [subject, resource]));
+    for (const agent of named) {
+      if (agent !== "*" && agent !== "@board" && !tokens.some((entry) => entry.agent === agent)) result([agent, "-", "-", "-"].join("\t"));
+    }
+    if (tokens.length === 0) say(`nobody has a token yet. To let an agent in, run: ${commandLine("agent add", "<agent>", paths.root)}`);
+  },
+};

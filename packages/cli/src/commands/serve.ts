@@ -79,7 +79,7 @@ after a change.`,
       say(`the board has no public address, so it has no ticket. To give it one, stop the server and run: ${commandLine("init", setup.paths.root, "--url", "https://<host>")}`);
     }
     if (setup.tokens.length === 0) {
-      say(`nobody can connect yet: ${setup.paths.tokens} is empty. Add each agent's ID and the SHA-256 of its token, then restart the server. See https://docs.the40thieves.dev/caravanserai/standalone#static-tokens`);
+      say(`nobody can connect yet: ${setup.paths.tokens} is empty. Restart the server after you let an agent in. To do that, run: ${commandLine("agent add", "<agent>", setup.paths.root)}`);
     }
     for (const board of server.boards) say(`board ${board} is at ${server.origin}/boards/${board}/mcp`);
     say(`listening on ${server.origin}`);

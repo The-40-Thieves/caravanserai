@@ -13,6 +13,7 @@ import { publicOrigin } from "../src/address";
 import { choose, type Command, parse } from "../src/args";
 import { createSetup } from "../src/commands/init";
 import { isLoopback } from "../src/commands/serve";
+import { agentList, duration } from "../src/commands/values";
 import { addEdges, changeTokens, editing, editItems, replaceFile, serverState } from "../src/edit";
 import { startServer } from "../src/server";
 import { loadSetup, readPolicy, readTokens, setupPaths } from "../src/setup";
@@ -108,6 +109,14 @@ describe("a command of two words", () => {
     expect(parse(commands[1]!, ["bob"])).toEqual({ positionals: ["bob"], options: {} });
     expect(parse(commands[1]!, ["--help"])).toBe("help");
   });
+});
+
+test("a time is a whole number of minutes, hours or days, and a list is agent IDs with commas between", () => {
+  expect([duration("30m"), duration("12h"), duration("90d")]).toEqual([30 * 60_000, 12 * 3_600_000, 90 * 86_400_000]);
+  for (const bad of ["0d", "00h", "1w", "-1h", "", "1", "1.5h", "1H", " 1h", "100000d"]) expect(duration(bad), bad).toBeUndefined();
+  expect(agentList("alice")).toEqual(["alice"]);
+  expect(agentList("alice,team/bob,alice")).toEqual(["alice", "team/bob"]);
+  for (const bad of ["", "a,,b", "a,", "*", "@board", "a b", "a, b"]) expect(agentList(bad), bad).toBeUndefined();
 });
 
 describe("an edit of a list", () => {
