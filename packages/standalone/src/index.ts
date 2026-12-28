@@ -65,7 +65,8 @@
 //     validateToken: () => validate,
 //   });
 //
-//   With both in a store, STORE.get(name) say, neither needs a deploy to change:
+//   Or keep both in a store, here a KV namespace bound as STORE. Then neither
+//   needs a deploy to change:
 //
 //   policy: storedPolicy((_board, env) => env.STORE.get("board.json"), { hosted: true })
 //   validateToken: (env) => resourceValidator(staticTokens(async () => loadTokens((await env.STORE.get("tokens.json")) ?? "")))

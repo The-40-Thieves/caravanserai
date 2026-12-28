@@ -567,6 +567,13 @@ function refuseFixed(by: string, options: LivePolicyOptions): void {
  */
 export function livePolicy(config: StandaloneConfig, options: LivePolicyOptions = {}): LivePolicy {
   refuseFixed("livePolicy", options);
+  const { wildcard, ...live } = replaceable(config, options);
+  if (options.tokens !== undefined) RESTRICTIONS.get(options.tokens)?.wildcard?.(wildcard);
+  return live;
+}
+
+/** What livePolicy gives, and whether the config in force has a subject `*` row. The token check is not told to ask that. */
+function replaceable(config: StandaloneConfig, options: LivePolicyOptions): LivePolicy & { wildcard(): boolean } {
   const read = (value: StandaloneConfig) => {
     const c = parseConfig(value);
     return { config: c, limits: limitsOf(c, options.hosted), ...rulesOf(c) };
@@ -577,7 +584,6 @@ export function livePolicy(config: StandaloneConfig, options: LivePolicyOptions 
   /** By board, to change them all. A board that has left the host keeps its own, for when it comes back. */
   const admissions = new Map<string, Admission>();
 
-  if (options.tokens !== undefined) RESTRICTIONS.get(options.tokens)?.wildcard?.(() => hasWildcard(current.config));
   const warning = wildcardWarning("livePolicy", current.config, options.tokens);
   if (warning !== undefined) sink(warning);
 
@@ -613,6 +619,7 @@ export function livePolicy(config: StandaloneConfig, options: LivePolicyOptions 
         // The config is in force: a broken sink must not make it look refused.
       }
     },
+    wildcard: () => hasWildcard(current.config),
   };
 }
 
@@ -655,11 +662,26 @@ export function storedPolicy<Env>(read: PolicySource<Env>["read"], options: Stor
       // A broken sink must not make a good config look refused.
     }
   };
+  /**
+   * The boards whose config has a subject `*` row, by the last word of each.
+   * An object goes without a word, and the token check keeps what it is
+   * given. So it gets one function for all boards, not one at each opening.
+   */
+  const wildcards = new Set<string>();
+  if (options.tokens !== undefined) RESTRICTIONS.get(options.tokens)?.wildcard?.(() => wildcards.size > 0);
   return {
     read,
     open(text, board) {
-      const live = livePolicy(loadConfig(text), { ...rest, warn });
-      return { policy: live.policy(board), replace: (next) => live.replace(loadConfig(next)) };
+      const live = replaceable(loadConfig(text), { ...rest, warn });
+      const note = () => void (live.wildcard() ? wildcards.add(board) : wildcards.delete(board));
+      note();
+      return {
+        policy: live.policy(board),
+        replace(next) {
+          live.replace(loadConfig(next));
+          note();
+        },
+      };
     },
     ...(maxAgeMs !== undefined && { maxAgeMs }),
   };

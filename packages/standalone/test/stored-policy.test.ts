@@ -2,7 +2,8 @@
 // and storedPolicy, both for the Durable Object host. No server and no wasm.
 
 import { describe, expect, setSystemTime, test } from "bun:test";
-import { boardRestricted, ConfigError, hashToken, loadTokens, type PolicyOptions, resourceValidator, standalonePolicy, staticTokens, type StaticToken, storedPolicy, type TokenCheck } from "../src";
+import { boardRestricted, ConfigError, hashToken, liveTokens, loadTokens, type PolicyOptions, resourceValidator, standalonePolicy, staticTokens, type StaticToken, storedPolicy, type TokenCheck } from "../src";
+import { RESTRICTIONS } from "../src/restriction";
 
 const BOARD = "01JABCDEFGHJKMNPQRSTVWXYZ0";
 const OTHER = "01JZZZZZZZZZZZZZZZZZZZZZZZ";
@@ -144,5 +145,41 @@ describe("storedPolicy", () => {
     const source = storedPolicy(read, { warn: () => { throw new Error("sink down"); } });
     const { policy } = source.open(text(WILDCARD), BOARD);
     expect(policy.edge("alice", "bob", "message")).toBe(true);
+  });
+
+  test("a live token list hears of the rows that the boards have now, not of those they had", () => {
+    const heard: string[] = [];
+    const tokens = liveTokens([], { warn: (m) => heard.push(m) });
+    const source = storedPolicy(read, { tokens: tokens.check, warn: () => {} });
+    /** Does a new list warn, whose tokens count on every board? */
+    const warns = () => {
+      const before = heard.length;
+      tokens.replace([ALICE]);
+      tokens.replace([]);
+      return heard.length > before;
+    };
+    source.open(text(edge("alice")), BOARD);
+    expect(warns()).toBe(false);
+    const other = source.open(text(WILDCARD), OTHER);
+    source.open(text(WILDCARD), BOARD);
+    expect(warns()).toBe(true);
+    // The object of a board can go without a word, and the board opens again later.
+    source.open(text(edge("alice")), BOARD);
+    expect(warns()).toBe(true);
+    expect(() => other.replace("not json")).toThrow(ConfigError);
+    expect(warns()).toBe(true);
+    other.replace(text(edge("alice")));
+    expect(warns()).toBe(false);
+    other.replace(text(WILDCARD));
+    expect(warns()).toBe(true);
+  });
+
+  test("the token check keeps one function for all boards, however often they open", () => {
+    const kept = new Set<() => boolean>();
+    const check: TokenCheck = async () => undefined;
+    RESTRICTIONS.set(check, { restricted: () => true, wildcard: (inForce) => void kept.add(inForce) });
+    const source = storedPolicy(read, { tokens: check });
+    for (let i = 0; i < 100; i++) source.open(text(WILDCARD), i % 2 === 0 ? BOARD : OTHER);
+    expect(kept.size).toBe(1);
   });
 });
