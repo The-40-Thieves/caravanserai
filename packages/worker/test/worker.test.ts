@@ -9,6 +9,7 @@ import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "
 import type { ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { connect } from "node:net";
+import { checkResult } from "@caravanserai/conformance/schemas";
 import { verifyChain } from "@caravanserai/conformance/verify";
 import { createSealKey, openSeed, sealSeed, withMaxExport } from "@caravanserai/core/seal";
 import { ulid } from "@caravanserai/core/ulid";
@@ -55,6 +56,7 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
     return {
       async call(name: string, args: Record<string, unknown>) {
         const r = await c.callTool({ name, arguments: args });
+        checkResult(name, r.isError === true, r.structuredContent);
         return { error: r.isError === true, out: r.structuredContent as Structured, text: r.content };
       },
       close: () => c.close(),

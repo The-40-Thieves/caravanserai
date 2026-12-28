@@ -160,6 +160,26 @@ describe("the schemas follow section 15", () => {
     expect(`${signed}, "sig"`).toBe(members!);
   });
 
+  test("an advertised output is the tool's output, less what is inside an envelope", () => {
+    const defs = schema("tools").$defs as Record<string, any>;
+    const advertised = defs.inbox_output_advertised;
+    const expected = structuredClone(defs.inbox_output);
+    expected.properties.items.items.properties.envelope = advertised.properties.items.items.properties.envelope;
+    expect(advertised).toEqual(expected);
+    // It names no member, so it takes whatever the full schema takes.
+    expect(Object.keys(advertised.properties.items.items.properties.envelope).sort()).toEqual(["description", "type"]);
+    expect(Object.keys(defs).filter((name) => name.endsWith("_output_advertised"))).toEqual(["inbox_output_advertised"]);
+  });
+
+  test("the short refusal takes all that the error schema takes", () => {
+    const { refusal } = schema("tools").$defs as Record<string, any>;
+    const full = schema("error") as Record<string, any>;
+    expect(Object.keys(refusal).sort()).toEqual(["description", "properties", "required", "type"]);
+    expect(refusal.required).toEqual(full.required);
+    expect(refusal.properties).toEqual({ error: { type: "string" }, message: { type: "string" }, details: { type: "object" } });
+    expect(Object.keys(refusal.properties)).toEqual(Object.keys(full.properties));
+  });
+
   test("the error codes are the ones in the core", () => {
     const { error } = schema("error").properties as { error: { enum: string[] } };
     const table = /pub const CODES: [^=]+= \[([\s\S]*?)\n\];/.exec(read("crates/core/src/error.rs"))?.[1] ?? "";

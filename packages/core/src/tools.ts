@@ -7,7 +7,6 @@
 
 import common from "../../../spec/schemas/common.schema.json";
 import envelope from "../../../spec/schemas/envelope.schema.json";
-import error from "../../../spec/schemas/error.schema.json";
 import receipt from "../../../spec/schemas/receipt.schema.json";
 import tools from "../../../spec/schemas/tools.schema.json";
 import text from "../../../spec/tool-text.json";
@@ -112,7 +111,6 @@ export class HostFailure extends Error {}
 const FILES: Record<string, Json> = {
   "common.schema.json": common,
   "envelope.schema.json": envelope,
-  "error.schema.json": error,
   "receipt.schema.json": receipt,
   "tools.schema.json": tools,
 };
@@ -167,22 +165,24 @@ export function serverInstructions(agent: string, board?: string): string {
   return [...text.instructions, "", identity.replace("{agent}", () => agent)].join("\n");
 }
 
-const ERROR_SCHEMA = inline(error, "error.schema.json") as Json;
+const DEFS = tools.$defs as Record<string, Json>;
+const REFUSAL_SCHEMA = inline(DEFS.refusal, "tools.schema.json") as Json;
 
 /**
  * The nine tools, with their spec schemas inlined. A refusal also comes back
- * as structuredContent (the error object), and MCP clients check every
- * structuredContent against outputSchema, so the advertised outputSchema is
- * the tool's output or the error object.
+ * as structuredContent, and some MCP clients check that against outputSchema
+ * too, so the advertised outputSchema is the tool's output or a refusal. Both
+ * are short forms where the full schema is long: they accept all that the
+ * full one accepts.
  */
 export const TOOL_DEFINITIONS: readonly ToolDefinition[] = TOOL_NAMES.map((name) => {
-  const defs = tools.$defs as Record<string, Json>;
+  const output = DEFS[`${name}_output_advertised`] ?? DEFS[`${name}_output`];
   return {
     name,
     description: TOOL_TEXT[name].description,
     annotations: TOOL_TEXT[name].annotations,
-    inputSchema: inline(defs[`${name}_input`], "tools.schema.json") as Json,
-    outputSchema: { type: "object", anyOf: [inline(defs[`${name}_output`], "tools.schema.json") as Json, ERROR_SCHEMA] },
+    inputSchema: inline(DEFS[`${name}_input`], "tools.schema.json") as Json,
+    outputSchema: { type: "object", anyOf: [inline(output, "tools.schema.json") as Json, REFUSAL_SCHEMA] },
   };
 });
 

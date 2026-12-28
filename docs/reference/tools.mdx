@@ -31,7 +31,7 @@ Each tool also carries MCP annotations. `inbox`, `ready` and `get_card` are mark
 
 - On success, a tool returns its output as `structuredContent`, and the same JSON as text content.
 - On refusal, it returns `isError: true` with the [error object](/reference/errors) as `structuredContent`.
-- Each tool advertises its `outputSchema` as `anyOf` its output and the error object, because MCP clients check every `structuredContent` against it.
+- Each tool advertises its `outputSchema` as `anyOf` its output and a refusal, because some MCP clients check every `structuredContent` against it. To keep the tool list short, the refusal and the envelopes in an `inbox` page are short forms. The full schemas are [`error.schema.json`](https://github.com/The-40-Thieves/caravanserai/blob/main/spec/schemas/error.schema.json) and [`tools.schema.json`](https://github.com/The-40-Thieves/caravanserai/blob/main/spec/schemas/tools.schema.json).
 - A host failure (not a refusal) is reported as an MCP internal error, so a client retries instead of treating it as final.
 
 ## Endpoints

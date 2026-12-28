@@ -2,8 +2,27 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/The-40-Thieves/caravanserai/spec/schemas/tools.schema.json",
   "title": "caravanserai v1 MCP tools",
-  "description": "Section 11. Input and output schemas per tool under $defs. On refusal every tool returns isError with error.schema.json as structuredContent.",
+  "description": "Section 11. Input and output schemas per tool under $defs. On refusal every tool returns isError with error.schema.json as structuredContent. What a server advertises may say less: `refusal` in place of error.schema.json, and `<tool>_output_advertised`, where there is one, in place of `<tool>_output`.",
   "$defs": {
+    "refusal": {
+      "type": "object",
+      "description": "A refusal.",
+      "required": [
+        "error",
+        "message"
+      ],
+      "properties": {
+        "error": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "details": {
+          "type": "object"
+        }
+      }
+    },
     "send_input": {
       "type": "object",
       "additionalProperties": false,
@@ -70,6 +89,47 @@
               },
               "envelope": {
                 "$ref": "envelope.schema.json"
+              },
+              "receipt": {
+                "$ref": "receipt.schema.json"
+              }
+            }
+          }
+        }
+      }
+    },
+    "inbox_output_advertised": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "epoch",
+        "cursor",
+        "items"
+      ],
+      "properties": {
+        "epoch": {
+          "$ref": "common.schema.json#/$defs/ulid"
+        },
+        "cursor": {
+          "$ref": "common.schema.json#/$defs/counter"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "dseq",
+              "envelope",
+              "receipt"
+            ],
+            "properties": {
+              "dseq": {
+                "$ref": "common.schema.json#/$defs/seq"
+              },
+              "envelope": {
+                "type": "object",
+                "description": "The envelope as it was sent, with its `sender`."
               },
               "receipt": {
                 "$ref": "receipt.schema.json"

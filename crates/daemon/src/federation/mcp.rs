@@ -129,7 +129,7 @@ pub(crate) fn tool_result(structured: Value, is_error: bool) -> Value {
     result
 }
 
-const SCHEMA_FILES: [(&str, &str); 5] = [
+const SCHEMA_FILES: [(&str, &str); 4] = [
     (
         "common.schema.json",
         include_str!("../../../../spec/schemas/common.schema.json"),
@@ -137,10 +137,6 @@ const SCHEMA_FILES: [(&str, &str); 5] = [
     (
         "envelope.schema.json",
         include_str!("../../../../spec/schemas/envelope.schema.json"),
-    ),
-    (
-        "error.schema.json",
-        include_str!("../../../../spec/schemas/error.schema.json"),
     ),
     (
         "receipt.schema.json",
@@ -228,8 +224,11 @@ fn build_tools() -> Result<Value, String> {
     let tools = schema_file("tools.schema.json")?;
     let text: Value =
         serde_json::from_str(TOOL_TEXT).map_err(|e| format!("tool-text.json: {e}"))?;
-    let error = inline(&schema_file("error.schema.json")?, "error.schema.json", &[])?;
     let defs = tools.get("$defs").ok_or("tools.schema.json has no $defs")?;
+    let refusal = defs
+        .get("refusal")
+        .ok_or("tools.schema.json has no refusal")?;
+    let refusal = inline(refusal, "tools.schema.json", &[])?;
     let mut out = Vec::new();
     for name in TOOL_NAMES {
         let def = |suffix: &str| {
@@ -239,14 +238,17 @@ fn build_tools() -> Result<Value, String> {
                 .ok_or_else(|| format!("tools.schema.json has no {key}"))?;
             inline(schema, "tools.schema.json", &[])
         };
+        let short = defs.get(format!("{name}_output_advertised")).is_some();
+        let output = def(if short { "output_advertised" } else { "output" })?;
         out.push(json!({
             "name": name,
             "description": text["tools"][name]["description"],
             "annotations": text["tools"][name]["annotations"],
             "inputSchema": def("input")?,
-            // A refusal is structuredContent too, and clients check every
-            // structuredContent against outputSchema.
-            "outputSchema": {"type": "object", "anyOf": [def("output")?, error.clone()]},
+            // A refusal is structuredContent too, and some clients check that
+            // against outputSchema as well. Both are short forms where the
+            // full schema is long, as in `tools.ts`.
+            "outputSchema": {"type": "object", "anyOf": [output, refusal.clone()]},
         }));
     }
     Ok(Value::Array(out))

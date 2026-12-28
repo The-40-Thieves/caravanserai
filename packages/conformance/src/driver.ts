@@ -6,6 +6,7 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { AgentName, Knobs } from "./policy";
+import { checkResult } from "./schemas";
 
 // biome-ignore lint/suspicious/noExplicitAny: tool outputs are checked by the cases.
 export type Out = Record<string, any>;
@@ -123,7 +124,7 @@ export interface HostDriver {
   board(): Promise<BoardHandle>;
 }
 
-/** An MCP client over Streamable HTTP, checking outputs against the tools' schemas. */
+/** An MCP client over Streamable HTTP, checking results against the server's own tool list and the spec's full schemas. */
 export async function mcpAgent(url: URL, token: string): Promise<Agent> {
   const c = new Client({ name: "conformance", version: "1" });
   try {
@@ -137,6 +138,7 @@ export async function mcpAgent(url: URL, token: string): Promise<Agent> {
   return {
     async call(tool, args) {
       const r = await c.callTool({ name: tool, arguments: args });
+      checkResult(tool, r.isError === true, r.structuredContent);
       return { error: r.isError === true, out: (r.structuredContent ?? {}) as Out };
     },
     close: () => c.close(),

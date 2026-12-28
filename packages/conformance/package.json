@@ -9,6 +9,7 @@
     ".": "./src/suite.ts",
     "./policy": "./src/policy.ts",
     "./driver": "./src/driver.ts",
+    "./schemas": "./src/schemas.ts",
     "./verify": "./src/verify.ts"
   },
   "dependencies": {

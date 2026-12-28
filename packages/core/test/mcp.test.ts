@@ -1,15 +1,19 @@
 // The MCP tool surface: the nine tools over Streamable HTTP on a real
 // BoardHost, driven by the SDK's own client (which also checks every result
-// against the tool's outputSchema). Needs the release wasm build.
+// against the tool's outputSchema). Each result is checked against the spec's
+// full schemas too. Needs the release wasm build.
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
+import { checkResult } from "@caravanserai/conformance/schemas";
 import { canonicalize, type Value } from "@caravanserai/jcs";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BoardHost } from "../src/host";
+import errorSchema from "../../../spec/schemas/error.schema.json";
 import text from "../../../spec/tool-text.json";
 import { mcpHandler } from "../src/mcp";
 import { callTool, onlyBoards, serverInstructions, TOOL_DEFINITIONS, TOOL_NAMES, type ToolHost } from "../src/tools";
@@ -31,6 +35,12 @@ const EDGES = new Set(
 );
 
 type Structured = Record<string, any>;
+
+/** Whether a value fits an advertised schema, as the SDK's client checks it. */
+function fits(schema: Structured): (value: unknown) => boolean {
+  const check = new AjvJsonSchemaValidator().getValidator(schema);
+  return (value) => check(value).valid;
+}
 
 describe.skipIf(!present)("MCP tools over HTTP", () => {
   let dir: string;
@@ -71,6 +81,7 @@ describe.skipIf(!present)("MCP tools over HTTP", () => {
     return {
       async call(name: string, args: Record<string, unknown>) {
         const r = await c.callTool({ name, arguments: args });
+        checkResult(name, r.isError === true, r.structuredContent);
         return { error: r.isError === true, out: r.structuredContent as Structured, text: r.content };
       },
       close: () => c.close(),
@@ -376,6 +387,38 @@ describe("tool layer", () => {
       const properties = Object.entries(t.inputSchema.properties as Record<string, { description?: string }>);
       expect(properties.filter(([, p]) => !p.description).map(([name]) => `${t.name}.${name}`)).toEqual([]);
     }
+  });
+
+  // Every session of every agent pays for these bytes. The limit leaves little
+  // room on purpose: raising it is a decision, for the change that needs it.
+  test("the tool list stays under its size limit", () => {
+    expect(Buffer.byteLength(JSON.stringify(TOOL_DEFINITIONS))).toBeLessThan(36_000);
+  });
+
+  test("every tool's outputSchema takes every refusal, one with a code or a member it does not know too", () => {
+    for (const t of TOOL_DEFINITIONS) {
+      const takes = fits(t.outputSchema);
+      for (const error of [...errorSchema.properties.error.enum, "added_later"]) {
+        expect([t.name, error, takes({ error, message: "m" })]).toEqual([t.name, error, true]);
+        expect([t.name, error, takes({ error, message: "m", details: { added_later: null } })]).toEqual([t.name, error, true]);
+      }
+      expect([t.name, takes({ error: "no_edge" })]).toEqual([t.name, false]);
+    }
+  });
+
+  test("the advertised inbox page is closed, except inside an envelope", () => {
+    const takes = fits(TOOL_DEFINITIONS.find((t) => t.name === "inbox")!.outputSchema);
+    const board = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    const hash = `sha256:${"0".repeat(64)}`;
+    const receipt = {
+      v: 1, board, seq: 1, sender: "alice", message_id: "m", envelope: hash, prev: hash, committed_at: 1,
+      key: `ed25519:${"A".repeat(43)}`, sig: "A".repeat(86),
+    };
+    const item = { dseq: 1, envelope: { added_later: 1 }, receipt };
+    const page = { epoch: board, cursor: 0, items: [item] };
+    expect(takes(page)).toBe(true);
+    expect(takes({ ...page, added_later: 1 })).toBe(false);
+    expect(takes({ ...page, items: [{ ...item, added_later: 1 }] })).toBe(false);
   });
 
   // The daemon builds the same definitions from the same files
