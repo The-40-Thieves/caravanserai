@@ -6,16 +6,20 @@ import { MAX_BODY_BYTES } from "@caravanserai/core/mcp";
 import { wasmUrl } from "@caravanserai/core/wasm";
 import { hashToken, standalonePolicy } from "@caravanserai/standalone";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { chmodSync, chownSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { userInfo } from "node:os";
 import { join } from "node:path";
+import { parse as parseYaml } from "yaml";
+import { CLIENTS, setVariable, STDIO } from "../src/clients";
 import { STARTER_POLICY } from "../src/commands/init";
 import { editing } from "../src/edit";
 import { COMMANDS } from "../src/main";
-import { PROGRAM } from "../src/output";
+import { PROGRAM, quote } from "../src/output";
 import { setupPaths } from "../src/setup";
+import { NODE } from "./node";
 import { becomes, built, cleanUp, home, type Result, run, scratch, serve, shown } from "./run";
 
 // Each test starts the command several times, which takes seconds on a busy machine.
@@ -1372,6 +1376,12 @@ describe.skipIf(!built)("agent add", () => {
       expect(both(dir)).toEqual(before);
       expect(existsSync(tokenFile("carol"))).toBe(false);
     }
+    // With no address that a client could take, there is no setup either.
+    const setup = await run(["agent", "add", "carol", iroh, "--client", "claude-code"]);
+    expectLines(setup, 1);
+    expect(setup).toMatchObject({ out: "" });
+    expect(setup.err).toContain('"peers"');
+    expect(setup.err).not.toContain("mcpServers");
 
     // The moved board is in the directory, so the error does not say that it is not, with another beside it too.
     let live = "";
@@ -1527,6 +1537,137 @@ describe.skipIf(!built)("agent add", () => {
     for (const agent of agents) {
       const token = tokenIn(tokenFile(agent));
       await becomes(`${agent} is let in`, () => letIn(server.origin, board, token));
+    }
+  });
+});
+
+/** What stands between empty lines in `err`: the texts to paste. */
+const pasted = (err: string) => [...err.matchAll(/(?<=\n\n)[\s\S]*?(?=\n\n)/g)].map((m) => m[0]).filter((text) => !text.startsWith("caravanserai: "));
+const SHELL = process.platform === "win32" ? "powershell" : "posix";
+const CONNECT = "https://docs.the40thieves.dev/caravanserai/connect#set-up-the-client";
+
+describe.skipIf(!built)("agent add, for the agent's client", () => {
+  test("prints the setup of each one whole, on stderr and without the token", async () => {
+    const dir = scratch();
+    const { board } = ticket((await run(["init", dir, "--url", URL_GIVEN])).out);
+    const url = `${URL_GIVEN}/boards/${board}/mcp`;
+    for (const { name, title, variable, block, setup } of CLIENTS) {
+      const added = await run(["agent", "add", name, dir, "--client", name]);
+      const file = tokenFile(name);
+      expect(added, added.err).toMatchObject({ code: 0, out: `${file}\n` });
+      expect(added.err).not.toContain(tokenIn(file));
+      expect(added.err).toContain(`\ncaravanserai: the setup of ${title}. `);
+      const text = setup({ url, tokenFile: file, stdio: STDIO });
+      expect(pasted(added.err)).toEqual([text, ...(variable === undefined ? [] : [setVariable(SHELL, variable, quote(file))])]);
+      const parse = { json: JSON.parse, toml: Bun.TOML.parse, yaml: parseYaml, bash: (line: string) => line.split(" ") }[block.split(" ")[0]!]!;
+      expect(JSON.stringify(parse(text))).toContain(JSON.stringify(url));
+      expect(added.err).toEndWith(`${name === "codex" ? "caravanserai: " : "caravanserai: if that file is there already, add the entry to it. "}More: ${CONNECT}\n`);
+      expect(added.err).not.toContain("no public address");
+    }
+  });
+
+  test("says where to connect and how to set the variable when no client is named, and takes no other name", async () => {
+    const dir = scratch();
+    const { board } = ticket((await run(["init", dir, "--url", URL_GIVEN])).out);
+    const before = both(dir);
+    const refused = await run(["agent", "add", "carol", dir, "--client", "made-up-value"]);
+    expect(refused).toMatchObject({ code: 2, out: "" });
+    expect(refused.err).toStartWith("caravanserai: --client must be claude-code, codex, copilot, gemini-cli, grok-build, grok-cli, opencode, hermes or claude-desktop. ");
+    expect(refused.err).not.toContain("made-up-value");
+    expect(both(dir)).toEqual(before);
+    expect(existsSync(tokenFile("carol"))).toBe(false);
+
+    const added = await run(["agent", "add", "carol", dir]);
+    expect(added, added.err).toMatchObject({ code: 0, out: `${tokenFile("carol")}\n` });
+    expect(added.err.trimEnd().split("\n").slice(-2)).toEqual([
+      `caravanserai: its client connects to ${URL_GIVEN}/boards/${board}/mcp. The setup of each client: ${CONNECT}`,
+      `caravanserai: most clients take the token from a variable. In the shell that starts the client, run: ${setVariable(SHELL, "BOARD_TOKEN", quote(tokenFile("carol")))}`,
+    ]);
+    expect(added.err).not.toContain("{");
+    expect(added.err).not.toContain(tokenIn(tokenFile("carol")));
+  });
+
+  test("names this machine and the default port while the board has no address", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    const url = `http://127.0.0.1:8787/boards/${boardIn(dir)}/mcp`;
+    const added = await run(["agent", "add", "carol", dir]);
+    expect(added.err).toContain(`its client connects to ${url}, on this machine and while serve uses its default port: the board has no public address. The setup of each client: ${CONNECT}\n`);
+    const named = await run(["agent", "add", "dave", dir, "--client", "gemini-cli"]);
+    expect(JSON.parse(pasted(named.err)[0]!).mcpServers.caravanserai.httpUrl).toBe(url);
+    expect(named.err).toContain("caravanserai: the board has no public address, so this is for a client on this machine, and for serve on its default port\n");
+  });
+
+  test("prints a command that gives the variable the token, whatever is in the path", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    const folder = join(scratch(), "it's $HOME [1]");
+    mkdirSync(folder);
+    for (const [agent, variable, options] of [["alice", "BOARD_TOKEN", []], ["bob", "BOARD_AUTH", ["--client", "grok-build"]]] as const) {
+      const file = join(folder, `${agent}.token`);
+      const added = await run(["agent", "add", agent, dir, "--token-file", file, ...options]);
+      expect(added, added.err).toMatchObject({ code: 0, out: `${file}\n` });
+      const line = options.length > 0 ? pasted(added.err)[1]! : /In the shell that starts the client, run: (.+)$/m.exec(added.err)![1]!;
+      const { out, err } = await inShell(`${line}; ${process.platform === "win32" ? `$env:${variable}` : `printf '%s\\n' "$${variable}"`}`);
+      expect(out, err).toBe(`${tokenIn(file)}\n`);
+    }
+  });
+
+  test("prints a setup for a local command that reaches the board, from a path with a space", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    const board = boardIn(dir);
+    const folder = join(scratch(), "my tokens");
+    mkdirSync(folder);
+    const server = await serve(dir);
+    const added = await run(["agent", "add", "alice", dir, "--client", "claude-desktop", "--token-file", join(folder, "alice.token")]);
+    expect(added, added.err).toMatchObject({ code: 0 });
+    // After the answer of the server.
+    expect(added.err).toMatch(/alice can connect now\ncaravanserai: the setup of Claude Desktop\. Open Settings > Developer > Edit Config, /);
+    expect(added.err).toContain("caravanserai: it reads the token from its file. It needs Node 22.18 or newer (in version 23, from 23.6)\n");
+    const { command, args } = JSON.parse(pasted(added.err)[0]!.replace("http://127.0.0.1:8787", server.origin)).mcpServers.caravanserai as { command: string; args: string[] };
+    expect(command).toBe("node");
+    expect(args[1]).toBe(`${server.origin}/boards/${board}/mcp`);
+    if (process.platform === "win32") expect(args.join("")).not.toContain("\\");
+    const client = new Client({ name: "test", version: "1" });
+    try {
+      await client.connect(new StdioClientTransport({ command: NODE ?? process.execPath, args }));
+      expect((await client.callTool({ name: "inbox", arguments: { board } })).structuredContent).toMatchObject({ items: [] });
+    } finally {
+      await client.close();
+    }
+  });
+
+  test("sets up the first board of the token, and gives the address of each other one", async () => {
+    const dir = scratch();
+    await run(["init", dir, "--url", URL_GIVEN]);
+    const first = boardIn(dir);
+    let second = "";
+    await withHost(dir, async (host) => (second = (await host.create()).board), (board) => `${URL_GIVEN}/boards/${board}`);
+    const other = `caravanserai: the token is also for board ${first}. Give it an entry with a name of its own, and this URL: ${URL_GIVEN}/boards/${first}/mcp\n`;
+    // In the order that --board has them, which is not that of their IDs.
+    const added = await run(["agent", "add", "carol", dir, "--board", `${second},${first}`, "--client", "claude-code"]);
+    expect(added, added.err).toMatchObject({ code: 0 });
+    expect(added.err.match(/mcpServers/g)).toHaveLength(1);
+    expect(JSON.parse(pasted(added.err)[0]!).mcpServers.caravanserai.url).toBe(`${URL_GIVEN}/boards/${second}/mcp`);
+    expect(added.err.split("the token is also for board")).toHaveLength(2);
+    expect(added.err).toContain(other);
+    expect((await run(["agent", "add", "dave", dir, "--board", `${second},${first}`])).err).toContain(other);
+  });
+
+  test("changes nothing when server.json has a mistake or is missing", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    const settings = join(dir, "server.json");
+    const before = both(dir);
+    for (const [text, says] of [['{ "url": "http://boards.example.com" }', `${settings}: url must start with https://`], [undefined, `${settings} is missing`]] as const) {
+      if (text === undefined) rmSync(settings);
+      else writeFileSync(settings, text);
+      const refused = await run(["agent", "add", "carol", dir]);
+      expectLines(refused, 1);
+      expect(refused).toMatchObject({ out: "", err: `caravanserai: ${says}\n` });
+      expect(both(dir)).toEqual(before);
+      expect(existsSync(tokenFile("carol"))).toBe(false);
     }
   });
 });
@@ -2107,6 +2248,7 @@ describe("the command line", () => {
       ["agent", "add", "carol", dir, "--assign-to", "@board"],
       ["agent", "add", "carol", dir, "--board", "made-up-value"],
       ["agent", "add", "carol", dir, "--expires-in", "made-up-value"],
+      ["agent", "add", "carol", dir, "--client", "made-up-value"],
       ["agent", "list", dir, "made-up-value"],
       ["token"],
       ["token", "made-up-value"],

@@ -14,6 +14,11 @@ export function say(line: string): void {
   console.error(`caravanserai: ${line}`);
 }
 
+/** A text for the person to paste, on stderr: between empty lines, and with nothing of this command in it. */
+export function paste(text: string): void {
+  console.error(`\n${text}\n`);
+}
+
 /** The message of anything thrown. */
 export function reason(e: unknown): string {
   return e instanceof Error ? e.message : String(e);

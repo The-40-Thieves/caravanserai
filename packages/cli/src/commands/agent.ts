@@ -1,13 +1,16 @@
 // caravanserai agent: let an agent in, and list who is let in.
 
 import { type EdgeRule, hashToken, type StandaloneConfig, type StaticToken } from "@caravanserai/standalone";
+import { locatorOf } from "../address";
 import { type Command, usage } from "../args";
 import { readPlaces } from "../boards";
+import { type Client, CLIENTS, setVariable, STDIO } from "../clients";
 import { addEdges, changeTokens, editing, unconfirmedNote, undoneNote } from "../edit";
 import { askServer, outcomeOf } from "../in-force";
-import { CliError, commandLine, result, say } from "../output";
-import { readPolicy, readTokens, type SetupPaths } from "../setup";
+import { CliError, commandLine, paste, quote, result, say } from "../output";
+import { loadSettings, readPolicy, readTokens, type SetupPaths } from "../setup";
 import { idOf, isThere, newToken, removeToken, tokenFile, writeToken } from "../token-file";
+import { DEFAULT_HOST, DEFAULT_PORT } from "./serve";
 import { agentGiven, agentList, boardList, endOf, setupGiven } from "./values";
 
 /** What an agent that works on cards sends. */
@@ -54,6 +57,47 @@ const allowed = ({ edges }: StandaloneConfig, action: string): string[] => [
   ...new Set(edges.filter((row) => row.resource === "@board" && (row.action === action || row.action === "send:*")).map(({ subject }) => subject)),
 ];
 
+/** What --client takes. */
+const NAMES = CLIENTS.map(({ name }) => name).join(", ").replace(/, ([^,]*)$/, " or $1");
+
+/** Where the page has every setup. */
+const CONNECT = "https://docs.the40thieves.dev/caravanserai/connect#set-up-the-client";
+
+/**
+ * Say how the agent's client connects: the whole setup of `client`, or where
+ * to and how it gets the token. The token is in `tokenFile`, and not in here.
+ * With no `origin`, the board is only at the address `serve` has by default,
+ * which is on this machine.
+ */
+function sayConnection(client: Client | undefined, [first, ...others]: readonly string[], tokenFile: string, origin: string | undefined): void {
+  const urlOf = (board: string) => `${locatorOf(origin ?? `http://${DEFAULT_HOST}:${DEFAULT_PORT}`, board)}/mcp`;
+  const url = urlOf(first!);
+  const set = (variable: string) => setVariable(process.platform === "win32" ? "powershell" : "posix", variable, quote(tokenFile));
+  const sayOthers = () => {
+    for (const board of others) say(`the token is also for board ${board}. Give it an entry with a name of its own, and this URL: ${urlOf(board)}`);
+  };
+  if (!client) {
+    const only = origin === undefined ? ", on this machine and while serve uses its default port: the board has no public address" : "";
+    say(`its client connects to ${url}${only}. The setup of each client: ${CONNECT}`);
+    sayOthers();
+    say(`most clients take the token from a variable. In the shell that starts the client, run: ${set("BOARD_TOKEN")}`);
+    return;
+  }
+  say(`the setup of ${client.title}. ${client.place[0]!.toUpperCase()}${client.place.slice(1)}:`);
+  paste(client.setup({ url, tokenFile, stdio: STDIO }));
+  if (client.variable === undefined) say("it reads the token from its file. It needs Node 22.18 or newer (in version 23, from 23.6)");
+  else {
+    // That app does not start from a shell.
+    const where = client.name === "grok-build" ? "Set that where the app gets its environment. In a shell" : "In the shell that starts it, run";
+    say(`it takes the token from ${client.variable}. ${where}:`);
+    paste(set(client.variable));
+  }
+  sayOthers();
+  if (origin === undefined) say("the board has no public address, so this is for a client on this machine, and for serve on its default port");
+  // Codex has a command, which writes the file itself.
+  say(`${client.name === "codex" ? "" : "if that file is there already, add the entry to it. "}More: ${CONNECT}`);
+}
+
 export const agentAdd: Command = {
   name: "agent add",
   takes: "<agent> [dir]",
@@ -70,6 +114,8 @@ that it owns, and approve or send back one that it reviews. It can read the
 title and body of every card it may claim. If it has a shell or write tools,
 let only agents you run create cards or send it an assign.
 
+It also says how the agent's client connects, on stderr and without the token.
+
 A server that is running takes the change by itself, within about a second.`,
   options: {
     cards: { value: "claim,create", help: 'What it may do with cards: claim, create, both with a comma between, or none. Default: "claim" for an agent that board.json does not name yet' },
@@ -78,6 +124,7 @@ A server that is running takes the change by itself, within about a second.`,
     board: { value: "boards", help: "The boards the token is for, with commas between. Needed when there are several" },
     "expires-in": { value: "time", help: "When the token ends: a time such as 90d, 12h or 30m, or never. Default: never" },
     "token-file": { value: "path", help: "The new file for the token. Default: ~/.config/caravanserai/<agent>.token" },
+    client: { value: "name", help: `Also print the setup of the agent's client, ready to paste: ${NAMES}` },
   },
   async run({ positionals, options }) {
     const agent = agentGiven(positionals[0], agentAdd);
@@ -95,12 +142,15 @@ A server that is running takes the change by itself, within about a second.`,
     const asked = options.board === undefined ? undefined : boardList(options.board);
     if (options.board !== undefined && !asked) throw usage("--board must be board IDs with commas between", agentAdd);
     const end = endOf(options["expires-in"], agentAdd);
+    const client = CLIENTS.find(({ name }) => name === options.client);
+    if (options.client !== undefined && !client) throw usage(`--client must be ${NAMES}`, agentAdd);
     const paths = setupGiven(positionals[1]);
 
-    const { sha256, server, rows } = await editing(paths, async () => {
+    const { sha256, server, rows, boards, path, origin } = await editing(paths, async () => {
       // All that can be refused is refused before the first write.
       const policy = readPolicy(paths);
       const tokens = readTokens(paths);
+      const { url: origin } = loadSettings(paths);
       const boards = boardsFor(paths, asked);
       const working = tokens.value.filter((entry) => entry.agent === agent && works(entry));
       const covers = (entry: StaticToken, board: string) => entry.boards === undefined || entry.boards.includes(board);
@@ -161,13 +211,14 @@ A server that is running takes the change by itself, within about a second.`,
         const known = (one: string) => one === agent || tokens.value.some((entry) => entry.agent === one) || edges.some(names(one));
         if (!agents.every(known)) say(`an agent that ${option} names has no token and no other row. Check its ID in board.json`);
       }
-      return { sha256, server, rows };
+      return { sha256, server, rows, boards, path: file.path, origin };
     });
 
     const outcome = await outcomeOf(paths, server, (list) => list.some((entry) => entry.sha256 === sha256), rows.length > 0);
     if (outcome === "undone") throw new CliError(undoneNote(paths.tokens));
     if (outcome === "confirmed") say(`the server has confirmed it: ${agent} can connect now`);
     else if (outcome !== "unseen") say(unconfirmedNote(outcome.unconfirmed, "it may refuse this token"));
+    sayConnection(client, boards, path, origin);
   },
 };
 

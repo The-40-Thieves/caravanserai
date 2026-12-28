@@ -7,8 +7,8 @@ import { startServer } from "../server";
 import { loadSetup } from "../setup";
 import { readWasm } from "../wasm";
 
-const DEFAULT_HOST = "127.0.0.1";
-const DEFAULT_PORT = "8787";
+export const DEFAULT_HOST = "127.0.0.1";
+export const DEFAULT_PORT = "8787";
 
 /** Whether only programs on this machine reach a server on `host`. */
 export function isLoopback(host: string): boolean {

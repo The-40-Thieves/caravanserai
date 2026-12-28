@@ -3,8 +3,9 @@
 // to save it, at the repository root. The workflow page's calls must run, in
 // the page's order, and get the answers it shows, and the connect page's
 // program must work a board. Those two need the release wasm build. The connect
-// page's client configs must parse, none may hold a token, and the one that
-// starts a local command must reach a board. The command line page must show
+// page's client configs must parse, none may hold a token, those that
+// `agent add --client` prints must be the same there, and the one that starts a
+// local command must reach a board. The command line page must show
 // commands, options and files that the command takes, and the standalone page a
 // revocation list that loads.
 
@@ -21,6 +22,7 @@ import { join, resolve } from "node:path";
 import ts from "typescript";
 import { parse as parseYaml } from "yaml";
 import { choose, parse as parseArgs } from "../packages/cli/src/args";
+import { CLIENTS, setVariable } from "../packages/cli/src/clients";
 import { STARTER_POLICY } from "../packages/cli/src/commands/init";
 import { COMMANDS } from "../packages/cli/src/main";
 import { parseSettings } from "../packages/cli/src/setup";
@@ -86,6 +88,11 @@ describe("the command line page", () => {
     expect(listed).toEqual(COMMANDS.flatMap((c) => Object.keys(c.options).map((option) => `${c.name} ${option}`)));
   });
 
+  test("names the clients that --client takes, in their order", () => {
+    const row = /^\| `agent add` \| `--client <name>` \| (.*) \|$/m.exec(page)![1]!;
+    expect([...row.matchAll(/`([^`]+)`/g)].map((m) => m[1]!)).toEqual(CLIENTS.map(({ name }) => name));
+  });
+
   test("lists the options of caravanserai-stdio, as its help does", () => {
     const { stdout } = Bun.spawnSync([process.execPath, join(ROOT, "packages/cli/src/stdio/main.ts"), "--help"]);
     const options = (text: string, pattern: RegExp) => [...text.matchAll(pattern)].map((m) => m[1]);
@@ -117,8 +124,8 @@ const STDIO_SHOWN = "/full/path/to/caravanserai/packages/cli/src/stdio/main.ts";
 describe("the client setups on the connect page", () => {
   const PARSE: Record<string, (text: string) => unknown> = { json: JSON.parse, toml: Bun.TOML.parse, yaml: parseYaml };
   const page = readFileSync(join(ROOT, "docs/connect.mdx"), "utf8").replaceAll("\r\n", "\n");
-  // Every block of the page, indented or not, as [language, title, text].
-  const blocks = [...page.matchAll(/^( *)```(\S+)(.*)\n([\s\S]*?)^\1```$/gm)].map((m) => [m[2]!, m[3]!.trim(), m[4]!] as const);
+  // Every block of the page as [language, title, text], without the indent it has in a tab.
+  const blocks = [...page.matchAll(/^( *)```(\S+)(.*)\n([\s\S]*?)^\1```$/gm)].map((m) => [m[2]!, m[3]!.trim(), m[4]!.replace(new RegExp(`^${m[1]}`, "gm"), "")] as const);
   const configs = blocks.filter(([language]) => language in PARSE);
 
   /** Every string in `value` that is not a key. */
@@ -146,6 +153,36 @@ describe("the client setups on the connect page", () => {
       expect(found.filter((s) => !URL_SHOWN.test(s) && !TOKEN.test(s) && !OTHER.includes(s)).length).toBe(0);
     });
   }
+
+  // `agent add --client` prints from packages/cli/src/clients.ts, so a change to one of them is a change to both.
+  const SHOWN = { url: "https://boards.example.com/boards/01JF3Q2Z8X5V7W9Y0A1B2C3D4E/mcp", tokenFile: "/full/path/to/alice.token", stdio: STDIO_SHOWN };
+  const firstLine = ([language, title]: (typeof blocks)[number]) => `${language} ${title}`.trim();
+
+  for (const client of CLIENTS) {
+    test(`of ${client.name} is what agent add prints`, () => {
+      if (client.name === "codex") {
+        const commands = blocks.filter((block) => firstLine(block) === client.block && block[2].startsWith("codex mcp add"));
+        // The page has it on several lines.
+        expect(commands.map(([, , text]) => text.replace(/ *\\\n */g, " "))).toEqual([`${client.setup(SHOWN)}\n`]);
+        return;
+      }
+      expect(blocks.filter((block) => firstLine(block) === client.block).map(([, , text]) => text)).toEqual([`${client.setup(SHOWN)}\n`]);
+      expect(page.replace(/`|\*\*/g, "")).toContain(client.place);
+    });
+  }
+
+  test("are each printed by agent add, or known to be left out", () => {
+    // What the Codex command writes, and the files that take the token itself. A new setup goes to clients.ts or here.
+    const left = ["toml config.toml", "json ~/.config/devin/mcp_config.json", "json ~/.gemini/config/mcp_config.json", "json Zed settings.json"];
+    const printed = CLIENTS.map(({ block }) => block).filter((block) => block !== "bash");
+    expect(configs.map(firstLine).sort()).toEqual([...printed, ...left].sort());
+  });
+
+  test("get their variable from the command that agent add prints", () => {
+    const setting = (start: string) => blocks.filter(([, , text]) => text.startsWith(start)).map(([, , text]) => text);
+    expect(setting("export ")).toEqual([`${setVariable("posix", "BOARD_TOKEN", "~/.config/caravanserai/alice.token")}\n`]);
+    expect(setting("$env:")).toEqual([`${setVariable("powershell", "BOARD_TOKEN", '"$HOME\\.config\\caravanserai\\alice.token"')}\n`]);
+  });
 });
 
 const WASM = join(ROOT, "target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm");
