@@ -312,7 +312,7 @@ A rule has one of two forms:
 bun -e 'console.log(Date.now())'
 ```
 
-`iat` is the issuer's time. If its clock may be ahead of yours, add a few minutes. A new token must be issued at least a second after the time in the rule. One that was issued earlier stays refused until it expires, so let the issuer give the agent tokens again only once that time has passed.
+`iat` is the issuer's time. If its clock may be ahead of yours, add a few minutes. A new token must be issued at least a second after the time in the rule: most issuers give `iat` in whole seconds, so a token issued in the same second can look older than the rule, and is then refused. One that was issued too early stays refused until it expires, so let the issuer give the agent tokens again only once that second has passed.
 
 **A rule for one JWT** has the hash of the token without its signature: the text before the last dot. Do not hash the whole token. Its holder can write the signature in other ways that are valid too, and the hash would no longer match. Compute it with `hashJwt(token)`, or from a file that holds the token and nothing else, no `Bearer ` and no quotes:
 
