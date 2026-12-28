@@ -142,7 +142,8 @@ function writeOnUnix(file: TokenFile, token: string): void {
  * The path and the token are lines of base64 on standard input: other
  * programs can see the arguments of a program. On standard output are the
  * words `made` and `written`, once that is so, `open` when others are in the
- * list or could come into it from the folder, and the number of any error.
+ * list or could come into it from the folder, or when there is no list to read,
+ * and the number of any other error.
  * There is no cmdlet in it, as one needs a module, and Windows PowerShell looks
  * for those of PowerShell 7 when that has started this command.
  */
@@ -159,7 +160,8 @@ try {
   $file = [IO.FileStream]::new($path, 'CreateNew', 'FullControl', 'None', 4096, 'None', $rights)
   try {
     $say.WriteLine('made')
-    $list = $file.GetAccessControl()
+    # This throws where the file system keeps no such lists.
+    try { $list = $file.GetAccessControl() } catch { $say.WriteLine('open'); exit 1 }
     $closed = $list.AreAccessRulesProtected
     foreach ($rule in $list.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
       if ($only -notcontains $rule.IdentityReference.Value) { $closed = $false }
@@ -193,7 +195,7 @@ function writeOnWindows(file: TokenFile, token: string): void {
   if (ran.exitCode === 0 && said.at(-1) === "written") return;
   // Only then is what is there now the file of this command.
   if (said[0] === "made") removeToken(file);
-  if (said.at(-1) === "open") throw failed(file, "Windows does not say that it is closed to other users");
+  if (said.at(-1) === "open") throw failed(file, "Windows does not say that it is closed to other users. Its file system may keep no access lists. Say another place with --token-file");
   const error = said.find((line) => line.startsWith("0x"));
   throw error === undefined ? unusable(`it ended with ${ran.exitCode}`) : failed(file, `Windows error ${error}${error === "0x80070005" ? ", access is denied" : ""}`);
 }

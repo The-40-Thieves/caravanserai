@@ -1012,7 +1012,7 @@ describe.skipIf(!built)("agent add", () => {
     const open = "Windows does not say that it is closed to other users";
     const failures =
       process.platform === "win32"
-        ? { "none 1": unusable, "policy 1": unusable, "spawn 1": unusable, "skip 1": unusable, "everyone 1": open, "inherit 1": open, "torn 1": "Windows error 0x" }
+        ? { "none 1": unusable, "policy 1": unusable, "spawn 1": unusable, "skip 1": unusable, "everyone 1": open, "inherit 1": open, "nolist 1": "Its file system may keep no access lists. Say another place with --token-file", "torn 1": "Windows error 0x" }
         : { "modes 1": "its file system keeps no file modes", ...(process.platform === "darwin" && { "spawn 1": "chmod" }) };
     for (const [failing, says] of Object.entries(failures)) {
       const refused = await run(["agent", "add", "carol", dir, "--token-file", join(folder, "carol.token")], { failing });
@@ -1521,6 +1521,19 @@ describe.skipIf(!built)("token rotate", () => {
     const beside = await run(["token", "rotate", "alice", dir, "--token-file", path]);
     expect(beside.code).toBe(1);
     expect(beside.err).toContain("are locked out once the server is restarted, and need the new one");
+  });
+
+  // The test after this one does it with a real file of another user, but only root can make one.
+  test.skipIf(process.platform === "win32")("leaves the file of another user alone and changes nothing", async () => {
+    const { dir, old } = await withAlice();
+    const before = both(dir);
+    const refused = await run(["token", "rotate", "alice", dir], { failing: "owner 1" });
+    expectLines(refused, 1);
+    expect(refused.out).toBe("");
+    expect(refused.err).toContain(`${tokenFile("alice")} belongs to another user`);
+    expect(both(dir)).toEqual(before);
+    expect(tokenIn(tokenFile("alice"))).toBe(old);
+    expect(readdirSync(join(home(), ".config", "caravanserai"))).toEqual(["alice.token"]);
   });
 
   test.skipIf(process.getuid?.() !== 0)("as root, leaves the file of another user alone and changes nothing, and replaces a file of root", async () => {
