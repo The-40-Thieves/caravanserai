@@ -72,6 +72,10 @@ See [the Bun host](/hosts/bun).
 - `boardWorker` requires `origin`, a string or a function of `env`. It no longer gets the request. Set it to the origin that your existing tickets and tokens name: board addresses and token audiences now come from it, whatever hostname a request uses. A function that finds nothing set serves only `localhost`.
 - A policy without an `admission` now gets `HOSTED_LIMITS`. Pass `admission: false` to `boardObject` for none.
 - A home takes, and hands over, exports of up to 8 MiB unless you set `maxExportBytes` on `boardObject`, at most 31 MiB. A larger board can move neither to it nor away from it (`export_too_large`).
+- A wake stream now ends after 10 minutes at most, with close code 1012, and the client connects again with its last cursor. So the stream of a token you removed ends too. The daemon does this by itself. A wake client of your own must reconnect after 1012, as after 1011. Set `wakeStreamMs` on `boardObject` for another time, or `null` for no limit. Streams that are open during the upgrade end the first time their board does something on the new code.
+- `onError` of `boardWorker` now also hears of a token check that failed (`during: "token check"`). Before, the request got its 503 and nothing was logged.
+- The policy and the list of static tokens can now change without a deploy: see [Change tokens and the policy without a deploy](/hosts/durable-object#change-tokens-and-the-policy-without-a-deploy). A policy function and a list in your code work as before.
+- `boardObject` has a return type, `BoardObjectClass`. A class of yours that extends it sees the methods of `BoardRpc` and `DurableObject` only.
 
 See [the Durable Object host](/hosts/durable-object).
 
@@ -88,7 +92,7 @@ See [the Durable Object host](/hosts/durable-object).
 - `authenticate(check, resource)` throws unless `resource` is a board resource, `https://{host}/boards/{board}`, and its endpoint then serves that board only. If you call it for each request, a wrong resource shows as a `503` on every request, not at startup. For one endpoint with several boards leave `resource` out.
 - A JWT taken through `jwtTokens`' own `audience` option acts on one board only when that audience is a board resource. For one endpoint with several boards use an audience that names no board.
 - `jwtTokens` can take a [revocation list](/standalone#revoke-a-jwt), with the option `revocations`. Without it nothing changes. An older build has no `liveRevocations` or `loadRevocations`, so a server that imports them does not start there, and it ignores the option itself. If you go back to one, revoked JWTs are good there until their `exp`.
-- Wake streams close with code `4401` when the token they were opened with expires: at a JWT's `exp`, at a static token's `expires_at`, or at the `expiresAt` your own check returns. A client of your own must then reconnect with a new token and its last cursor. The daemon does this itself. A token without an expiry keeps its stream open.
+- Wake streams close with code `4401` when the token they were opened with expires: at a JWT's `exp`, at a static token's `expires_at`, or at the `expiresAt` your own check returns. A client of your own must then reconnect with a new token and its last cursor. The daemon does this itself. On the Bun host, a token without an expiry keeps its stream open.
 
 See [the standalone policy](/standalone) and [backends](/backends).
 

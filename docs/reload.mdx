@@ -3,7 +3,7 @@ title: "When a change takes effect"
 description: "Which files are read again while Caravanserai runs, which need a restart or a redeploy, and how to revoke a token."
 ---
 
-Most settings are read once, when a program starts. The main exceptions: the daemon reads its token files again while it runs, a Bun host can take a new token list, a new policy and a new revocation list for JWTs, and either host can take that last list from a function that reads it at each request. This page says which is which, and what happens to connections that are already open.
+Most settings are read once, when a program starts. The main exceptions: the daemon reads its token files again while it runs, a Bun host can take a new token list, a new policy and a new revocation list for JWTs, and either host can take a token list or a revocation list from a function that reads it at each request. A Durable Object host can read its policy from a store too. This page says which is which, and what happens to connections that are already open.
 
 ## Bun host
 
@@ -30,15 +30,17 @@ So give each new key a `kid` of its own, and publish it before you issue tokens 
 
 ## Durable Object host
 
-The Worker's code and everything bundled with it change with a deploy. What the code reads while it runs, such as the signing keys or a revocation list in a store, does not need one.
+The Worker's code and everything bundled with it change with a deploy. What the code reads while it runs, such as the signing keys, or a token list, a revocation list or a policy in a store, does not need one.
 
 | What you change | Takes effect | Open connections |
 | -- | -- | -- |
-| The policy config and the options of `boardObject` | On redeploy. An object that is running keeps the old code for a while (see below). | See below. |
-| Static tokens, and the options of `boardWorker` | On redeploy. The Worker checks tokens, not the board object, so this does not wait for the object. | A wake stream may stay open (see below). |
-| The [revocation list](/hosts/durable-object#tokens) for JWTs | With a function, at the next request after its store has the new list. With a fixed list, on redeploy. | A wake stream stays open until its token's `exp`. |
-| JWT signing keys, with `jwks` as a URL | Without a redeploy, with [the same times as on the Bun host](#bun-host). Each Worker instance keeps its own copy of the key set. | A wake stream stays open until its token's `exp`. |
-| JWT signing keys, with `jwks` as a key set in your code | On redeploy. | A wake stream may stay open, until its token's `exp` at most (see below). |
+| The policy, in your code, and the options of `boardObject` | On redeploy. An object that is running keeps the old code for a while (see below). | They stay open, or reconnect (see below). |
+| The policy, [read from a store](/hosts/durable-object#change-tokens-and-the-policy-without-a-deploy) with `storedPolicy` | At a board's next call once its last read is over 30 seconds old and the store has the new document. | They stay open. |
+| Static tokens, in your code, and the options of `boardWorker` | On redeploy. The Worker checks tokens, not the board object, so this does not wait for the object. | The wake stream of a removed token ends within 10 minutes (`wakeStreamMs`). |
+| Static tokens, [read by a function](/hosts/durable-object#change-tokens-and-the-policy-without-a-deploy) | At the next request after its store has the new list. | The wake stream of a removed token ends within 10 minutes (`wakeStreamMs`). |
+| The [revocation list](/hosts/durable-object#tokens) for JWTs | With a function, at the next request after its store has the new list. With a fixed list, on redeploy. | The wake stream of a refused JWT ends within 10 minutes (`wakeStreamMs`), and at its token's `exp` at the latest. |
+| JWT signing keys, with `jwks` as a URL | Without a redeploy, with [the same times as on the Bun host](#bun-host). Each Worker instance keeps its own copy of the key set. | A wake stream whose token is no longer good ends within 10 minutes (`wakeStreamMs`), and at its token's `exp` at the latest. |
+| JWT signing keys, with `jwks` as a key set in your code | On redeploy. | A wake stream whose token is no longer good ends within 10 minutes (`wakeStreamMs`), and at its token's `exp` at the latest. |
 
 These points are from Cloudflare's documentation, not from Caravanserai's code:
 
@@ -46,7 +48,7 @@ These points are from Cloudflare's documentation, not from Caravanserai's code:
 - A deploy [does not reset a running object at once](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/). By default the object takes the new code when it hibernates, or after 5 minutes if it is still active. An object that is not running starts on the new code at its next request.
 - [WebSockets](https://developers.cloudflare.com/durable-objects/best-practices/websockets/) of the kind the board object uses stay connected when it takes new code after hibernating. An update that is forced on a running object disconnects them, and the client reconnects with its last cursor.
 
-A wake stream that stays open through a deploy goes on without a new token check. If its token expires (a JWT, or a static token with an [`expires_at`](/standalone#static-tokens)), it gets no wake events after that time. The object closes it then, or a little later. That is the expiry the token had when the stream opened: an `expires_at` that you add or change with the deploy counts for new streams only.
+A wake stream that stays open through a deploy goes on without a new token check until it reaches its longest life, [`wakeStreamMs`](/hosts/durable-object#options): 10 minutes, unless you set another. The object then closes it with 1012, the client connects again with its last cursor, and the Worker checks the token again. A new `wakeStreamMs` counts for streams opened after it. If the stream's token expires before that (a JWT, or a static token with an [`expires_at`](/standalone#static-tokens)), it gets no wake events after that time. The object closes it then, or a little later. That is the expiry the token had when the stream opened: an `expires_at` that you add or change with the deploy counts for new streams only.
 
 ## Daemon
 
@@ -86,8 +88,8 @@ If the config takes the token from an environment variable, as in [these example
 
 ### On a Durable Object host
 
-- **A static token.** Remove its entry from the list in your code and redeploy. New requests with the token are refused once the deploy has rolled out. A wake stream it opened may stay open, as said above. The stream carries [wake events](/concepts#wake-events) only, without payloads. For streams that end at a set time, give the entry an [`expires_at`](/standalone#static-tokens) before the token is used, or use JWTs with a short `exp`.
-- **A JWT.** The same as on a Bun host, with a list that [a function reads](/hosts/durable-object#tokens), or a list in your code and a redeploy. An open wake stream goes on until the token's `exp`.
-- **Every JWT signed with one key.** The same as on a Bun host, with a redeploy in place of the restart. The redeploy counts for new requests once it has rolled out. An open wake stream may outlast it, but gets no wake events after the token's `exp`.
+- **A static token.** With a list that [a function reads](/hosts/durable-object#change-tokens-and-the-policy-without-a-deploy), remove its entry from the stored list. No deploy is needed: requests with the token get 401 as soon as the store gives the new list. With Workers KV that may take 60 seconds or more. With a list in your code, remove the entry and redeploy: requests are refused once the deploy has rolled out. Either way, a wake stream that the token opened ends within 10 minutes after that (`wakeStreamMs`), and the token opens no other. Until then the stream carries [wake events](/concepts#wake-events) only, without payloads.
+- **A JWT.** The same as on a Bun host, with a list that [a function reads](/hosts/durable-object#tokens), or a list in your code and a redeploy. An open wake stream ends within 10 minutes after that (`wakeStreamMs`), and at the token's `exp` at the latest.
+- **Every JWT signed with one key.** The same as on a Bun host, with a redeploy in place of the restart. The redeploy counts for new requests once it has rolled out. An open wake stream ends within 10 minutes after that (`wakeStreamMs`), and at the token's `exp` at the latest.
 
 After you replace an agent's token, put the new one in the daemon's `token_file` and in the agent's client.
