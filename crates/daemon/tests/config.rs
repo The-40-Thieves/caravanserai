@@ -435,8 +435,9 @@ fn a_token_file_other_users_can_open_is_refused_until_it_is_private() {
         assert_eq!(
             source.read().unwrap_err(),
             format!(
-                "token file {p} is open to other users (mode {mode:o}), so make it private (on a read-only mount, use a private copy instead): chmod 600 '{p}'",
-                p = path.display()
+                "token file {p} is open to other users (mode {mode:o}), so make it private (on a read-only mount, use a private copy instead): chmod 600 '{quoted}'",
+                p = path.display(),
+                quoted = path.display().to_string().replace('\'', r"'\''")
             )
         );
         // The daemon leaves the mode to the file's owner.

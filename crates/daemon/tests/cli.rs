@@ -63,6 +63,8 @@ async fn daemon(dir: &Path, args: &[&str]) -> (bool, String, String) {
         .current_dir(dir)
         .args(args)
         .args(["--config", "daemon.toml"])
+        // The default, whatever the shell that runs the tests has set.
+        .env_remove("RUST_LOG")
         .stdin(Stdio::null())
         .output()
         .await
