@@ -73,7 +73,7 @@ See [the Bun host](/hosts/bun).
 - If the file has a mistake, the version before it stays in force, and the log says so every minute. A token that you took out of a bad file still works until the file is right.
 - `token revoke` and `token rotate` wait up to 10 seconds for a running server to confirm the change. They exit with 0 when it has, where they exited with 1 beside any server before. Beside a server of an older build they still exit with 1: restart it.
 - `boards` has a new file, `in-force.json`, while the server runs. It holds no secret.
-- `agent add` now also reads `server.json`, and refuses to run when that file has a mistake. It prints where the agent's client connects, and with `--client` the setup to paste. That goes to stderr. Stdout is still the path of the token file alone.
+- `agent add` now also reads `server.json`, and refuses to run when that file is missing or has a mistake. It prints where the agent's client connects, and with `--client` the setup to paste. That goes to stderr. Stdout is still the path of the token file alone.
 
 See [the command line](/cli).
 
