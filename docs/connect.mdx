@@ -358,7 +358,7 @@ The command is not published yet and runs from a clone of the repository, with [
 }
 ```
 
-- [Make the folder of the token file private](#keep-the-token-out-of-files) first. On Linux and macOS, also run `chmod 600` on the file.
+- [Make the token file and its folder private](#keep-the-token-out-of-files) first.
 - On Windows, write the paths with `/`, as in `C:/Users/...`.
 - If the client says that it cannot find `node`, give the full path of the program.
 - To take the token from an environment variable, leave `--token-file` and its path out. The command then reads `BOARD_TOKEN`, or the variable that `--token-env` names. The client must pass the variable on to the commands it starts, and many do not.
