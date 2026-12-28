@@ -116,6 +116,7 @@ If the file becomes open while the daemon runs, the wake stream and the board co
 - A file that root or another user owns is used, because the daemon often cannot change its mode. If every user can open it, the daemon logs one warning each time it is started, and so does each `claim`, and each `pre-push` that asks a board. In a container with no other users you can leave it.
 - Secrets that Docker, Kubernetes or systemd put into a service belong to root unless you say otherwise. If you give one to the daemon's own user (`uid` in Compose, Swarm or Podman, `defaultUser` in Kubernetes), also give it mode `0400`. In Kubernetes, an `fsGroup` opens it to that group again.
 - Keep the file on a file system that has modes. A Windows drive under WSL has none by default, so the `chmod` changes nothing there: move the file, or use `token_env`.
+- The check reads the mode only: on macOS a file or folder with an access control list can let others in all the same (`ls -lde` shows the list, and `chmod -N` removes it).
 - On Windows the file inherits its directory's ACL. Keep it inside your user profile.
 
 <Warning>
