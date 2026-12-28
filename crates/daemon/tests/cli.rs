@@ -20,6 +20,21 @@ use tokio::net::TcpListener;
 
 const AGENT: &str = "codex@cave";
 
+/// The arguments of a claim on board `B`.
+const CLAIM: [&str; 11] = [
+    "claim",
+    "--board",
+    B,
+    "--agent",
+    AGENT,
+    "--card",
+    "THE-1",
+    "--generation",
+    "1",
+    "--session",
+    "s",
+];
+
 /// A directory with a config for each board, ID, host and where to dial it.
 fn setup(name: &str, boards: &[(&str, &str, &String)]) -> PathBuf {
     let dir = common::temp_dir(name);
@@ -144,21 +159,27 @@ async fn a_claim_follows_a_move_another_process_stored_first() {
         )
     });
 
-    let args = [
-        "claim",
-        "--board",
-        B,
-        "--agent",
-        AGENT,
-        "--card",
-        "THE-1",
-        "--generation",
-        "1",
-        "--session",
-        "s",
-    ];
-    let (ok, _, e) = daemon(&dir, &args).await;
+    let (ok, _, e) = daemon(&dir, &CLAIM).await;
     assert!(!ok && e.contains("at the new home"), "{e}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_claim_with_a_token_file_open_to_others_says_how_to_close_it() {
+    // Root's own files are used, with a warning.
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    // Nobody listens there: the claim fails before it would matter.
+    let nowhere = "http://127.0.0.1:9".to_owned();
+    let dir = setup("cli-open-token", &[(B, "a.example", &nowhere)]);
+    let token = dir.join("token");
+    std::fs::write(&token, "made-up-token").unwrap();
+    common::set_mode(&token, 0o644);
+    let (ok, out, e) = daemon(&dir, &CLAIM).await;
+    assert!(!ok && e.contains("(mode 644)"), "{e}");
+    assert!(e.contains("chmod 600 "), "{e}");
+    assert!(!(out + &e).contains("made-up-token"), "{e}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

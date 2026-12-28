@@ -418,6 +418,81 @@ fn a_token_is_read_fresh_and_never_shown() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_token_file_other_users_can_open_is_refused_until_it_is_private() {
+    // Root's own files are used, with a warning.
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let dir = common::temp_dir("token-modes");
+    let path = dir.join("token");
+    common::write_token(&path, "made-up-token");
+    let source = TokenSource::File(path.clone());
+    for mode in [0o644, 0o640, 0o604] {
+        common::set_mode(&path, mode);
+        assert_eq!(
+            source.read().unwrap_err(),
+            format!(
+                "token file {p} is open to other users (mode {mode:o}), so make it private: chmod 600 {p}",
+                p = path.display()
+            )
+        );
+        // The daemon leaves the mode to the file's owner.
+        let kept = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(kept, mode);
+        common::set_mode(&path, 0o600);
+        assert_eq!(source.read().unwrap().secret(), "made-up-token");
+    }
+
+    // Behind a link the file itself counts, as a link has no mode that says
+    // anything.
+    let link = dir.join("link");
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    let source = TokenSource::File(link);
+    assert_eq!(source.read().unwrap().secret(), "made-up-token");
+    common::set_mode(&path, 0o644);
+    assert!(source.read().unwrap_err().contains("(mode 644)"));
+
+    // What cannot be a token file at all is not told to change its mode.
+    common::set_mode(&dir, 0o755);
+    let err = TokenSource::File(dir.clone()).read().unwrap_err();
+    assert!(
+        err.contains("cannot read") && !err.contains("chmod"),
+        "{err}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A container's secret looks like this file: root's, with mode 0644, and not
+/// for the daemon's user to change.
+#[cfg(unix)]
+#[test]
+fn a_token_file_of_root_that_all_can_open_is_used_and_named_once() {
+    if !common::in_child(
+        "a_token_file_of_root_that_all_can_open_is_used_and_named_once",
+        |_| {},
+    ) {
+        return;
+    }
+    let log = common::Log::keep();
+    let source = TokenSource::File("/etc/passwd".into());
+    for _ in 0..3 {
+        // It was read, and is no token.
+        let err = source.read().unwrap_err();
+        assert!(err.contains("holds more than one token"), "{err}");
+    }
+    let text = log.text();
+    let warned = "every user of this machine can open this token file";
+    assert_eq!(text.matches(warned).count(), 1, "{text}");
+    assert!(
+        text.contains("WARN") && text.contains("/etc/passwd") && text.contains("644"),
+        "{text}"
+    );
+    assert!(!text.contains("root:"), "{text}");
+}
+
 /// A token pasted into `token_env` parses as a name. The errors that follow
 /// must not print it, and still name a variable written the usual way.
 #[test]

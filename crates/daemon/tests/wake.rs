@@ -447,13 +447,30 @@ async fn a_token_that_cannot_be_read_is_reported_once_and_then_used() {
     conn.close(4401).await;
     eventually("a second error", || reports("ERROR").len() == 2).await;
     common::write_token(&rig.token, "third-token");
-    let conn = next(&mut conns).await;
+    let mut conn = next(&mut conns).await;
     assert_eq!(conn.auth.as_deref(), Some("Bearer third-token"));
 
     // A stream that ends while the token is good is no such failure.
     drop(conn);
-    next(&mut conns).await;
+    conn = next(&mut conns).await;
     assert_eq!(reports("ERROR").len(), 2);
+
+    // Nor does a file that others can open stop the daemon: the token is used
+    // again once the file is private. Root's own files are used either way.
+    #[cfg(unix)]
+    if !nix::unistd::geteuid().is_root() {
+        conn.hello("3.0").await;
+        common::set_mode(&rig.token, 0o644);
+        conn.close(4401).await;
+        eventually("an error with the fix", || {
+            reports("ERROR").len() == 3 && reports("ERROR")[2].contains("chmod 600 ")
+        })
+        .await;
+        common::set_mode(&rig.token, 0o600);
+        conn = next(&mut conns).await;
+        assert_eq!(conn.auth.as_deref(), Some("Bearer third-token"));
+    }
+    drop(conn);
     let text = log.text();
     for token in ["secret-token", "second-token", "third-token"] {
         assert!(!text.contains(token), "{text}");
