@@ -262,10 +262,7 @@ const worker = (boards: (env: Env) => Namespace, origin: string | undefined, sig
         return { props: {}, audience, userId: bound.agent, clientId: "test-client", scope: [] };
       }
       // Three parts: a JWT, for the standalone package's own check.
-      if (token.split(".").length === 3) {
-        const jwt = await resourceValidator(checkJwt)(resource, token);
-        return jwt && { ...jwt, clientId: "test-client", scope: [] };
-      }
+      if (token.split(".").length === 3) return resourceValidator(checkJwt)(resource, token);
       // `{token}~{seconds}`: the token, expiring at that Unix time.
       const [name, exp] = token.split("~") as [string, string?];
       const agent = TOKENS[name];
