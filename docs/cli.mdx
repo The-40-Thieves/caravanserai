@@ -63,7 +63,7 @@ The command is not published yet. Run it from a clone of the repository, as `bun
 
 `boards` also gets a file `edit.lock`. The commands lock it so that only one at a time changes the files above. Nothing is ever in it, and it stays there.
 
-On Linux and macOS only you can open `boards` and `tokens.json`. On Windows they have the permissions of the directory they are in, so make the board inside your user profile. A command there that changes one of these files gives it the permissions of the directory again, so close the directory and not the files. On Linux and macOS it loses an access list of its own, and on Linux its group can then open it if that list let anyone else in. Back up `boards` as you would a private key, and stop the server first.
+On Linux and macOS only you can open `boards` and `tokens.json`. On Windows they have the permissions of the directory they are in, so make the board inside your user profile. A command there that changes one of these files gives it the permissions of the directory again, so close the directory and not the files. On Linux and macOS it loses an access list of its own and gets the one its directory gives to new files, so give the directory no list that lets others in. On Linux its group can open it afterwards if its own list let anyone else in. Back up `boards` as you would a private key, and stop the server first.
 
 ## Commands
 
