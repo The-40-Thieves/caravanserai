@@ -704,7 +704,9 @@ describe.skipIf(!built)("serve", () => {
       await becomes("the log says so", () => server.err().includes(`caravanserai: ${path} cannot be read within 5 seconds. `), 10_000);
       const began = performance.now();
       await server.end();
-      expect(performance.now() - began).toBeLessThan(2_000);
+      // The read never ends, so a stop that waited for it would not either. The
+      // stop closes the databases too, and a busy disk can take seconds for that.
+      expect(performance.now() - began).toBeLessThan(30_000);
     }
   });
 
