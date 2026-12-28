@@ -27,12 +27,12 @@ pub const EPOCH2: &str = "01JF3Q2Z8X5V7W9Y0A1B2C3D4G";
 /// A fresh directory under the system temp dir, by its absolute path, so that
 /// a program started in another directory finds it too.
 pub fn temp_dir(name: &str) -> PathBuf {
-    let temp = std::path::absolute(std::env::temp_dir()).unwrap();
-    let dir = temp.join(format!(
+    let dir = std::env::temp_dir().join(format!(
         "caravanserai-daemon-{name}-{}-{}",
         std::process::id(),
         ulid::Ulid::new()
     ));
+    let dir = std::path::absolute(dir).unwrap();
     // Private, as the daemon requires of its state directory.
     caravanserai_daemon::store::private_dir(&dir).unwrap();
     dir
