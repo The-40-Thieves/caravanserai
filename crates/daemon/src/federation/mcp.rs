@@ -552,19 +552,17 @@ impl IrohMcp {
             return bad_request("card_id", "card_id is not a card ID");
         }
         if name == "list_cards" {
-            let checks: [(&str, fn(&str) -> bool, &str); 3] = [
-                (
-                    "role",
-                    is_card_role,
-                    "role must be owner, reviewer, holder or ready",
-                ),
-                ("state", is_card_state, "state must be a card state"),
-                ("after", is_id, "after is not a card ID"),
-            ];
-            for (path, ok, message) in checks {
-                if args.get(path).is_some_and(|v| !v.as_str().is_some_and(ok)) {
-                    return bad_request(path, message);
-                }
+            let bad = |arg: &str, ok: fn(&str) -> bool| {
+                args.get(arg).is_some_and(|v| !v.as_str().is_some_and(ok))
+            };
+            if bad("role", is_card_role) {
+                return bad_request("role", "role must be owner, reviewer, holder or ready");
+            }
+            if bad("state", is_card_state) {
+                return bad_request("state", "state must be a card state");
+            }
+            if bad("after", is_id) {
+                return bad_request("after", "after is not a card ID");
             }
         }
         let board = args.get("board").and_then(Value::as_str).unwrap_or("");
