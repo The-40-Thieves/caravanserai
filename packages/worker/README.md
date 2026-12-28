@@ -24,6 +24,8 @@ The class needs the SQLite backend (`new_sqlite_classes`) and the `nodejs_compat
 
 A policy that brings no `admission` gets `HOSTED_LIMITS` from `@caravanserai/core/admission`. A policy that brings one, as `standalonePolicy` does by default, is used as it is, so limits are never counted twice. `boardObject({ admission: false })` turns the default off.
 
+`policy` can also be a `PolicySource`, as `storedPolicy` in `@caravanserai/standalone` makes: a document kept in a store of yours, which each object reads again when a call comes and its last read is older than `maxAgeMs` (30 seconds by default). The read is awaited before the synchronous part of a call, never inside a write. If a read fails or the document has a mistake, the last good one that the board has read stays in force. It is kept in the object's own table too (`_cv_host`, row `policy`), so it outlasts hibernation; a move does not export it. With no document at all the board runs no call. `staticTokens` takes a function for the token list in the same way, asked at every check. [Change tokens and the policy without a deploy](../../docs/hosts/durable-object.mdx) has a whole example.
+
 ## Routes
 
 Each board is one OAuth protected resource, `{origin}/boards/{board}`. A token is bound to one board through its audience. `OAuthResourceServer` (workers-oauth-provider) checks the token before anything else runs, with three exceptions: `/boards/{board}/home` and `/boards/{board}/.well-known/agent-card.json` are served with no token, and every other request under a board first asks the board object `moved()` (spec section 10, step 1), so a moved board answers 409 `moved` whatever the token. The resource server publishes the resource's RFC 9728 metadata at `/.well-known/oauth-protected-resource/boards/{board}`.
@@ -66,7 +68,8 @@ The hub works as follows:
 - **Storage.** Events are stored in the board's own SQLite in the same turn as the write that produced them.
 - **Retention.** A channel keeps 1,000 events or 24 hours, whichever is smaller. A reconnect can replay up to 1,000 missed events.
 - **Heartbeat.** The `ping` heartbeat is answered without waking the object.
-- **Expiry.** A stream ends with the token that opened it. The Worker passes the token's `expiresAt` to the object, which keeps it with the socket, across hibernation, and closes the stream with 4401 when it passes. The `wake-expiry` job does this on the same alarm as lease expiry, and every publish checks too. A token without an expiry keeps its stream open.
+- **Expiry.** A stream ends with the token that opened it. The Worker passes the token's `expiresAt` to the object, which keeps it with the socket, across hibernation, and closes the stream with 4401 when it passes. The `wake-expiry` job does this on the same alarm as lease expiry, and every publish checks too.
+- **Longest life.** Every stream also ends after `wakeStreamMs`, 10 minutes by default, with 1012. The client reconnects with its cursor and the Worker checks its token again, so the stream of a removed token ends. The time is kept with the socket like the expiry. A stream that an older build opened has none, and ends when its object first wakes on the new code.
 - **Tokens.** Browsers cannot set headers on a WebSocket, so the token may come in the `token` query parameter. The Worker removes it before the request reaches the object.
 
 ## Store schema version
