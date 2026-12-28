@@ -25,8 +25,14 @@ const BACK_MS = 3_000;
 /** When it says that it waits. */
 const SAY_MS = 2_000;
 const POLL_MS = 100;
-/** How much longer a look may take that is under way at the end of the wait, or begins after it. */
+/** How long a look has to hang to say that the files cannot be read. */
 const READ_MS = 1_000;
+/** A look at the end of the wait gets at least this long. */
+const LOOK_MS = 200;
+/** After a gap like this the command was not just held up: it stood still, as with Ctrl-Z, or when the machine sleeps. */
+const STILL_MS = 500;
+/** How long it waits at least after that, as what it knows is old. */
+const MORE_MS = 1_000;
 
 const fileIn = (boards: string): string => join(boards, "in-force.json");
 const sha256 = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
@@ -144,10 +150,15 @@ type Says<T> = (value: T) => boolean;
  */
 export type Outcome = "unseen" | "confirmed" | { undone: string } | { unconfirmed: string };
 
-/** Look once at what a server says. Returns undefined when that is nothing, and "other" when it is not of the files as they are now. */
-async function look(paths: SetupPaths, says: Says<StaticToken[]>, rows: Says<readonly EdgeRule[]> | undefined): Promise<Outcome | "other" | undefined> {
+/**
+ * Look once at what a server says. Returns undefined when that is nothing, and
+ * "other" when it is not of the files as they are now. Calls `heard` as soon
+ * as it says something, as the reads after that may hang.
+ */
+async function look(paths: SetupPaths, says: Says<StaticToken[]>, rows: Says<readonly EdgeRule[]> | undefined, heard: () => void): Promise<Outcome | "other" | undefined> {
   const said = await readInForce(paths.boards);
   if (!said) return undefined;
+  heard();
   // Read after the file. What the server took cannot go back to an older
   // version, so if this is the text it names, it is in force now.
   const tokens = await nowIn(paths.tokens, said.tokens, loadTokens);
@@ -172,31 +183,52 @@ export async function outcomeOf(paths: SetupPaths, { seen, left, failed }: Asked
   // Before anything in it is believed.
   if (openToOthers(statSync(boards).mode)) return { unconfirmed: `other users can write in ${boards}, so nothing there proves what a server does` };
 
-  const late = `within ${WAIT_MS / 1_000} seconds`;
-  const began = performance.now();
   let back = false;
+  const limit = () => (seen === "unseen" && !back ? BACK_MS : WAIT_MS);
+  const late = () => `within ${limit() / 1_000} seconds`;
+  // The time counted, also when the look under way began.
+  let waited = 0;
+  let start = 0;
+  let now = performance.now();
+  // A machine on which every gap is that long must not keep it waiting for ever.
+  let stops = 5;
+  const count = () => {
+    const gap = performance.now() - now;
+    now += gap;
+    waited += gap;
+    if (gap < STILL_MS || stops-- <= 0) return;
+    waited = Math.min(waited, limit() - MORE_MS);
+    // No read is to blame for the gap.
+    start = waited;
+  };
+  let cut = () => {};
+  const ticking = setInterval(() => {
+    count();
+    if (waited >= limit() && waited - start >= LOOK_MS) cut();
+  }, POLL_MS);
   const telling = setTimeout(() => say("waiting for the server to confirm it"), SAY_MS);
-  let ending: ReturnType<typeof setTimeout> | undefined;
   try {
     for (;;) {
+      count();
+      start = waited;
+      const over = new Promise<"cut">((done) => (cut = () => done("cut")));
       // One after the other, so no more than one read ever hangs.
-      const over = new Promise<"hangs">((end) => {
-        // Counted from here: this may have stood still, as with Ctrl-Z, and the files are looked at once more after that.
-        ending = setTimeout(() => end("hangs"), Math.max(WAIT_MS - (performance.now() - began), 0) + READ_MS);
-      });
-      const found = await Promise.race([look(paths, says, rows), over]);
-      clearTimeout(ending);
-      if (found === "hangs") return { unconfirmed: `the files in ${root} cannot be read ${late}, so nobody can tell what a server has taken` };
-      if (found === "other") back = true;
-      else if (found !== undefined) return found;
-      if (performance.now() - began >= (seen === "unseen" && !back ? BACK_MS : WAIT_MS)) break;
+      const found = await Promise.race([look(paths, says, rows, () => (back = true)), over]);
+      count();
+      if (found === "cut") {
+        // Too short to say that the read hangs. What the looks before it found stands.
+        if (waited - start < READ_MS) break;
+        return { unconfirmed: `the files in ${root} cannot be read ${late()}, so nobody can tell what a server has taken` };
+      }
+      if (found !== undefined && found !== "other") return found;
+      if (waited >= limit()) break;
       await Bun.sleep(POLL_MS);
     }
   } finally {
+    clearInterval(ticking);
     clearTimeout(telling);
-    clearTimeout(ending);
   }
-  if (seen === "open") return { unconfirmed: `a server has ${root} open, and has not confirmed this ${late}` };
-  if (seen !== "unseen") return { unconfirmed: `nobody can tell whether a server is running on ${root} (${seen.unknown}), and none has confirmed this ${late}` };
-  return back ? { unconfirmed: `a server is running on ${root}, and has not taken this ${late}` } : "unseen";
+  if (seen === "open") return { unconfirmed: `a server has ${root} open, and has not confirmed this ${late()}` };
+  if (seen !== "unseen") return { unconfirmed: `nobody can tell whether a server is running on ${root} (${seen.unknown}), and none has confirmed this ${late()}` };
+  return back ? { unconfirmed: `a server is running on ${root}, and has not taken this ${late()}` } : "unseen";
 }
