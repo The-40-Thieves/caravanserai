@@ -1056,4 +1056,49 @@ mod tests {
         r.observe(&ClientEvent::Reset, "b", "a");
         assert_eq!(observe_run(&mut r, 10).last(), Some(&Logged::Error));
     }
+
+    fn waiting(last_code: Option<u16>) -> ClientEvent<Box<RawValue>> {
+        ClientEvent::Status(Status::Waiting {
+            retry_in: Duration::from_secs(1),
+            attempt: 1,
+            last_code,
+        })
+    }
+
+    #[test]
+    fn an_unreadable_token_is_new_again_after_an_answer_or_a_good_read() {
+        let path = std::env::temp_dir().join(format!("cvs-unread-{}", ulid::Ulid::new()));
+        let agent = AgentConfig {
+            id: "a".into(),
+            token: crate::config::TokenSource::File(path.clone()),
+            wake: Default::default(),
+        };
+        let after = |event, unread| token_unread(&event, unread, "b", &agent);
+
+        // There is no token file. Only a connect that failed without an
+        // answer looks for it.
+        for unread in [false, true] {
+            assert!(after(waiting(None), unread));
+            assert_eq!(
+                after(ClientEvent::Status(Status::Connecting), unread),
+                unread
+            );
+            // The home answered, so there was a token.
+            assert!(!after(ClientEvent::Status(Status::Open), unread));
+            assert!(!after(waiting(Some(1006)), unread));
+            assert!(!after(refused(1), unread));
+        }
+
+        // The file is back, and the connect failed for another reason.
+        std::fs::write(&path, "made-up-token").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        for unread in [false, true] {
+            assert!(!after(waiting(None), unread));
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
 }

@@ -441,10 +441,15 @@ async fn a_token_that_cannot_be_read_is_reported_once_and_then_used() {
     let mut conn = next(&mut conns).await;
     assert_eq!(conn.auth.as_deref(), Some("Bearer second-token"));
     conn.hello("3.0").await;
+    eventually("the second stream to open", || {
+        log.text().matches("wake stream open").count() == 2
+    })
+    .await;
 
-    // The next time counts as new, although no connect failed in between.
+    // The next time counts as new, although the connection only drops: no
+    // connect failed in between, and the home refused nothing.
     std::fs::remove_file(&rig.token).unwrap();
-    conn.close(4401).await;
+    drop(conn);
     eventually("a second error", || reports("ERROR").len() == 2).await;
     common::write_token(&rig.token, "third-token");
     let mut conn = next(&mut conns).await;
