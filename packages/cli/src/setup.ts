@@ -7,7 +7,8 @@
 //                    `agent` and `token` write it, and so may a person
 //   boards/          the BoardHost directory: stores, keys and its lock, and
 //                    edit.lock, held while a command changes the setup or a
-//                    server starts on it (edit.ts)
+//                    server starts on it (edit.ts). While `serve` runs, also
+//                    in-force.json, what it has in force (in-force.ts)
 //   init.unfinished  there from the start of init until it is done or undone
 //
 // Every file is read strictly, and what is wrong with one is a single line
@@ -89,15 +90,14 @@ export interface Read<T> {
   value: T;
 }
 
-/** What a file holds, as bytes and as text. */
-function readText(path: string): { bytes: Uint8Array; text: string } {
-  let bytes: Uint8Array;
-  try {
-    bytes = readFileSync(path);
-  } catch (e) {
-    const code = errorCode(e);
-    throw new CliError(code === "ENOENT" ? `${path} is missing` : `${path} cannot be read (${code ?? reason(e)})`);
-  }
+/** What to say of a file that `e` kept from being read. */
+export function unreadable(path: string, e: unknown): CliError {
+  const code = errorCode(e);
+  return new CliError(code === "ENOENT" ? `${path} is missing` : `${path} cannot be read (${code ?? reason(e)})`);
+}
+
+/** The text of what was read from `path`. */
+function textOf(path: string, bytes: Uint8Array): string {
   let text: string;
   try {
     text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
@@ -106,17 +106,28 @@ function readText(path: string): { bytes: Uint8Array; text: string } {
   }
   // Some Windows editors write one, and "not valid JSON" would not say why.
   if (text.startsWith("\ufeff")) throw new CliError(`${path}: starts with a byte order mark. Save it as UTF-8 without one`);
-  return { bytes, text };
+  return text;
 }
 
-/** Read `path` with a strict loader, and say which file it was when that refuses it. */
-function load<T>(path: string, loader: (text: string) => T): Read<T> {
-  const { bytes, text } = readText(path);
+/** Give the text of what was read from `path` to a strict loader, and say which file it was when that refuses it. */
+export function loadBytes<T>(path: string, bytes: Uint8Array, loader: (text: string) => T): Read<T> {
+  const text = textOf(path, bytes);
   try {
     return { path, bytes, text, value: loader(text) };
   } catch (e) {
     throw new CliError(`${path}: ${reason(e)}`);
   }
+}
+
+/** Read `path` with a strict loader. */
+function load<T>(path: string, loader: (text: string) => T): Read<T> {
+  let bytes: Uint8Array;
+  try {
+    bytes = readFileSync(path);
+  } catch (e) {
+    throw unreadable(path, e);
+  }
+  return loadBytes(path, bytes, loader);
 }
 
 /** Check the text of server.json. */
@@ -140,9 +151,11 @@ export function parseSettings(text: string): Settings {
   }
 }
 
+const readSettings = (paths: SetupPaths): Read<Settings> => load(paths.settings, parseSettings);
+
 /** Read and check server.json. */
 export function loadSettings(paths: SetupPaths): Settings {
-  return load(paths.settings, parseSettings).value;
+  return readSettings(paths).value;
 }
 
 /** Read and check board.json. */
@@ -161,6 +174,8 @@ export interface Setup {
   settings: Settings;
   config: StandaloneConfig;
   tokens: StaticToken[];
+  /** What the files held when they were read. */
+  bytes: { tokens: Uint8Array; policy: Uint8Array; settings: Uint8Array };
 }
 
 /** Read and check every part of the setup in `dir`. Throws with a line for each bad one. */
@@ -178,9 +193,9 @@ export function loadSetup(dir: string): Setup {
     }
   };
   attempt(() => requireBoards(paths));
-  const settings = attempt(() => loadSettings(paths));
-  const config = attempt(() => readPolicy(paths).value);
-  const tokens = attempt(() => readTokens(paths).value);
-  if (bad.length > 0 || !settings || !config || !tokens) throw new CliError(bad);
-  return { paths, settings, config, tokens };
+  const settings = attempt(() => readSettings(paths));
+  const policy = attempt(() => readPolicy(paths));
+  const tokens = attempt(() => readTokens(paths));
+  if (bad.length > 0 || !settings || !policy || !tokens) throw new CliError(bad);
+  return { paths, settings: settings.value, config: policy.value, tokens: tokens.value, bytes: { tokens: tokens.bytes, policy: policy.bytes, settings: settings.bytes } };
 }

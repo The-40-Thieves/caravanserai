@@ -49,8 +49,9 @@ stream and the A2A projection beside it, until Ctrl-C, or SIGTERM on Linux and
 macOS. "dir" is the current directory by default. One server at a time can use
 it.
 
-It reads server.json, board.json and tokens.json once, at the start: restart it
-after a change.`,
+It takes a change to tokens.json or board.json by itself, within about a second.
+If the file has a mistake, the version before it stays in force, and the log
+says so every minute. A change to server.json needs a restart.`,
   options: {
     host: { value: "address", help: `The address to listen on. Default: ${DEFAULT_HOST}, for this machine only` },
     port: { value: "number", help: `The port to listen on, or 0 for any free one. Default: ${DEFAULT_PORT}` },
@@ -62,6 +63,8 @@ after a change.`,
     // For its errors. What counts is read again below.
     const { paths } = loadSetup(positionals[0] ?? ".");
     const signal = stopSignal();
+    // The server of the Bun guide reads its files again at this one, and it ends a program that does not handle it. Windows has no such signal.
+    if (process.platform !== "win32") process.on("SIGUSR2", () => say("no signal is needed: this server looks at tokens.json and board.json twice a second"));
     // No command changes the setup between the read and the lock on the
     // boards. So one that sees no server after a change knows that the next
     // one starts with it.
@@ -83,7 +86,7 @@ after a change.`,
       say(`the board has no public address, so it has no ticket. To give it one, stop the server and run: ${commandLine("init", [setup.paths.root], { url: "https://<host>" })}`);
     }
     if (setup.tokens.length === 0) {
-      say(`nobody can connect yet: ${setup.paths.tokens} is empty. Let an agent in, then restart the server. To let one in, run: ${commandLine("agent add", ["<agent>", setup.paths.root])}`);
+      say(`nobody can connect yet: ${setup.paths.tokens} is empty. To let an agent in, run: ${commandLine("agent add", ["<agent>", setup.paths.root])}`);
     }
     for (const board of server.boards) say(`board ${board} is at ${server.origin}/boards/${board}/mcp`);
     say(`listening on ${server.origin}`);

@@ -1,26 +1,30 @@
 // The parts a child process cannot show: every rule for an address, commands
-// of two words, changes to a file that keep the rest of it, a set-up that
-// fails half way, and a missing board core.
+// of two words, changes to a file that keep the rest of it, how a file that
+// changes is taken and confirmed, a set-up that fails half way, and a missing
+// board core.
 
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { BoardHost } from "@caravanserai/core/host";
-import { hashToken, standalonePolicy } from "@caravanserai/standalone";
+import { hashToken, standalonePolicy, type StaticToken } from "@caravanserai/standalone";
 import { publicOrigin } from "../src/address";
 import { choose, type Command, parse } from "../src/args";
 import { createSetup } from "../src/commands/init";
 import { isLoopback } from "../src/commands/serve";
 import { agentList, boardList, duration } from "../src/commands/values";
 import { addEdges, changeTokens, editing, editItems, replaceFile, serverState } from "../src/edit";
+import { askServer, outcomeOf, writeInForce } from "../src/in-force";
+import { type Watched, type WatchOptions, watchFiles } from "../src/live";
 import { COMMANDS } from "../src/main";
 import { commandLine } from "../src/output";
 import { startServer } from "../src/server";
-import { loadSetup, readPolicy, readTokens, setupPaths } from "../src/setup";
+import { loadSetup, readPolicy, readTokens, type SetupPaths, setupPaths } from "../src/setup";
 import { readWasm } from "../src/wasm";
-import { built, cleanUp, scratch, shown } from "./run";
+import { becomes, built, cleanUp, scratch, shown } from "./run";
 
 setDefaultTimeout(60_000);
 afterEach(cleanUp);
@@ -269,6 +273,284 @@ describe("a change to a file of a set-up", () => {
   });
 });
 
+describe("the looks at files that change", () => {
+  /** A file that says "old" and is in force so. `taken` gets each version that is taken, and "bad" is none. */
+  function watched(name: string, taken: string[]): Watched {
+    const path = join(scratch(), name);
+    writeFileSync(path, "old");
+    const take = (bytes: Uint8Array) => {
+      const text = Buffer.from(bytes).toString();
+      taken.push(`${name} ${text}`);
+      if (text === "bad") throw new Error(`${path}: no good`);
+      return `${path}: took ${text}`;
+    };
+    return { path, bytes: readFileSync(path), take, kept: "The old one stays" };
+  }
+
+  /** Look until `after` has run `count` times, or answers true. It gets the number of each look, from 1, and what it changes the next look sees. */
+  async function looks(files: Watched[], count: number, after: (look: number, inForce: string[]) => boolean | void, options: Partial<WatchOptions> = {}): Promise<string[]> {
+    const log: string[] = [];
+    let look = 0;
+    let watch: ReturnType<typeof watchFiles> | undefined;
+    await new Promise<void>((done) => {
+      const each: WatchOptions["after"] = (inForce) => {
+        const over = after(++look, inForce.map((bytes) => Buffer.from(bytes).toString()));
+        if (over === true || look === count) done();
+      };
+      watch = watchFiles({ files, log: (line) => void log.push(line), after: each, every: 10, again: 100, ...options });
+    });
+    await watch!.stop();
+    return log;
+  }
+
+  test("take a version that stays once, at the second look that sees it", async () => {
+    const taken: string[] = [];
+    const file = watched("a", taken);
+    const inForce: string[] = [];
+    const log = await looks([file], 21, (look, [text]) => {
+      inForce.push(text!);
+      if (look === 1) writeFileSync(file.path, "new");
+    });
+    expect(taken).toEqual(["a new"]);
+    expect(log).toEqual([`${file.path}: took new`]);
+    expect(inForce).toEqual(["old", "old", ...Array<string>(19).fill("new")]);
+  });
+
+  test("take nothing that is there for one look only, and say nothing of it", async () => {
+    const taken: string[] = [];
+    const file = watched("a", taken);
+    const log = await looks([file], 12, (look) => {
+      if (look === 1) writeFileSync(file.path, "n");
+      if (look === 2) writeFileSync(file.path, "new, and still being writ");
+      if (look === 3) rmSync(file.path);
+      if (look === 4) writeFileSync(file.path, "old");
+    });
+    expect([taken, log]).toEqual([[], []]);
+  });
+
+  test("try a bad version once, say so again and again, and say when the one in force is back", async () => {
+    const taken: string[] = [];
+    const file = watched("a", taken);
+    let since = 0;
+    let back = 0;
+    const log = await looks([file], Infinity, (look, [text]) => {
+      expect(text).toBe("old");
+      if (look === 1) writeFileSync(file.path, "bad");
+      if (look === 3) since = performance.now();
+      if (look > 3 && back === 0 && performance.now() - since > 350) {
+        back = look;
+        writeFileSync(file.path, "old");
+      }
+      return back > 0 && look === back + 5;
+    });
+    expect(taken).toEqual(["a bad"]);
+    expect(log.pop()).toBe(`${file.path}: this is the version in force again`);
+    expect(log.length).toBeGreaterThanOrEqual(3);
+    expect(new Set(log)).toEqual(new Set([`${file.path}: no good. The old one stays`]));
+  });
+
+  test("keep what is in force when the file is removed, and say that it is missing", async () => {
+    const taken: string[] = [];
+    const file = watched("a", taken);
+    const log = await looks([file], 5, (look, [text]) => {
+      expect(text).toBe("old");
+      if (look === 1) rmSync(file.path);
+    }, { again: 60_000 });
+    expect(log).toEqual([`${file.path} is missing. The old one stays`]);
+    expect(taken).toEqual([]);
+  });
+
+  test("take two files in their order in one look, also when the first is bad", async () => {
+    const taken: string[] = [];
+    const files = [watched("a", taken), watched("b", taken)];
+    const inForce: string[][] = [];
+    await looks(files, 4, (look, texts) => {
+      inForce.push(texts);
+      if (look === 1) for (const [i, text] of ["bad", "new"].entries()) writeFileSync(files[i]!.path, text);
+    });
+    expect(taken).toEqual(["a bad", "b new"]);
+    expect(inForce).toEqual([["old", "old"], ["old", "old"], ["old", "new"], ["old", "new"]]);
+  });
+
+  test("take nothing once they are stopped, not even in a look that is under way", async () => {
+    const taken: string[] = [];
+    const file = watched("a", taken);
+    await looks([file], 3, () => {});
+    writeFileSync(file.path, "new");
+    await Bun.sleep(100);
+    expect(taken).toEqual([]);
+
+    // The third look asks for the path when it starts to read, and has seen the new version once.
+    writeFileSync(file.path, "old");
+    let asked = 0;
+    let after = 0;
+    let ended: Promise<void> | undefined;
+    const { path } = file;
+    const watch = watchFiles({
+      files: [Object.defineProperty({ ...file }, "path", {
+        get() {
+          if (++asked === 3) ended = watch.stop();
+          return path;
+        },
+      })],
+      log: () => {},
+      after: () => void (++after === 1 && writeFileSync(path, "new")),
+      every: 10,
+    });
+    await becomes("the third look has begun", () => ended !== undefined);
+    await ended;
+    expect({ asked, after, taken }).toEqual({ asked: 3, after: 2, taken: [] });
+  });
+});
+
+describe("what a server has in force", () => {
+  const TOKENS = '[{"agent":"alice","sha256":"a"}]'.replace('"a"}', `"${"a".repeat(64)}"}`);
+  const hash = (text: string) => createHash("sha256").update(text).digest("hex");
+  const bytes = (text: string) => new TextEncoder().encode(text);
+  const POLICY = '{"edges":[]}';
+  const setup = (tokens = "[]"): SetupPaths => {
+    const paths = setupPaths(scratch());
+    mkdirSync(paths.boards, { mode: 0o700 });
+    writeFileSync(paths.tokens, tokens);
+    writeFileSync(paths.policy, POLICY);
+    return paths;
+  };
+  const inForce = (paths: SetupPaths) => join(paths.boards, "in-force.json");
+  const say = (paths: SetupPaths, tokens: string) => writeInForce(paths.boards, bytes(tokens), bytes(POLICY));
+  const isEmpty = (list: readonly StaticToken[]) => list.length === 0;
+  /** Do something while a host has the boards that never writes the file, as one of an older build. */
+  async function withHost(paths: SetupPaths, task: () => Promise<void>) {
+    const host = await BoardHost.start({ dir: paths.boards, wasm: readWasm(), policy: () => standalonePolicy({ edges: [] }) });
+    try {
+      await task();
+    } finally {
+      await host.close();
+    }
+  }
+
+  test("is written as two digests, over one that is there, for its owner only whatever the umask", () => {
+    const paths = setup();
+    // As a server leaves it that is killed in the middle.
+    writeFileSync(`${inForce(paths)}.new`, "half");
+    const umask = process.umask();
+    try {
+      for (const mask of [0o000, 0o777]) {
+        process.umask(mask);
+        say(paths, TOKENS);
+        expect(JSON.parse(readFileSync(inForce(paths), "utf8"))).toEqual({ v: 1, tokens: hash(TOKENS), policy: hash(POLICY) });
+        if (process.platform !== "win32") expect(statSync(inForce(paths)).mode & 0o777).toBe(0o600);
+      }
+    } finally {
+      process.umask(umask);
+    }
+    expect(readdirSync(paths.boards)).toEqual(["in-force.json"]);
+  });
+
+  test("is not taken from a file that a killed server left, although that names the very text of the list", async () => {
+    // An agent was added and revoked again, so the text is the old one.
+    const paths = setup("[]");
+    say(paths, "[]");
+    const began = performance.now();
+    expect(await outcomeOf(paths, askServer(paths), isEmpty)).toBe("unseen");
+    expect(performance.now() - began).toBeGreaterThan(2_900);
+    expect(existsSync(inForce(paths))).toBe(false);
+  });
+
+  test("is not asked where no server was seen and none has left word, whoever can write there", async () => {
+    const paths = setup();
+    if (process.platform !== "win32") chmodSync(paths.boards, 0o770);
+    const asked = askServer(paths);
+    expect(asked).toEqual({ seen: "unseen", left: false });
+    const began = performance.now();
+    expect(await outcomeOf(paths, asked, isEmpty)).toBe("unseen");
+    expect(performance.now() - began).toBeLessThan(1_000);
+  });
+
+  test("cannot be asked for when the file cannot be removed", async () => {
+    const paths = setup();
+    mkdirSync(inForce(paths));
+    const outcome = await outcomeOf(paths, askServer(paths), isEmpty);
+    expect(outcome).toEqual({ unconfirmed: expect.stringMatching(/in-force\.json cannot be removed \(E[A-Z]+\), so no server can be asked$/) });
+  });
+
+  test("says so when a server that is not seen puts the file back, and has not taken the change", async () => {
+    const paths = setup("[]");
+    say(paths, TOKENS);
+    const asked = askServer(paths);
+    expect(asked).toEqual({ seen: "unseen", left: true });
+    say(paths, TOKENS);
+    expect(await outcomeOf(paths, asked, isEmpty)).toEqual({ unconfirmed: `a server is running on ${paths.root}, and has not taken this within 10 seconds` });
+  });
+
+  test("says so when the list has the entry again that a command removed", async () => {
+    const paths = setup("[]");
+    say(paths, TOKENS);
+    const asked = askServer(paths);
+    // An editor saves its old copy, and a server takes that.
+    writeFileSync(paths.tokens, TOKENS);
+    say(paths, TOKENS);
+    const began = performance.now();
+    expect(await outcomeOf(paths, asked, isEmpty)).toBe("undone");
+    expect(performance.now() - began).toBeLessThan(1_000);
+  });
+
+  test("covers the policy only for a command that changed it", async () => {
+    const paths = setup("[]");
+    say(paths, "[]");
+    const asked = askServer(paths);
+    say(paths, "[]");
+    writeFileSync(paths.policy, '{"edges":[] }');
+    expect(await outcomeOf(paths, asked, isEmpty)).toBe("confirmed");
+    expect(await outcomeOf(paths, asked, isEmpty, true)).toHaveProperty("unconfirmed");
+  });
+
+  test.skipIf(!built)("is not known of a host that does not write the file", async () => {
+    const paths = setup("[]");
+    await withHost(paths, async () => {
+      const asked = askServer(paths);
+      expect(asked).toEqual({ seen: "open", left: false });
+      expect(await outcomeOf(paths, asked, isEmpty)).toEqual({ unconfirmed: `a server has ${paths.root} open, and has not confirmed this within 10 seconds` });
+    });
+  });
+
+  test.skipIf(!built)("confirms a change only once it names the new list", async () => {
+    const paths = setup("[]");
+    await withHost(paths, async () => {
+      const asked = askServer(paths);
+      // The end of a look that began before the change, and then of one that saw it.
+      say(paths, TOKENS);
+      const began = performance.now();
+      const taken = Bun.sleep(1_000).then(() => say(paths, "[]"));
+      expect(await outcomeOf(paths, asked, isEmpty)).toBe("confirmed");
+      expect(performance.now() - began).toBeGreaterThan(950);
+      await taken;
+    });
+  });
+
+  test.skipIf(!built || process.platform === "win32")("is not believed from a file or a directory that others can write", async () => {
+    const paths = setup("[]");
+    await withHost(paths, async () => {
+      const asked = askServer(paths);
+      const real = join(scratch(), "real.json");
+      say(paths, "[]");
+      renameSync(inForce(paths), real);
+      symlinkSync(real, inForce(paths));
+      expect(await outcomeOf(paths, asked, isEmpty)).toHaveProperty("unconfirmed");
+
+      rmSync(inForce(paths));
+      say(paths, "[]");
+      chmodSync(inForce(paths), 0o620);
+      expect(await outcomeOf(paths, asked, isEmpty)).toHaveProperty("unconfirmed");
+
+      chmodSync(inForce(paths), 0o600);
+      chmodSync(paths.boards, 0o770);
+      expect(await outcomeOf(paths, asked, isEmpty)).toEqual({ unconfirmed: `other users can write in ${paths.boards}, so nothing there proves what a server does` });
+      chmodSync(paths.boards, 0o700);
+      expect(await outcomeOf(paths, asked, isEmpty)).toBe("confirmed");
+    });
+  });
+});
+
 describe.skipIf(!built)("a set-up", () => {
   test("that fails half way leaves nothing behind, so it can be tried again", async () => {
     const root = scratch();
@@ -329,10 +611,28 @@ describe.skipIf(!built)("a set-up", () => {
       const server = await startServer({ ...loadSetup(dir), wasm: readWasm(), hostname: "127.0.0.1", port: 0, log: () => {} });
       const home = `${server.origin}/boards/${server.boards[0]}/home`;
       expect((await fetch(home)).status).toBe(200);
+      // What it has in force is there for as long as it runs.
+      const inForce = join(dir, "boards", "in-force.json");
+      await becomes("the server says what it has in force", () => existsSync(inForce));
       await server.stop();
+      expect(readdirSync(join(dir, "boards")).filter((f) => f.startsWith("in-force.json"))).toEqual([]);
       await expect(fetch(home)).rejects.toThrow();
       expect(readdirSync(join(dir, "boards")).filter((f) => f.endsWith("-journal"))).toEqual([]);
     }
+  });
+
+  test("is served also when the server cannot say what it has in force, and the log has that once", async () => {
+    const dir = scratch();
+    await createSetup(dir, "https://a.example", readWasm());
+    const inForce = join(dir, "boards", "in-force.json");
+    mkdirSync(inForce);
+    const log: string[] = [];
+    const server = await startServer({ ...loadSetup(dir), wasm: readWasm(), hostname: "127.0.0.1", port: 0, log: (line) => void log.push(line) });
+    await becomes("the log has it", () => log.length > 0);
+    await Bun.sleep(1_500);
+    expect(log).toEqual([expect.stringMatching(/in-force\.json cannot be written \(E[A-Z]+\), so the commands cannot tell what is in force$/)]);
+    expect((await fetch(`${server.origin}/boards/${server.boards[0]}/home`)).status).toBe(200);
+    await server.stop();
   });
 
   test("is not served when it was told to stop before it listens, and lets the directory go", async () => {
@@ -352,7 +652,7 @@ describe.skipIf(!built)("a set-up", () => {
     const { config, ...setup } = loadSetup(dir);
     const stop = new AbortController();
     let opening = false;
-    // The host asks for the policy when it opens a board, and nothing waits from there to the start of the server.
+    // The policy is read before the host opens the boards, and the order to stop is heard only right before the server listens.
     const told = {
       ...config,
       get edges() {

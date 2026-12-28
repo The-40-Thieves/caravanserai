@@ -101,19 +101,17 @@ export async function editing<T>(paths: SetupPaths, task: () => Promise<T>, sign
   }
 }
 
-/**
- * What a change means for a server on the setup, or undefined when none was
- * seen. `until` is what one that runs does until it is restarted: it read its
- * files when it started.
- */
-export function serverNote(state: ServerState, root: string, until: string): string | undefined {
-  if (state === "unseen") return undefined;
-  if (state === "open") return `a server or another caravanserai command has ${root} open. A server reads its files when it starts, so restart it now: until then ${until}`;
-  return `nobody can tell whether a server is running on ${root} (${state.unknown}). If one is, restart it now: until then ${until}`;
-}
+/** What to say when no server has confirmed a change, and `why`. `until` is what a server may still do that has not taken it. */
+export const unconfirmedNote = (why: string, until: string): string =>
+  `${why}. Until it takes the change, ${until}. Its log may say why. A server of an older build reads the files only when it starts, so restart that one now. With a server of your own, do what makes it read them again`;
 
 /** What to say when no server was seen after a token was taken away. */
-export const unseenNote = (root: string): string => `no server was seen on ${root}. One in WSL, in a container or on another machine may not show here: if there is one, restart it`;
+export const unseenNote = (root: string): string =>
+  `no server was seen on ${root}. One in WSL, in a container or on another machine may not show here. It takes the change by itself, and its log says so. If it is of an older build, restart it`;
+
+/** What to say when the token list no longer has a change that was made a moment ago. */
+export const undoneNote = (tokens: string): string =>
+  `${tokens} was changed again since, and no longer says what this command wrote. An editor that saves an old copy does that. Look at the file, then run this again`;
 
 /** Make `dir` and each directory above it that is missing, for its owner only whatever the umask. Puts each one it makes in `made`, the innermost first, also when a later one fails. */
 export function makeDirs(dir: string, made: string[]): void {

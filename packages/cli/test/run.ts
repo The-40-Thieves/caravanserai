@@ -58,6 +58,8 @@ export interface Serving {
   origin: string;
   /** Everything it has written to stderr so far. */
   err(): string;
+  /** Send it `signal`, and do not wait. Not on Windows. */
+  signal(signal: NodeJS.Signals): void;
   /** End it with `signal`, and wait. */
   end(signal?: NodeJS.Signals): Promise<Result>;
 }
@@ -86,6 +88,7 @@ export async function serve(dir: string, ...options: string[]): Promise<Serving>
   return {
     origin,
     err: () => err,
+    signal: (signal) => child.kill(signal),
     async end(signal) {
       child.kill(signal);
       const code = await child.exited;
@@ -103,6 +106,13 @@ export function shown(message: string): string[] {
   // Bun and the source file: nothing puts the command on the PATH in a clone.
   if (words[1] !== MAIN) throw new Error(`not this command: ${line}`);
   return words.slice(2);
+}
+
+/** Wait until `check` holds, or throw after `ms`. */
+export async function becomes(what: string, check: () => boolean | Promise<boolean>, ms = 15_000): Promise<void> {
+  for (const end = performance.now() + ms; !(await check()); await Bun.sleep(50)) {
+    if (performance.now() > end) throw new Error(`not so after ${ms} ms: ${what}`);
+  }
 }
 
 const made: string[] = [];

@@ -16,7 +16,7 @@ import { editing } from "../src/edit";
 import { COMMANDS } from "../src/main";
 import { PROGRAM } from "../src/output";
 import { setupPaths } from "../src/setup";
-import { built, cleanUp, home, type Result, run, scratch, serve, shown } from "./run";
+import { becomes, built, cleanUp, home, type Result, run, scratch, serve, shown } from "./run";
 
 // Each test starts the command several times, which takes seconds on a busy machine.
 setDefaultTimeout(240_000);
@@ -44,6 +44,20 @@ async function withHost(dir: string, task: (host: BoardHost) => Promise<unknown>
   } finally {
     await host.close();
   }
+}
+
+/** Open the wake stream of `agent`, and wait for its first message. `code` is what it was closed with. */
+async function wakeStream(origin: string, board: string, agent: string, token: string): Promise<{ code(): number | undefined; close(): void }> {
+  const socket = new WebSocket(`${origin.replace("http", "ws")}/boards/${board}/partyline/wake/${agent}?v=1&token=${token}`);
+  let code: number | undefined;
+  await new Promise((open, failed) => {
+    socket.onmessage = open;
+    socket.onclose = (e) => {
+      code = e.code;
+      failed(new Error(`closed with ${e.code}`));
+    };
+  });
+  return { code: () => code, close: () => socket.close() };
 }
 
 /** Every file in the boards directory of a setup, with what is in it. */
@@ -612,6 +626,71 @@ describe.skipIf(!built)("serve", () => {
       expect(stopped).toEqual({ code: 0, out: "", err: "caravanserai: stopped\n" });
       expect(performance.now() - began - stopAfter).toBeLessThan(2_000);
     });
+  });
+
+  test("takes a row that is added to board.json by hand while it runs", async () => {
+    const dir = scratch();
+    const { board } = ticket((await run(["init", dir, "--url", URL_GIVEN])).out);
+    await listTokens(dir);
+    const server = await serve(dir);
+    let sent = 0;
+    const send = () => call(server.origin, board, ALICE, "send", { envelope: { v: 1, board, message_id: `m${sent++}`, recipient: "bob", kind: "message", payload: { text: "Good morning." } } });
+    expect((await send()).structuredContent).toMatchObject({ error: "no_edge" });
+    writeFileSync(join(dir, "board.json"), JSON.stringify({ edges: [...STARTER_POLICY.edges, { subject: "alice", action: "send:message", resource: "bob" }] }));
+    await becomes("the message is taken", async () => (await send()).isError !== true);
+    expect((await send()).structuredContent).toMatchObject({ board, sender: "alice" });
+    // One start: the same process has served it all.
+    expect(server.err().split("listening on")).toHaveLength(2);
+    expect(server.err()).toContain(`${join(dir, "board.json")}: the version just read is in force\n`);
+  });
+
+  test("keeps the last token list while the file is bad, says so without its text, and locks everyone out on []", async () => {
+    const dir = scratch();
+    const { board } = ticket((await run(["init", dir, "--url", URL_GIVEN])).out);
+    const path = join(dir, "tokens.json");
+    const good = JSON.stringify([{ agent: "alice", sha256: await hashToken(ALICE) }, { agent: "bob", sha256: await hashToken("made-up-token-of-bob") }]);
+    writeFileSync(path, good);
+    const server = await serve(dir);
+    const secret = "made-up-secret-pasted-by-mistake";
+    writeFileSync(path, `[{"agent":"alice","token":"${secret}"}]`);
+    await becomes("the log has the mistake", () => server.err().includes("The version before it stays in force, so a token you took out of the file still works"));
+    expect(server.err()).toContain(`caravanserai: ${path}: static token 0: unknown member`);
+    expect(await letIn(server.origin, board, ALICE)).toBe(true);
+    // The command reads the file as strictly, and waits for nothing.
+    const refused = await run(["token", "revoke", "alice", dir]);
+    expectLines(refused, 1);
+    expect(refused.err).toContain("unknown member");
+    writeFileSync(path, good);
+    await becomes("the log says that the list is in force again", () => server.err().includes(`${path}: this is the version in force again\n`));
+
+    writeFileSync(path, "[]");
+    for (const token of [ALICE, "made-up-token-of-bob"]) await becomes("nobody is let in", async () => !(await letIn(server.origin, board, token)), 5_000);
+    await becomes("the log says so", () => server.err().includes(`${path}: the version just read is in force. It has no token, so nobody can connect\n`));
+    expect(server.err() + refused.err).not.toContain(secret);
+  });
+
+  test("keeps its address when server.json changes, and says so once", async () => {
+    const dir = scratch();
+    const { board } = ticket((await run(["init", dir, "--url", URL_GIVEN])).out);
+    const server = await serve(dir);
+    const record = async () => (await fetch(`${server.origin}/boards/${board}/home`)).text();
+    const before = await record();
+    writeFileSync(join(dir, "server.json"), '{"url":"https://other.example.com"}');
+    const times = () => server.err().split("keeps the address it started with").length - 1;
+    await becomes("the log has it", () => times() > 0);
+    await Bun.sleep(3_000);
+    expect(times()).toBe(1);
+    expect(server.err()).toContain(`${join(dir, "server.json")} has changed. A running server keeps the address`);
+    expect(await record()).toBe(before);
+  });
+
+  test.skipIf(process.platform === "win32")("goes on at SIGUSR2, which the server of the Bun guide needs, and says that it needs none", async () => {
+    const dir = scratch();
+    const { board } = ticket((await run(["init", dir, "--url", URL_GIVEN])).out);
+    const server = await serve(dir);
+    server.signal("SIGUSR2");
+    await becomes("the log says so", () => server.err().includes("no signal is needed: this server looks at tokens.json and board.json twice a second"));
+    expect((await fetch(`${server.origin}/boards/${board}/home`)).status).toBe(200);
   });
 
   test("warns about an address other machines can reach", async () => {
@@ -1412,7 +1491,7 @@ describe.skipIf(!built)("agent add", () => {
     const refused = await run(add, { failing: "rename 2" });
     expectLines(refused, 2);
     expect(edgesOf(dir)).toHaveLength(STARTER_POLICY.edges.length + 3);
-    expect(refused.err).toContain("the new rows are in board.json already. alice has a token that works, so they count for that one from the next start of a server");
+    expect(refused.err).toContain("the new rows are in board.json already. alice has a token that works, so they count for that one already. Take them out if they should not");
     expect(refused.err).not.toContain("can do nothing");
   });
 
@@ -1427,18 +1506,28 @@ describe.skipIf(!built)("agent add", () => {
     expect(edgesOf(dir)).toHaveLength(STARTER_POLICY.edges.length + 24);
   });
 
-  test("says that a running server refuses the token until it is restarted", async () => {
+  test("beside a running server, waits until that lets the agent in", async () => {
     const dir = scratch();
     const { board } = ticket((await run(["init", dir, "--url", URL_GIVEN])).out);
-    const first = await serve(dir);
+    const server = await serve(dir);
     const added = await run(["agent", "add", "alice", dir]);
     expect(added, added.err).toMatchObject({ code: 0, out: `${tokenFile("alice")}\n` });
-    expect(added.err).toContain(`has ${dir} open`);
-    expect(added.err).toContain("restart it now: until then it refuses this token");
-    const token = tokenIn(tokenFile("alice"));
-    expect(await letIn(first.origin, board, token)).toBe(false);
-    await first.end();
-    expect(await letIn((await serve(dir)).origin, board, token)).toBe(true);
+    expect(added.err).toContain("the server has confirmed it: alice can connect now");
+    expect(await letIn(server.origin, board, tokenIn(tokenFile("alice")))).toBe(true);
+    await becomes("the log names the list", () => server.err().includes(`${join(dir, "tokens.json")}: the version just read is in force, with 1 token\n`));
+  });
+
+  test("eight at once beside a running server all let their agent in", async () => {
+    const dir = scratch();
+    const { board } = ticket((await run(["init", dir, "--url", URL_GIVEN])).out);
+    const server = await serve(dir);
+    const agents = Array.from({ length: 8 }, (_, i) => `agent-${i}`);
+    const all = await Promise.all(agents.map((agent) => run(["agent", "add", agent, dir])));
+    expect(all.map(({ code, err }) => [code, err.includes("another command")])).toEqual(agents.map(() => [0, false]));
+    for (const agent of agents) {
+      const token = tokenIn(tokenFile(agent));
+      await becomes(`${agent} is let in`, () => letIn(server.origin, board, token));
+    }
   });
 });
 
@@ -1557,25 +1646,40 @@ describe.skipIf(!built)("token rotate", () => {
     expect(tokensOf(dir)).toEqual([second!]);
   });
 
-  test("beside a running server, says that it takes the old token and refuses the new one, and that is so", async () => {
+  test("beside a running server, waits until that takes the new token and refuses the old one", async () => {
     const { dir, board, old } = await withAlice();
-    let server = await serve(dir);
+    const server = await serve(dir);
     const rotated = await run(["token", "rotate", "alice", dir]);
-    // The old token should be dead, and is not.
-    expect(rotated).toMatchObject({ code: 1, out: `${tokenFile("alice")}\n` });
+    expect(rotated, rotated.err).toMatchObject({ code: 0, out: `${tokenFile("alice")}\n` });
+    expect(rotated.err).toContain("the server has confirmed it: the new token works, and the old one is refused");
     const token = tokenIn(tokenFile("alice"));
-    expect(rotated.err).toContain(`has ${dir} open`);
-    expect(rotated.err).toContain("restart it now: until then it takes the old token and refuses the new one");
-    expect([await letIn(server.origin, board, old), await letIn(server.origin, board, token)]).toEqual([true, false]);
-    await server.end();
-    server = await serve(dir);
     expect([await letIn(server.origin, board, old), await letIn(server.origin, board, token)]).toEqual([false, true]);
 
-    // With an overlap nothing should be dead yet. But that server knows of no end.
+    // With an overlap the server knows the end of the old one, so there is a time to name.
     const kept = await run(["token", "rotate", "alice", dir, "--keep-old", "1h"]);
     expect(kept, kept.err).toMatchObject({ code: 0, out: `${tokenFile("alice")}\n` });
-    expect(kept.err).toContain("restart it now");
-    expect(kept.err).not.toMatch(/works until|\d{4}-\d\d-\d\dT/);
+    expect(kept.err).toContain("the server has confirmed it: the new token works\n");
+    expect(kept.err).toContain(`works until ${new Date(tokensOf(dir)[0]!.expires_at!).toISOString()}`);
+    expect([await letIn(server.origin, board, token), await letIn(server.origin, board, tokenIn(tokenFile("alice")))]).toEqual([true, true]);
+  });
+
+  test("beside a server that does not confirm it, fails unless the old token may still work", async () => {
+    const { dir } = await withAlice();
+    // A host with no such file stands for a server of an older build.
+    await withHost(dir, async () => {
+      const rotated = await run(["token", "rotate", "alice", dir]);
+      expect(rotated).toMatchObject({ code: 1, out: `${tokenFile("alice")}\n` });
+      const until = "Until it takes the change, it may take the old token and refuse the new one, and so every program that reads the file.";
+      expect(rotated.err).toContain(`a server has ${dir} open, and has not confirmed this within 10 seconds. ${until}`);
+      expect(rotated.err).toContain("waiting for the server to confirm it");
+      expect(rotated.err).not.toContain("the server has confirmed it");
+
+      const kept = await run(["token", "rotate", "alice", dir, "--keep-old", "1h"]);
+      expect(kept, kept.err).toMatchObject({ code: 0, out: `${tokenFile("alice")}\n` });
+      expect(kept.err).toContain(until);
+      expect(kept.err).toContain("has an end in tokens.json, which the server may not know yet");
+      expect(kept.err).not.toMatch(/works until|\d{4}-\d\d-\d\dT/);
+    });
   });
 
   test("makes the file when there is none and says who is locked out, and leaves one with any other content", async () => {
@@ -1601,7 +1705,7 @@ describe.skipIf(!built)("token rotate", () => {
     expect(rotated.err).toContain("the file that --token-file names was not there, so it is new. Programs that read the old token from another file are locked out now, and need the new one");
     expect(rotated.err).not.toContain(path);
 
-    // With an overlap, or beside a server, that comes later.
+    // With an overlap that comes later, and beside a server once that has confirmed it.
     rmSync(path);
     const kept = await run(["token", "rotate", "alice", dir, "--token-file", path, "--keep-old", "1h"]);
     expect(kept.err).toContain("are locked out when that one ends, and need the new one");
@@ -1609,8 +1713,8 @@ describe.skipIf(!built)("token rotate", () => {
     rmSync(path);
     await serve(dir);
     const beside = await run(["token", "rotate", "alice", dir, "--token-file", path]);
-    expect(beside.code).toBe(1);
-    expect(beside.err).toContain("are locked out once the server is restarted, and need the new one");
+    expect(beside, beside.err).toMatchObject({ code: 0 });
+    expect(beside.err).toContain("are locked out now, and need the new one");
   });
 
   // The test after this one does it with a real file of another user, but only root can make one.
@@ -1877,28 +1981,67 @@ describe.skipIf(!built)("token revoke", () => {
     expect(both(dir)[1]).toBe(text);
   });
 
-  test("says that a running server still takes the token, and it does, until it is restarted", async () => {
+  test("beside a running server, waits until that refuses the token and has closed its wake streams", async () => {
     const dir = scratch();
     const { board } = ticket((await run(["init", dir, "--url", URL_GIVEN])).out);
     await list(dir);
     const server = await serve(dir);
+    const alice = await wakeStream(server.origin, board, "alice", "made-up-1");
+    const bob = await wakeStream(server.origin, board, "bob", "made-up-2");
     const revoked = await run(["token", "revoke", "alice", dir]);
-    expect(revoked).toMatchObject({ code: 1, out: "" });
+    expect(revoked, revoked.err).toMatchObject({ code: 0, out: "" });
     expect(revoked.err).toContain("removed 2 tokens of alice");
-    expect(revoked.err).toContain(`has ${dir} open`);
-    expect(revoked.err).toContain("restart it now: until then it still takes what you removed");
-    expect(await letIn(server.origin, board, "made-up-1")).toBe(true);
-    // The second time there is nothing to remove, and the token still works.
-    const again = await run(["token", "revoke", "alice", dir]);
-    expectLines(again, 2);
-    expect(again.err).toContain("that agent has no token in");
-    expect(again.err).toContain("a token that was removed since it started");
-    expect(await letIn(server.origin, board, "made-up-1")).toBe(true);
+    expect(revoked.err).toContain("the server has confirmed it: what you removed is refused from now on, and its wake streams are closed");
+    expect(await letIn(server.origin, board, "made-up-1")).toBe(false);
+    await becomes("the wake stream of alice is closed", () => alice.code() !== undefined);
+    expect([alice.code(), bob.code()]).toEqual([4401, undefined]);
 
-    // A server that was killed holds nothing any more.
+    // The second time there is nothing to remove, and it says whether the server is up to date.
+    const again = await run(["token", "revoke", "alice", dir]);
+    expect(again).toMatchObject({ code: 1, out: "" });
+    const said = again.err.trimEnd().split("\n").filter((line) => line !== "caravanserai: waiting for the server to confirm it");
+    expect(said, again.err).toHaveLength(2);
+    expect(said[0]).toContain("that agent has no token in");
+    expect(said[1]).toStartWith("caravanserai: the server has the list as it is now in force");
+    expect(bob.code()).toBeUndefined();
+    bob.close();
+
+    // A server that was killed holds nothing any more, and the file it left proves nothing.
     await server.end("SIGKILL");
-    expect(await run(["token", "revoke", "bob", dir])).toMatchObject({ code: 0 });
-    expect(await letIn((await serve(dir)).origin, board, "made-up-1")).toBe(false);
+    expect(existsSync(join(dir, "boards", "in-force.json"))).toBe(true);
+    const last = await run(["token", "revoke", "bob", dir]);
+    expect(last, last.err).toMatchObject({ code: 0 });
+    expect(last.err).toContain(`no server was seen on ${dir}`);
+    expect(last.err).not.toContain("confirmed it:");
+    expect(existsSync(join(dir, "boards", "in-force.json"))).toBe(false);
+  });
+
+  test("beside a server that does not confirm it, fails and says what that may still do", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    await list(dir);
+    await withHost(dir, async () => {
+      const revoked = await run(["token", "revoke", "alice", dir]);
+      expect(revoked).toMatchObject({ code: 1, out: "" });
+      expect(revoked.err).toContain("removed 2 tokens of alice");
+      expect(revoked.err).toContain(`a server has ${dir} open, and has not confirmed this within 10 seconds. Until it takes the change, it may still take what you removed.`);
+      const again = await run(["token", "revoke", "alice", dir]);
+      expect(again).toMatchObject({ code: 1, out: "" });
+      expect(again.err).toContain("Until it takes the change, it may take a token that was removed before.");
+    });
+  });
+
+  test("is confirmed also while the server cannot take board.json", async () => {
+    const dir = scratch();
+    const { board } = ticket((await run(["init", dir, "--url", URL_GIVEN])).out);
+    await list(dir);
+    const server = await serve(dir);
+    writeFileSync(join(dir, "board.json"), "{");
+    await becomes("the log has the mistake", () => server.err().includes("The version before it stays in force, so a row you took out of the file still counts"));
+    const revoked = await run(["token", "revoke", "alice", dir]);
+    expect(revoked, revoked.err).toMatchObject({ code: 0, out: "" });
+    expect(revoked.err).toContain("the server has confirmed it");
+    expect([await letIn(server.origin, board, "made-up-1"), await letIn(server.origin, board, "made-up-2")]).toEqual([false, true]);
   });
 
   // Windows refuses the rename while a program has the file open, and the command then tries again.
