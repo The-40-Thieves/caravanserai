@@ -9,10 +9,9 @@
 //                       when there was none
 //   before the move     the new token works, and is in <file>.new
 //
-// The next run names either file. It does not name what a kill leaves while
-// one is being made: on Windows a folder <file>.<random ID>, or for a rotation
-// <file>.new.<random ID>, and on any system tokens.json.<random ID>.new. None
-// of them holds a token that works, and none gets in the way.
+// The next run names either file, also when a kill has left it empty. It does
+// not name what a kill leaves while the list is being made:
+// tokens.json.<random ID>.new. That holds no token, and does not get in the way.
 //
 // A revoke changes the list alone, in one step: killed before it, nothing has
 // changed. Killed after it, only the output is missing, and the next run finds

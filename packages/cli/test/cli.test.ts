@@ -9,6 +9,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { userInfo } from "node:os";
 import { join } from "node:path";
 import { STARTER_POLICY } from "../src/commands/init";
 import { editing } from "../src/edit";
@@ -927,6 +928,11 @@ const openToAll = (dir: string) => {
   if (process.platform !== "win32") return chmodSync(dir, 0o777);
   expect(Bun.spawnSync([join(process.env.SystemRoot!, "System32", "icacls.exe"), dir, "/grant", "*S-1-1-0:(OI)(CI)F"]).exitCode).toBe(0);
 };
+/** Give `dir` on Windows, and what is made in it, to the user, the system and administrators alone. */
+const onlyTheUser = (dir: string) => {
+  const rights = [userInfo().username, "*S-1-5-18", "*S-1-5-32-544"].map((who) => `${who}:(OI)(CI)F`);
+  expect(Bun.spawnSync([join(process.env.SystemRoot!, "System32", "icacls.exe"), dir, "/inheritance:r", "/grant:r", ...rights]).exitCode).toBe(0);
+};
 /** Expect that only the user can open the file, and on Windows the system and administrators, whatever its folder allows. */
 function expectPrivate(path: string) {
   // macOS lists the entries of an access list below the file.
@@ -1002,16 +1008,57 @@ describe.skipIf(!built)("agent add", () => {
     const before = both(dir);
     const folder = scratch();
     openToAll(folder);
-    // On Windows: who the user is, and then to close and to read back the folder, and the file. What closes one can also say that it did, and not have.
-    const failures = process.platform === "win32" ? [...[1, 2, 3, 4, 5].map((n) => `spawn ${n}`), "skip 2", "skip 4"] : ["modes 1", ...(process.platform === "darwin" ? ["spawn 1"] : [])];
-    for (const failing of failures) {
+    const unusable = "Windows PowerShell, which makes it, cannot be used here";
+    const open = "Windows does not say that it is closed to other users";
+    const failures =
+      process.platform === "win32"
+        ? { "none 1": unusable, "policy 1": unusable, "spawn 1": unusable, "skip 1": unusable, "everyone 1": open, "inherit 1": open, "torn 1": "Windows error 0x" }
+        : { "modes 1": "its file system keeps no file modes", ...(process.platform === "darwin" && { "spawn 1": "chmod" }) };
+    for (const [failing, says] of Object.entries(failures)) {
       const refused = await run(["agent", "add", "carol", dir, "--token-file", join(folder, "carol.token")], { failing });
       expectLines(refused, 1);
       expect(refused.out).toBe("");
       expect(refused.err).toContain("no token was written");
+      expect(refused.err).toContain(says);
       expect([failing, ...readdirSync(folder)]).toEqual([failing]);
       expect(both(dir)).toEqual(before);
     }
+  });
+
+  // There a file takes the rights of its folder, and these may change later. A
+  // program that opened it before it was closed could go on reading it.
+  test.skipIf(process.platform !== "win32")("on Windows makes the file closed, before the token is in it, and with no other file beside it", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    const folder = scratch();
+    openToAll(folder);
+    const path = join(folder, "alice.token");
+    const hold = `${path}.hold`;
+    writeFileSync(hold, "");
+    const added = run(["agent", "add", "alice", dir, "--token-file", path], { failing: "hold 1" });
+    // Until it is there, or the command has ended without it.
+    let done = false;
+    void added.then(() => (done = true));
+    while (!existsSync(path) && !done) await Bun.sleep(20);
+    expectPrivate(path);
+    expect(statSync(path).size).toBe(0);
+    expect(readdirSync(folder).sort()).toEqual(["alice.token", "alice.token.hold"]);
+    rmSync(hold);
+    expect(await added).toMatchObject({ code: 0, out: `${path}\n` });
+    tokenIn(path);
+    expectPrivate(path);
+  });
+
+  // Nobody else is in the list then, but the folder decides who will be.
+  test.skipIf(process.platform !== "win32")("on Windows writes no token to a file that takes rights from its folder, whoever these let in", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    const folder = scratch();
+    onlyTheUser(folder);
+    const refused = await run(["agent", "add", "carol", dir, "--token-file", join(folder, "carol.token")], { failing: "inherit 1" });
+    expectLines(refused, 1);
+    expect(refused.err).toContain("Windows does not say that it is closed to other users");
+    expect(readdirSync(folder)).toEqual([]);
   });
 
   test("writes over nothing, and through no link", async () => {
@@ -1044,6 +1091,16 @@ describe.skipIf(!built)("agent add", () => {
       await refuse(dangling, "already exists");
     }
     expect(existsSync(join(folder, "target"))).toBe(false);
+    if (process.platform === "win32") {
+      await refuse(join(folder, "carol:token"), "a file name cannot have a colon");
+      // One that was not there yet when the command looked.
+      const late = join(folder, "late");
+      const refused = await run(["agent", "add", "carol", dir, "--token-file", late], { failing: "raced 1" });
+      expectLines(refused, 1);
+      expect(refused.err).toContain("Windows error 0x80070050");
+      expect(readFileSync(late, "utf8")).toBe("mine");
+      expect(both(dir)).toEqual(before);
+    }
 
     // The path that is not from the command line is named.
     mkdirSync(join(home(), ".config", "caravanserai"), { recursive: true });
@@ -1254,13 +1311,14 @@ describe.skipIf(!built)("agent add", () => {
     const dir = scratch();
     await run(["init", dir]);
     const [policy, tokens] = both(dir);
-    // The token, board.json and tokens.json.
-    for (const failing of ["write 1", "write 2", "rename 1", "write 3", "rename 2"]) {
+    // The token, board.json and tokens.json. On Windows another program writes the token.
+    const failures = process.platform === "win32" ? ["torn 1", "write 1", "rename 1", "write 2", "rename 2"] : ["write 1", "write 2", "rename 1", "write 3", "rename 2"];
+    for (const [i, failing] of failures.entries()) {
       const refused = await run(["agent", "add", "carol", dir], { failing });
-      const rows = failing === "write 3" || failing === "rename 2";
+      const rows = i > 2;
       expectLines(refused, rows ? 2 : 1);
       expect(refused.out).toBe("");
-      expect(refused.err).toContain("ENOSPC");
+      expect(refused.err).toContain(failing === "torn 1" ? "no token was written" : "ENOSPC");
       expect(refused.err.includes("do nothing until carol has a token")).toBe(rows);
       expect(existsSync(tokenFile("carol"))).toBe(false);
       expect(readdirSync(dir).sort()).toEqual(["board.json", "boards", "server.json", "tokens.json"]);
@@ -1561,7 +1619,7 @@ describe.skipIf(!built)("token rotate", () => {
   test("when a file cannot be written, keeps the old token, or says where the new one is", async () => {
     const { dir, old } = await withAlice();
     const before = both(dir);
-    for (const failing of ["write 1", "write 2", "rename 1", process.platform === "win32" ? "spawn 5" : "modes 1"]) {
+    for (const failing of process.platform === "win32" ? ["torn 1", "write 1", "rename 1", "everyone 1"] : ["write 1", "write 2", "rename 1", "modes 1"]) {
       const refused = await run(["token", "rotate", "alice", dir], { failing });
       expectLines(refused, 1);
       expect(refused.out).toBe("");

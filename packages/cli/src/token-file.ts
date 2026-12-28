@@ -2,9 +2,9 @@
 // owner can open, and nowhere else: tokens.json gets its hash. The file is
 // closed to others before the token is in it, or no token is written.
 
-import { closeSync, fchmodSync, fchownSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, rmSync, type Stats, writeFileSync } from "node:fs";
+import { closeSync, fchmodSync, fchownSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, rmSync, type Stats, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve, toNamespacedPath } from "node:path";
 import { makeDirs, syncDir } from "./edit";
 import { CliError, errorCode, reason, say } from "./output";
 
@@ -99,7 +99,10 @@ function writeOnUnix(file: TokenFile, token: string, instead: TokenFile | undefi
     // The umask may have taken the owner's own rights away.
     fchmodSync(opened, 0o600);
     // There a folder can pass on a list of who else may read, which counts whatever the mode.
-    if (process.platform === "darwin") ask(file, "/bin/chmod", "-N", file.path);
+    if (process.platform === "darwin") {
+      const { exitCode } = Bun.spawnSync(["/bin/chmod", "-N", file.path], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+      if (exitCode !== 0) throw failed(file, `chmod, which closes it to other users, ended with ${exitCode}`);
+    }
     const made = fstatSync(opened);
     // A Windows drive under WSL is such a file system. Not so a Windows folder
     // in Docker Desktop: it keeps the mode, which means nothing on Windows.
@@ -118,84 +121,67 @@ function writeOnUnix(file: TokenFile, token: string, instead: TokenFile | undefi
 }
 
 /**
- * Windows has no modes: a new file takes the rights of its folder, and these
- * may let others in, inside the user's profile too. So the file is made in a
- * new folder that is closed first, gets rights of its own, and keeps them when
- * it is moved to its place.
+ * Makes a file on Windows and writes to it. A new file takes the rights of its
+ * folder there, and these may let others in, inside the user's profile too. Who
+ * has a file open before it is closed to them goes on reading it. So the file
+ * gets a list of its own in the call that makes it, and nobody can open it
+ * until it is written. The list is read back first: FAT, for one, keeps none.
+ *
+ * The path and the token are lines of base64 on standard input: other
+ * programs can see the arguments of a program. On standard output are the
+ * words `made` and `written`, once that is so, `open` when others are in the
+ * list or could come into it from the folder, and the number of any error.
+ * There is no cmdlet in it, as one needs a module, and Windows PowerShell looks
+ * for those of PowerShell 7 when that has started this command.
  */
-function writeOnWindows(file: TokenFile, token: string): void {
-  const folder = `${file.path}.${crypto.randomUUID()}`;
-  mkdirSync(folder);
-  let linked = false;
+const MAKE = `$ErrorActionPreference = 'Stop'
+$say = [Console]::Out
+try {
+  $path = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadLine()))
+  $text = [Convert]::FromBase64String([Console]::In.ReadLine())
+  # The user, the system and administrators.
+  $only = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value, 'S-1-5-18', 'S-1-5-32-544'
+  $rights = [Security.AccessControl.FileSecurity]::new()
+  # P for nothing from the folder, and all rights for each of the three.
+  $rights.SetSecurityDescriptorSddlForm('D:P(A;;FA;;;' + ($only -join ')(A;;FA;;;') + ')')
+  $file = [IO.FileStream]::new($path, 'CreateNew', 'FullControl', 'None', 4096, 'None', $rights)
   try {
-    const me = /"(S-1-[\d-]+)"\s*$/.exec(ask(file, ofWindows("whoami.exe"), "/user", "/fo", "csv", "/nh"))?.[1];
-    if (me === undefined) throw failed(file, "whoami.exe does not say who you are");
-    closeToOthers(file, folder, folder, me, "(OI)(CI)F");
-    const path = join(folder, "token");
-    const opened = openSync(path, "wx");
-    try {
-      closeToOthers(file, path, folder, me, "F");
-      writeFileSync(opened, `${token}\n`);
-      fsyncSync(opened);
-    } finally {
-      closeSync(opened);
+    $say.WriteLine('made')
+    $list = $file.GetAccessControl()
+    $closed = $list.AreAccessRulesProtected
+    foreach ($rule in $list.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+      if ($only -notcontains $rule.IdentityReference.Value) { $closed = $false }
     }
-    // A second name for the same file. Unlike a rename, it is refused when there is a file.
-    linkSync(path, file.path);
-    linked = true;
-  } finally {
-    try {
-      rmSync(folder, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-    } catch (e) {
-      if (linked) removeToken(file);
-      throw e;
-    }
+    if (-not $closed) { $say.WriteLine('open'); exit 1 }
+    $file.Write($text, 0, $text.Length)
+    $file.Flush($true)
+  } finally { $file.Dispose() }
+  $say.WriteLine('written')
+} catch {
+  $say.WriteLine('0x{0:X8}' -f $_.Exception.GetBaseException().HResult)
+  exit 1
+}`;
+
+/** Windows PowerShell is a part of Windows. By its full path, so that no other program of that name runs. */
+const powershell = (): string => join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+
+function writeOnWindows(file: TokenFile, token: string): void {
+  // That would be a stream of another file, which has the rights of that file.
+  if (basename(file.path).includes(":")) throw failed(file, "a file name cannot have a colon");
+  const unusable = (why: string) => failed(file, `Windows PowerShell, which makes it, cannot be used here (${why})`);
+  // In this form Windows changes nothing in the path, such as a dot at its end.
+  const lines = [toNamespacedPath(file.path), `${token}\n`].map((line) => `${Buffer.from(line).toString("base64")}\n`);
+  let ran: Bun.SyncSubprocess<"pipe", "ignore">;
+  try {
+    ran = Bun.spawnSync([powershell(), "-NoProfile", "-NonInteractive", "-Command", MAKE], { stdin: Buffer.from(lines.join("")), stdout: "pipe", stderr: "ignore", windowsHide: true });
+  } catch (e) {
+    throw unusable(errorCode(e) ?? reason(e));
   }
-}
-
-/** Run a program of the system that helps to close the file, and return what it prints. */
-function ask(file: TokenFile, program: string, ...args: string[]): string {
-  const ran = Bun.spawnSync([program, ...args], { stdin: "ignore", stdout: "pipe", stderr: "ignore", windowsHide: true });
-  if (ran.exitCode !== 0) throw failed(file, `${basename(program)}, which closes it to other users, ended with ${ran.exitCode}`);
-  return ran.stdout.toString();
-}
-
-/** A program of Windows by its full path: Git Bash has a `whoami` of its own. */
-const ofWindows = (name: string): string => join(process.env.SystemRoot ?? "C:\\Windows", "System32", name);
-
-const SYSTEM = "S-1-5-18";
-const ADMINISTRATORS = "S-1-5-32-544";
-/** How Windows writes some accounts in a list of rights. */
-const SHORT: Record<string, string> = { [SYSTEM]: "SY", [ADMINISTRATORS]: "BA", "S-1-5-19": "LS", "S-1-5-20": "NS" };
-const short = (sid: string): string => SHORT[sid] ?? (/^S-1-5-21-.*-500$/.test(sid) ? "LA" : sid);
-
-/**
- * Whether the rights in `list`, as Windows writes them, let only the user
- * `me`, the system and administrators in, and pass nothing on from the
- * folder. The Administrator of this machine is LA there, and the one of a
- * domain a whole SID, so `me` may have either form. But only one of them: the
- * other would be another account.
- */
-export function onlyFor(list: string, me: string): boolean {
-  // D, P for "nothing from the folder", and an entry for each account.
-  const entries = /^D:P(?:AI)?((?:\(A;(?:OICI)?;FA;;;[^;()]+\))+)$/.exec(list)?.[1] ?? "";
-  const who = [...entries.matchAll(/;([^;()]+)\)/g)].map((m) => m[1]!);
-  const mine = who.find((one) => one === me || one === short(me));
-  return mine !== undefined && who.every((one) => [mine, short(SYSTEM), short(ADMINISTRATORS)].includes(one));
-}
-
-/**
- * Let only the user `me`, the system and administrators open `path`, whatever
- * its folder allows, and read that back. `scratch` is a folder for the answer:
- * what icacls prints has the names of accounts in the language of the system,
- * and what it saves has their SIDs.
- */
-function closeToOthers(file: TokenFile, path: string, scratch: string, me: string, rights: string): void {
-  ask(file, ofWindows("icacls.exe"), path, "/inheritance:r", "/grant:r", ...[me, SYSTEM, ADMINISTRATORS].map((sid) => `*${sid}:${rights}`));
-  const saved = join(scratch, "rights");
-  ask(file, ofWindows("icacls.exe"), path, "/save", saved);
-  // The name of the file, and then its list.
-  const list = readFileSync(saved, "utf16le").trimEnd().split(/\r?\n/).at(-1)!;
-  rmSync(saved);
-  if (!onlyFor(list, me)) throw failed(file, "Windows does not say that it is closed to other users");
+  const said = ran.stdout.toString().trim().split(/\r?\n/);
+  if (ran.exitCode === 0 && said.at(-1) === "written") return;
+  // Only then is what is there now the file of this command.
+  if (said[0] === "made") removeToken(file);
+  if (said.at(-1) === "open") throw failed(file, "Windows does not say that it is closed to other users");
+  const error = said.find((line) => line.startsWith("0x"));
+  throw error === undefined ? unusable(`it ended with ${ran.exitCode}`) : failed(file, `Windows error ${error}${error === "0x80070005" ? ", access is denied" : ""}`);
 }

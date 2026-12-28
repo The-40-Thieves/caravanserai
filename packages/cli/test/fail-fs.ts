@@ -6,6 +6,15 @@
 // `spawn 1` is the first program started, which then fails, `skip 1` the first
 // one that is not run and says all the same that it went well, and `modes 1` the
 // first open file that says other users can read it, whatever was asked.
+//
+// On Windows a program makes the token file. `none 1` is the first one that is
+// not there, and `policy 1` the first one that a policy of the machine keeps
+// from nearly all it does. The others change its script. With `raced 1` another
+// program makes a file of that name just before it does. Once the file is there,
+// with nothing in it, `everyone 1` lets everyone read it, `inherit 1` lets it
+// have the rights of its folder too, and `hold 1` waits for as long as there is
+// a file of that name with `.hold` after it. `torn 1` fails after the token is
+// in the file.
 
 const fs = require("node:fs") as typeof import("node:fs");
 
@@ -46,8 +55,28 @@ fs.fstatSync = ((file: number) => {
   if (due("modes")) stat.mode |= 0o077;
   return stat;
 }) as typeof fstatSync;
+const MADE = "$say.WriteLine('made')";
+const FLUSHED = "$file.Flush($true)";
+const RIGHTS = (change: string) => `${MADE}; $x = $file.GetAccessControl(); ${change}; $file.SetAccessControl($x)`;
+/** For each failure in the script, what of it becomes what. */
+const IN_SCRIPT: Record<string, [string, string]> = {
+  policy: ["$ErrorActionPreference = 'Stop'", "$ErrorActionPreference = 'Stop'; $ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'"],
+  raced: ["$file = [IO.", "[IO.File]::WriteAllText($path, 'mine'); $file = [IO."],
+  everyone: [MADE, RIGHTS("$x.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new('S-1-1-0'), 'Read', 'Allow'))")],
+  inherit: [MADE, RIGHTS("$x.SetAccessRuleProtection($false, $false)")],
+  hold: [MADE, `${MADE}; while ([IO.File]::Exists($path + '.hold')) { [Threading.Thread]::Sleep(20) }`],
+  torn: [FLUSHED, `${FLUSHED}; throw 'torn'`],
+};
 const { spawnSync } = Bun;
 Bun.spawnSync = ((...args: Parameters<typeof spawnSync>) => {
+  const command = args[0] as string[];
+  if (due("none")) command[0] += ".none";
+  for (const [failure, [from, to]] of Object.entries(IN_SCRIPT)) {
+    if (!due(failure)) continue;
+    const script = command.pop()!;
+    if (!script.includes(from)) throw new Error(`there is no ${from} in the script`);
+    command.push(script.replace(from, () => to));
+  }
   if (due("skip")) return { exitCode: 0, stdout: Buffer.alloc(0) };
   return due("spawn") ? { ...spawnSync(...args), exitCode: 5 } : spawnSync(...args);
 }) as typeof spawnSync;
