@@ -27,7 +27,7 @@ const SAY_MS = 2_000;
 const POLL_MS = 100;
 /** How long a look has to hang to say that the files cannot be read. */
 const READ_MS = 1_000;
-/** A look at the end of the wait gets at least this long. */
+/** A look at the end of the wait gets at least this long when a server is known. */
 const LOOK_MS = 200;
 /** After a gap like this the command was not just held up: it stood still, as with Ctrl-Z, or when the machine sleeps. */
 const STILL_MS = 500;
@@ -201,10 +201,12 @@ export async function outcomeOf(paths: SetupPaths, { seen, left, failed }: Asked
     // No read is to blame for the gap.
     start = waited;
   };
+  // Cut off early, a look cannot tell whether a server is there after all. Without one the token would pass for refused.
+  const least = () => (limit() === WAIT_MS ? LOOK_MS : READ_MS);
   let cut = () => {};
   const ticking = setInterval(() => {
     count();
-    if (waited >= limit() && waited - start >= LOOK_MS) cut();
+    if (waited >= limit() && waited - start >= least()) cut();
   }, POLL_MS);
   const telling = setTimeout(() => say("waiting for the server to confirm it"), SAY_MS);
   try {
@@ -216,7 +218,7 @@ export async function outcomeOf(paths: SetupPaths, { seen, left, failed }: Asked
       const found = await Promise.race([look(paths, says, rows, () => (back = true)), over]);
       count();
       if (found === "cut") {
-        // Too short to say that the read hangs. What the looks before it found stands.
+        // Too short to say that the read hangs. A server is known then, and has not confirmed it.
         if (waited - start < READ_MS) break;
         return { unconfirmed: `the files in ${root} cannot be read ${late()}, so nobody can tell what a server has taken` };
       }

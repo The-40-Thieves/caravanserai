@@ -835,19 +835,25 @@ describe("what a server has in force", () => {
     // A machine that stands still for a moment makes the wait longer.
   }, { timeout: 90_000, retry: 2 });
 
-  test.skipIf(process.platform === "win32")("is waited for no longer than for a server that is gone, when its own file cannot be read", async () => {
-    const paths = setup("[]");
-    say(paths, "[]");
-    const asked = askServer(paths);
-    expect(asked).toEqual({ seen: "unseen", left: true });
-    expect(Bun.spawnSync(["mkfifo", inForce(paths)]).exitCode).toBe(0);
-    try {
-      const began = performance.now();
-      expect(await outcomeOf(paths, asked, isEmpty)).toEqual({ unconfirmed: `the files in ${paths.root} cannot be read within 3 seconds, so nobody can tell what a server has taken` });
-      expect(performance.now() - began).toBeLessThan(3_900);
-    } finally {
-      closeSync(openSync(inForce(paths), constants.O_WRONLY | constants.O_NONBLOCK));
-    }
+  test.skipIf(process.platform === "win32")("is not taken for missing when its file is there and cannot be read, also shortly before the end of the wait", async () => {
+    await Promise.all(
+      ([[0, 3_900], [2_700, 4_900]] as const).map(async ([after, most]) => {
+        const paths = setup("[]");
+        say(paths, "[]");
+        const asked = askServer(paths);
+        expect(asked).toEqual({ seen: "unseen", left: true });
+        const began = performance.now();
+        const appears = Bun.sleep(after).then(() => expect(Bun.spawnSync(["mkfifo", inForce(paths)]).exitCode).toBe(0));
+        if (after === 0) await appears;
+        try {
+          expect(await outcomeOf(paths, asked, isEmpty)).toEqual({ unconfirmed: `the files in ${paths.root} cannot be read within 3 seconds, so nobody can tell what a server has taken` });
+          expect(performance.now() - began).toBeLessThan(most);
+        } finally {
+          await appears;
+          closeSync(openSync(inForce(paths), constants.O_WRONLY | constants.O_NONBLOCK));
+        }
+      }),
+    );
   }, { timeout: 30_000, retry: 2 });
 
   test.skipIf(!built)("is not known of a host that does not write the file", async () => {
