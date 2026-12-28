@@ -206,8 +206,9 @@ export async function startServer(options: ServerOptions): Promise<Running> {
       }
     }
 
-    // The list first, so that a mistake in the policy never holds up a
-    // revocation, and no request is judged by an old list and a new policy.
+    // The list first, so that neither a mistake in the policy nor a read of it
+    // that never ends holds up a revocation, and no request is judged by an old
+    // list and a new policy when a look has seen both.
     const files: Watched[] = [
       {
         path: paths.tokens,
@@ -255,8 +256,8 @@ export async function startServer(options: ServerOptions): Promise<Running> {
         void late.then(() => (over = true));
         while (running.size > 0 && !over) await Promise.race([Promise.allSettled(running), late]);
         // While the host still has the boards, so that this never removes what
-        // the next server says. A look that a slow disk holds up writes nothing any more.
-        await Promise.race([looks.stop(), Bun.sleep(DRAIN_MS)]);
+        // the next server says. This does not wait for a read that hangs.
+        await looks.stop();
         removeInForce(paths.boards);
         await host.close();
         await Promise.race([drained, Bun.sleep(DRAIN_MS)]);
