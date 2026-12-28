@@ -122,6 +122,26 @@ describe.skipIf(!present)("MCP tools over HTTP", () => {
     expect(await connect(bound([board, "01ARZ3NDEKTSV4RRFFQ69G5FAV"]))).toBe(serverInstructions("alice"));
   });
 
+  test("each handler announces its own server name, after the token check", async () => {
+    const authenticate = (t: string) => TOKENS[t];
+    const announced = async (handle: (req: Request) => Promise<Response>) => {
+      const c = new Client({ name: "test", version: "1" });
+      const fetch = (input: string | URL, init?: RequestInit) => handle(new Request(String(input), init));
+      await c.connect(new StreamableHTTPClientTransport(url, { fetch, requestInit: { headers: { Authorization: "Bearer tok-alice" } } }));
+      const server = c.getServerVersion();
+      await c.close();
+      return server;
+    };
+    const other = (await host.create()).board;
+    const release = mcpHandler({ host, board, name: "release-board", authenticate });
+    expect(await announced(release)).toEqual({ name: "release-board", version: "1" });
+    expect(await announced(mcpHandler({ host, board: other, name: "docs-board", authenticate }))).toEqual({ name: "docs-board", version: "1" });
+    expect(await announced(mcpHandler({ host, board, authenticate }))).toEqual({ name: "caravanserai", version: "1" });
+    const refused = await release(new Request(url.href, { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) }));
+    expect(refused.status).toBe(401);
+    expect(await refused.text()).not.toContain("release-board");
+  });
+
   test("send, inbox and ack: a message end to end", async () => {
     const alice = await client("tok-alice");
     const bob = await client("tok-bob");

@@ -233,8 +233,9 @@ Whoever can write to the store decides who gets in and what they may do. Treat w
 | `identify` | `(auth, props) => agent_id`. Default: the token's subject. Must return a value the user cannot choose. |
 | `allowedOriginHostnames` | Browser `Origin`s the MCP endpoint accepts. Requests without an `Origin` always pass. Default: localhost-class origins only. |
 | `requiredScopes` | Scopes published in the metadata. Not enforced. |
-| `onError` | Called for board RPC failures, a token check that failed (`during: "token check"`) and an `identify` that throws. Default: `console.error`. |
-| `name`, `version` | Reported in the MCP handshake. |
+| `onError` | Called for board RPC failures, a token check that failed (`during: "token check"`), an `identify` that throws, and a `name` function that throws or returns a bad name. Default: `console.error`. |
+| `name` | The server name in the MCP handshake: a string for every board, or `(env, board) => name` for one of its own. Default: `caravanserai`. See [Server names](#server-names). |
+| `version` | The server version in the MCP handshake. Default: `1`. |
 
 | Option of `boardObject` | Meaning |
 | -- | -- |
@@ -246,6 +247,25 @@ Whoever can write to the store decides who gets in and what they may do. Treat w
 | `signer` | `(board, env) => Signer`, when the deployment holds board keys itself. Boards created with it refuse to open under any other key. |
 | `onError` | Called for failures the object handles on its own, a policy that could not be read included. |
 | `warn` | Called with operator warnings: a move that hands out the seed while the object still holds it. Never given the seed. Default: `console.warn`. |
+
+### Server names
+
+Most MCP clients put the key from the user's own config in front of the tool names, so [two keys](/connect#two-boards-in-one-client) are what tells two boards apart. A few places show the name the server announces instead. To give each board its own:
+
+```ts
+const NAMES: Record<string, string | undefined> = {
+  "01JF3Q2Z8X5V7W9Y0A1B2C3D4E": "release-board",
+};
+
+export default boardWorker<Env>({
+  // the other options as above
+  name: (_env, board) => NAMES[board],
+});
+```
+
+A name is a letter, then up to 31 letters, digits or hyphens. Put what differs first: VS Code's older local agent keeps only the first 13 characters. For `undefined` the board is called `caravanserai`. If the function throws or returns anything else, `onError` is told and the board is called `caravanserai` too.
+
+The function runs on each MCP request, after the token check. Everyone with a token for the board sees the name, so put nothing secret in it. Nobody sees it without one.
 
 ## Creating boards
 
