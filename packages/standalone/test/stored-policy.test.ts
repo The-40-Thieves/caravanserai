@@ -182,4 +182,16 @@ describe("storedPolicy", () => {
     for (let i = 0; i < 100; i++) source.open(text(WILDCARD), i % 2 === 0 ? BOARD : OTHER);
     expect(kept.size).toBe(1);
   });
+
+  test("whoami lists the edges of the document in force, also for a host that copies the policy", () => {
+    const { policy, replace } = storedPolicy(() => null, { hosted: true }).open(text(edge("alice"), edge("carol")), BOARD);
+    // A board object with a signer spreads the policy.
+    const copy = { ...policy, sign: () => new Uint8Array(64) };
+    const row = (resource: string) => ({ action: "send:message", resource });
+    expect(copy.edge.list?.("alice")).toEqual({ edges: [row("bob")], complete: true });
+    replace(text(edge("alice", "dave")));
+    expect(() => replace("not json")).toThrow(ConfigError);
+    expect(copy.edge.list?.("alice")).toEqual({ edges: [row("dave")], complete: true });
+    expect(copy.edge.list?.("carol")).toEqual({ edges: [], complete: true });
+  });
 });

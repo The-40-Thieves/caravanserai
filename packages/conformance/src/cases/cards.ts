@@ -1,7 +1,7 @@
-// Section 16 items 9, 10, 11, 13, 23 and 24: prerequisite refusals, generation
+// Section 16 items 9, 10, 11, 13, 23, 24 and 26: prerequisite refusals, generation
 // and lease epoch checks, readiness, blocked cards and cascade order, the
-// reviewer rules, get_card, and `details.retry`. Lease expiry (item 12) is
-// cases/leases.ts.
+// reviewer rules, get_card, `details.retry` and list_cards. Lease expiry
+// (item 12) is cases/leases.ts.
 
 import { expect, test } from "bun:test";
 import type { Agent, BoardHandle, Call, HostDriver, Out } from "../driver";
@@ -550,5 +550,61 @@ export default function (driver: () => HostDriver): void {
     const done = ok(await move(alice, "cancel", { generation, to: "canceled" })).card;
     refused(await move(alice, "again", { generation: done.generation, to: "rejected" }), "illegal_transition", { from: "canceled", retry: "no" });
     for (const a of [alice, bob, carol]) await a.close();
+  });
+
+  // ---------- item 26: list_cards ----------
+
+  test("26: list_cards shows the cards get_card shows, by role and state", async () => {
+    const b = await driver().board();
+    const [alice, bob, carol, dave] = [await b.agent("alice"), await b.agent("bob"), await b.agent("carol"), await b.agent("dave")];
+    ok(await create(b, alice, "held", { reviewer: "carol" }));
+    ok(await create(b, alice, "open"));
+    ok(await create(b, alice, "reviewed", { reviewer: "carol", body: { note: "n" } }));
+    ok(await create(b, alice, "waits", { prerequisites: [{ card: "open", on_failure: "block" }] }));
+    ok(await create(b, bob, "bobs"));
+    const { generation } = ok(await bob.call("claim", { board: b.board, message_id: "claim-held", card_id: "held", generation: 1 })).card;
+    const before = (await b.dump()).receipts.length;
+
+    const list = async (a: Agent, args: Record<string, unknown> = {}) => ok(await a.call("list_cards", { board: b.board, ...args }));
+    const ids = async (a: Agent, args: Record<string, unknown> = {}) => (await list(a, args)).cards.map((c: Out) => c.id);
+    const every = ["bobs", "held", "open", "reviewed", "waits"];
+    const theirs = ["bobs", "held", "open", "reviewed"];
+    for (const [who, seen] of [[alice, every], [bob, theirs], [carol, theirs], [dave, []]] as [Agent, string[]][]) {
+      expect(await ids(who)).toEqual(seen);
+      for (const id of every) expect((await who.call("get_card", { board: b.board, card_id: id })).error).toBe(!seen.includes(id));
+      expect(await ids(who, { role: "ready" })).toEqual(await readyIds(b, who));
+    }
+    expect(await ids(alice, { role: "owner" })).toEqual(["held", "open", "reviewed", "waits"]);
+    expect(await ids(bob, { role: "owner" })).toEqual(["bobs"]);
+    expect(await ids(carol, { role: "reviewer" })).toEqual(["held", "reviewed"]);
+    expect(await ids(bob, { role: "ready" })).toEqual(["bobs", "open", "reviewed"]);
+    expect(await ids(carol, { role: "reviewer", state: "submitted" })).toEqual(["reviewed"]);
+    expect(await ids(alice, { state: "working" })).toEqual(["held"]);
+    // No body, lease or prerequisites, and no other member where the card has none.
+    const held = { id: "held", state: "working", generation, title: "held", owner: "alice", reviewer: "carol", holder: "bob" };
+    expect(await list(bob, { role: "holder" })).toEqual({ cards: [held] });
+    expect((await list(alice, { after: "reviewed" })).cards).toEqual([{ id: "waits", state: "submitted", generation: 1, title: "waits", owner: "alice" }]);
+
+    for (const [path, value] of [["role", "all"], ["state", "lost"], ["after", "not a card"], ["limit", 201]] as const) {
+      refused(await alice.call("list_cards", { board: b.board, [path]: value }), "bad_request", { path, retry: "changed" });
+    }
+    expect((await b.dump()).receipts).toHaveLength(before);
+    for (const a of [alice, bob, carol, dave]) await a.close();
+  });
+
+  test("26: the pages of list_cards reach every card once, in the order of their IDs", async () => {
+    const b = await driver().board();
+    const alice = await b.agent("alice");
+    for (const id of ["b", "T10", "T2", "a", "T1"]) ok(await create(b, alice, id));
+    const page = async (after?: string) => {
+      const { cards, ...rest } = ok(await alice.call("list_cards", { board: b.board, role: "owner", limit: 2, ...(after && { after }) }));
+      return [cards.map((c: Out) => c.id), rest];
+    };
+    expect(await page()).toEqual([["T1", "T10"], { next: "T10" }]);
+    expect(await page("T10")).toEqual([["T2", "a"], { next: "a" }]);
+    expect(await page("a")).toEqual([["b"], {}]);
+    // The cursor need not name a card.
+    expect(await page("T11")).toEqual([["T2", "a"], { next: "a" }]);
+    await alice.close();
   });
 }

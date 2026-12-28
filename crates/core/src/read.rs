@@ -1,12 +1,13 @@
-//! Reads: `inbox`, `ack`, `ready` and `get_card` (spec/v1.md sections 9.2 and
-//! 11), and `cards`, the card view behind the outward A2A projection
-//! (section 13).
+//! Reads: `inbox`, `ack`, `ready`, `get_card`, `list_cards` and `whoami`
+//! (spec/v1.md sections 9.2 and 11), and `cards`, the card view behind the
+//! outward A2A projection (section 13).
 
 use crate::card::Card;
-use crate::envelope::{BOARD, STATES, is_agent_id, is_id};
-use crate::json::{canonical, n, obj, parse_stored, s};
+use crate::envelope::{BOARD, Kind, is_agent_id, is_card_state, is_id};
+use crate::json::{as_int, canonical, get, n, obj, parse_stored, s};
 use crate::schema::meta;
-use crate::{Board, Host, HostError, Refusal, Result, Signer, Sql};
+use crate::write::waiting;
+use crate::{Board, EdgeList, Host, HostError, Refusal, Result, Signer, Sql};
 use caravanserai_jcs::Value;
 
 /// `inbox` stops once the items' canonical envelopes total this many bytes,
@@ -16,7 +17,8 @@ pub const INBOX_BYTES: usize = 1_048_576;
 /// The most canonical bytes a `get_card` answer takes. Its title and body
 /// came in one envelope, so only prerequisites that `card.link` added can
 /// pass it: the list is cut there. The same on every path, and small enough
-/// for a federation `answer` frame (section 12.5).
+/// for a federation `answer` frame (section 12.5). A `whoami` answer and a
+/// page of `list_cards` keep to it too.
 pub const CARD_BYTES: usize = crate::federation::QUERY_INBOX_BYTES;
 
 /// More prerequisites than [`CARD_BYTES`] can hold, so `get_card` reads no
@@ -81,18 +83,19 @@ pub struct ReadyCard {
     pub owner: String,
 }
 
+impl ReadyCard {
+    pub(crate) fn to_value(&self) -> Value {
+        obj([
+            ("id", s(&self.id)),
+            ("generation", n(self.generation)),
+            ("title", s(&self.title)),
+            ("owner", s(&self.owner)),
+        ])
+    }
+}
+
 pub fn ready_value(cards: &[ReadyCard]) -> Value {
-    let cards = cards
-        .iter()
-        .map(|c| {
-            obj([
-                ("id", s(&c.id)),
-                ("generation", n(c.generation)),
-                ("title", s(&c.title)),
-                ("owner", s(&c.owner)),
-            ])
-        })
-        .collect();
+    let cards = cards.iter().map(ReadyCard::to_value).collect();
     obj([("cards", Some(Value::Array(cards)))])
 }
 
@@ -134,22 +137,188 @@ impl FullCard {
             .iter()
             .map(|(p, f)| obj([("card", s(p)), ("on_failure", s(f))]))
             .collect();
-        // Each edge with its comma; the first one has none.
-        let sizes: Vec<usize> = edges.iter().map(|e| canonical(e).len() + 1).collect();
-        let bare = canonical(&value(Vec::new(), false)?).len();
-        if bare + sizes.iter().sum::<usize>() <= CARD_BYTES + 1 {
+        if fit_list(&value(Vec::new(), false)?, &edges) == edges.len() {
             return value(edges, false);
         }
-        let mut bytes = canonical(&value(Vec::new(), true)?).len();
-        let fit = sizes
-            .iter()
-            .take_while(|size| {
-                bytes += **size;
-                bytes <= CARD_BYTES + 1
-            })
-            .count();
+        let fit = fit_list(&value(Vec::new(), true)?, &edges);
         value(edges.into_iter().take(fit).collect(), true)
     }
+}
+
+/// How many of the first `items` fit in an answer of [`CARD_BYTES`] canonical
+/// bytes. `bare` is the answer with an empty list in their place.
+pub(crate) fn fit_list(bare: &Value, items: &[Value]) -> usize {
+    let mut bytes = canonical(bare).len();
+    items
+        .iter()
+        .take_while(|item| {
+            // Each item with its comma; the first one has none.
+            bytes += canonical(item).len() + 1;
+            bytes <= CARD_BYTES + 1
+        })
+        .count()
+}
+
+/// The arguments of `list_cards`. Every member is optional.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CardListQuery<'a> {
+    /// Only the cards the agent owns (`owner`), reviews (`reviewer`) or holds
+    /// (`holder`), or those `ready` would list to it (`ready`).
+    pub role: Option<&'a str>,
+    /// Only cards in this state (as shown, so a passed lease is `submitted`).
+    pub state: Option<&'a str>,
+    /// The page cursor: only cards whose ID sorts after this one.
+    pub after: Option<&'a str>,
+    /// Page size: 1 to 200, default 50.
+    pub limit: Option<i64>,
+}
+
+impl<'a> CardListQuery<'a> {
+    /// The arguments as members of a JSON object. One of the wrong type is
+    /// refused: to leave it out would return more cards than were asked for.
+    pub fn from_args(args: &'a Value) -> Result<Self> {
+        let text = |name: &str, message: &str| match get(args, name) {
+            None => Ok(None),
+            Some(Value::String(v)) => Ok(Some(v.as_str())),
+            Some(_) => Err(bad_request(name, message)),
+        };
+        Ok(CardListQuery {
+            limit: int_arg(args, "limit")?,
+            role: text("role", ROLE)?,
+            state: text("state", STATE)?,
+            after: text("after", AFTER)?,
+        })
+    }
+}
+
+const ROLE: &str = "role must be owner, reviewer, holder or ready";
+const STATE: &str = "state must be a card state";
+const AFTER: &str = "after is not a card ID";
+
+/// One card of a `list_cards` page. A passed lease is shown as released, as
+/// in `get_card`, which has the rest of the card.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ListedCard {
+    pub id: String,
+    pub state: String,
+    pub generation: i64,
+    pub title: String,
+    pub owner: String,
+    pub reviewer: Option<String>,
+    pub holder: Option<String>,
+    pub awaiting: Option<String>,
+}
+
+impl ListedCard {
+    fn to_value(&self) -> Value {
+        obj([
+            ("id", s(&self.id)),
+            ("state", s(&self.state)),
+            ("generation", n(self.generation)),
+            ("title", s(&self.title)),
+            ("owner", s(&self.owner)),
+            ("reviewer", self.reviewer.as_deref().and_then(s)),
+            ("holder", self.holder.as_deref().and_then(s)),
+            ("awaiting", self.awaiting.as_deref().and_then(s)),
+        ])
+    }
+}
+
+/// One page of `list_cards`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CardList {
+    /// By card ID as UTF-8 bytes.
+    pub cards: Vec<ListedCard>,
+    /// Whether more cards follow this page.
+    pub more: bool,
+}
+
+impl CardList {
+    /// The wire form. `next` is there only when more cards follow, and is the
+    /// ID of the last card of the page.
+    pub fn to_value(&self) -> Value {
+        let cards = self.cards.iter().map(ListedCard::to_value).collect();
+        let last = self.cards.last().filter(|_| self.more);
+        list_value(cards, last.map(|c| c.id.as_str()))
+    }
+
+    /// Cut the page to [`CARD_BYTES`]. One card always fits: its title came
+    /// in one envelope.
+    fn fit(mut self) -> Self {
+        let cards: Vec<Value> = self.cards.iter().map(ListedCard::to_value).collect();
+        if !self.more && fit_list(&list_value(Vec::new(), None), &cards) == cards.len() {
+            return self;
+        }
+        // `next` is one of these IDs: leave room for the longest.
+        let next = self.cards.iter().map(|c| c.id.as_str());
+        let bare = list_value(Vec::new(), next.max_by_key(|id| id.len()));
+        let fit = fit_list(&bare, &cards).max(1);
+        self.more |= fit < cards.len();
+        self.cards.truncate(fit);
+        self
+    }
+}
+
+fn list_value(cards: Vec<Value>, next: Option<&str>) -> Value {
+    obj([
+        ("cards", Some(Value::Array(cards))),
+        ("next", next.and_then(s)),
+    ])
+}
+
+/// What the board knows of one agent, as `whoami` returns it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Whoami {
+    pub agent: String,
+    pub board: String,
+    /// The agent's inbox cursor, and how many deliveries are after it.
+    pub cursor: i64,
+    pub waiting: i64,
+    /// The agent's edges, each once, by `action` and then `resource` as UTF-8
+    /// bytes.
+    pub policy: EdgeList,
+}
+
+impl Whoami {
+    /// The wire form, at most [`CARD_BYTES`]: `complete` is false when the
+    /// policy may have more edges, or when the list was cut to fit.
+    pub fn to_value(&self) -> Value {
+        let value = |edges: Vec<Value>, complete: bool| {
+            obj([
+                ("agent", s(&self.agent)),
+                ("board", s(&self.board)),
+                (
+                    "inbox",
+                    Some(obj([
+                        ("cursor", n(self.cursor)),
+                        ("waiting", n(self.waiting)),
+                    ])),
+                ),
+                ("edges", Some(Value::Array(edges))),
+                ("complete", Some(Value::Bool(complete))),
+            ])
+        };
+        let mut edges: Vec<Value> = self
+            .policy
+            .edges
+            .iter()
+            .map(|e| obj([("action", s(&e.action)), ("resource", s(&e.resource))]))
+            .collect();
+        let complete = self.policy.complete;
+        if fit_list(&value(Vec::new(), complete), &edges) == edges.len() {
+            return value(edges, complete);
+        }
+        edges.truncate(fit_list(&value(Vec::new(), false), &edges));
+        value(edges, false)
+    }
+}
+
+/// Whether an edge has the form the policy gives it (see [`crate::Edge`]).
+pub(crate) fn is_edge(action: &str, resource: &str) -> bool {
+    let action = action.strip_prefix("send:").is_some_and(|a| {
+        a == "*" || a == "card.notify" || Kind::parse(a).is_some_and(|k| !k.is_board())
+    });
+    action && (resource == "*" || resource == BOARD || is_agent_id(resource))
 }
 
 /// One card as `cards` shows it to one agent. A passed lease is shown as
@@ -275,6 +444,33 @@ const VISIBLE: &str = "WITH x AS (SELECT c.*, (c.holder IS NOT NULL AND c.lease_
 const MATCHING: &str =
     "WHERE (v.party OR v.ready) AND (? IS NULL OR v.id = ?) AND (? IS NULL OR v.shown_state = ?)";
 
+/// The cards of `list_cards`: those `get_card` shows the agent, as it shows
+/// them, by ID. One pass over the cards after the cursor, in the order of the
+/// primary key, so without a sort. The four roles are each on or off.
+///
+/// Binds, in order: now, after, state x 2, then for owner, reviewer, holder
+/// and ready whether it counts (0 or 1) and the agent, and the row limit.
+const LISTED: &str = "WITH x AS (SELECT c.id AS id, c.state AS state, c.generation AS generation, c.title AS title, \
+                  c.owner AS owner, c.reviewer AS reviewer, c.holder AS holder, c.awaiting AS awaiting, \
+                  (c.holder IS NOT NULL AND c.lease_expires_at <= ?) AS passed \
+           FROM cards c WHERE c.id > ?), \
+     v AS (SELECT x.id AS id, x.title AS title, x.owner AS owner, x.reviewer AS reviewer, \
+                  CASE WHEN x.passed THEN 'submitted' ELSE x.state END AS shown_state, \
+                  CASE WHEN x.passed THEN x.generation + 1 ELSE x.generation END AS shown_generation, \
+                  CASE WHEN x.passed THEN NULL ELSE x.holder END AS shown_holder, \
+                  CASE WHEN x.passed THEN NULL ELSE x.awaiting END AS shown_awaiting, \
+                  ((x.state = 'submitted' AND x.holder IS NULL) OR x.passed) AS open \
+           FROM x) \
+     SELECT v.id, v.shown_state, v.shown_generation, length(CAST(v.title AS BLOB)), \
+            v.owner, v.reviewer, v.shown_holder, v.shown_awaiting \
+     FROM v \
+     WHERE (? IS NULL OR v.shown_state = ?) \
+       AND ((? AND v.owner = ?) OR (? AND v.reviewer IS ?) OR (? AND v.shown_holder IS ?) \
+         OR (? AND v.open AND (v.reviewer IS NULL OR v.reviewer != ?) \
+             AND NOT EXISTS (SELECT 1 FROM card_edges e JOIN cards p ON p.id = e.prerequisite \
+                             WHERE e.card = v.id AND p.state != 'completed'))) \
+     ORDER BY v.id LIMIT ?";
+
 fn bad_request(path: &str, message: &str) -> crate::Error {
     Refusal::new("bad_request", message)
         .detail("path", path)
@@ -296,6 +492,29 @@ pub fn limit(v: Option<i64>) -> Result<i64> {
         Some(l) if (1..=200).contains(&l) => Ok(l),
         Some(_) => Err(bad_request("limit", "limit must be from 1 to 200")),
     }
+}
+
+/// An optional integer argument.
+pub(crate) fn int_arg(args: &Value, name: &str) -> Result<Option<i64>> {
+    match get(args, name) {
+        None => Ok(None),
+        Some(v) => as_int(v)
+            .map(Some)
+            .ok_or_else(|| bad_request(name, &format!("{name} must be an integer"))),
+    }
+}
+
+fn check_state(state: Option<&str>) -> Result<()> {
+    if state.is_none_or(is_card_state) {
+        Ok(())
+    } else {
+        Err(bad_request("state", STATE))
+    }
+}
+
+/// Whether `role` is a view of the cards that `list_cards` has.
+pub fn is_card_role(role: &str) -> bool {
+    matches!(role, "owner" | "reviewer" | "holder" | "ready")
 }
 
 /// How many of the first rows fit when `over` tells, row by row, whether the
@@ -480,11 +699,7 @@ impl<S: Signer> Board<S> {
         if query.after.is_some() != query.after_updated.is_some() {
             return Err(bad_request("after", "after and after_updated go together"));
         }
-        if let Some(state) = query.state
-            && !STATES.contains(&state)
-        {
-            return Err(bad_request("state", "state must be a card state"));
-        }
+        check_state(query.state)?;
         let now = host.now();
         let claim = i64::from(host.edge(agent, BOARD, "card.claim"));
         let mut params: Vec<Sql> = vec![
@@ -588,6 +803,96 @@ impl<S: Signer> Board<S> {
         Ok(FullCard {
             prerequisites: Card::first_prerequisites(host, id, CARD_PREREQUISITES)?,
             card,
+        })
+    }
+
+    /// The cards [`Board::get_card`] would show `agent`, by card ID as UTF-8
+    /// bytes, one page at a time (see [`LISTED`]). A passed lease is shown as
+    /// released but not expired: this only reads. An ID never changes, so a
+    /// walk skips and repeats no card that matches all along. A page ends
+    /// early once it would pass [`CARD_BYTES`]; it always holds at least one
+    /// card. Whether `after` names a card is not told.
+    pub fn list_cards(
+        &self,
+        host: &mut dyn Host,
+        agent: &str,
+        query: CardListQuery<'_>,
+    ) -> Result<CardList> {
+        self.not_moved(host)?;
+        check_agent(agent)?;
+        let limit = limit(query.limit)?;
+        if !query.role.is_none_or(is_card_role) {
+            return Err(bad_request("role", ROLE));
+        }
+        check_state(query.state)?;
+        if !query.after.is_none_or(is_id) {
+            return Err(bad_request("after", AFTER));
+        }
+        let on = |role: &str| query.role.is_none_or(|r| r == role);
+        let ready = on("ready") && host.edge(agent, BOARD, "card.claim");
+        if query.role == Some("ready") && !ready {
+            return Ok(CardList {
+                cards: Vec::new(),
+                more: false,
+            });
+        }
+        let mut params: Vec<Sql> = vec![
+            host.now().into(),
+            query.after.unwrap_or_default().into(),
+            query.state.into(),
+            query.state.into(),
+        ];
+        for on in [on("owner"), on("reviewer"), on("holder"), ready] {
+            params.extend([i64::from(on).into(), agent.into()]);
+        }
+        params.push((limit + 1).into());
+        let mut rows = host.sql(LISTED, &params)?;
+        let mut bytes = 0;
+        let fit = fitting(rows.iter().take(limit as usize), |r| {
+            bytes += length(&r[3]);
+            bytes > CARD_BYTES
+        });
+        let more = rows.len() > fit;
+        rows.truncate(fit);
+        let titles = titles(host, rows.iter().map(|r| sql_text(&r[0])).collect())?;
+        let text = |v: &Sql| v.text().map(str::to_owned);
+        let cards = rows
+            .iter()
+            .zip(titles)
+            .map(|(r, title)| ListedCard {
+                id: text(&r[0]).unwrap_or_default(),
+                state: text(&r[1]).unwrap_or_default(),
+                generation: r[2].int().unwrap_or_default(),
+                title,
+                owner: text(&r[4]).unwrap_or_default(),
+                reviewer: text(&r[5]),
+                holder: text(&r[6]),
+                awaiting: text(&r[7]),
+            })
+            .collect();
+        Ok(CardList { cards, more }.fit())
+    }
+
+    /// What the board knows of `agent`: its place in its inbox and its own
+    /// policy edges. Writes nothing. An edge that has not the form of one is
+    /// a broken policy, so the call fails: a wrong list is worse than none.
+    pub fn whoami(&self, host: &mut dyn Host, agent: &str) -> Result<Whoami> {
+        self.not_moved(host)?;
+        check_agent(agent)?;
+        let cursor = cursor(host, agent)?;
+        let waiting = waiting(host, agent)?;
+        let mut policy = host.edges(agent)?;
+        if !policy.edges.iter().all(|e| is_edge(&e.action, &e.resource)) {
+            return Err(HostError("host sent a malformed edge list".to_owned()).into());
+        }
+        policy.edges.sort_unstable();
+        policy.edges.dedup();
+        Ok(Whoami {
+            agent: agent.to_owned(),
+            board: self.id.clone(),
+            cursor,
+            waiting,
+            policy,
         })
     }
 

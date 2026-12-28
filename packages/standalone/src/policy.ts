@@ -3,6 +3,7 @@
 // does no I/O: the core makes them inside the write transaction. No Bun or
 // Workers APIs, so both hosts run this file unchanged.
 
+import type { Edge, EdgeCheck, EdgeList } from "@caravanserai/core";
 import { Admission, DEFAULT_LIMITS, HOSTED_LIMITS, type Limits, type Rate } from "@caravanserai/core/admission";
 import { inWrite, type Policy, type PolicySource } from "@caravanserai/core/board";
 import { parse, PlainJsonError } from "@caravanserai/jcs";
@@ -300,7 +301,14 @@ export interface AccessRequest {
 }
 
 /** An AuthZEN evaluator: the seam where Cedar or OpenFGA can replace the config. */
-export type AccessEvaluator = (request: AccessRequest) => { decision: boolean };
+export type AccessEvaluator = {
+  (request: AccessRequest): { decision: boolean };
+  /**
+   * The edges of `agent`, for `whoami`. Optional. They must agree with the
+   * decisions. Synchronous. undefined when this evaluator cannot list them.
+   */
+  list?(agent: string): EdgeList | undefined;
+};
 
 function member(o: unknown, key: string): unknown {
   return o !== null && typeof o === "object" && !Array.isArray(o) ? (o as Obj)[key] : undefined;
@@ -330,11 +338,19 @@ const key = (subject: string, action: string, resource: string) => `${subject}\u
 /**
  * Evaluate requests against config rows. Rows are compiled into a set once,
  * so a call is at most eight lookups however many rows there are. Anything
- * no row allows, and any request of unexpected shape, is denied.
+ * no row allows, and any request of unexpected shape, is denied. Its `list`
+ * has the rows of the agent and of `*`, as they are written, and is complete.
  */
 export function configEvaluator(rules: EdgeRule[]): AccessEvaluator {
-  const rows = new Set(parseConfig({ edges: rules }).edges.map((r) => key(r.subject, r.action.slice(5), r.resource)));
-  return (request) => {
+  const { edges } = parseConfig({ edges: rules });
+  const rows = new Set(edges.map((r) => key(r.subject, r.action.slice(5), r.resource)));
+  const bySubject = new Map<string, Edge[]>();
+  for (const { subject, action, resource } of edges) {
+    const own = bySubject.get(subject);
+    if (own === undefined) bySubject.set(subject, [{ action, resource }]);
+    else own.push({ action, resource });
+  }
+  const evaluate: AccessEvaluator = (request) => {
     const read = readRequest(request);
     if (!read) return { decision: false };
     const [s, a, r] = read;
@@ -352,16 +368,19 @@ export function configEvaluator(rules: EdgeRule[]): AccessEvaluator {
     }
     return { decision: false };
   };
+  evaluate.list = (agent) => ({ edges: [agent, "*"].flatMap((subject) => (bySubject.get(subject) ?? []).map((row) => ({ ...row }))), complete: true });
+  return evaluate;
 }
 
 /**
  * The core's `edge(sender, recipient, action)` call as an AuthZEN request:
  * subject `sender`, action `send:<action>`, resource `recipient`. Adds no
  * implied edges: the core does that (section 5.4). A throwing evaluator, or
- * a decision that is not `true`, denies.
+ * a decision that is not `true`, denies. It can list an agent's edges when
+ * the evaluator can.
  */
 export function edgePolicy(evaluate: AccessEvaluator): Policy["edge"] {
-  return (sender, recipient, action) => {
+  const edge: EdgeCheck = (sender, recipient, action) => {
     try {
       return (
         evaluate({
@@ -374,6 +393,8 @@ export function edgePolicy(evaluate: AccessEvaluator): Policy["edge"] {
       return false;
     }
   };
+  if (evaluate.list !== undefined) edge.list = (agent) => evaluate.list?.(agent);
+  return edge;
 }
 
 /**
@@ -592,10 +613,12 @@ function replaceable(config: StandaloneConfig, options: LivePolicyOptions): Live
       let admission = admissions.get(board);
       if (admission === undefined) admissions.set(board, (admission = new Admission(current.limits, now)));
       const own = admission;
+      const edge: EdgeCheck = (sender, recipient, action) => current.edge(sender, recipient, action);
+      edge.list = (agent) => current.edge.list?.(agent);
       // The host takes these functions once, when it opens the board.
       return {
         now,
-        edge: (sender, recipient, action) => current.edge(sender, recipient, action),
+        edge,
         admit: (request) => own.admit(request),
         approve: (stored) => current.approve(stored),
         peer: (machine, agent) => current.peer(machine, agent),

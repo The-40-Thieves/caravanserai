@@ -185,4 +185,49 @@ describe.skipIf(!present)("a hibernated board object in workerd", () => {
     expect((await home.storage(lease.board)).instance).not.toBe(lease.instance);
     watch.end();
   }, 120_000);
+
+  test("whoami and list_cards answer from the document that a board wakes on", async () => {
+    const home = sleepy();
+    await home.tokens("alice", "bob");
+    const claim = edge("bob", "@board", "card.claim");
+    const create = edge("alice", "@board", "card.create");
+    const [WITH, WITHOUT] = [doc([create, claim]), doc([create])];
+    const make = async (first: string, then?: string) => {
+      const { board } = await home.create(first);
+      expect(await home.call(board, "tok-alice", "send", { envelope: { v: 1, board, message_id: "c", recipient: "@board", kind: "card.create", card: { id: "C" }, payload: { title: "C" } } })).toMatchObject(SENT);
+      if (then !== undefined) {
+        await home.policy(board, then);
+        await Bun.sleep(1_100);
+        await home.call(board, "tok-bob", "whoami", { board });
+      }
+      return { board, ...(await home.storage(board)) };
+    };
+    const [taken, bad, down, unread, none] = await Promise.all([make(WITH), make(WITH, WITHOUT), make(WITHOUT, WITH), make(WITH), make(WITH)]);
+    await home.row(none.board, "policy", null);
+    await Bun.sleep(IDLE_MS);
+    await home.policy(taken.board, WITHOUT);
+    await home.policy(bad.board, "not json");
+    await home.policy(down.board, "!throw");
+    // It never reads the document without the edge: it wakes on the last good one that it read.
+    await home.policy(unread.board, WITHOUT);
+    await home.policy(unread.board, "not json");
+    await home.policy(none.board, "!throw");
+
+    const seen = async ({ board, instance }: { board: string; instance: string }) => {
+      // Both at once: either may be the call that wakes the board.
+      const [who, page] = await Promise.all([home.call(board, "tok-bob", "whoami", { board }), home.call(board, "tok-bob", "list_cards", { board, role: "ready" })]);
+      expect((await home.storage(board)).instance).not.toBe(instance);
+      expect(who.complete).toBe(true);
+      return [who.edges.map((e: { action: string }) => e.action), page.cards.map((c: { id: string }) => c.id)];
+    };
+    const [HAS, HAS_NOT] = [[["send:card.claim"], ["C"]], [[], []]];
+    expect(await Promise.all([taken, bad, down, unread].map(seen))).toEqual([HAS_NOT, HAS_NOT, HAS, HAS]);
+    // With no policy in force there is no answer, and not an empty one.
+    for (const name of ["whoami", "list_cards"]) {
+      const answer = await (await home.post(none.board, "mcp", "tok-bob", "tools/call", { name, arguments: { board: none.board } })).text();
+      expect(answer).toContain("the board is unavailable");
+      expect(answer).not.toMatch(/structuredContent|policy|store is down/);
+    }
+    expect((await home.storage(none.board)).instance).not.toBe(none.instance);
+  }, 120_000);
 });

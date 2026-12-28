@@ -1201,4 +1201,71 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
     expect(closed.at - expires_at).toBeWithin(-10, 900);
     stream.end();
   });
+
+  test("whoami and list_cards follow the policy in the store, a call that reads it included", async () => {
+    const home = live();
+    await home.tokens("alice", "bob");
+    const cards = (...more: ReturnType<typeof edge>[]) =>
+      doc([edge("alice", "bob"), edge("alice", "@board", "card.create"), edge("bob", "@board", "card.transition"), ...more]);
+    const claim = edge("bob", "@board", "card.claim");
+    const { board: b } = await home.create(cards(claim, edge("*", "carol")));
+    const whoami = (agent: string) => home.call(b, `tok-${agent}`, "whoami", { board: b });
+    const ids = async (args: object = {}) => {
+      const page = await home.call(b, "tok-bob", "list_cards", { board: b, ...args });
+      checkResult("list_cards", false, page);
+      return page.cards.map((c: Structured) => c.id);
+    };
+    const rows = (...edges: [string, string][]) => edges.map(([action, resource]) => ({ action: `send:${action}`, resource }));
+
+    const first = await whoami("bob");
+    checkResult("whoami", false, first);
+    expect(first).toEqual({ agent: "bob", board: b, inbox: { cursor: 0, waiting: 0 }, edges: rows(["card.claim", "@board"], ["card.transition", "@board"], ["message", "carol"]), complete: true });
+    for (const id of ["held", "open"]) {
+      expect(await home.call(b, "tok-alice", "send", { envelope: { v: 1, board: b, message_id: `create-${id}`, recipient: "@board", kind: "card.create", card: { id }, payload: { title: id } } })).toMatchObject(SENT);
+    }
+    expect(await home.call(b, "tok-bob", "claim", { board: b, message_id: "claim-held", card_id: "held", generation: 1 })).toMatchObject({ card: { id: "held" } });
+    expect([await ids(), await ids({ role: "ready" }), await ids({ role: "holder" })]).toEqual([["held", "open"], ["open"], ["held"]]);
+
+    // The claim edge goes. The call that waits for the slow read is judged by what it gave, not by what was in force when it came.
+    await Bun.sleep(1_100);
+    await home.policy(b, `!slow ${cards()}`);
+    expect(await Promise.all([ids({ role: "ready" }), whoami("bob").then((w) => w.edges)])).toEqual([[], rows(["card.transition", "@board"])]);
+    expect([await ids(), await ids({ role: "holder" })]).toEqual([["held"], ["held"]]);
+    expect(await home.call(b, "tok-bob", "get_card", { board: b, card_id: "open" })).toMatchObject({ error: "unknown_card" });
+
+    // A bad document and a store that is down change nothing, and the answer does not tell.
+    const good = await whoami("bob");
+    for (const bad of ["not json", doc([claim, edge("bob", "@nobody")]), "!throw", null]) {
+      await home.policy(b, bad);
+      await Bun.sleep(1_100);
+      expect([await whoami("bob"), await ids({ role: "ready" })]).toEqual([good, []]);
+    }
+    expect(new Set((await home.boardErrors(b)).errors.map((e) => e.during))).toEqual(new Set(["policy refresh"]));
+
+    // Both count against a read limit that comes with a new document.
+    await home.policy(b, doc([claim], { readsPerAgent: { perSecond: 0.001, burst: 2 } }));
+    await Bun.sleep(1_100);
+    expect((await whoami("bob")).edges).toEqual(rows(["card.claim", "@board"]));
+    expect(await ids({ role: "ready" })).toEqual(["open"]);
+    expect(await whoami("bob")).toMatchObject({ error: "rate_limited" });
+    expect(await home.call(b, "tok-bob", "list_cards", { board: b })).toMatchObject({ error: "rate_limited" });
+    expect((await whoami("alice")).edges).toEqual([]);
+  });
+
+  test("whoami and list_cards of a board that is not there or has moved read no policy", async () => {
+    const home = live();
+    await home.tokens("alice", "bob");
+    const ghost = ulid();
+    await home.policy(ghost, P1);
+    const { board: b } = await home.create(P1);
+    expect((await hook(b, "move", { locator: homeB(b), to: await prepare(b) }, "/l")).status).toBe(200);
+    const { reads } = await home.boardErrors(b);
+    await Bun.sleep(1_100);
+    for (const tool of ["whoami", "list_cards"]) {
+      expect(await home.call(ghost, "tok-alice", tool, { board: ghost })).toMatchObject({ error: "wrong_board" });
+      const moved = await home.post(b, "mcp", "tok-alice", "tools/call", { name: tool, arguments: { board: b } });
+      expect([moved.status, await moved.json()]).toMatchObject([409, { error: "moved", details: { home: homeB(b) } }]);
+    }
+    expect([(await home.boardErrors(ghost)).reads, (await home.boardErrors(b)).reads]).toEqual([0, reads]);
+  });
 });
