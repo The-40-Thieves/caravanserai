@@ -20,9 +20,9 @@
 
 use caravanserai_core::jcs::{self, Value};
 use caravanserai_core::{
-    Admission, Approval, Board, CardQuery, Cascade, Committed, Ed25519Signer, Error, Host,
-    HostError, HostSigner, Limited, Refusal, Sent, Signer, Sql, b64url, b64url_decode,
-    parse_envelope, ready_value,
+    Admission, Approval, Board, CardListQuery, CardQuery, Cascade, Committed, Ed25519Signer, Edge,
+    EdgeList, Error, Host, HostError, HostSigner, Limited, Refusal, Sent, Signer, Sql, b64url,
+    b64url_decode, parse_envelope, ready_value,
 };
 use std::cell::RefCell;
 
@@ -199,6 +199,38 @@ impl<F: FnMut(&str) -> String> Host for JsonHost<F> {
             Value::Array(vec![st(sender), st(recipient), st(action)]),
         )]);
         self.ask(req).ok().and_then(|v| field(&v, "allow").cloned()) == Some(Value::Bool(true))
+    }
+
+    fn edges(&mut self, agent: &str) -> Result<EdgeList, HostError> {
+        let v = self.ask(o(vec![("edges", st(agent))]))?;
+        // Exactly `{"edges": [...], "complete": bool}`: a list that lost a
+        // member on the way must not pass for a short one.
+        let edge = |e: &Value| match e {
+            Value::Object(m) if m.len() == 2 => Some(Edge {
+                action: field_str(e, "action")?.to_owned(),
+                resource: field_str(e, "resource")?.to_owned(),
+            }),
+            _ => None,
+        };
+        let list = match (&v, field(&v, "edges"), field(&v, "complete")) {
+            (Value::Object(m), Some(Value::Array(rows)), Some(Value::Bool(complete)))
+                if m.len() == 2 =>
+            {
+                rows.iter()
+                    .map(edge)
+                    .collect::<Option<Vec<_>>>()
+                    .map(|edges| EdgeList {
+                        edges,
+                        complete: *complete,
+                    })
+            }
+            _ => None,
+        };
+        list.ok_or_else(|| {
+            let msg = "host sent a malformed edge list";
+            self.failed.get_or_insert_with(|| msg.to_owned());
+            HostError(msg.to_owned())
+        })
     }
 
     fn peer(&mut self, machine: &str, agent: &str) -> bool {
@@ -470,6 +502,10 @@ pub fn dispatch(host: &mut dyn Host, request: &str) -> String {
             "get_card" => board
                 .get_card(host, agent, field_str(&req, "card_id").unwrap_or_default())
                 .and_then(|c| c.to_value()),
+            "list_cards" => CardListQuery::from_args(&req)
+                .and_then(|query| board.list_cards(host, agent, query))
+                .map(|c| c.to_value()),
+            "whoami" => board.whoami(host, agent).map(|w| w.to_value()),
             "cards" => board
                 .cards(
                     host,
@@ -737,6 +773,58 @@ mod tests {
             assert!(out.is_err(), "{bad}");
             assert!(failed.is_some(), "{bad}");
         }
+    }
+
+    #[test]
+    fn only_an_exact_edge_list_is_read() {
+        let ask = |answer: &str| {
+            let mut seen = Vec::new();
+            let mut h = JsonHost::new(|req: &str| {
+                seen.push(req.to_owned());
+                answer.to_owned()
+            });
+            let out = Host::edges(&mut h, "alice");
+            let failed = h.failed.take();
+            drop(h);
+            assert_eq!(seen, [r#"{"edges":"alice"}"#]);
+            (out, failed)
+        };
+        let list = |edges: Vec<Edge>, complete| Ok(EdgeList { edges, complete });
+        assert_eq!(
+            ask(r#"{"edges":[],"complete":false}"#),
+            (list(vec![], false), None)
+        );
+        let edge = Edge {
+            action: "send:message".to_owned(),
+            resource: "bob".to_owned(),
+        };
+        assert_eq!(
+            ask(r#"{"edges":[{"action":"send:message","resource":"bob"}],"complete":true}"#),
+            (list(vec![edge], true), None)
+        );
+        for bad in [
+            "{}",
+            "null",
+            "[]",
+            r#"{"edges":[]}"#,
+            r#"{"complete":true}"#,
+            r#"{"edges":null,"complete":false}"#,
+            r#"{"edges":{},"complete":false}"#,
+            r#"{"edges":[],"complete":1}"#,
+            r#"{"edges":[],"complete":true,"more":1}"#,
+            r#"{"edges":[null],"complete":true}"#,
+            r#"{"edges":[{"action":"send:message"}],"complete":true}"#,
+            r#"{"edges":[{"action":"send:message","resource":1}],"complete":true}"#,
+            r#"{"edges":[{"action":"send:message","resource":"bob","subject":"alice"}],"complete":true}"#,
+        ] {
+            let (out, failed) = ask(bad);
+            let text = "host sent a malformed edge list".to_owned();
+            assert_eq!(out, Err(HostError(text.clone())), "{bad}");
+            assert_eq!(failed, Some(text), "{bad}");
+        }
+        let (out, failed) = ask(r#"{"error":"no roster"}"#);
+        assert!(out.is_err());
+        assert_eq!(failed.as_deref(), Some("no roster"));
     }
 
     #[test]

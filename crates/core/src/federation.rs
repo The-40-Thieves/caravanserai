@@ -19,9 +19,10 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::envelope::{STATES, is_agent_id, is_board_id, is_id, is_key_id};
+use crate::envelope::{is_agent_id, is_board_id, is_card_state, is_id, is_key_id};
 use crate::error::CODES;
 use crate::json::{as_int, canonical, get, get_str, obj, s};
+use crate::read::int_arg;
 use crate::receipt::{RECEIPT_DOMAIN, b64url, b64url_decode};
 use crate::write::WakeEvent;
 use crate::{Board, Host, Refusal, Result, Signer, read};
@@ -60,7 +61,7 @@ pub enum FrameType {
     /// The home's receipt or error for a forward.
     Result,
     /// A tool call that is not an envelope: `inbox`, `ack`, `ready`,
-    /// `get_card`, `home`, or a tool that a later version adds.
+    /// `get_card`, `list_cards`, `whoami`, `home`, or a tool that a later version adds.
     Query,
     /// The reply to a query.
     Answer,
@@ -98,6 +99,8 @@ pub enum QueryTool {
     Ack,
     Ready,
     GetCard,
+    ListCards,
+    Whoami,
     Home,
 }
 
@@ -108,6 +111,8 @@ impl QueryTool {
             QueryTool::Ack => "ack",
             QueryTool::Ready => "ready",
             QueryTool::GetCard => "get_card",
+            QueryTool::ListCards => "list_cards",
+            QueryTool::Whoami => "whoami",
             QueryTool::Home => "home",
         }
     }
@@ -119,6 +124,8 @@ impl QueryTool {
             "ack" => QueryTool::Ack,
             "ready" => QueryTool::Ready,
             "get_card" => QueryTool::GetCard,
+            "list_cards" => QueryTool::ListCards,
+            "whoami" => QueryTool::Whoami,
             "home" => QueryTool::Home,
             _ => return None,
         })
@@ -777,33 +784,86 @@ fn is_output(tool: QueryTool, result: &Value) -> bool {
                 })
         }
         QueryTool::GetCard => is_card(result),
+        QueryTool::ListCards => {
+            let Value::Object(members) = result else {
+                return false;
+            };
+            members.iter().all(|(name, member)| match name.as_str() {
+                "cards" => true,
+                "next" => matches!(member, Value::String(id) if is_id(id)),
+                _ => false,
+            }) && every("cards", |c| {
+                has_card_members(
+                    c,
+                    &["id", "state", "generation", "title", "owner"],
+                    &["reviewer", "holder", "awaiting"],
+                )
+            })
+        }
+        QueryTool::Whoami => {
+            has_members(result, &["agent", "board", "complete", "edges", "inbox"])
+                && get_str(result, "agent").is_some_and(is_agent_id)
+                && get_str(result, "board").is_some_and(is_board_id)
+                && matches!(get(result, "complete"), Some(Value::Bool(_)))
+                && every("edges", |e| {
+                    has_members(e, &["action", "resource"])
+                        && matches!(
+                            (get_str(e, "action"), get_str(e, "resource")),
+                            (Some(action), Some(resource)) if read::is_edge(action, resource)
+                        )
+                })
+                && get(result, "inbox").is_some_and(|i| {
+                    has_members(i, &["cursor", "waiting"])
+                        && at_least(i, "cursor", 0)
+                        && at_least(i, "waiting", 0)
+                })
+        }
         QueryTool::Home => false,
     }
 }
 
 /// Whether `v` is a whole card, as `get_card` returns one.
 fn is_card(v: &Value) -> bool {
+    has_card_members(
+        v,
+        &[
+            "id",
+            "state",
+            "generation",
+            "lease_epoch",
+            "owner",
+            "title",
+            "prerequisites",
+        ],
+        &[
+            "reviewer",
+            "holder",
+            "lease_expires_at",
+            "awaiting",
+            "body",
+            "more_prerequisites",
+        ],
+    )
+}
+
+/// Whether `v` is a card with all of `required`, some of `optional` and no
+/// other member, each with a value it may have.
+fn has_card_members(v: &Value, required: &[&str], optional: &[&str]) -> bool {
     let Value::Object(members) = v else {
         return false;
     };
-    let required = [
-        "id",
-        "state",
-        "generation",
-        "lease_epoch",
-        "owner",
-        "title",
-        "prerequisites",
-    ];
     required.iter().all(|name| get(v, name).is_some())
         && members.iter().all(|(name, member)| {
+            if !required.contains(&name.as_str()) && !optional.contains(&name.as_str()) {
+                return false;
+            }
             let text = match member {
                 Value::String(s) => Some(s.as_str()),
                 _ => None,
             };
             match name.as_str() {
                 "id" => text.is_some_and(is_id),
-                "state" => text.is_some_and(|s| STATES.contains(&s)),
+                "state" => text.is_some_and(is_card_state),
                 "generation" => at_least(v, name, 1),
                 "lease_epoch" | "lease_expires_at" => at_least(v, name, 0),
                 "owner" | "reviewer" | "holder" => text.is_some_and(is_agent_id),
@@ -876,16 +936,6 @@ fn bad_request(path: &str, message: &str) -> crate::Error {
         .into()
 }
 
-/// An optional integer argument.
-fn int_arg(args: &Value, name: &str) -> Result<Option<i64>> {
-    match get(args, name) {
-        None => Ok(None),
-        Some(v) => as_int(v)
-            .map(Some)
-            .ok_or_else(|| bad_request(name, &format!("{name} must be an integer"))),
-    }
-}
-
 fn only(args: &Value, allowed: &[&str]) -> Result<()> {
     let Value::Object(m) = args else {
         return Err(bad_request("args", "args must be an object"));
@@ -898,10 +948,10 @@ fn only(args: &Value, allowed: &[&str]) -> Result<()> {
 
 impl<S: Signer> Board<S> {
     /// Run a `query` that names an agent (section 12.5): `inbox`, `ack`,
-    /// `ready` or `get_card` for `agent`, asked by machine `machine`. Peer policy runs
-    /// first, so only a machine it allows learns that this version does not
-    /// have `tool`. Returns what the tool returns (section 11), the `result` of
-    /// the `answer`. An `inbox` stops early so the `answer` frame stays
+    /// `ready`, `get_card`, `list_cards` or `whoami` for `agent`, asked by
+    /// machine `machine`. Peer policy runs first, so only a machine it allows
+    /// learns that this version does not have `tool`. Returns what the tool
+    /// returns (section 11), the `result` of the `answer`. An `inbox` stops early so the `answer` frame stays
     /// within the federation limit, and still returns one item when one
     /// waits. `ack` writes, so run it inside one host transaction.
     pub fn query(
@@ -931,20 +981,9 @@ impl<S: Signer> Board<S> {
                 // answer within the frame as inbox does, measured on each
                 // card's canonical bytes (escapes included). One card always
                 // fits.
-                // `{"cards":[a,b]}`: the wrapper once, each card's own bytes,
-                // and a comma between cards.
-                let wrapper = canonical(&read::ready_value(&[])).len();
-                let mut wire = wrapper - 1;
-                let fit = cards
-                    .iter()
-                    .position(|c| {
-                        let one = canonical(&read::ready_value(std::slice::from_ref(c))).len();
-                        wire += one - wrapper + 1;
-                        wire > QUERY_INBOX_BYTES
-                    })
-                    .unwrap_or(cards.len())
-                    .max(1);
-                cards.truncate(fit);
+                let values: Vec<Value> = cards.iter().map(read::ReadyCard::to_value).collect();
+                let fit = read::fit_list(&read::ready_value(&[]), &values);
+                cards.truncate(fit.max(1));
                 Ok(read::ready_value(&cards))
             }
             QueryTool::GetCard => {
@@ -952,6 +991,15 @@ impl<S: Signer> Board<S> {
                 let id = get_str(args, "card_id")
                     .ok_or_else(|| bad_request("card_id", "card_id must be a string"))?;
                 self.get_card(host, agent, id)?.to_value()
+            }
+            QueryTool::ListCards => {
+                only(args, &["role", "state", "after", "limit"])?;
+                let query = read::CardListQuery::from_args(args)?;
+                Ok(self.list_cards(host, agent, query)?.to_value())
+            }
+            QueryTool::Whoami => {
+                only(args, &[])?;
+                Ok(self.whoami(host, agent)?.to_value())
             }
             QueryTool::Ack => {
                 only(args, &["epoch", "through"])?;
