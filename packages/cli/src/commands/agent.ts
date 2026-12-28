@@ -54,8 +54,8 @@ export const agentAdd: Command = {
   most: 2,
   summary: "Let an agent in: make its token, and its rows in the policy",
   about: `Prints the path of a new file with the agent's token. On this system only you
-can open it. tokens.json gets the token's hash. "dir" is the current directory
-by default.
+can open it, and on Windows also administrators and the system itself.
+tokens.json gets the token's hash. "dir" is the current directory by default.
 
 An agent that board.json does not name yet may claim cards, and nothing else.
 It can then read the title and body of every card it may claim. If it has a
