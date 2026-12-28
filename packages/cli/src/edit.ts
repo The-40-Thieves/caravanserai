@@ -139,17 +139,24 @@ export function syncDir(dir: string): void {
   }
 }
 
-/** Rename over a file that is there. On Windows that fails while another program has it open, which is mostly over in a moment. `check` runs before each try, and stops it when it throws. */
-export function renameOver(from: string, to: string, check?: () => void): void {
+/** Rename or remove a file that is there. On Windows that fails while another program has it open, which is mostly over in a moment, so it is tried again for a second. */
+export function insist<T>(change: () => T): T {
   for (const end = performance.now() + 1_000; ; Bun.sleepSync(50)) {
     try {
-      check?.();
-      return renameSync(from, to);
+      return change();
     } catch (e) {
       const passes = process.platform === "win32" && ["EPERM", "EACCES", "EBUSY"].includes(errorCode(e) ?? "");
       if (!passes || performance.now() > end) throw e;
     }
   }
+}
+
+/** Rename over a file that is there. `check` runs before each try, and stops it when it throws. */
+export function renameOver(from: string, to: string, check?: () => void): void {
+  insist(() => {
+    check?.();
+    renameSync(from, to);
+  });
 }
 
 /** Put `text` in place of what `file` was read from. When that cannot be done, or the file has changed since, it throws, and the file is as it was. */

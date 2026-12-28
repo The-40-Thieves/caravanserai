@@ -13,6 +13,7 @@ import { userInfo } from "node:os";
 import { join } from "node:path";
 import { STARTER_POLICY } from "../src/commands/init";
 import { editing } from "../src/edit";
+import { writeInForce } from "../src/in-force";
 import { COMMANDS } from "../src/main";
 import { PROGRAM } from "../src/output";
 import { setupPaths } from "../src/setup";
@@ -1596,6 +1597,58 @@ describe.skipIf(!built)("agent list", () => {
 
 /** The start of the SHA-256 of a token, as the commands show it. */
 const idFor = async (token: string) => (await hashToken(token)).slice(0, 8);
+
+/** Run the command in `args` beside a host, and answer for the server: as soon as tokens.json has changed, `answer` runs until the command ends. It gets what board.json and tokens.json had before. */
+async function answered(dir: string, args: string[], answer: (before: string[]) => void): Promise<Result> {
+  let result: Result | undefined;
+  await withHost(dir, async () => {
+    const before = both(dir);
+    const command = run(args).then((r) => (result = r));
+    await becomes("the list is changed", () => result !== undefined || both(dir)[1] !== before[1]);
+    while (!result) {
+      try {
+        answer(before);
+      } catch {
+        // Windows, while the command reads the file.
+      }
+      await Bun.sleep(20);
+    }
+    await command;
+  });
+  return result!;
+}
+
+describe.skipIf(!built)("a change that the server has not in force as the command made it", () => {
+  test("is no success when an old copy of the list was saved over it, whatever the command", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    await listTokens(dir);
+    const bob = join(home(), "bob.token");
+    expect(await run(["agent", "add", "bob", dir, "--token-file", bob])).toMatchObject({ code: 0 });
+    for (const args of [["agent", "add", "carol", dir], ["token", "rotate", "bob", dir, "--token-file", bob], ["token", "revoke", "alice", dir]]) {
+      let saved: string | undefined;
+      const undone = await answered(dir, args, ([policy, tokens]) => {
+        // A rotation is undone too when both tokens are in the list.
+        saved ??= args[1] === "rotate" ? JSON.stringify([...(JSON.parse(tokens!) as Entry[]), ...tokensOf(dir).filter(({ agent }) => agent === "bob")]) : tokens!;
+        writeFileSync(join(dir, "tokens.json"), saved);
+        writeInForce(join(dir, "boards"), Buffer.from(saved), Buffer.from(policy!));
+      });
+      expect(undone.code, undone.err).toBe(1);
+      expect(undone.err).toContain(`${join(dir, "tokens.json")} was changed again since, and no longer says what this command wrote.`);
+      expect(undone.err).not.toContain("the server has confirmed it");
+    }
+  });
+
+  test("is not confirmed for a new agent while the server has the old policy", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    const added = await answered(dir, ["agent", "add", "carol", dir], ([policy]) => writeInForce(join(dir, "boards"), readFileSync(join(dir, "tokens.json")), Buffer.from(policy!)));
+    expect(added, added.err).toMatchObject({ code: 0 });
+    expect(added.err).toContain("added to board.json: carol ");
+    expect(added.err).toContain("has not confirmed this within 10 seconds. Until it takes the change, it may refuse this token.");
+    expect(added.err).not.toContain("the server has confirmed it");
+  });
+});
 
 describe.skipIf(!built)("token rotate", () => {
   /** A setup with a token for alice, and that token. */
