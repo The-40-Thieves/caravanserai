@@ -25,7 +25,7 @@ const BACK_MS = 3_000;
 /** When it says that it waits. */
 const SAY_MS = 2_000;
 const POLL_MS = 100;
-/** How much longer a read may take that is under way at the end of the wait. */
+/** How much longer a look may take that is under way at the end of the wait, or begins after it. */
 const READ_MS = 1_000;
 
 const fileIn = (boards: string): string => join(boards, "in-force.json");
@@ -177,11 +177,15 @@ export async function outcomeOf(paths: SetupPaths, { seen, left, failed }: Asked
   let back = false;
   const telling = setTimeout(() => say("waiting for the server to confirm it"), SAY_MS);
   let ending: ReturnType<typeof setTimeout> | undefined;
-  const over = new Promise<"hangs">((end) => (ending = setTimeout(() => end("hangs"), WAIT_MS + READ_MS)));
   try {
     for (;;) {
       // One after the other, so no more than one read ever hangs.
+      const over = new Promise<"hangs">((end) => {
+        // Counted from here: this may have stood still, as with Ctrl-Z, and the files are looked at once more after that.
+        ending = setTimeout(() => end("hangs"), Math.max(WAIT_MS - (performance.now() - began), 0) + READ_MS);
+      });
       const found = await Promise.race([look(paths, says, rows), over]);
+      clearTimeout(ending);
       if (found === "hangs") return { unconfirmed: `the files in ${root} cannot be read ${late}, so nobody can tell what a server has taken` };
       if (found === "other") back = true;
       else if (found !== undefined) return found;

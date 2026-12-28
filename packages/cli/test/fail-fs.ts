@@ -3,7 +3,8 @@
 // between: `write 2` is the second file written, which is created and stays
 // empty, `mkdir 1` the first directory made, `rename 1` the first file renamed
 // and `rm 1` the first one removed. `kill 1` ends the program at the first rename.
-// At `busy 1` another program has the file open, and has written to it.
+// At `busy 1` another program has the file open, and has written to it. `late 1`
+// is renamed and fails all the same, as on a network that lost the answer.
 // `spawn 1` is the first program started, which then fails, `skip 1` the first
 // one that is not run and says all the same that it went well, and `modes 1` the
 // first open file that says other users can read it, whatever was asked, and
@@ -46,6 +47,10 @@ fs.renameSync = (from, to) => {
   // No catch and no finally runs after this.
   if (due("kill")) process.exit(137);
   if (due("rename")) throw full("rename");
+  if (due("late")) {
+    renameSync(from, to);
+    throw Object.assign(new Error("EIO: i/o error, rename"), { code: "EIO" });
+  }
   if (due("busy")) {
     writeFileSync(to, "mine");
     throw Object.assign(new Error("EPERM: operation not permitted, rename"), { code: "EPERM" });

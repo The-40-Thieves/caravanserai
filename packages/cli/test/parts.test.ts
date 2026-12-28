@@ -498,7 +498,7 @@ describe("the looks at files that change", () => {
 
   test("say that a read was over its limit also when it ended before a look, or right after the only one that saw it", async () => {
     // A look waits half a second for the second file. With the first limit the read is over it, and ends, between two looks.
-    for (const [limit, ends] of [[700, 850], [100, 300]] as const) {
+    for (const [limit, ends] of [[700, 850], [400, 700]] as const) {
       const files = [watched("a", []), watched("b", [])];
       const { path } = files[1]!;
       let reads = 0;
@@ -716,6 +716,18 @@ describe("what a server has in force", () => {
     await program.exited;
     expect(asked).toEqual({ seen: "unseen", left: true });
     expect(existsSync(inForce(paths))).toBe(false);
+  });
+
+  test("is still read once when the command itself stood still for longer than it waits", async () => {
+    const paths = setup("[]");
+    say(paths, TOKENS);
+    const asked = askServer(paths);
+    const outcome = outcomeOf(paths, asked, isEmpty);
+    await Bun.sleep(150);
+    say(paths, "[]");
+    // As with Ctrl-Z, or when the machine sleeps.
+    Bun.sleepSync(11_200);
+    expect(await outcome).toBe("confirmed");
   });
 
   test("says so when a server that is not seen puts the file back, and has not taken the change", async () => {

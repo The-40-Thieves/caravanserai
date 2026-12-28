@@ -2066,6 +2066,13 @@ describe.skipIf(!built)("token rotate", () => {
     expect(next.err).toContain("remove it");
   });
 
+  test("keeps the new token when the list was replaced by a rename that says it failed, and what may be left of it cannot be removed", async () => {
+    const { dir } = await withAlice();
+    const rotated = await run(["token", "rotate", "alice", dir], { failing: "late 1,rm 1" });
+    expect(rotated, rotated.err).toMatchObject({ code: 0, out: `${tokenFile("alice")}\n` });
+    expect(tokensOf(dir)[0]!.sha256).toBe(await hashToken(tokenIn(tokenFile("alice"))));
+  });
+
   test("when a file cannot be written, keeps the old token, or says where the new one is", async () => {
     const { dir, old } = await withAlice();
     const before = both(dir);
