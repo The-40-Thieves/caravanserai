@@ -155,7 +155,7 @@ describe.skipIf(!wasmPresent || !binaryPresent)("the daemon against a Bun host",
       },
     });
 
-    writeFileSync(join(dir, "bob.token"), "secret-bob\n");
+    writeFileSync(join(dir, "bob.token"), "secret-bob\n", { mode: 0o600 });
     configPath = join(dir, "daemon.toml");
     const ticket = `caravanserai:1/${board}?key=${created.key}&home=https://a.example/boards/${board}`;
     writeFileSync(

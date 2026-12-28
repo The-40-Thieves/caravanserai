@@ -1,6 +1,7 @@
 // caravanserai serve: run the server of server.ts until a signal ends it.
 
 import { type Command, usage } from "../args";
+import { editing } from "../edit";
 import { commandLine, say } from "../output";
 import { startServer } from "../server";
 import { loadSetup } from "../setup";
@@ -23,21 +24,19 @@ export function isLoopback(host: string): boolean {
 }
 
 /**
- * Resolves at Ctrl-C, and on Unix also at SIGTERM, what service managers
+ * Aborted at Ctrl-C, and on Unix also at SIGTERM, what service managers
  * send. Windows has no SIGTERM: a process ended there gets no say. It has
  * Ctrl-Break, which Ctrl-C's handler does not see. A second signal ends the
  * process at once.
  */
-function stopSignal(): Promise<void> {
-  return new Promise((stop) => {
-    let stopping = false;
-    const onSignal = () => {
-      if (stopping) process.exit(1);
-      stopping = true;
-      stop();
-    };
-    for (const signal of process.platform === "win32" ? (["SIGINT", "SIGBREAK"] as const) : (["SIGINT", "SIGTERM"] as const)) process.on(signal, onSignal);
-  });
+function stopSignal(): AbortSignal {
+  const stop = new AbortController();
+  const onSignal = () => {
+    if (stop.signal.aborted) process.exit(1);
+    stop.abort();
+  };
+  for (const signal of process.platform === "win32" ? (["SIGINT", "SIGBREAK"] as const) : (["SIGINT", "SIGTERM"] as const)) process.on(signal, onSignal);
+  return stop.signal;
 }
 
 export const serve: Command = {
@@ -60,23 +59,36 @@ after a change.`,
     const hostname = (options.host ?? DEFAULT_HOST).replace(/^\[(.*)\]$/, "$1");
     const port = options.port ?? DEFAULT_PORT;
     if (!/^\d{1,5}$/.test(port) || Number(port) > 65535) throw usage("--port must be a number from 0 to 65535", serve);
-    const setup = loadSetup(positionals[0] ?? ".");
-    const stopped = stopSignal();
-    const server = await startServer({ ...setup, wasm: readWasm(), hostname, port: Number(port), log: say });
+    // For its errors. What counts is read again below.
+    const { paths } = loadSetup(positionals[0] ?? ".");
+    const signal = stopSignal();
+    // No command changes the setup between the read and the lock on the
+    // boards. So one that sees no server after a change knows that the next
+    // one starts with it.
+    const start = async () => {
+      const setup = loadSetup(paths.root);
+      return { setup, server: await startServer({ ...setup, wasm: readWasm(), hostname, port: Number(port), log: say, signal }) };
+    };
+    const started = await editing(paths, start, signal).catch((e: unknown) => {
+      if (!signal.aborted || e !== signal.reason) throw e;
+    });
+    // Told to stop before it listened.
+    if (!started) return say("stopped");
+    const { setup, server } = started;
 
     if (!isLoopback(hostname)) {
       say(`warning: other machines can reach ${hostname}, and this server has no TLS, so tokens cross the network in plain text. Put a TLS proxy in front of it, and let only the proxy reach it`);
     }
     if (setup.settings.url === undefined) {
-      say(`the board has no public address, so it has no ticket. To give it one, stop the server and run: ${commandLine("init", setup.paths.root, "--url", "https://<host>")}`);
+      say(`the board has no public address, so it has no ticket. To give it one, stop the server and run: ${commandLine("init", [setup.paths.root], { url: "https://<host>" })}`);
     }
     if (setup.tokens.length === 0) {
-      say(`nobody can connect yet: ${setup.paths.tokens} is empty. Add each agent's ID and the SHA-256 of its token, then restart the server. See https://docs.the40thieves.dev/caravanserai/standalone#static-tokens`);
+      say(`nobody can connect yet: ${setup.paths.tokens} is empty. Let an agent in, then restart the server. To let one in, run: ${commandLine("agent add", ["<agent>", setup.paths.root])}`);
     }
     for (const board of server.boards) say(`board ${board} is at ${server.origin}/boards/${board}/mcp`);
     say(`listening on ${server.origin}`);
 
-    await stopped;
+    if (!signal.aborted) await new Promise((stop) => signal.addEventListener("abort", stop));
     say("stopping");
     await server.stop();
     say("stopped");

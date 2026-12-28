@@ -1,7 +1,7 @@
 {
   "name": "@caravanserai/cli",
   "version": "0.1.0",
-  "description": "The caravanserai command: set up a board, serve it and print its ticket",
+  "description": "The caravanserai command: set up a board, let agents in, serve it and print its ticket",
   "license": "Apache-2.0",
   "private": true,
   "type": "module",

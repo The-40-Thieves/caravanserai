@@ -28,7 +28,7 @@ new home. A board with no public address has no ticket: the exit code is then 1.
         if (movedTo !== undefined) say(`board ${board} has moved: its ticket names the new home, ${movedTo}`);
       } else {
         missing.push(
-          `board ${board} has signed no home record, so it has no ticket. If server.json has a url, start the server once. If not, run: ${commandLine("init", paths.root, "--url", "https://<host>")}`,
+          `board ${board} has signed no home record, so it has no ticket. If server.json has a url, start the server once. If not, run: ${commandLine("init", [paths.root], { url: "https://<host>" })}`,
         );
       }
     }

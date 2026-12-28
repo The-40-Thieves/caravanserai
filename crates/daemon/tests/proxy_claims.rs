@@ -200,7 +200,7 @@ impl Drop for TempFile {
 
 fn token_file() -> (TokenSource, TempFile) {
     let path = std::env::temp_dir().join(format!("cvs-token-{}", ulid::Ulid::new()));
-    std::fs::write(&path, "board-token").unwrap();
+    common::write_token(&path, "board-token");
     (TokenSource::File(path.clone()), TempFile(path))
 }
 
