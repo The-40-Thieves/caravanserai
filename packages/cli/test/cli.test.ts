@@ -1804,6 +1804,12 @@ describe.skipIf(!built)("agent add, for the agent's client", () => {
     expectLines(refused, 1);
     expect(refused).toMatchObject({ out: "" });
     expect(refused.err).toContain(`server.json has no url, but board ${signed} is signed for ${URL_GIVEN}. `);
+    // With a wrong one serve does not start either, so a restart is no way out.
+    writeFileSync(join(dir, "server.json"), JSON.stringify({ url: "https://wrong.example.com" }));
+    const wrong = await run(["agent", "add", "carol", dir, "--board", unsigned]);
+    expectLines(wrong, 1);
+    expect(wrong).toMatchObject({ out: "" });
+    expect(wrong.err).toContain(`board ${signed} is signed for ${URL_GIVEN}, not for https://wrong.example.com. `);
     expect(both(dir)).toEqual(before);
     expect(existsSync(tokenFile("carol"))).toBe(false);
   });

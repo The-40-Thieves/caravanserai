@@ -52,12 +52,12 @@ function boardsFor(paths: SetupPaths, asked: string[] | undefined, origin: strin
       throw new CliError(`board ${place.board} has an iroh: home, where agents have no token. Name their machine in the "peers" of board.json instead: https://docs.the40thieves.dev/caravanserai/standalone#peers`);
     }
   }
-  // Without an address serve starts only when no board has signed one.
-  for (const place of origin === undefined ? live : chosen) checkPlace(paths, place, origin);
-  // Only what a board has signed proves its address. A server that was started before the url was put in server.json is somewhere else.
+  // One that has signed no address needs a start of serve, which is refused when any board is signed for another address.
   const unsigned = chosen.find(({ record }) => !record);
+  for (const place of unsigned ? live : chosen) checkPlace(paths, place, origin);
+  // Only what a board has signed proves its address. A server that was started before the url was put in server.json is somewhere else.
   if (unsigned && origin !== undefined) {
-    throw new CliError(`${paths.settings} has the url ${origin}, but board ${unsigned.board} is not signed for it yet, so nothing was changed. serve does that when it starts, and it is permanent. Start it, or restart it if it is running, and then run this again`);
+    throw new CliError(`${paths.settings} has the url ${origin}, but board ${unsigned.board} is not signed for it yet, so nothing was changed. serve does that when it starts, and it is permanent. Start it, or restart it if it is running, and then run this again. If it cannot sign this board, it says why`);
   }
   return asked ?? chosen.map(({ board }) => board);
 }
