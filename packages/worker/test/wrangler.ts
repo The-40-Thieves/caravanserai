@@ -119,6 +119,9 @@ export function rawPartyline(url: string) {
   let data = Buffer.alloc(0);
   let upgraded = false;
   socket.on("error", closed.reject);
+  // Whoever waits for the close still sees the error. Where nobody does, it
+  // must not fail the test file that runs next.
+  closed.promise.catch(() => {});
   socket.on("data", (chunk: Buffer) => {
     data = Buffer.concat([data, chunk]);
     if (!upgraded) {

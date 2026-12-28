@@ -38,16 +38,19 @@ export function upgradeStatus(url: string): Promise<number> {
 /** The home at `prefix` of the fixture at `base`. */
 export function configHome(base: URL, prefix: "/l" | "/h") {
   const at = (path: string) => new URL(`${prefix}${path}`, base);
-  const json = async <T>(path: string, init?: RequestInit) => (await (await fetch(at(path), init)).json()) as T;
+  // Each request on a connection of its own: workerd closes an idle one after
+  // 15 seconds, and a request that is sent on it at that moment is lost.
+  const ask = (path: string, init?: RequestInit) => fetch(at(path), { ...init, keepalive: false });
+  const json = async <T>(path: string, init?: RequestInit) => (await (await ask(path, init)).json()) as T;
 
   const config = async (key: string, value: string | null) => {
-    const r = await fetch(at("/test/config"), { method: "POST", body: JSON.stringify({ key, value }) });
+    const r = await ask("/test/config", { method: "POST", body: JSON.stringify({ key, value }) });
     if (r.status !== 204) throw new Error(`config: ${r.status} ${await r.text()}`);
   };
   const policy = (board: string, text: string | null) => config(`policy:${board}`, text);
   const tryCreate = (board: string) => json<Structured>(`/test/boards?id=${board}`, { method: "POST" });
   const post = (board: string, route: "mcp" | "a2a", token: string, method: string, params: object = {}) =>
-    fetch(at(`/boards/${board}/${route}`), {
+    ask(`/boards/${board}/${route}`, {
       method: "POST",
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json", accept: "application/json, text/event-stream", "a2a-version": "1.0" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
