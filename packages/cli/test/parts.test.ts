@@ -5,7 +5,8 @@
 
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { connect } from "node:net";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -400,6 +401,129 @@ describe("the looks at files that change", () => {
     await becomes("the third look has begun", () => ended !== undefined);
     await ended;
     expect({ asked, after, taken }).toEqual({ asked: 3, after: 2, taken: [] });
+  });
+
+  /** Reads as the server does, but for the paths in `hung`: a read of one ends only when `end` is called, with what the file has then. `under` says how many are under way. */
+  function slowReads() {
+    const hung = new Set<string>();
+    const reads: Array<{ path: string; end: () => void }> = [];
+    return {
+      hung,
+      read(path: string): Promise<Uint8Array> {
+        if (!hung.has(path)) return readFile(path);
+        return new Promise((done) => reads.push({ path, end: () => done(readFileSync(path)) }));
+      },
+      under: (path: string) => reads.filter((read) => read.path === path).length,
+      end(path: string) {
+        for (const { end } of reads.splice(0).filter((read) => read.path === path)) end();
+      },
+    };
+  }
+
+  test("take the first file as soon as ever while the read of another one never ends, and say so of that one", async () => {
+    for (const held of ["b", "c"]) {
+      const taken: string[] = [];
+      const files = [watched("a", taken), watched("b", taken), watched("c", taken)];
+      const [a, b, c] = files;
+      const { path } = held === "b" ? b! : c!;
+      const slow = slowReads();
+      slow.hung.add(path);
+      const inForce: string[][] = [];
+      let before: number | undefined;
+      // The limit is far off for the first looks, so what they take waits for no limit.
+      const log = await looks(files, Infinity, (look, texts) => {
+        inForce.push(texts);
+        if (look === 1) for (const file of files) writeFileSync(file.path, "new");
+        if (look === 3) before = performance.now();
+        return look > 3 && performance.now() - before! > 3_500;
+      }, { read: slow.read, limit: 3_000 });
+      expect(inForce.slice(0, 3).map(([text]) => text)).toEqual(["old", "old", "new"]);
+      // Nothing that is read waits for the last file. Beside a second read that hangs, a machine with one or two processors could not read the first file, so none is begun after one.
+      expect(taken).toEqual(held === "b" ? ["a new"] : ["a new", "b new"]);
+      expect(slow.under(path)).toBe(1);
+      const late = `${path} cannot be read within 3 seconds. The old one stays`;
+      expect(log.filter((line) => line === late).length).toBeGreaterThan(1);
+      expect(new Set(log)).toEqual(new Set([`${a!.path}: took new`, ...(held === "b" ? [] : [`${b!.path}: took new`]), late]));
+    }
+  });
+
+  test("take the others when the read of the first never ends, but only after its limit", async () => {
+    const taken: string[] = [];
+    const files = [watched("a", taken), watched("b", taken)];
+    const slow = slowReads();
+    slow.hung.add(files[0]!.path);
+    for (const { path } of files) writeFileSync(path, "new");
+    const began = performance.now();
+    let first: number | undefined;
+    const log = await looks(files, Infinity, (_, [, b]) => {
+      first ??= performance.now() - began;
+      return b === "new";
+    }, { read: slow.read, limit: 200, again: 60_000 });
+    expect(first).toBeGreaterThan(190);
+    expect(taken).toEqual(["b new"]);
+    expect(log).toEqual([`${files[0]!.path} cannot be read within 0.2 seconds. The old one stays`, `${files[1]!.path}: took new`]);
+    expect(slow.under(files[0]!.path)).toBe(1);
+  });
+
+  test("begin no second read beside one that hangs, and take nothing that a late one gives", async () => {
+    const taken: string[] = [];
+    const file = watched("a", taken);
+    const slow = slowReads();
+    slow.hung.add(file.path);
+    let ended: number | undefined;
+    const log = await looks([file], Infinity, (look, [text]) => {
+      if (ended !== undefined) return text === "new";
+      expect(slow.under(file.path)).toBe(1);
+      if (look < 10) return;
+      ended = look;
+      // The late read has this text, and the next ones have another.
+      writeFileSync(file.path, "late");
+      slow.end(file.path);
+      slow.hung.clear();
+      writeFileSync(file.path, "new");
+    }, { read: slow.read, limit: 50, again: 60_000 });
+    expect(taken).toEqual(["a new"]);
+    expect(log).toEqual([`${file.path} cannot be read within 0.05 seconds. The old one stays`, `${file.path}: took new`]);
+  });
+
+  test("stop at once, whichever file has a read that hangs, and take nothing from it later", async () => {
+    for (const held of [0, 1]) {
+      const taken: string[] = [];
+      const files = [watched("a", taken), watched("b", taken)];
+      const { path } = files[held]!;
+      const slow = slowReads();
+      slow.hung.add(path);
+      let after = 0;
+      const watch = watchFiles({ files, log: () => {}, after: () => void after++, every: 10, read: slow.read });
+      await becomes("the read has begun", () => slow.under(path) === 1);
+      const began = performance.now();
+      await watch.stop();
+      expect(performance.now() - began).toBeLessThan(250);
+      const looked = after;
+      for (const file of files) writeFileSync(file.path, "new");
+      slow.end(path);
+      await Bun.sleep(100);
+      expect({ after, taken }).toEqual({ after: looked, taken: [] });
+    }
+  });
+
+  test.skipIf(process.platform === "win32")("take the first file while another one is a pipe that nobody writes to", async () => {
+    const taken: string[] = [];
+    const files = [watched("a", taken), watched("b", taken), watched("c", taken)];
+    const pipes = files.slice(1).map(({ path }) => path);
+    for (const path of pipes) {
+      rmSync(path);
+      expect(Bun.spawnSync(["mkfifo", path]).exitCode).toBe(0);
+    }
+    writeFileSync(files[0]!.path, "new");
+    try {
+      const log = await looks(files, Infinity, (_, [text]) => text === "new", { again: 60_000 });
+      expect(log).toEqual([`${files[0]!.path}: took new`]);
+    } finally {
+      // The read of the second file is still there, and ends when a writer comes and goes. There is none of the third.
+      closeSync(openSync(pipes[0]!, constants.O_WRONLY | constants.O_NONBLOCK));
+      expect(() => openSync(pipes[1]!, constants.O_WRONLY | constants.O_NONBLOCK)).toThrow("ENXIO");
+    }
   });
 });
 

@@ -689,6 +689,29 @@ describe.skipIf(!built)("serve", () => {
     expect(await record()).toBe(before);
   });
 
+  test.skipIf(process.platform === "win32")("refuses a token that was removed while the read of another file never ends, says which one, and stops as ever", async () => {
+    for (const held of ["board.json", "server.json"]) {
+      const dir = scratch();
+      const { board } = ticket((await run(["init", dir, "--url", URL_GIVEN])).out);
+      await listTokens(dir);
+      const server = await serve(dir);
+      expect(await letIn(server.origin, board, ALICE)).toBe(true);
+      // As a link to a mount whose server is gone: a read of a pipe that nobody writes to does not end.
+      const path = join(dir, held);
+      rmSync(path);
+      expect(Bun.spawnSync(["mkfifo", path]).exitCode).toBe(0);
+      await Bun.sleep(1_000);
+      // By hand, and with the command, which the server then confirms.
+      if (held === "board.json") writeFileSync(join(dir, "tokens.json"), "[]");
+      else expect(await run(["token", "revoke", "alice", dir])).toMatchObject({ code: 0 });
+      await becomes("the token is refused", async () => !(await letIn(server.origin, board, ALICE)), 4_000);
+      await becomes("the log says so", () => server.err().includes(`caravanserai: ${path} cannot be read within 5 seconds. `), 10_000);
+      const began = performance.now();
+      await server.end();
+      expect(performance.now() - began).toBeLessThan(2_000);
+    }
+  }, 60_000);
+
   test.skipIf(process.platform === "win32")("goes on at SIGUSR2, which the server of the Bun guide needs, and says that it needs none", async () => {
     const dir = scratch();
     const { board } = ticket((await run(["init", dir, "--url", URL_GIVEN])).out);

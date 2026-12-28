@@ -7,6 +7,10 @@
 // A version counts once two looks in a row have seen it, so half a file that
 // an editor is still writing does not. Whatever is wrong with a version, the
 // one before it stays in force, whole.
+//
+// A read may never end: that of a link to a mount whose server is gone, for
+// example. The first file, the token list, waits for no other one. A read that
+// takes too long counts as one that failed.
 
 import { readFile } from "node:fs/promises";
 import { reason } from "./output";
@@ -24,7 +28,7 @@ export interface Watched {
 }
 
 export interface WatchOptions {
-  /** In the order they are applied. */
+  /** In the order they are applied. The first one is looked at and applied whatever the reads of the others do. */
   files: readonly Watched[];
   log: (line: string) => void;
   /** After each look, with the bytes in force, in the order of `files`. */
@@ -33,18 +37,27 @@ export interface WatchOptions {
   every?: number;
   /** Milliseconds until an error is said again. Default 60_000. For tests. */
   again?: number;
+  /** Milliseconds that a read may take. Default 5_000. For tests. */
+  limit?: number;
+  /** For tests. */
+  read?: (path: string) => Promise<Uint8Array>;
 }
+
+/** How long a look waits for the files after the first, in milliseconds. A read that takes longer is judged by the look that finds it done, or over its limit. */
+const MOMENT_MS = 500;
 
 /** What a look saw at a path: the bytes, or why they cannot be read. */
 type Seen = Uint8Array | string;
 
 const same = (a: Seen, b: Seen): boolean => (typeof a === "string" || typeof b === "string" ? a === b : Buffer.compare(a, b) === 0);
 
-const see = (path: string): Promise<Seen> => readFile(path).catch((e: unknown) => unreadable(path, e).message);
-
-/** One file: what of it is in force, and what the looks at it saw. */
+/** One file: the read of it, what of it is in force, and what the looks at it saw. */
 class State {
   inForce: Uint8Array;
+  /** Whether a read is under way. */
+  reading = false;
+  /** What the next look judges: what the read saw, or that it is over its limit, for as long as it is. */
+  seen: Seen | undefined;
   #last: Seen;
   /** What is wrong with the file, until it is right again. */
   #error: { seen: Seen; line: string; at: number } | undefined;
@@ -57,7 +70,32 @@ class State {
     this.inForce = this.#last = file.bytes;
   }
 
-  judge(now: Seen): void {
+  /** Begin a read, unless one is still under way: each that hangs keeps a thread. `ready` is called once there is something to judge. */
+  begin(read: (path: string) => Promise<Uint8Array>, limit: number, ready: () => void): void {
+    if (this.reading || this.seen !== undefined) return;
+    this.reading = true;
+    const { path } = this.file;
+    let late = false;
+    const timer = setTimeout(() => {
+      late = true;
+      this.seen = `${path} cannot be read within ${limit / 1_000} seconds`;
+      ready();
+    }, limit);
+    const ended = (seen: Seen) => {
+      clearTimeout(timer);
+      this.reading = false;
+      // What a late read saw is old. The next look reads the file again.
+      this.seen = late ? undefined : seen;
+      ready();
+    };
+    read(path).then(ended, (e: unknown) => ended(unreadable(path, e).message));
+  }
+
+  /** Judge what there is to judge, if anything. */
+  judge(): void {
+    const now = this.seen;
+    if (now === undefined) return;
+    if (!this.reading) this.seen = undefined;
     if (!same(now, this.#last)) {
       this.#last = now;
       return;
@@ -90,28 +128,61 @@ class State {
   }
 }
 
-/** Look at the files until `stop`, which resolves once no look is under way. The first look is at once. A look that is under way when `stop` is called takes nothing more and does not call `after`. */
-export function watchFiles({ files, log, after, every = 500, again = 60_000 }: WatchOptions): { stop(): Promise<void> } {
+/**
+ * Look at the files until `stop`, which waits for no read. The first look is
+ * at once. A look that is under way when `stop` is called takes nothing more
+ * and does not call `after`.
+ */
+export function watchFiles({ files, log, after, every = 500, again = 60_000, limit = 5_000, read = readFile }: WatchOptions): { stop(): Promise<void> } {
   const states = files.map((file) => new State(file, log, again));
   let stopped = false;
-  /** Ends the pause between two looks. */
+  /** Has the wait under way look again whether it is over. */
   let wake: (() => void) | undefined;
 
-  const looks = async () => {
-    while (!stopped) {
-      const seen = await Promise.all(files.map(({ path }) => see(path)));
-      // From here to `after` nothing waits. So no request is judged by a part
-      // of what this look takes, and nothing is taken once `stop` was called.
-      if (stopped) return;
-      for (const [i, state] of states.entries()) state.judge(seen[i]!);
-      await after?.(states.map(({ inForce }) => inForce));
-      if (stopped) return;
+  /** Wait until `over` or `stop`, for `ms` at the most. */
+  const until = (over: () => boolean, ms?: number) =>
+    new Promise<void>((next) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
-      await new Promise<void>((next) => {
-        wake = next;
-        timer = setTimeout(next, every);
-      });
-      clearTimeout(timer);
+      const end = () => {
+        clearTimeout(timer);
+        wake = undefined;
+        next();
+      };
+      if (stopped || over()) return end();
+      if (ms !== undefined) timer = setTimeout(end, Math.max(ms, 0));
+      wake = () => {
+        if (stopped || over()) end();
+      };
+    });
+  const begin = (state: State) => state.begin(read, limit, () => wake?.());
+
+  const looks = async () => {
+    const first = states[0]!;
+    const others = states.slice(1);
+    while (!stopped) {
+      // Side by side with the first, so that this look sees both files when a
+      // program has changed both. Its read begins first, so that a new version
+      // of it is seldom seen a look before one of the first file.
+      if (others[0]) begin(others[0]);
+      begin(first);
+      await until(() => first.seen !== undefined);
+      if (stopped) return;
+      first.judge();
+      const judged = performance.now();
+      // One after the other, and none after one that hangs. With one or two
+      // processors, two reads that hang take all the threads there are for
+      // reads, and the first file could not be read any more either.
+      for (const other of others) {
+        begin(other);
+        await until(() => other.seen !== undefined, judged + MOMENT_MS - performance.now());
+        if (stopped) return;
+        if (other.reading) break;
+      }
+      // From here to `after` nothing waits, so nothing is taken once `stop` was called.
+      for (const other of others) other.judge();
+      await after?.(states.map(({ inForce }) => inForce));
+      // Counted from the first file, so that no other one makes its looks rarer.
+      await until(() => false, judged + every - performance.now());
     }
   };
   const ended = looks();
