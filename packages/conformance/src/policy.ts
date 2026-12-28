@@ -90,7 +90,11 @@ const HOLD_MS = 100;
 /** The policy shape both hosts take (core `Policy`). */
 export interface TestPolicy {
   now(): number;
-  edge(sender: string, recipient: string, action: string): boolean;
+  edge: {
+    (sender: string, recipient: string, action: string): boolean;
+    /** The agent's edges, for `whoami`: BASE_EDGES with the knobs applied. */
+    list(agent: string): { edges: { action: string; resource: string }[]; complete: boolean };
+  };
   admit(request: { sender: string; kind: string }): number | undefined;
   approve(stored: unknown): { approval: "allow" | "deny" } | { approval: "hold"; ref: string };
   /** No limit on reads or wake streams; cascades run unless `hold_cascades` is set. */
@@ -104,14 +108,21 @@ export interface TestPolicy {
 
 /** A policy that reads the board's current knobs on every call. */
 export function testPolicy(knobs: () => Knobs | undefined): TestPolicy {
+  const edge = (sender: string, recipient: string, action: string) => {
+    const k = knobs();
+    const e = key([sender, recipient, action]);
+    if (k?.deny?.some((d) => key(d) === e)) return false;
+    return BASE.has(e) || (k?.allow?.some((a) => key(a) === e) ?? false);
+  };
+  const list = (agent: string) => ({
+    edges: [...BASE_EDGES, ...(knobs()?.allow ?? [])]
+      .filter(([sender, recipient, action]) => sender === agent && edge(sender, recipient, action))
+      .map(([, recipient, action]) => ({ action: `send:${action}`, resource: recipient })),
+    complete: true,
+  });
   return {
     now: () => Date.now() + (knobs()?.offset_ms ?? 0),
-    edge(sender, recipient, action) {
-      const k = knobs();
-      const e = key([sender, recipient, action]);
-      if (k?.deny?.some((d) => key(d) === e)) return false;
-      return BASE.has(e) || (k?.allow?.some((a) => key(a) === e) ?? false);
-    },
+    edge: Object.assign(edge, { list }),
     admit({ sender }) {
       return knobs()?.rate?.[sender];
     },

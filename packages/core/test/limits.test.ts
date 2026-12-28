@@ -11,12 +11,15 @@ import { join } from "node:path";
 import { Admission, type Limits } from "../src/admission";
 import type { Policy } from "../src/bun";
 import { BoardHost, type Timers, type WakeSocket } from "../src/host";
+import { callTool } from "../src/tools";
 
 const WASM = new URL("../../../target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm", import.meta.url);
 const present = existsSync(WASM);
 if (!present && process.env.CI) throw new Error(`wasm module missing at ${WASM.pathname}`);
 
 const T0 = 1_797_000_000_000;
+/** The one machine that peer policy lets speak for any agent. */
+const LAPTOP = `ed25519:${"A".repeat(43)}`;
 const KINDS = ["card.create", "card.claim", "card.heartbeat", "card.transition"];
 
 type Json = Record<string, unknown>;
@@ -76,7 +79,7 @@ async function start(limits: Partial<Limits>, dir = tempDir()) {
         edge: (s, r, a) => (r === "@board" ? KINDS.includes(a) : a === "message" || (a === "assign" && s === "alice")),
         admit: (request) => admission.admit(request),
         approve: () => ({ approval: "allow" }),
-        peer: (machine) => machine === "laptop",
+        peer: (machine) => machine === LAPTOP,
         admission,
       };
     },
@@ -269,6 +272,19 @@ describe.skipIf(!present)("admission limits on the Bun host", () => {
     expect(await host.ready(board, "bob")).toMatchObject({ error: "rate_limited" });
   });
 
+  test("whoami counts against the same limit, over MCP and as a query", async () => {
+    const { host, board, time } = await start({ readsPerAgent: { perSecond: 10, burst: 1 } });
+    const refused = { error: "rate_limited", details: { limit: "reads_per_agent" } };
+    const whoami = async () => (await callTool(host, "bob", "whoami", { board })).structuredContent;
+    expect(await whoami()).toMatchObject({ agent: "bob" });
+    expect(await whoami()).toMatchObject(refused);
+    expect(await host.query(board, LAPTOP, "bob", "whoami")).toMatchObject(refused);
+    expect(await host.query(board, "stranger", "bob", "whoami")).toMatchObject({ error: "unauthenticated" });
+    await time.advance(100);
+    expect(await host.query(board, LAPTOP, "bob", "whoami")).toHaveProperty("ok");
+    expect(await whoami()).toMatchObject(refused);
+  });
+
   test("ack and card reads count against the same limit", async () => {
     const { host, board, time } = await start({ readsPerAgent: { perSecond: 10, burst: 2 } });
     const refused = { error: "rate_limited", details: { retry_after_ms: 100, limit: "reads_per_agent" }, status: 429 };
@@ -278,7 +294,7 @@ describe.skipIf(!present)("admission limits on the Bun host", () => {
     expect(await ack()).toMatchObject(refused);
     expect(await host.cards(board, "bob", {})).toMatchObject(refused);
     // An ack a machine passes on for the agent counts too, but only from one peer policy allows.
-    expect(await host.query(board, "laptop", "bob", "ack", { epoch: inbox.ok.epoch, through: 0 })).toMatchObject(refused);
+    expect(await host.query(board, LAPTOP, "bob", "ack", { epoch: inbox.ok.epoch, through: 0 })).toMatchObject(refused);
     expect(await host.query(board, "stranger", "bob", "ack", { epoch: inbox.ok.epoch, through: 0 })).toMatchObject({ error: "unauthenticated" });
     expect(await host.cards(board, "alice", {})).toHaveProperty("ok");
     await time.advance(100);

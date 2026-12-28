@@ -18,8 +18,8 @@
 // mode, so beside an old store that others can read, new ones are as open.
 //
 // Transports sit on top of this: the MCP tool surface (mcp.ts, THE-1923)
-// calls send/inbox/ack/ready/getCard, the A2A projection (a2a.ts, THE-1930) calls
-// cards, and the partyline wake stream (wake.ts, THE-1926) calls
+// calls send/inbox/ack/ready/getCard/whoami, the A2A projection (a2a.ts, THE-1930)
+// calls cards, and the partyline wake stream (wake.ts, THE-1926) calls
 // openWake/closeWake. Each board keeps its wake events in its
 // own store, written in the same transaction as the write that produced
 // them (the hub of hub.ts, shared with the Durable Object host), and sends
@@ -974,8 +974,9 @@ export class BoardHost {
   }
 
   /**
-   * Serve a federated `query` frame: `inbox`, `ack`, `ready` or `get_card`
-   * for `agent` on `board`, asked by machine `machine`, with the tool's own arguments.
+   * Serve a federated `query` frame: `inbox`, `ack`, `ready`, `get_card` or
+   * `whoami` for `agent` on `board`, asked by machine `machine`, with the
+   * tool's own arguments.
    * Peer policy runs first; each counts against the agent's read limit as
    * the MCP tools do, and so does a call for a tool this version does not
    * have, which is a `bad_request`. A `home` query names no agent: answer it
@@ -1021,6 +1022,11 @@ export class BoardHost {
    */
   getCard(board: string, agent: string, card: string): Promise<Json> {
     return this.#with(board, (o) => this.#limitRead(o, agent) ?? o.board.read({ op: "get_card", agent, card_id: card }));
+  }
+
+  /** The agent's ID, inbox position and own policy edges. Counted against its read limit. */
+  whoami(board: string, agent: string): Promise<Json> {
+    return this.#with(board, (o) => this.#limitRead(o, agent) ?? o.board.read({ op: "whoami", agent }));
   }
 
   /**

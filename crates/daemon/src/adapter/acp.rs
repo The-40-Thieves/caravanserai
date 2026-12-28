@@ -22,7 +22,7 @@
 //! On a board whose home is reached over iroh, step 3 registers a local
 //! route instead: the daemon answers the session's MCP requests itself and
 //! carries each tool call to the home over its own federation link (see
-//! [`crate::federation::mcp`]). The agent sees the same nine tools either way.
+//! [`crate::federation::mcp`]). The agent sees the same ten tools either way.
 //!
 //! Later wakes on the card go to the same session as new prompts, one turn
 //! at a time ([`super::Slots`]). A session idle for `idle_timeout` is ended,

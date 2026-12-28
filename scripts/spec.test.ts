@@ -150,7 +150,7 @@ describe("the schemas follow section 15", () => {
     const name = new RegExp(pattern);
     const tools = Object.keys((JSON.parse(read("spec/tool-text.json")) as { tools: Schema }).tools);
     const queried = tools.filter((t) => name.test(t) && !not.enum.includes(t));
-    expect(queried.sort()).toEqual(["ack", "get_card", "inbox", "ready"]);
+    expect(queried.sort()).toEqual(["ack", "get_card", "inbox", "ready", "whoami"]);
   });
 
   test("a move export has the members section 12.4 signs, and `sig`", () => {
@@ -236,7 +236,7 @@ describe("the schemas follow section 15", () => {
 
   test("15.2 lists what may be added", () => {
     const open = firstCells("15.2");
-    const rows = [/tool that only reads/, /optional argument/, /output of `ready`, `get_card` or `ack`/, /error's `details`/, /board ticket/];
+    const rows = [/tool that only reads/, /optional argument/, /output of `ready`, `get_card`, `ack` or `whoami`/, /error's `details`/, /board ticket/];
     expect(open).toHaveLength(rows.length);
     rows.forEach((row, i) => expect(open[i]).toMatch(row));
   });

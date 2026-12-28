@@ -5,8 +5,8 @@
 
 use caravanserai_core::jcs::{self, Value};
 use caravanserai_core::{
-    Admission, Approval, Board, Cascade, Committed, Ed25519Signer, Error, Host, HostError, Limited,
-    Refusal, Sent, Signer, Sql, WakeEvent,
+    Admission, Approval, Board, Cascade, Committed, Ed25519Signer, EdgeList, Error, Host,
+    HostError, Limited, Refusal, Sent, Signer, Sql, WakeEvent,
 };
 use rusqlite::types::ValueRef;
 use std::collections::{HashMap, HashSet};
@@ -18,6 +18,8 @@ pub struct TestHost {
     pub db: rusqlite::Connection,
     pub now: i64,
     pub edges: HashSet<(String, String, String)>,
+    /// What the policy lists for any agent; `None` for one that cannot list.
+    pub listed: Option<EdgeList>,
     pub rate_limited: HashMap<String, u64>,
     /// Every admission request, in order.
     pub admitted: Vec<Admission>,
@@ -39,6 +41,7 @@ impl TestHost {
             db: rusqlite::Connection::open_in_memory().unwrap(),
             now: T0,
             edges: HashSet::new(),
+            listed: None,
             rate_limited: HashMap::new(),
             admitted: Vec::new(),
             limit_name: None,
@@ -118,6 +121,10 @@ impl Host for TestHost {
     fn edge(&mut self, sender: &str, recipient: &str, action: &str) -> bool {
         self.edges
             .contains(&(sender.into(), recipient.into(), action.into()))
+    }
+
+    fn edges(&mut self, _agent: &str) -> Result<EdgeList, HostError> {
+        Ok(self.listed.clone().unwrap_or_default())
     }
 
     fn admit(&mut self, request: &Admission) -> Result<(), Limited> {

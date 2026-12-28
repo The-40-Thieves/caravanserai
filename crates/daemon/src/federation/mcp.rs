@@ -6,11 +6,11 @@
 //! endpoint this machine can reach, and the agent has no token there, so the
 //! daemon terminates MCP itself. [`IrohMcp`] answers `initialize`, `ping`,
 //! `tools/list` and `tools/call` for one agent on one board, with the same
-//! nine tools, schemas and results as `packages/core/src/tools.ts`:
+//! ten tools, schemas and results as `packages/core/src/tools.ts`:
 //!
 //! * `send` and the card tools (`claim`, `heartbeat`, `transition`, `link`)
 //!   are `forward` frames carrying the envelope the home's tool would build.
-//! * `inbox`, `ack`, `ready` and `get_card` are `query` frames.
+//! * `inbox`, `ack`, `ready`, `get_card` and `whoami` are `query` frames.
 //!
 //! The home checks peer policy for this machine and the agent instead of a
 //! token. A call naming another board is refused with `wrong_board`. A home
@@ -37,7 +37,7 @@ use crate::store::Store;
 pub const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 /// The tool names, in the order `tools.ts` lists them.
-pub const TOOL_NAMES: [&str; 9] = [
+pub const TOOL_NAMES: [&str; 10] = [
     "send",
     "inbox",
     "ack",
@@ -47,6 +47,7 @@ pub const TOOL_NAMES: [&str; 9] = [
     "heartbeat",
     "transition",
     "link",
+    "whoami",
 ];
 
 /// The server instructions, and each tool's description and annotations: the
@@ -77,6 +78,7 @@ fn keys(tool: &str) -> (&'static [&'static str], &'static [&'static str]) {
         "send" => (&["envelope"], &[]),
         "inbox" | "ready" => (&["board"], &["limit"]),
         "get_card" => (&["board", "card_id"], &[]),
+        "whoami" => (&["board"], &[]),
         "ack" => (&["board", "epoch", "through"], &[]),
         "claim" => (
             &["board", "message_id", "card_id", "generation"],
@@ -302,7 +304,7 @@ fn build_tools() -> Result<Value, String> {
     Ok(Value::Array(out))
 }
 
-/// The nine tool definitions, with the spec's schemas inlined.
+/// The ten tool definitions, with the spec's schemas inlined.
 pub fn tool_definitions() -> &'static Value {
     static TOOLS: OnceLock<Value> = OnceLock::new();
     TOOLS.get_or_init(|| {
@@ -577,6 +579,7 @@ impl IrohMcp {
                 self.query(QueryTool::GetCard, pick(args, &["card_id"]))
                     .await
             }
+            "whoami" => self.query(QueryTool::Whoami, Map::new()).await,
             "ack" => {
                 if !args["epoch"].is_string() {
                     return bad_request("epoch", "epoch must be a string");
@@ -693,7 +696,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_nine_tools_inline_the_spec_schemas() {
+    fn the_ten_tools_inline_the_spec_schemas() {
         let tools = tool_definitions().as_array().unwrap();
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names, TOOL_NAMES);

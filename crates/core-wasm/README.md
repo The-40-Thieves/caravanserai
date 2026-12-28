@@ -42,8 +42,9 @@ board's state is in its store.
 | `ack` | `agent`, `epoch`, `through` | `{epoch, cursor}` |
 | `ready` | `agent`, optional `limit` | ready cards |
 | `get_card` | `agent`, `card_id` | the whole card |
+| `whoami` | `agent` | `{agent, board, inbox, edges, complete}` |
 | `forward` | `machine` (the asking machine's key_id), `agent`, `envelope` (raw JSON text) | as `send` |
-| `query` | `machine`, `agent`, `tool` (`inbox`, `ack`, `ready` or `get_card`; any other is a `bad_request`, after peer policy), optional `args` object | what the tool returns |
+| `query` | `machine`, `agent`, `tool` (`inbox`, `ack`, `ready`, `get_card` or `whoami`; any other is a `bad_request`, after peer policy), optional `args` object | what the tool returns |
 
 `forward` and `query` serve a federation frame (section 12.5) the home
 machine's daemon has already checked. Peer policy (the `peer` host request)
@@ -89,6 +90,7 @@ expiries and cascades included, carries `wake` events for the shell to send;
 | `{"sql", "params"}` | `{"rows": [[...], ...]}`; values are `null`, integers or strings |
 | `{"now": true}` | `{"now": <ms>}` |
 | `{"edge": [sender, recipient, action]}` | `{"allow": bool}` |
+| `{"edges": agent}` | `{"edges": [{"action", "resource"}, ...], "complete": bool}`: the agent's rows of the edge-kind policy, `{"edges": [], "complete": false}` when the policy cannot list them; anything else fails the call with `host_error`. Only `whoami` asks it |
 | `{"peer": [machine, agent]}` | `{"allow": bool}`; only `forward` and `query` ask it, and anything but `true` denies |
 | `{"admit": {board, sender, kind, recipient, card, bytes, lease_ms, waiting, stored_bytes, sender_stored_bytes, renewed_at, held_lease_ms, finishing}}` | `{"admit": true}` to admit, `{"retry_after_ms": n, "limit"?: name}` (whole ms, a name of 1 to 64 bytes) to rate-limit; anything else fails the call with `host_error` |
 | `{"approve": <stored envelope>}` | `{"approval": "allow" \| "deny"}` or `{"approval": "hold", "ref": ...}` |

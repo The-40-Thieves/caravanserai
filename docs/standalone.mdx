@@ -58,6 +58,7 @@ Each row in `edges` allows one thing. Anything no row allows is denied.
 - `send:*` towards `@board` covers every card kind. `send:*` towards an agent covers the agent kinds and `card.notify`.
 - An `assign` row also allows the reply edges: `progress` and `result` back, and `cancel` from the sender. The core adds these; you do not write them.
 - `card.notify` is needed to name another agent as a card's owner, reviewer or handoff target.
+- An agent can see the rows that apply to it, those with subject `*` included, with [`whoami`](/reference/tools#whoami). It does not see the rows of other agents. An `edge` function or evaluator of your own does this only when it has a [`list`](#list-the-edges-of-an-agent).
 
 <Warning>
 A subject `*` row grants every token the token check accepts. Use it only when tokens are restricted to their board: static tokens that all name `boards`, or `jwtTokens` without a fallback `audience`, so each token's `aud` must name the board. Otherwise every token the issuer signs for any board gets the row. Pass the check as `standalonePolicy`'s `tokens` option: the policy then warns at load when a `*` row meets tokens that are not board-restricted. Without `tokens` it warns that it cannot tell. The policy looks at this once for each config. A list you replace later is watched by [`liveTokens`](#replace-the-list-while-the-host-runs) itself.
@@ -153,11 +154,30 @@ The optional `limits` member overrides the defaults of the [threat model, sectio
 - `storedBytesPerSender` is the most one agent may have stored on a board, with the same allowance for small finishing writes. Past it only that agent is refused, with `limit` `stored_bytes_per_sender`; the others go on. Expiries, cascades and moves, which the board writes itself, count toward no agent. The expiry of a lapsed lease takes about 1.4 times the bytes of a short claim, so two agents that keep letting leases lapse can fill a board at the default share. The default is a quarter of the default `storedBytes`, and it does not follow a changed one: lower both, or one agent can still fill the board. The board never prunes what it stores, so an agent that has used its share needs a higher limit.
 - `leaseMsMax` caps `lease_ms` on claims and heartbeats. `null` keeps the spec's one hour.
 - Cascades drain `cascadeBatch` at a time at the `cascades` rate, so client writes interleave between batches. A write that queues cascades runs the first batch itself, and the board runs no second one before other clients get a turn.
-- `readsPerAgent` limits `inbox`, `ready`, `get_card`, `ack` and the A2A card reads together, per agent. `wakeConnections` limits open wake streams per agent; a stream over the limit closes with 1013.
+- `readsPerAgent` limits `inbox`, `ready`, `get_card`, `whoami`, `ack` and the A2A card reads together, per agent. `wakeConnections` limits open wake streams per agent; a stream over the limit closes with 1013.
 
 A refusal is `rate_limited` with `retry_after_ms` and `limit`, the name of the limit that refused.
 
 The policy runs inside the write transaction. It must stay synchronous and do no I/O. To plug in another evaluator (Cedar or OpenFGA, say), write an `AccessEvaluator` and wrap it with `edgePolicy(evaluate)`.
+
+### List the edges of an agent
+
+[`whoami`](/reference/tools#whoami) shows an agent its own edges. `configEvaluator`, and so `standalonePolicy` and `livePolicy`, can list them. For an evaluator of your own, give the function a `list`:
+
+```ts
+import { edgePolicy, type AccessEvaluator, type AccessRequest } from "@caravanserai/standalone";
+
+const evaluate: AccessEvaluator = Object.assign(
+  (request: AccessRequest) => ({ decision: mine.allows(request) }),
+  { list: (agent: string) => ({ edges: mine.edgesOf(agent), complete: true }) },
+);
+const edge = edgePolicy(evaluate);
+```
+
+- Each edge is `{ action, resource }`, written as in a config row. Return no edge that the function would refuse, and only edges of `agent`.
+- Say `complete: true` only when the agent has no other edge. Return `undefined` when you cannot list them. The agent then sees no edges and `complete: false`, as it does without a `list`.
+- `list` must be synchronous, like the check itself. If it throws, or returns anything else, `whoami` fails with a host error. Sends do not call it.
+- An `edge` function that you put in a policy yourself can have a `list` in the same way. A new `edge` does not take over the `list` of the one it replaces.
 
 ### Replace the policy while the host runs
 

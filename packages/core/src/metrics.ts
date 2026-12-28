@@ -246,11 +246,11 @@ export type WriteOutcome = (typeof WRITE_OUTCOMES)[number];
 export const ERROR_CODES: readonly string[] = error.properties.error.enum;
 
 /**
- * The nine tool names of spec section 11, the `tool` label's set. The same
+ * The ten tool names of spec section 11, the `tool` label's set. The same
  * list as TOOL_NAMES in tools.ts (a test holds them equal); kept here so
  * this module imports nothing of the host's.
  */
-export const TOOL_LABELS = ["send", "inbox", "ack", "ready", "get_card", "claim", "heartbeat", "transition", "link"] as const;
+export const TOOL_LABELS = ["send", "inbox", "ack", "ready", "get_card", "claim", "heartbeat", "transition", "link", "whoami"] as const;
 
 /** An MCP tool call's terminal status, as Reliquary-TC labels it: `ok`, `denied` or `error`. */
 export const TOOL_STATUSES = ["ok", "denied", "error"] as const;

@@ -36,6 +36,8 @@
 //   24    cases/cards.ts          details.retry. That every refusal has one is
 //         checked on each call (schemas.ts). Each code and exception:
 //         packages/core/test/mcp.test.ts, crates/daemon/src/federation/mcp.rs
+//   25    cases/identity.ts       whoami. A `*`, a policy that cannot list its
+//         edges and a list too long for an answer: crates/core/tests/cards.rs
 //
 // Beyond section 16: cases/a2a.ts, the outward A2A projection (section 13).
 //

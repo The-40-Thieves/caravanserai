@@ -1,4 +1,4 @@
-// The MCP tool surface: the nine tools over Streamable HTTP on a real
+// The MCP tool surface: the ten tools over Streamable HTTP on a real
 // BoardHost, driven by the SDK's own client (which also checks every result
 // against the tool's outputSchema). Each result is checked against the spec's
 // full schemas too. Needs the release wasm build.
@@ -90,7 +90,7 @@ describe.skipIf(!present)("MCP tools over HTTP", () => {
     };
   }
 
-  test("lists exactly the nine tools, each schema standing alone", async () => {
+  test("lists exactly the ten tools, each schema standing alone", async () => {
     const c = new Client({ name: "test", version: "1" });
     await c.connect(new StreamableHTTPClientTransport(url, { requestInit: { headers: { Authorization: "Bearer tok-alice" } } }));
     const { tools } = await c.listTools();
@@ -99,8 +99,8 @@ describe.skipIf(!present)("MCP tools over HTTP", () => {
       expect(JSON.stringify(t.inputSchema)).not.toContain("$ref");
       expect(JSON.stringify(t.outputSchema)).not.toContain("$ref");
       expect(t.inputSchema.type).toBe("object");
-      // Only these three change nothing; a client may run them without asking.
-      expect(t.annotations?.readOnlyHint).toBe(["inbox", "ready", "get_card"].includes(t.name));
+      // Only these four change nothing; a client may run them without asking.
+      expect(t.annotations?.readOnlyHint).toBe(["inbox", "ready", "get_card", "whoami"].includes(t.name));
     }
     await c.close();
   });
@@ -210,6 +210,16 @@ describe.skipIf(!present)("MCP tools over HTTP", () => {
     await bob.close();
   });
 
+  test("whoami: the agent, its inbox position, and that this policy cannot list its edges", async () => {
+    const bob = await client("tok-bob");
+    const who = await bob.call("whoami", { board });
+    expect(who).toMatchObject({ error: false, out: { agent: "bob", board, edges: [], complete: false } });
+    expect(who.out.inbox.cursor).toBeGreaterThanOrEqual(0);
+    // No argument names another agent.
+    expect(await bob.call("whoami", { board, agent: "alice" })).toMatchObject({ error: true, out: { error: "bad_request", details: { path: "agent" } } });
+    await bob.close();
+  });
+
   test("bad inputs: bad_request for calls that never become an envelope, bad_envelope for ones that do", async () => {
     const alice = await client("tok-alice");
     expect(await alice.call("inbox", { board, limit: 0 })).toMatchObject({ error: true, out: { error: "bad_request", details: { path: "limit" } } });
@@ -281,7 +291,7 @@ describe("MCP handler", () => {
     const errors: unknown[] = [];
     const fail = async () => ({ host_error: "disk full at /srv/boards/x.sqlite" });
     const handle = mcpHandler({
-      host: { send: fail, inbox: fail, ack: fail, ready: fail, getCard: fail },
+      host: { send: fail, inbox: fail, ack: fail, ready: fail, getCard: fail, whoami: fail },
       authenticate: () => "alice",
       onError: (e, during) => errors.push([String(e), during]),
     });
@@ -309,6 +319,7 @@ describe("tool layer", () => {
       ack: async () => ({ ok: {} }),
       ready: async () => ({ ok: {} }),
       getCard: async () => ({ ok: {} }),
+      whoami: async () => ({ ok: {} }),
     };
     return { host, sent };
   }
@@ -357,6 +368,7 @@ describe("tool layer", () => {
       ack: async () => ({}),
       ready: async () => ({}),
       getCard: async () => ({}),
+      whoami: async () => ({}),
     };
     await expect(callTool(host, "a", "inbox", { board: "B" })).rejects.toThrow("disk full");
     await expect(callTool(host, "a", "claim", { board: "B", message_id: "m", card_id: "C", generation: 1 })).rejects.toThrow("disk full");
@@ -423,7 +435,7 @@ describe("tool layer", () => {
   });
 
   test("tool definitions match the spec's tool list", () => {
-    expect(TOOL_DEFINITIONS.map((t) => t.name)).toEqual(["send", "inbox", "ack", "ready", "get_card", "claim", "heartbeat", "transition", "link"]);
+    expect(TOOL_DEFINITIONS.map((t) => t.name)).toEqual(["send", "inbox", "ack", "ready", "get_card", "claim", "heartbeat", "transition", "link", "whoami"]);
   });
 
   // Claude Code before 2.1.296 cuts server instructions and tool descriptions at 2,048 characters each.
@@ -450,7 +462,7 @@ describe("tool layer", () => {
   // Every session of every agent pays for these bytes. The limit leaves little
   // room on purpose: raising it is a decision, for the change that needs it.
   test("the tool list stays under its size limit", () => {
-    expect(Buffer.byteLength(JSON.stringify(TOOL_DEFINITIONS))).toBeLessThan(31_500);
+    expect(Buffer.byteLength(JSON.stringify(TOOL_DEFINITIONS))).toBeLessThan(33_500);
   });
 
   test("every tool's outputSchema takes every refusal, one with a code or a member it does not know too", () => {

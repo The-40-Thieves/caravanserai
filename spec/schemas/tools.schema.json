@@ -708,6 +708,76 @@
     },
     "link_output": {
       "$ref": "receipt.schema.json"
+    },
+    "whoami_input": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "board"
+      ],
+      "properties": {
+        "board": {
+          "$ref": "common.schema.json#/$defs/board_id",
+          "description": "The board's ID. The server's instructions give it when this endpoint serves one board."
+        }
+      }
+    },
+    "whoami_output": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "agent",
+        "board",
+        "inbox",
+        "edges",
+        "complete"
+      ],
+      "properties": {
+        "agent": {
+          "$ref": "common.schema.json#/$defs/agent_id"
+        },
+        "board": {
+          "$ref": "common.schema.json#/$defs/board_id"
+        },
+        "inbox": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "cursor",
+            "waiting"
+          ],
+          "properties": {
+            "cursor": {
+              "$ref": "common.schema.json#/$defs/counter"
+            },
+            "waiting": {
+              "$ref": "common.schema.json#/$defs/counter"
+            }
+          }
+        },
+        "edges": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "action",
+              "resource"
+            ],
+            "properties": {
+              "action": {
+                "type": "string"
+              },
+              "resource": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "complete": {
+          "type": "boolean"
+        }
+      }
     }
   }
 }

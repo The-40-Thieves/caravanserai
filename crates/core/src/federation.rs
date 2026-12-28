@@ -60,7 +60,7 @@ pub enum FrameType {
     /// The home's receipt or error for a forward.
     Result,
     /// A tool call that is not an envelope: `inbox`, `ack`, `ready`,
-    /// `get_card`, `home`, or a tool that a later version adds.
+    /// `get_card`, `whoami`, `home`, or a tool that a later version adds.
     Query,
     /// The reply to a query.
     Answer,
@@ -98,6 +98,7 @@ pub enum QueryTool {
     Ack,
     Ready,
     GetCard,
+    Whoami,
     Home,
 }
 
@@ -108,6 +109,7 @@ impl QueryTool {
             QueryTool::Ack => "ack",
             QueryTool::Ready => "ready",
             QueryTool::GetCard => "get_card",
+            QueryTool::Whoami => "whoami",
             QueryTool::Home => "home",
         }
     }
@@ -119,6 +121,7 @@ impl QueryTool {
             "ack" => QueryTool::Ack,
             "ready" => QueryTool::Ready,
             "get_card" => QueryTool::GetCard,
+            "whoami" => QueryTool::Whoami,
             "home" => QueryTool::Home,
             _ => return None,
         })
@@ -777,6 +780,24 @@ fn is_output(tool: QueryTool, result: &Value) -> bool {
                 })
         }
         QueryTool::GetCard => is_card(result),
+        QueryTool::Whoami => {
+            has_members(result, &["agent", "board", "complete", "edges", "inbox"])
+                && get_str(result, "agent").is_some_and(is_agent_id)
+                && get_str(result, "board").is_some_and(is_board_id)
+                && matches!(get(result, "complete"), Some(Value::Bool(_)))
+                && every("edges", |e| {
+                    has_members(e, &["action", "resource"])
+                        && matches!(
+                            (get_str(e, "action"), get_str(e, "resource")),
+                            (Some(action), Some(resource)) if read::is_edge(action, resource)
+                        )
+                })
+                && get(result, "inbox").is_some_and(|i| {
+                    has_members(i, &["cursor", "waiting"])
+                        && at_least(i, "cursor", 0)
+                        && at_least(i, "waiting", 0)
+                })
+        }
         QueryTool::Home => false,
     }
 }
@@ -898,9 +919,9 @@ fn only(args: &Value, allowed: &[&str]) -> Result<()> {
 
 impl<S: Signer> Board<S> {
     /// Run a `query` that names an agent (section 12.5): `inbox`, `ack`,
-    /// `ready` or `get_card` for `agent`, asked by machine `machine`. Peer policy runs
-    /// first, so only a machine it allows learns that this version does not
-    /// have `tool`. Returns what the tool returns (section 11), the `result` of
+    /// `ready`, `get_card` or `whoami` for `agent`, asked by machine
+    /// `machine`. Peer policy runs first, so only a machine it allows learns
+    /// that this version does not have `tool`. Returns what the tool returns (section 11), the `result` of
     /// the `answer`. An `inbox` stops early so the `answer` frame stays
     /// within the federation limit, and still returns one item when one
     /// waits. `ack` writes, so run it inside one host transaction.
@@ -952,6 +973,10 @@ impl<S: Signer> Board<S> {
                 let id = get_str(args, "card_id")
                     .ok_or_else(|| bad_request("card_id", "card_id must be a string"))?;
                 self.get_card(host, agent, id)?.to_value()
+            }
+            QueryTool::Whoami => {
+                only(args, &[])?;
+                Ok(self.whoami(host, agent)?.to_value())
             }
             QueryTool::Ack => {
                 only(args, &["epoch", "through"])?;

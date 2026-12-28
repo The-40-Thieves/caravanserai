@@ -1,4 +1,4 @@
-// The MCP server for one request: the nine tools over a ToolHost, with the
+// The MCP server for one request: the ten tools over a ToolHost, with the
 // agent taken from the request's authInfo. No Workers imports, so it runs
 // (and is tested) anywhere.
 
@@ -6,7 +6,7 @@ import { callTool, HostFailure, serverInstructions, TOOL_DEFINITIONS, type ToolH
 import { McpServer, type AuthInfo, type ListToolsResult } from "@modelcontextprotocol/server";
 
 /**
- * An SDK v2 MCP server with the nine tools, registered as raw handlers so
+ * An SDK v2 MCP server with the ten tools, registered as raw handlers so
  * their JSON Schemas are the spec's own. The agent comes from the request's
  * authInfo, which the Worker filled in from the verified token, and so does
  * the board its instructions name.

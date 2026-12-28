@@ -1,12 +1,13 @@
-//! Reads: `inbox`, `ack`, `ready` and `get_card` (spec/v1.md sections 9.2 and
-//! 11), and `cards`, the card view behind the outward A2A projection
+//! Reads: `inbox`, `ack`, `ready`, `get_card` and `whoami` (spec/v1.md
+//! sections 9.2 and 11), and `cards`, the card view behind the outward A2A projection
 //! (section 13).
 
 use crate::card::Card;
-use crate::envelope::{BOARD, STATES, is_agent_id, is_id};
+use crate::envelope::{BOARD, Kind, STATES, is_agent_id, is_id};
 use crate::json::{canonical, n, obj, parse_stored, s};
 use crate::schema::meta;
-use crate::{Board, Host, HostError, Refusal, Result, Signer, Sql};
+use crate::write::waiting;
+use crate::{Board, EdgeList, Host, HostError, Refusal, Result, Signer, Sql};
 use caravanserai_jcs::Value;
 
 /// `inbox` stops once the items' canonical envelopes total this many bytes,
@@ -16,7 +17,8 @@ pub const INBOX_BYTES: usize = 1_048_576;
 /// The most canonical bytes a `get_card` answer takes. Its title and body
 /// came in one envelope, so only prerequisites that `card.link` added can
 /// pass it: the list is cut there. The same on every path, and small enough
-/// for a federation `answer` frame (section 12.5).
+/// for a federation `answer` frame (section 12.5). A `whoami` answer keeps to
+/// it too.
 pub const CARD_BYTES: usize = crate::federation::QUERY_INBOX_BYTES;
 
 /// More prerequisites than [`CARD_BYTES`] can hold, so `get_card` reads no
@@ -134,22 +136,81 @@ impl FullCard {
             .iter()
             .map(|(p, f)| obj([("card", s(p)), ("on_failure", s(f))]))
             .collect();
-        // Each edge with its comma; the first one has none.
-        let sizes: Vec<usize> = edges.iter().map(|e| canonical(e).len() + 1).collect();
-        let bare = canonical(&value(Vec::new(), false)?).len();
-        if bare + sizes.iter().sum::<usize>() <= CARD_BYTES + 1 {
+        if fit_list(&value(Vec::new(), false)?, &edges) == edges.len() {
             return value(edges, false);
         }
-        let mut bytes = canonical(&value(Vec::new(), true)?).len();
-        let fit = sizes
-            .iter()
-            .take_while(|size| {
-                bytes += **size;
-                bytes <= CARD_BYTES + 1
-            })
-            .count();
+        let fit = fit_list(&value(Vec::new(), true)?, &edges);
         value(edges.into_iter().take(fit).collect(), true)
     }
+}
+
+/// How many of the first `items` fit in an answer of [`CARD_BYTES`] canonical
+/// bytes. `bare` is the answer with an empty list in their place.
+fn fit_list(bare: &Value, items: &[Value]) -> usize {
+    let mut bytes = canonical(bare).len();
+    items
+        .iter()
+        .take_while(|item| {
+            // Each item with its comma; the first one has none.
+            bytes += canonical(item).len() + 1;
+            bytes <= CARD_BYTES + 1
+        })
+        .count()
+}
+
+/// What the board knows of one agent, as `whoami` returns it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Whoami {
+    pub agent: String,
+    pub board: String,
+    /// The agent's inbox cursor, and how many deliveries are after it.
+    pub cursor: i64,
+    pub waiting: i64,
+    /// The agent's edges, each once, by `action` and then `resource` as UTF-8
+    /// bytes.
+    pub policy: EdgeList,
+}
+
+impl Whoami {
+    /// The wire form, at most [`CARD_BYTES`]: `complete` is false when the
+    /// policy may have more edges, or when the list was cut to fit.
+    pub fn to_value(&self) -> Value {
+        let value = |edges: Vec<Value>, complete: bool| {
+            obj([
+                ("agent", s(&self.agent)),
+                ("board", s(&self.board)),
+                (
+                    "inbox",
+                    Some(obj([
+                        ("cursor", n(self.cursor)),
+                        ("waiting", n(self.waiting)),
+                    ])),
+                ),
+                ("edges", Some(Value::Array(edges))),
+                ("complete", Some(Value::Bool(complete))),
+            ])
+        };
+        let mut edges: Vec<Value> = self
+            .policy
+            .edges
+            .iter()
+            .map(|e| obj([("action", s(&e.action)), ("resource", s(&e.resource))]))
+            .collect();
+        let complete = self.policy.complete;
+        if fit_list(&value(Vec::new(), complete), &edges) == edges.len() {
+            return value(edges, complete);
+        }
+        edges.truncate(fit_list(&value(Vec::new(), false), &edges));
+        value(edges, false)
+    }
+}
+
+/// Whether an edge has the form the policy gives it (see [`crate::Edge`]).
+pub(crate) fn is_edge(action: &str, resource: &str) -> bool {
+    let action = action.strip_prefix("send:").is_some_and(|a| {
+        a == "*" || a == "card.notify" || Kind::parse(a).is_some_and(|k| !k.is_board())
+    });
+    action && (resource == "*" || resource == BOARD || is_agent_id(resource))
 }
 
 /// One card as `cards` shows it to one agent. A passed lease is shown as
@@ -588,6 +649,29 @@ impl<S: Signer> Board<S> {
         Ok(FullCard {
             prerequisites: Card::first_prerequisites(host, id, CARD_PREREQUISITES)?,
             card,
+        })
+    }
+
+    /// What the board knows of `agent`: its place in its inbox and its own
+    /// policy edges. Writes nothing. An edge that has not the form of one is
+    /// a broken policy, so the call fails: a wrong list is worse than none.
+    pub fn whoami(&self, host: &mut dyn Host, agent: &str) -> Result<Whoami> {
+        self.not_moved(host)?;
+        check_agent(agent)?;
+        let cursor = cursor(host, agent)?;
+        let waiting = waiting(host, agent)?;
+        let mut policy = host.edges(agent)?;
+        if !policy.edges.iter().all(|e| is_edge(&e.action, &e.resource)) {
+            return Err(HostError("host sent a malformed edge list".to_owned()).into());
+        }
+        policy.edges.sort_unstable();
+        policy.edges.dedup();
+        Ok(Whoami {
+            agent: agent.to_owned(),
+            board: self.id.clone(),
+            cursor,
+            waiting,
+            policy,
         })
     }
 

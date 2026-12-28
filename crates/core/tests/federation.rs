@@ -1,6 +1,6 @@
 //! Federation (spec/v1.md section 12.5): frames and their receiver checks
 //! (section 16 item 18), peer policy on `forward` (item 19) and `query`
-//! frames for `inbox`, `ack`, `ready` and `get_card` (item 22).
+//! frames for `inbox`, `ack`, `ready`, `get_card` and `whoami` (item 22).
 
 mod common;
 
@@ -9,7 +9,9 @@ use caravanserai_core::federation::{
     QueryTool, Seen, check_frame, check_time, frame, ulid_ms, verify_reply,
 };
 use caravanserai_core::jcs::Value;
-use caravanserai_core::{Board, Ed25519Signer, Error, ReadyCard, Refusal, obj, ready_value};
+use caravanserai_core::{
+    Board, Ed25519Signer, Edge, EdgeList, Error, ReadyCard, Refusal, obj, ready_value,
+};
 use common::*;
 
 const A: &str = "alice";
@@ -244,8 +246,35 @@ fn a_query_checks_peer_policy_and_its_arguments() {
     )
     .unwrap_err();
     assert_eq!(q.code, "unauthenticated");
+    for args in [r#"{"agent":"alice"}"#, r#"{"limit":1}"#, "[]"] {
+        let q = query(&mut f, m.key_id(), B, QueryTool::Whoami, args).unwrap_err();
+        assert_eq!(q.code, "bad_request", "{args}");
+    }
     let q = query(&mut f, m.key_id(), B, QueryTool::Home, "{}").unwrap_err();
     assert_eq!(q.code, "bad_request");
+}
+
+#[test]
+fn whoami_crosses_as_a_query_and_its_largest_answer_fits_a_frame() {
+    let mut f = messaging();
+    let (home, asker) = (machine(1), machine(2));
+    f.host.peer_allow(asker.key_id(), B);
+    f.host.listed = Some(EdgeList {
+        edges: (0..10_000)
+            .map(|i| Edge {
+                action: "send:message".into(),
+                resource: format!("a{i:0>4}"),
+            })
+            .collect(),
+        complete: true,
+    });
+    let got = query(&mut f, asker.key_id(), B, QueryTool::Whoami, "{}").unwrap();
+    assert_eq!(text(get(&got, &["agent"])), B);
+    assert_eq!(get(&got, &["complete"]), &Value::Bool(false));
+    let answer = answer_frame(&home, asker.key_id(), got);
+    assert!(answer.len() <= MAX_FRAME_BYTES, "{} bytes", answer.len());
+    let answer = check_frame(answer.as_bytes(), asker.key_id(), T0).unwrap();
+    verify_reply(&answer, &f.key(), Some(QueryTool::Whoami)).unwrap();
 }
 
 /// `moved`, then peer policy, then the tool: a machine that speaks for nobody
@@ -261,13 +290,13 @@ fn a_tool_the_home_does_not_have_is_refused_after_moved_and_peer_policy() {
     };
     // Whatever its arguments are: the tool comes first.
     for args in ["{}", r#"{"limit":"x","page":7}"#] {
-        for tool in ["whoami", "send", "home"] {
+        for tool in ["later_tool", "send", "home"] {
             let q = query_named(&mut f, m.key_id(), B, tool, args).unwrap_err();
             assert_eq!((q.code, path(&q).as_str()), ("bad_request", "tool"));
         }
         let known = query(&mut f, stranger.key_id(), B, QueryTool::Inbox, "{}").unwrap_err();
         assert_eq!(known.code, "unauthenticated");
-        let q = query_named(&mut f, stranger.key_id(), B, "whoami", args).unwrap_err();
+        let q = query_named(&mut f, stranger.key_id(), B, "later_tool", args).unwrap_err();
         assert_eq!(q, known);
     }
 
@@ -275,7 +304,7 @@ fn a_tool_the_home_does_not_have_is_refused_after_moved_and_peer_policy() {
     let board = &f.board;
     tx(&mut f.host, |h| board.move_to(h, &new, None)).unwrap();
     for machine in [&m, &stranger] {
-        let q = query_named(&mut f, machine.key_id(), B, "whoami", "{}").unwrap_err();
+        let q = query_named(&mut f, machine.key_id(), B, "later_tool", "{}").unwrap_err();
         assert_eq!(q.code, "moved");
     }
 }
@@ -668,7 +697,7 @@ fn checked_query(body: &str) -> Result<federation::Frame, Dropped> {
 #[test]
 fn a_query_for_a_tool_of_a_later_version_does_not_drop_the_frame() {
     let longest = "a".repeat(64);
-    for tool in ["whoami", "list_cards", "x", "2", "_", &longest] {
+    for tool in ["later_tool", "x", "2", "_", &longest] {
         let body = format!(r#"{{"tool":"{tool}","agent":"bob","args":{{"role":"owner"}}}}"#);
         let got = checked_query(&body).unwrap_or_else(|e| panic!("{tool}: {e}"));
         assert_eq!(got.tool(), None, "{tool}");
@@ -1069,8 +1098,10 @@ fn an_answer_has_the_shape_of_the_tool_that_was_asked() {
         r#"{"card_id":"T1"}"#,
     )
     .unwrap();
+    let whoami = query(&mut f, asker.key_id(), B, QueryTool::Whoami, "{}").unwrap();
     let real = [
         (QueryTool::GetCard, card),
+        (QueryTool::Whoami, whoami),
         (QueryTool::Inbox, inbox),
         (QueryTool::Ack, ack),
         (QueryTool::Ready, ready),
@@ -1154,6 +1185,44 @@ fn a_ready_answer_stays_within_the_federation_limit() {
     let answer = answer_frame(&home, asker.key_id(), ready);
     assert!(answer.len() <= MAX_FRAME_BYTES, "{} bytes", answer.len());
     check_frame(answer.as_bytes(), asker.key_id(), T0).unwrap();
+}
+
+#[test]
+fn a_whoami_answer_has_every_member_and_no_other() {
+    let f = messaging();
+    let (home, asker) = (machine(1), machine(2));
+    let key = f.key();
+    let check = |result: &str| {
+        let text = answer_frame(&home, asker.key_id(), parse(result));
+        let frame = check_frame(text.as_bytes(), asker.key_id(), T0).unwrap();
+        verify_reply(&frame, &key, Some(QueryTool::Whoami))
+    };
+    let full = r#"{"agent":"bob","board":"01JF3Q2Z8X5V7W9Y0A1B2C3D4E","inbox":{"cursor":1,"waiting":2},"edges":[{"action":"send:message","resource":"alice"}],"complete":true}"#;
+    check(full).unwrap();
+    for (from, to) in [
+        (r#","complete":true"#, ""),
+        (r#""complete":true"#, r#""complete":true,"peer":"bob""#),
+        (r#""complete":true"#, r#""complete":1"#),
+        (r#""agent":"bob","#, ""),
+        (r#""agent":"bob""#, r#""agent":"@board""#),
+        ("01JF3Q2Z8X5V7W9Y0A1B2C3D4E", "here"),
+        (r#""cursor":1"#, r#""cursor":-1"#),
+        (r#","waiting":2"#, ""),
+        (r#""waiting":2"#, r#""waiting":2,"epoch":"e""#),
+        (r#"[{"action":"send:message","resource":"alice"}]"#, "{}"),
+        (
+            r#""resource":"alice""#,
+            r#""resource":"alice","subject":"bob""#,
+        ),
+        (r#","resource":"alice""#, ""),
+        ("send:message", "message"),
+        ("send:message", "send:card.expire"),
+        (r#""resource":"alice""#, r#""resource":"a b""#),
+    ] {
+        let bad = full.replace(from, to);
+        assert_ne!(bad, full, "{from}");
+        assert_eq!(check(&bad).unwrap_err().check, 8, "{bad}");
+    }
 }
 
 #[test]

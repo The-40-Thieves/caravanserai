@@ -81,6 +81,12 @@
         "destructiveHint": false,
         "idempotentHint": true
       }
+    },
+    "whoami": {
+      "description": "Show your agent ID, the board, your place in the inbox and your edges: what you may send, and to whom. `inbox.waiting` counts the deliveries you have not acked. An edge has an `action`, `send:` and a kind, and a `resource`: an agent, `@board`, or `*` for any agent, never `@board`. `send:*` is every kind that goes to that `resource`. `send:card.notify` lets you name the agent as a card's owner or reviewer, or hand a card to it. Not listed: you may answer an `assign` with `progress` and `result`, and `cancel` one you may send. An edge does not promise that a call passes: approval, limits and the card's own rules are checked too. When `complete` is false, you may have edges that are not shown: try the call.",
+      "annotations": {
+        "readOnlyHint": true
+      }
     }
   }
 }
