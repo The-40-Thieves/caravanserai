@@ -36,11 +36,15 @@ pub fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
-/// Make the token file `path` as its owner should: on Unix with mode 0600.
+/// Make the token file `path` as its owner should: on Unix with mode 0600
+/// from the start.
 pub fn write_token(path: &Path, token: &str) {
-    std::fs::write(path, token).unwrap();
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
     #[cfg(unix)]
-    set_mode(path, 0o600);
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path).unwrap();
+    std::io::Write::write_all(&mut file, token.as_bytes()).unwrap();
 }
 
 /// Give the file `path` the mode `mode`.

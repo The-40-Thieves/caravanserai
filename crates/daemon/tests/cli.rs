@@ -166,10 +166,6 @@ async fn a_claim_follows_a_move_another_process_stored_first() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_claim_with_a_token_file_open_to_others_says_how_to_close_it() {
-    // Root's own files are used, with a warning.
-    if nix::unistd::geteuid().is_root() {
-        return;
-    }
     // Nobody listens there: the claim fails before it would matter.
     let nowhere = "http://127.0.0.1:9".to_owned();
     let dir = setup("cli-open-token", &[(B, "a.example", &nowhere)]);
@@ -177,8 +173,14 @@ async fn a_claim_with_a_token_file_open_to_others_says_how_to_close_it() {
     std::fs::write(&token, "made-up-token").unwrap();
     common::set_mode(&token, 0o644);
     let (ok, out, e) = daemon(&dir, &CLAIM).await;
-    assert!(!ok && e.contains("(mode 644)"), "{e}");
-    assert!(e.contains("chmod 600 "), "{e}");
+    // Root's own files are used, with a warning.
+    let said = if nix::unistd::geteuid().is_root() {
+        "every user of this machine can open this token file"
+    } else {
+        "(mode 644)"
+    };
+    assert!(!ok && e.contains(said), "{e}");
+    assert!(e.contains("chmod 600"), "{e}");
     assert!(!(out + &e).contains("made-up-token"), "{e}");
 }
 
