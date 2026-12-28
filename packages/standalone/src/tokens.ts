@@ -731,8 +731,10 @@ export function jwtTokens(options: JwtTokensOptions): TokenCheck {
       clockTolerance: options.clockTolerance,
     };
     let payload: JWTPayload | undefined;
+    /** The key that verified it. */
+    let signer: Parameters<typeof jwtVerify>[1] | undefined;
     try {
-      ({ payload } = await jwtVerify(token, keys, verify));
+      ({ payload, key: signer } = await jwtVerify(token, keys, verify));
     } catch (e) {
       if (!(e instanceof errors.JOSEError)) throw e;
       if (e.code === errors.JWKSMultipleMatchingKeys.code) {
@@ -741,6 +743,7 @@ export function jwtTokens(options: JwtTokensOptions): TokenCheck {
         for await (const key of e as unknown as AsyncIterable<CryptoKey>) {
           try {
             ({ payload } = await jwtVerify(token, key, verify));
+            signer = key;
             break;
           } catch (inner) {
             if (!(inner instanceof errors.JOSEError && TOKEN_ERRORS.has(inner.code))) throw inner;
@@ -760,8 +763,19 @@ export function jwtTokens(options: JwtTokensOptions): TokenCheck {
     if (revocations === undefined) return answer;
     // Asked last: a bad token is refused also while the list is down, and only a good one can make a host fetch it.
     const jwt: RevocableJwt = { agent, jwt_sha256: await hashSigned(token), ...(typeof payload.iat === "number" && { iat: payload.iat }) };
+    const said = revocations(jwt, answer);
     // Nothing waits between a live list's answer and this one: a list replaced meanwhile decides.
-    return revocations(jwt, answer);
+    if (!(said instanceof Promise)) return said;
+    const left = await said;
+    if (left === undefined) return undefined;
+    // A function can take seconds, and the JWT may have expired meanwhile. With the same key, so nothing is fetched again.
+    try {
+      await jwtVerify(token, signer!, verify);
+    } catch (e) {
+      if (e instanceof errors.JOSEError && TOKEN_ERRORS.has(e.code)) return undefined;
+      throw e;
+    }
+    return left;
   }, { restricted: () => restricted });
 }
 

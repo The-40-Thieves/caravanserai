@@ -317,7 +317,7 @@ bun -e 'console.log(Date.now())'
 **A rule for one JWT** has the hash of the token without its signature: the text before the last dot. Do not hash the whole token. Its holder can write the signature in other ways that are valid too, and the hash would no longer match. Compute it with `hashJwt(token)`, or from a file that holds the token and nothing else, no `Bearer ` and no quotes:
 
 ```bash
-JWT=$(cat token.jwt); printf '%s' "${JWT%.*}" | sha256sum
+JWT=$(cat token.jwt) && printf '%s' "${JWT%.*}" | sha256sum
 ```
 
 Then make a call with the token, and check that it gets 401.
@@ -341,7 +341,7 @@ revoked.replace(readRevoked());
 
 `loadRevocations` refuses what [`loadTokens`](#static-tokens) refuses: text that is not JSON, a member name that appears twice, and any member other than those above. Its errors never quote the file. Rules may repeat; for one agent the latest time counts.
 
-Delete a rule for one JWT once that token has expired, and a rule for an agent once every token issued before its time has. If you set `clockTolerance`, wait that much longer. If you delete a rule sooner, its tokens are good again.
+Delete a rule for one JWT once that token has expired, and a rule for an agent once every token has that was issued before its time or has no `iat`. If you set `clockTolerance`, wait that much longer. If you delete a rule sooner, its tokens are good again.
 
 The list is for JWTs only. To revoke a static token, take it off [its list](#replace-the-list-while-the-host-runs).
 

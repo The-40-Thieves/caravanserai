@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, setSystemTime, spyOn, test } from "bun:test";
 import { base64url, exportJWK, generateKeyPair, type JSONWebKeySet, type JWTPayload, SignJWT, UnsecuredJWT } from "jose";
 import {
   authenticate,
@@ -788,6 +788,37 @@ describe("jwtTokens with a revocation list", () => {
     expect(asked).toBe(3);
     // A plain list, without a promise, is as good.
     expect(await using(() => [])(token, RES_A)).toMatchObject({ agent: "alice" });
+  });
+
+  test("a JWT that expires while a function gets the list is refused, with the same leeway as before", async () => {
+    const second = await generateKeyPair("ES256");
+    const both: JSONWebKeySet = { keys: [{ ...(await exportJWK(second.publicKey)), kid: "k2", alg: "ES256" }, ...jwks.keys] };
+    let fetches = 0;
+    using remote = Bun.serve({ port: 0, fetch: () => (fetches++, Response.json(jwks)) });
+    const now = Date.now();
+    const exp = Math.floor(now / 1000) + 30;
+    const token = await sign({}, { exp });
+    const noKid = await new SignJWT({ iss: ISSUER, sub: "alice", aud: RES_A }).setProtectedHeader({ alg: "ES256" }).setExpirationTime(exp).sign(priv);
+    /** What the check says when the list comes `seconds` after the question. */
+    const after = async (seconds: number, jwt: string, more: Partial<JwtTokensOptions> = {}) => {
+      try {
+        setSystemTime(now);
+        return await using(async () => (setSystemTime(now + seconds * 1000), []), more)(jwt, RES_A);
+      } finally {
+        setSystemTime();
+      }
+    };
+    const alice = { agent: "alice", expiresAt: exp };
+    expect(await after(4, token)).toEqual(alice);
+    expect(await after(60, token)).toBeUndefined();
+    for (const clockTolerance of [120, "2 minutes"]) expect(await after(60, token, { clockTolerance })).toEqual(alice);
+    expect(await after(60, token, { clockTolerance: 5 })).toBeUndefined();
+    // One without a key ID, which more than one key could have signed.
+    expect(await after(4, noKid, { jwks: both })).toEqual(alice);
+    expect(await after(60, noKid, { jwks: both })).toBeUndefined();
+    // The keys are not fetched again for it.
+    expect(await after(4, token, { jwks: remote.url })).toEqual(alice);
+    expect(fetches).toBe(1);
   });
 
   test("a list that fails lets nobody in", async () => {
