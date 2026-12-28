@@ -2,16 +2,20 @@
 // board the MCP tools, the home record, the wake stream and the A2A
 // projection, on one port.
 
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { a2aHandler } from "@caravanserai/core/a2a";
 import { homeHandler } from "@caravanserai/core/home";
 import type { BoardHost } from "@caravanserai/core/host";
 import { MAX_BODY_BYTES, mcpHandler } from "@caravanserai/core/mcp";
 import { type WakeData, wakeHandler } from "@caravanserai/core/wake";
-import { authenticate, standalonePolicy, staticTokens } from "@caravanserai/standalone";
+import { authenticate, livePolicy, liveTokens, loadConfig, loadTokens } from "@caravanserai/standalone";
 import { isHomeAt, locatorOf, originOf } from "./address";
 import { openHost, readPlaces } from "./boards";
+import { removeInForce, writeInForce } from "./in-force";
+import { type Watched, watchFiles } from "./live";
 import { CliError, commandLine, errorCode, reason } from "./output";
-import type { Setup } from "./setup";
+import { loadBytes, type Setup } from "./setup";
 
 /** How long the requests that run have to finish when the server stops, and then how long the last answers have to get out. */
 const DRAIN_MS = 2_000;
@@ -89,17 +93,48 @@ export async function signRecords(host: BoardHost, url: string): Promise<void> {
   }
 }
 
+/** How long until a failure that lasts is said again. */
+const AGAIN_MS = 60_000;
+
+/**
+ * What to do after each look: say in `boards` what is in force, when that is
+ * new or a command has removed the file to ask. While a read of the policy is
+ * under way, what the file says of the policy may stay: a command believes
+ * only a file that was written after it removed the one before. A failure is
+ * over at the next look when a program was only reading the file, so it is
+ * logged from the second in a row on.
+ */
+function sayInForce(boards: string, log: (line: string) => void): (inForce: readonly (Uint8Array | undefined)[]) => void {
+  let said: readonly (Uint8Array | undefined)[] = [];
+  let failures = 0;
+  let logged = -Infinity;
+  return ([tokens, policy]) => {
+    if (tokens === said[0] && (policy === undefined || policy === said[1]) && existsSync(join(boards, "in-force.json"))) return;
+    try {
+      writeInForce(boards, tokens!, policy);
+      said = [tokens, policy];
+      failures = 0;
+      logged = -Infinity;
+    } catch (e) {
+      if (++failures < 2 || performance.now() - logged < AGAIN_MS) return;
+      logged = performance.now();
+      log(`${join(boards, "in-force.json")} cannot be written (${errorCode(e) ?? reason(e)}), so the commands cannot tell what is in force`);
+    }
+  };
+}
+
 /** Start the server. Throws, with nothing left running, when it cannot serve the setup. */
 export async function startServer(options: ServerOptions): Promise<Running> {
   const { paths, config, hostname, log } = options;
   const { url } = options.settings;
   if (url === undefined) checkNoAddress(options);
-  const tokens = staticTokens(options.tokens);
+  const tokens = liveTokens(options.tokens, { warn: log });
+  const policy = livePolicy(config, { tokens: tokens.check, warn: log });
   const locator = url === undefined ? undefined : (board: string) => locatorOf(url, board);
   const host = await openHost({
     dir: paths.boards,
     wasm: options.wasm,
-    policy: () => standalonePolicy(config, { tokens, warn: log }),
+    policy: policy.policy,
     onError: (e, { board, during }) => log(`board ${board}: ${during} failed: ${reason(e)}`),
     warn: log,
     ...(locator && { locator }),
@@ -115,7 +150,7 @@ export async function startServer(options: ServerOptions): Promise<Running> {
 
     // A static token is checked against the board in the resource's path. The
     // host in it is not looked at, so a board with no address has one too.
-    const check = (token: string, board: string) => authenticate(tokens, locatorOf(url ?? "https://localhost", board))(token);
+    const check = (token: string, board: string) => authenticate(tokens.check, locatorOf(url ?? "https://localhost", board))(token);
     const failed = (what: string) => (e: unknown, during?: string) => log(`${what}: ${during ?? "request"} failed: ${reason(e)}`);
     const home = homeHandler(host, { onError: (e, board) => failed(`home record of board ${board}`)(e) });
     const wake = wakeHandler({ host, authenticate: check, onError: failed("wake stream") });
@@ -173,6 +208,43 @@ export async function startServer(options: ServerOptions): Promise<Running> {
       }
     }
 
+    // The list first, so that neither a mistake in the policy nor a read of it
+    // that never ends holds up a revocation, and no request is judged by an old
+    // list and a new policy when a look has seen both.
+    const files: Watched[] = [
+      {
+        path: paths.tokens,
+        bytes: options.bytes.tokens,
+        take(bytes) {
+          const { value } = loadBytes(paths.tokens, bytes, (text) => {
+            const list = loadTokens(text);
+            tokens.replace(list);
+            return list;
+          });
+          const what = value.length === 0 ? ". It has no token, so nobody can connect" : `, with ${value.length} ${value.length === 1 ? "token" : "tokens"}`;
+          return `${paths.tokens}: the version just read is in force${what}`;
+        },
+        kept: "The version before it stays in force, so a token you took out of the file still works",
+      },
+      {
+        path: paths.policy,
+        bytes: options.bytes.policy,
+        take(bytes) {
+          loadBytes(paths.policy, bytes, (text) => policy.replace(loadConfig(text)));
+          return `${paths.policy}: the version just read is in force`;
+        },
+        kept: "The version before it stays in force, so a row you took out of the file still counts",
+      },
+      {
+        // Never taken, only told: the first address a board signs is permanent. The next start checks the text.
+        path: paths.settings,
+        bytes: options.bytes.settings,
+        take: () => `${paths.settings} has changed. A running server keeps the address it started with. The first address a board is signed for is permanent, so be sure of it before you restart the server`,
+        kept: "This server keeps the address it started with",
+      },
+    ];
+    const looks = watchFiles({ files, log, after: sayInForce(paths.boards, log) });
+
     return {
       origin: `http://${hostname.includes(":") ? `[${hostname}]` : hostname}:${server.port}`,
       boards: host.boards(),
@@ -185,6 +257,10 @@ export async function startServer(options: ServerOptions): Promise<Running> {
         let over = false;
         void late.then(() => (over = true));
         while (running.size > 0 && !over) await Promise.race([Promise.allSettled(running), late]);
+        // While the host still has the boards, so that this never removes what
+        // the next server says. This does not wait for a read that hangs.
+        await looks.stop();
+        removeInForce(paths.boards);
         await host.close();
         await Promise.race([drained, Bun.sleep(DRAIN_MS)]);
         await server.stop(true);

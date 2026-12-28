@@ -3,7 +3,8 @@
 import { type EdgeRule, hashToken, type StandaloneConfig, type StaticToken } from "@caravanserai/standalone";
 import { type Command, usage } from "../args";
 import { readPlaces } from "../boards";
-import { addEdges, changeTokens, editing, serverNote, serverState } from "../edit";
+import { addEdges, changeTokens, editing, unconfirmedNote, undoneNote } from "../edit";
+import { askServer, outcomeOf } from "../in-force";
 import { CliError, commandLine, result, say } from "../output";
 import { readPolicy, readTokens, type SetupPaths } from "../setup";
 import { idOf, isThere, newToken, removeToken, tokenFile, writeToken } from "../token-file";
@@ -69,7 +70,7 @@ that it owns, and approve or send back one that it reviews. It can read the
 title and body of every card it may claim. If it has a shell or write tools,
 let only agents you run create cards or send it an assign.
 
-A server that is running has to be restarted.`,
+A server that is running takes the change by itself, within about a second.`,
   options: {
     cards: { value: "claim,create", help: 'What it may do with cards: claim, create, both with a comma between, or none. Default: "claim" for an agent that board.json does not name yet' },
     "assign-from": { value: "agents", help: "The agents that may send it an assign, with commas between" },
@@ -96,7 +97,7 @@ A server that is running has to be restarted.`,
     const end = endOf(options["expires-in"], agentAdd);
     const paths = setupGiven(positionals[1]);
 
-    await editing(paths, async () => {
+    const { sha256, server, rows } = await editing(paths, async () => {
       // All that can be refused is refused before the first write.
       const policy = readPolicy(paths);
       const tokens = readTokens(paths);
@@ -120,7 +121,7 @@ A server that is running has to be restarted.`,
         ...to.map((resource) => ({ subject: agent, action: "send:assign", resource })),
       ];
       const rows = wanted.filter((row, i) => !edges.some(same(row)) && wanted.findIndex(same(row)) === i);
-      const file = tokenFile(agent, options["token-file"]);
+      const file = tokenFile(agent, options["token-file"], paths.boards);
       if (isThere(file)) {
         throw new CliError(`${file.name} already exists, and is left as it is. A second token of an agent needs a file of its own: say where with --token-file. If the token in this one is of no use any more, remove the file`);
       }
@@ -138,11 +139,12 @@ A server that is running has to be restarted.`,
       } catch (e) {
         removeToken(file);
         if (added && e instanceof CliError) {
-          const count = working.length > 0 ? `${agent} has a token that works, so they count for that one from the next start of a server. Take them out if they should not` : `${agent} can do nothing with them until it has a token`;
+          const count = working.length > 0 ? `${agent} has a token that works, so they count for that one already. Take them out if they should not` : `${agent} can do nothing with them until it has a token`;
           throw new CliError([...e.lines, `the new rows are in board.json already. ${count}`]);
         }
         throw e;
       }
+      const server = askServer(paths);
 
       result(file.path);
       const until = end.expires_at === undefined ? "" : `, until ${new Date(end.expires_at).toISOString()}`;
@@ -159,9 +161,14 @@ A server that is running has to be restarted.`,
         const known = (one: string) => one === agent || tokens.value.some((entry) => entry.agent === one) || edges.some(names(one));
         if (!agents.every(known)) say(`an agent that ${option} names has no token and no other row. Check its ID in board.json`);
       }
-      const note = serverNote(serverState(paths.boards), paths.root, "it refuses this token");
-      if (note !== undefined) say(note);
+      return { sha256, server, rows };
     });
+
+    const outcome = await outcomeOf(paths, server, (list) => list.some((entry) => entry.sha256 === sha256), rows.length === 0 ? undefined : (edges) => rows.every((row) => edges.some(same(row))));
+    if (outcome === "confirmed") say(`the server has confirmed it: ${agent} can connect now`);
+    else if (outcome === "unseen") return;
+    else if ("undone" in outcome) throw new CliError(undoneNote(outcome.undone, outcome.undone === paths.policy ? `${agent} has its token, and lacks a row that is listed above. Put it back in the file` : undefined));
+    else say(unconfirmedNote(outcome.unconfirmed, "it may refuse this token"));
   },
 };
 
@@ -175,8 +182,9 @@ export const agentListed: Command = {
 the rows of board.json name has "-" in all three. "dir" is the current directory
 by default.
 
-It shows the files. A server that is running uses them as they were when it
-started.`,
+It shows the files. A server that is running takes a change by itself, unless
+the file has a mistake: then it goes on with the version before, and its log
+says so.`,
   options: {},
   async run({ positionals }) {
     const paths = setupGiven(positionals[0]);

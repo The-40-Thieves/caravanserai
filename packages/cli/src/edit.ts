@@ -101,19 +101,17 @@ export async function editing<T>(paths: SetupPaths, task: () => Promise<T>, sign
   }
 }
 
-/**
- * What a change means for a server on the setup, or undefined when none was
- * seen. `until` is what one that runs does until it is restarted: it read its
- * files when it started.
- */
-export function serverNote(state: ServerState, root: string, until: string): string | undefined {
-  if (state === "unseen") return undefined;
-  if (state === "open") return `a server or another caravanserai command has ${root} open. A server reads its files when it starts, so restart it now: until then ${until}`;
-  return `nobody can tell whether a server is running on ${root} (${state.unknown}). If one is, restart it now: until then ${until}`;
-}
+/** What to say when no server has confirmed a change, and `why`. `until` is what a server may still do that has not taken it. */
+export const unconfirmedNote = (why: string, until: string): string =>
+  `${why}. Until it takes the change, ${until}. Its log may say why. A server of an older build reads the files only when it starts, so restart that one now. With a server of your own, do what makes it read them again`;
 
 /** What to say when no server was seen after a token was taken away. */
-export const unseenNote = (root: string): string => `no server was seen on ${root}. One in WSL, in a container or on another machine may not show here: if there is one, restart it`;
+export const unseenNote = (root: string): string =>
+  `no server was seen on ${root}. One in WSL, in a container or on another machine may not show here. It takes the change by itself, and its log says so. If it is of an older build, restart it`;
+
+/** What to say when `file` no longer has a change that was made a moment ago, and what to do once the person has looked at it. */
+export const undoneNote = (file: string, then = "Look at the file, then run this again"): string =>
+  `${file} was changed again since, and no longer says what this command wrote. An editor that saves an old copy does that. ${then}`;
 
 /** Make `dir` and each directory above it that is missing, for its owner only whatever the umask. Puts each one it makes in `made`, the innermost first, also when a later one fails. */
 export function makeDirs(dir: string, made: string[]): void {
@@ -141,16 +139,32 @@ export function syncDir(dir: string): void {
   }
 }
 
-/** Rename over a file that is there. On Windows that fails while another program has it open, which is mostly over in a moment. `check` runs before each try, and stops it when it throws. */
-export function renameOver(from: string, to: string, check?: () => void): void {
+/** Rename or remove a file that is there. On Windows that fails while another program has it open, which is mostly over in a moment, so it is tried again for a second. */
+export function insist<T>(change: () => T): T {
   for (const end = performance.now() + 1_000; ; Bun.sleepSync(50)) {
     try {
-      check?.();
-      return renameSync(from, to);
+      return change();
     } catch (e) {
       const passes = process.platform === "win32" && ["EPERM", "EACCES", "EBUSY"].includes(errorCode(e) ?? "");
       if (!passes || performance.now() > end) throw e;
     }
+  }
+}
+
+/** Rename over a file that is there. `check` runs before each try, and stops it when it throws. */
+export function renameOver(from: string, to: string, check?: () => void): void {
+  insist(() => {
+    check?.();
+    renameSync(from, to);
+  });
+}
+
+/** Remove a file that was to replace another one, if it is there. One that stays holds no secret, and nothing reads it. So this never fails: that would call a change that was made a failure. */
+function drop(path: string): void {
+  try {
+    rmSync(path, { force: true });
+  } catch {
+    // It stays.
   }
 }
 
@@ -190,16 +204,12 @@ export function replaceFile(file: Read<unknown>, text: string): void {
     } catch (e) {
       // A network file system can say so of a rename that it made.
       if (readFileSync(target, "utf8") !== text) throw e;
+      // It is still there when another program wrote the same text.
+      drop(path);
     }
     syncDir(dirname(target));
   } catch (e) {
-    if (next !== undefined) {
-      try {
-        rmSync(next, { force: true });
-      } catch {
-        // It holds no secret, and nothing reads it.
-      }
-    }
+    if (next !== undefined) drop(next);
     if (e instanceof CliError) throw e;
     throw new CliError(`${file.path} cannot be replaced (${errorCode(e) ?? reason(e)}), so it is left as it is`);
   }
