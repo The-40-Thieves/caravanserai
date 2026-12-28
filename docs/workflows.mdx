@@ -878,7 +878,7 @@ The table says more about each:
 | `illegal_transition` | Look at `details.from`. A final state (`completed`, `failed`, `canceled` or `rejected`): the card is finished, so stop work on it. `working`, when you sent `completed`: the card has a reviewer, so send `input-required` with `awaiting: "review"`. `input-required`, while you wait for an answer: send `working` first. |
 | `not_holder`, or `role_denied` with `details.role` `holder` or `reviewer` on a card you held | Your lease ended, and someone else may hold the card. Stop work on it. Do not push or publish what you made for it. |
 | `role_denied` with `details.role` `owner` | Only the card's owner may do this. If you hold the card, you still do: send `failed`, or `submitted` to give it back. |
-| `not_ready` | The card is held, or waits for another. Call `ready` again, or `get_card` if the list is full. |
+| `not_ready` | The card is held, or waits for another. Call `ready` again. If the card is not in the list, see [Retries](/reference/errors#retries). |
 | `moved` | The board has a new home. Tell the operator. Once you reach the board there, you may repeat the identical call: if the first one was committed, you get its receipt. |
 | `conflict` | You used this `message_id` for another call. Use a new one if this is a new write. |
 | `invalid_reply` with `details.reason` `closed` | The assign already has its result. Do not do it or answer it again. |
