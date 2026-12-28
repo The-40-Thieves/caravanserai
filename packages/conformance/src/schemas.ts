@@ -36,6 +36,8 @@ function check(key: string, schema: () => object): Check {
  */
 export function inputCheck(list: readonly { name: string; inputSchema: object }[]): (tool: string, args: Record<string, unknown>) => void {
   const inputs = new Map(list.map((t) => [t.name, t.inputSchema]));
+  // A client that takes the other entry would check its calls against another schema.
+  if (inputs.size < list.length) throw new Error("the server's tool list has a tool twice");
   return (tool, args) => {
     let input: { properties?: Record<string, unknown> } | undefined = inputs.get(tool);
     if (input === undefined) throw new Error(`${tool}: not in the server's tool list`);

@@ -42,6 +42,11 @@ test("a call that a server took has to fit the inputSchema it advertises", () =>
   expect(() => check("link", {})).toThrow("link: not in the server's tool list");
 });
 
+test("a tool list with a tool twice does not pass", () => {
+  const claim = { name: "claim", inputSchema: { type: "object" } };
+  expect(() => inputCheck([claim, { name: "link", inputSchema: {} }, { ...claim }])).toThrow("has a tool twice");
+});
+
 test("an envelope given as text is not checked, but the rest of the call is", () => {
   const closed = (properties: object, required: string[]) => ({ type: "object", additionalProperties: false, required, properties });
   const check = inputCheck([
