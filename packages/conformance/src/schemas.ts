@@ -31,16 +31,19 @@ function check(key: string, schema: () => object): Check {
  * For a server's tool list, a check that throws unless a call fits the tool's
  * inputSchema. Some clients check a call before they send it, so a schema that
  * refuses a call the board takes keeps their agents from making it (section
- * 11). An envelope given as JSON text is an extra of these hosts, and is not
- * checked.
+ * 11). An envelope given as JSON text is an extra of these hosts: that one
+ * argument may be any text, and the rest of the call is checked.
  */
 export function inputCheck(list: readonly { name: string; inputSchema: object }[]): (tool: string, args: Record<string, unknown>) => void {
   const inputs = new Map(list.map((t) => [t.name, t.inputSchema]));
   return (tool, args) => {
-    if (typeof args.envelope === "string") return;
-    const input = inputs.get(tool);
+    let input: { properties?: Record<string, unknown> } | undefined = inputs.get(tool);
     if (input === undefined) throw new Error(`${tool}: not in the server's tool list`);
-    const { valid, errorMessage } = check(JSON.stringify(input), () => input)(args);
+    if (typeof args.envelope === "string" && input.properties?.envelope !== undefined) {
+      input = { ...input, properties: { ...input.properties, envelope: { type: "string" } } };
+    }
+    const schema = input;
+    const { valid, errorMessage } = check(JSON.stringify(schema), () => schema)(args);
     if (!valid) throw new Error(`${tool}: the tool's inputSchema refuses the call: ${errorMessage}`);
   };
 }

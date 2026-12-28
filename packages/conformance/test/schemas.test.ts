@@ -42,6 +42,19 @@ test("a call that a server took has to fit the inputSchema it advertises", () =>
   expect(() => check("link", {})).toThrow("link: not in the server's tool list");
 });
 
+test("an envelope given as text is not checked, but the rest of the call is", () => {
+  const closed = (properties: object, required: string[]) => ({ type: "object", additionalProperties: false, required, properties });
+  const check = inputCheck([
+    { name: "send", inputSchema: closed({ envelope: { type: "object" } }, ["envelope"]) },
+    { name: "claim", inputSchema: closed({ board: { type: "string" } }, ["board"]) },
+  ]);
+  check("send", { envelope: "{}" });
+  expect(() => check("send", { envelope: "{}", extra: 1 })).toThrow("send: the tool's inputSchema refuses the call");
+  expect(() => check("claim", { board: "b", envelope: "{}" })).toThrow("claim: the tool's inputSchema refuses the call");
+  expect(() => check("claim", { envelope: "{}" })).toThrow("claim: the tool's inputSchema refuses the call");
+  expect(() => check("link", { envelope: "{}" })).toThrow("link: not in the server's tool list");
+});
+
 test("a case's client fails a call whose result or arguments do not fit, whatever the server says of its output", async () => {
   // A server that says nothing about its output, and gives every call the same answer.
   let answer: object = {};
