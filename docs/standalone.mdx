@@ -7,7 +7,7 @@ The host interfaces of [spec section 14](https://github.com/The-40-Thieves/carav
 
 | Interface | Standalone default |
 | -- | -- |
-| Token check | `staticTokens` (a hashed list), `liveTokens` (one you can replace while the Bun host runs) or `jwtTokens` (any OAuth issuer) |
+| Token check | `staticTokens` (a hashed list), `liveTokens` (one you can replace while the Bun host runs) or `jwtTokens` (any OAuth issuer). `jwtTokens` can take a [revocation list](#revoke-a-jwt). |
 | Edge-kind policy | A config file of AuthZEN-shaped rows (`loadConfig`), used by `standalonePolicy` or `livePolicy` (one you can replace while the Bun host runs) |
 | Admission | `Admission` with the threat model's limits (`DEFAULT_LIMITS`, or `HOSTED_LIMITS` for hosted boards), tuned by the config's `limits` |
 | Approval gate | Allow every kind, or deny the kinds you list |
@@ -279,6 +279,7 @@ const check = jwtTokens({
 | `algorithms` | Accepted `alg` values. Default: asymmetric algorithms (RS, PS, ES, EdDSA). `none` and `HS*` are refused, even if listed. |
 | `agentClaim` | The claim holding the agent ID. Default `sub`. Any other claim logs a warning when the check is built. |
 | `clockTolerance` | Leeway for `exp` and `nbf`. |
+| `revocations` | JWTs to refuse before their `exp`: a list, the `list` of `liveRevocations`, or a function that gives a list. Leave it out for no list: `undefined` throws. See [Revoke a JWT](#revoke-a-jwt). |
 | `warn` | Where load-time warnings go. Default `console.warn`. |
 
 The check verifies the signature, `iss`, `exp` (required) and `aud`. A bad token is refused. A JWKS that cannot be fetched is an error, so the host answers 503 rather than 401.
@@ -286,6 +287,63 @@ The check verifies the signature, `iss`, `exp` (required) and `aud`. A bad token
 <Warning>
 The agent ID decides which policy edges apply, so `agentClaim` must name a claim the issuer sets and the user cannot change. `sub` is the safe default. A claim the user controls, such as `preferred_username` or an unverified `email`, lets a user choose an agent ID and with it another agent's edges.
 </Warning>
+
+### Revoke a JWT
+
+A JWT is good until its `exp`. To refuse one sooner, give `jwtTokens` a revocation list:
+
+```json revoked.json
+[
+  { "agent": "alice", "issued_before": 1798412400000 },
+  { "jwt_sha256": "<sha256 of the JWT without its signature, 64 lowercase hex digits>" }
+]
+```
+
+A rule has one of two forms:
+
+| Rule | Refuses |
+| -- | -- |
+| `agent` and `issued_before` | Every JWT of that agent whose `iat` is before the time, in whole milliseconds since the Unix epoch. A JWT without an `iat` is refused too. The agent is the one that `agentClaim` names. |
+| `jwt_sha256` | One JWT. |
+
+**A rule for an agent** is right in most cases: you need not have the token. First stop your issuer from giving the agent new tokens, or it only has to ask for another. Then add the rule with the time of now:
+
+```bash
+bun -e 'console.log(Date.now())'
+```
+
+`iat` is the issuer's time. If its clock may be ahead of yours, add a few minutes. A new token must be issued at least a second after the time in the rule. One that was issued earlier stays refused until it expires, so let the issuer give the agent tokens again only once that time has passed.
+
+**A rule for one JWT** has the hash of the token without its signature: the text before the last dot. Do not hash the whole token. Its holder can write the signature in other ways that are valid too, and the hash would no longer match. Compute it with `hashJwt(token)`, or from a file that holds the token and nothing else, no `Bearer ` and no quotes:
+
+```bash
+JWT=$(cat token.jwt); printf '%s' "${JWT%.*}" | sha256sum
+```
+
+Then make a call with the token, and check that it gets 401.
+
+On a Bun host, use a list that you can replace:
+
+```ts
+import { jwtTokens, liveRevocations, loadRevocations } from "@caravanserai/standalone";
+
+const readRevoked = () => loadRevocations(readFileSync("revoked.json", "utf8"));
+const revoked = liveRevocations(readRevoked());
+const check = jwtTokens({ issuer, jwks, revocations: revoked.list });
+
+// Later, with a changed file:
+revoked.replace(readRevoked());
+```
+
+`replace` takes a whole list. A list with a mistake throws, and the one before stays in force. Otherwise the new list is in force when `replace` returns, and every open wake stream whose JWT it refuses has been closed with 4401. The file must exist: start with `[]`.
+
+`revocations` can also be a function that gives the list. It is asked at every check of a JWT that is otherwise good, so keep it fast. The next call follows a new list, but an open wake stream lasts until its token's `exp`. If the function throws, takes more than 5 seconds, or gives anything but a well-formed list, **every** JWT gets 503 until it works again. See [the Durable Object host](/hosts/durable-object#tokens) for an example.
+
+`loadRevocations` refuses what [`loadTokens`](#static-tokens) refuses: text that is not JSON, a member name that appears twice, and any member other than those above. Its errors never quote the file. Rules may repeat; for one agent the latest time counts.
+
+Delete a rule for one JWT once that token has expired, and a rule for an agent once every token issued before its time has. If you set `clockTolerance`, wait that much longer. If you delete a rule sooner, its tokens are good again.
+
+The list is for JWTs only. To revoke a static token, take it off [its list](#replace-the-list-while-the-host-runs).
 
 ## Wiring the check into a host
 
@@ -313,7 +371,7 @@ const either: TokenCheck = async (token, resource) => (await statics(token, reso
 
 Pass `resource` on, or the inner checks cannot tell which board the token is for. `either` goes wherever a check goes: `authenticate(either, resourceUrl(board))`, or `resourceValidator(either)`.
 
-`standing` is how the Bun host learns that a token was revoked. `liveTokens` sets it. `standing.current()` gives what the check says of the token now, or `undefined`, and `standing.onChange(listener)` tells of each change. It knows the token by its hash, so the host keeps no token to check an open stream again. A check of your own can set it too, to have its wake streams closed with 4401. Give it the same `expiresAt` as the answer it goes with, if there is one. A check that wraps `liveTokens` can answer with an earlier `expiresAt` of its own: the stream then ends at that time, whatever a new list says. A check that does not set it works as before.
+`standing` is how the Bun host learns that a token was revoked. `liveTokens` sets it, and so does `jwtTokens` with a [revocation list](#revoke-a-jwt), unless that list is a function. `standing.current()` gives what the check says of the token now, or `undefined`, and `standing.onChange(listener)` tells of each change. It knows the token by its hash, so the host keeps no token to check an open stream again. A check of your own can set it too, to have its wake streams closed with 4401. Give it the same `expiresAt` as the answer it goes with, if there is one. A check that wraps `liveTokens` can answer with an earlier `expiresAt` of its own: the stream then ends at that time, whatever a new list says. A check that does not set it works as before.
 
 A check may also answer with the agent ID alone, as a string. The host then takes the token to have no expiry, no board restriction and no standing: its wake streams stay open after the token expires or is revoked, and an endpoint that serves every board accepts it for all of them. The standalone policy cannot tell whether a check it did not build is board-restricted, so it warns about subject `*` rows.
 

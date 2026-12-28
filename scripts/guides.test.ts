@@ -5,12 +5,13 @@
 // program must work a board. Those two need the release wasm build. The connect
 // page's client configs must parse, none may hold a token, and the one that
 // starts a local command must reach a board. The command line page must show
-// commands, options and files that the command takes.
+// commands, options and files that the command takes, and the standalone page a
+// revocation list that loads.
 
 import { BoardHost } from "@caravanserai/core/host";
 import { mcpHandler } from "@caravanserai/core/mcp";
 import { callTool } from "@caravanserai/core/tools";
-import { hashToken, loadConfig, loadTokens, standalonePolicy } from "@caravanserai/standalone";
+import { hashToken, loadConfig, loadRevocations, loadTokens, standalonePolicy } from "@caravanserai/standalone";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { afterEach, describe, expect, test } from "bun:test";
@@ -98,6 +99,15 @@ describe("the command line page", () => {
     const guide = /Save it as `board\.json`:\n *```json\n([\s\S]*?)^ *```$/m.exec(read("docs/hosts/bun.mdx"))![1]!;
     expect(loadConfig(guide)).toEqual(STARTER_POLICY);
   });
+});
+
+test("the revocation list on the standalone page loads, with a rule of each kind", () => {
+  const page = readFileSync(join(ROOT, "docs/standalone.mdx"), "utf8").replaceAll("\r\n", "\n");
+  const list = /^```json revoked\.json\n([\s\S]*?)^```$/m.exec(page)![1]!;
+  expect(loadRevocations(list.replace(/<[^>]+>/, "0".repeat(64)))).toEqual([
+    { agent: "alice", issued_before: expect.any(Number) },
+    { jwt_sha256: "0".repeat(64) },
+  ]);
 });
 
 /** The stdio command, as the connect page names it. */

@@ -1,14 +1,19 @@
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
-import { exportJWK, generateKeyPair, type JSONWebKeySet, type JWTPayload, SignJWT, UnsecuredJWT } from "jose";
+import { base64url, exportJWK, generateKeyPair, type JSONWebKeySet, type JWTPayload, SignJWT, UnsecuredJWT } from "jose";
 import {
   authenticate,
   boardRestricted,
+  hashJwt,
   hashToken,
   isAgentId,
+  type JwtTokensOptions,
   jwtTokens,
+  liveRevocations,
+  loadRevocations,
   loadTokens,
   parseTokens,
   resourceValidator,
+  type Revocation,
   type StaticToken,
   staticTokens,
   type TokenCheck,
@@ -84,6 +89,13 @@ const thrown = (f: () => unknown): Error => {
   }
   throw new Error("did not throw");
 };
+
+/** Everything an error can carry to a log. */
+function said(e: unknown): string {
+  if (!(e instanceof Error)) return String(e);
+  const own = Reflect.ownKeys(e).map((k) => `${String(k)}: ${said((e as unknown as Record<PropertyKey, unknown>)[k])}`);
+  return [String(e), e.name, e.message, e.stack, said(e.cause ?? ""), ...own].join("\n");
+}
 
 describe("a strict token list", () => {
   /** Every way in: a list built in code or by JSON.parse, and a file's text. */
@@ -333,13 +345,6 @@ describe("a refused token list says nothing that is in it", () => {
   const AGENT = "agent-name-9b2e";
   const ok = `"agent":"${AGENT}","sha256":"${H1}"`;
 
-  /** Everything an error can carry to a log. */
-  function said(e: unknown): string {
-    if (!(e instanceof Error)) return String(e);
-    const own = Reflect.ownKeys(e).map((k) => `${String(k)}: ${said((e as unknown as Record<PropertyKey, unknown>)[k])}`);
-    return [String(e), e.name, e.message, e.stack, said(e.cause ?? ""), ...own].join("\n");
-  }
-
   const refused: [string, () => unknown][] = [];
   const lists: Record<string, string> = {
     "the whole list": `"${SECRET}"`,
@@ -400,10 +405,10 @@ beforeAll(async () => {
   otherPriv = (await generateKeyPair("ES256")).privateKey;
 });
 
-async function sign(claims: JWTPayload, opts: { key?: CryptoKey; kid?: string; exp?: string | number | null } = {}): Promise<string> {
-  const jwt = new SignJWT({ iss: ISSUER, sub: "alice", aud: RES_A, ...claims })
-    .setProtectedHeader({ alg: "ES256", kid: opts.kid ?? "k1" })
-    .setIssuedAt();
+/** `iat` is now unless given, and `null` leaves it out. */
+async function sign(claims: JWTPayload, opts: { key?: CryptoKey; kid?: string; exp?: string | number | null; iat?: number | null } = {}): Promise<string> {
+  const jwt = new SignJWT({ iss: ISSUER, sub: "alice", aud: RES_A, ...claims }).setProtectedHeader({ alg: "ES256", kid: opts.kid ?? "k1" });
+  if (opts.iat !== null) jwt.setIssuedAt(opts.iat);
   if (opts.exp !== null) jwt.setExpirationTime(opts.exp ?? "5m");
   return jwt.sign(opts.key ?? priv);
 }
@@ -519,6 +524,345 @@ describe("jwtTokens", () => {
     expect(warnings[0]).toContain('agentClaim is "preferred_username", not "sub"');
     expect(warnings[0]).toContain("the user cannot change");
     expect(() => jwtTokens({ issuer: ISSUER, jwks, agentClaim: "" })).toThrow("agentClaim");
+  });
+});
+
+/** The same ES256 token with its signature written in the other ways that verify too. */
+function otherForms(token: string): string[] {
+  const dot = token.lastIndexOf(".") + 1;
+  const [signed, sig] = [token.slice(0, dot), token.slice(dot)];
+  // The last character holds 2 bits of the signature and 4 that decoders drop.
+  const abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  const last = abc[abc.indexOf(sig.at(-1)!) ^ 1]!;
+  // (r, n - s) is as good a signature as (r, s).
+  const n = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n;
+  const bytes = Buffer.from(sig, "base64url");
+  const s = BigInt(`0x${bytes.subarray(32).toString("hex")}`);
+  const flipped = Buffer.concat([bytes.subarray(0, 32), Buffer.from((n - s).toString(16).padStart(64, "0"), "hex")]);
+  return [signed + sig.slice(0, -1) + last, `${token}==`, signed + base64url.encode(flipped)];
+}
+
+describe("hashJwt", () => {
+  test("is the SHA-256 of the text before the last dot", async () => {
+    const token = await sign({});
+    const signed = token.slice(0, token.lastIndexOf("."));
+    expect(await hashJwt(token)).toBe(await hashToken(signed));
+    expect(await hashJwt(token)).not.toBe(await hashToken(token));
+  });
+
+  test("is the same for every form of the signature that verifies", async () => {
+    const token = await sign({});
+    const check = jwtTokens({ issuer: ISSUER, jwks });
+    for (const form of otherForms(token)) {
+      expect(form).not.toBe(token);
+      expect(await check(form, RES_A)).toMatchObject({ agent: "alice" });
+      expect(await hashJwt(form)).toBe(await hashJwt(token));
+    }
+  });
+
+  test("rejects text that is no JWT, and does not quote it", async () => {
+    // The last ones are a token as a header or a JSON file has it: hashed so, it would match nothing.
+    const bad = ["", "FAKEaa", "FAKEaa.bb", "FAKEaa.bb.cc.dd", ".FAKEbb.cc", "FAKEaa..cc", "FAKEaa.bb.", " FAKEaa.bb.cc", "Bearer FAKEaa.bb.cc", '"FAKEaa.bb.cc"', undefined, 7];
+    for (const text of bad) {
+      const e = await hashJwt(text as string).then(() => undefined, (e: unknown) => e);
+      expect([text, e]).toEqual([text, new TypeError("hashJwt: not a JWT of three parts joined by dots")]);
+      expect(said(e)).not.toContain("FAKE");
+    }
+    // A line break at the end is what a file adds. It is in no part that is hashed.
+    expect(await hashJwt("aa.bb.cc\n")).toBe(await hashJwt("aa.bb.cc"));
+  });
+});
+
+describe("a strict revocation list", () => {
+  const AT = 1_798_412_400_000;
+  /** Every way in: a file's text, and a list built in code or by JSON.parse. */
+  const ways: [string, (text: string) => unknown][] = [
+    ["loadRevocations", (text) => loadRevocations(text)],
+    ["liveRevocations", (text) => liveRevocations(JSON.parse(text))],
+    ["jwtTokens", (text) => jwtTokens({ issuer: ISSUER, jwks, revocations: JSON.parse(text) })],
+  ];
+  const MEMBERS = "must have either jwt_sha256, or agent and issued_before, and no other member";
+
+  for (const [name, read] of ways) {
+    test(`${name} takes both kinds of rule, an empty list, and rules that repeat`, () => {
+      const [jwt, agent] = [`{"jwt_sha256":"${H1}"}`, `{"agent":"alice","issued_before":${AT}}`];
+      for (const text of ["[]", `[${jwt}]`, `[${agent}]`, `[${agent},${jwt},${agent},${jwt},{"agent":"alice","issued_before":${AT + 1}}]`]) {
+        expect(() => read(text)).not.toThrow();
+      }
+    });
+
+    test(`${name} refuses an entry with any other set of members`, () => {
+      const bad = [
+        "{}",
+        `{"sha256":"${H1}"}`,
+        `{"jwt_sha256":"${H1}","agent":"alice"}`,
+        `{"jwt_sha256":"${H1}","agent":"alice","issued_before":${AT}}`,
+        '{"agent":"alice"}',
+        `{"issued_before":${AT}}`,
+        `{"agent":"alice","iat":${AT}}`,
+        `{"agent":"alice","issued_before":${AT},"issuer":"x"}`,
+        ...["expires_at", "exp", "comment", "__proto__", "constructor", "JWT_SHA256", ""].flatMap((m) => [
+          `{"jwt_sha256":"${H1}",${JSON.stringify(m)}:1}`,
+          `{"agent":"alice","issued_before":${AT},${JSON.stringify(m)}:1}`,
+          `{"agent":"alice",${JSON.stringify(m)}:${AT}}`,
+        ]),
+      ];
+      for (const entry of bad) expect(() => read(`[{"jwt_sha256":"${H2}"},${entry}]`)).toThrow(new TypeError(`revocation 1: ${MEMBERS}`));
+    });
+
+    test(`${name} refuses a bad member`, () => {
+      const bad: [string, string][] = [
+        ...[`"${"A".repeat(64)}"`, `"${H1.slice(1)}"`, `"${H1}\\n"`, `["${H1}"]`, "null", "7"].map(
+          (hash): [string, string] => [`{"jwt_sha256":${hash}}`, "jwt_sha256 must be 64 lowercase hex digits"],
+        ),
+        ...['"@board"', '"*"', '"al ice"', '""', "7", "null", '["alice"]'].map(
+          (agent): [string, string] => [`{"agent":${agent},"issued_before":${AT}}`, "agent is not an agent_id"],
+        ),
+        // Seconds, a fraction, microseconds, and what is no number.
+        ...["1798412400", "0", "-1798412400000", "1798412400000.5", "1798412400000000", "null", "true", '"1798412400000"', '"2026-12-31"', "[1798412400000]"].map(
+          (at): [string, string] => [`{"agent":"alice","issued_before":${at}}`, "issued_before must be whole milliseconds since the Unix epoch"],
+        ),
+      ];
+      for (const [entry, reason] of bad) {
+        expect(() => read(`[{"jwt_sha256":"${H2}"},${entry}]`)).toThrow(new TypeError(`revocation 1: ${reason}`));
+      }
+    });
+
+    test(`${name} refuses an entry that is no object`, () => {
+      for (const bad of ["null", `[{"jwt_sha256":"${H1}"}]`, "[]", '"x"', "7", "true"]) {
+        expect(() => read(`[{"jwt_sha256":"${H2}"},${bad}]`)).toThrow(new TypeError("revocation 1: must be an object"));
+      }
+    });
+  }
+
+  test("a list that is no array is refused", () => {
+    for (const text of ["null", "{}", `{"jwt_sha256":"${H1}"}`, '"x"', "7", "true"]) {
+      const message = new TypeError("revocation list: must be an array");
+      expect(() => loadRevocations(text)).toThrow(message);
+      expect(() => liveRevocations(JSON.parse(text))).toThrow(message);
+      expect(() => liveRevocations([]).replace(JSON.parse(text))).toThrow(message);
+    }
+  });
+
+  test("a list built in code is held to the same rules", () => {
+    const refuse = (list: unknown, message: string) => {
+      expect(() => liveRevocations(list as Revocation[])).toThrow(new TypeError(message));
+      expect(() => jwtTokens({ issuer: ISSUER, jwks, revocations: list as Revocation[] })).toThrow(new TypeError(message));
+    };
+    const entry = { jwt_sha256: H1 };
+    const holes: unknown[] = [entry];
+    holes.length = 2;
+    refuse(holes, "revocation 1: must be an object");
+    class Entry {
+      jwt_sha256 = H1;
+    }
+    refuse([new Entry()], "revocation 0: must be an object");
+    refuse([Object.assign(Object.create({ agent: "alice" }), entry)], "revocation 0: must be an object");
+    refuse([() => entry], "revocation 0: must be an object");
+    refuse([{ ...entry, [Symbol("agent")]: "alice" }], `revocation 0: ${MEMBERS}`);
+    refuse([Object.defineProperty({ ...entry }, "agent", { value: "alice", enumerable: false })], `revocation 0: ${MEMBERS}`);
+    refuse([{ ...entry, agent: undefined }], `revocation 0: ${MEMBERS}`);
+    expect(() => liveRevocations([Object.assign(Object.create(null), entry)])).not.toThrow();
+  });
+
+  test("a list from a file's text comes back as it is", () => {
+    const list: Revocation[] = [{ agent: "alice", issued_before: AT }, { jwt_sha256: H1 }, { agent: "alice", issued_before: AT }];
+    const text = JSON.stringify(list, null, 2);
+    expect(loadRevocations(text)).toEqual(list);
+    expect(loadRevocations(text.replaceAll("\n", "\r\n"))).toEqual(list);
+  });
+
+  test("text that does not parse gives the reason and the line", () => {
+    const entry = `{ "agent": "alice", "issued_before": ${AT} }`;
+    const texts: [string, string][] = [
+      ["", "not valid JSON, line 1"],
+      [`[\n  ${entry},\n]`, "not valid JSON, line 3"],
+      [`[\n  // a comment\n  ${entry}\n]`, "not valid JSON, line 2"],
+      [`[\n{ "agent": "a",\n  "issued_before": 1,\n  "agent": "b" }]`, "a member name appears twice in one object, line 4"],
+      [`[{ "agent": "a",\n  "issued_before": ${AT},\n  "issued_befor\\u0065": ${AT} }]`, "a member name appears twice in one object, line 3"],
+      ["[\n1e999]", "a number is too large, line 2"],
+      ["\n" + "[".repeat(33), "arrays and objects are nested too deep, line 2"],
+    ];
+    for (const [text, reason] of texts) expect(() => loadRevocations(text)).toThrow(new SyntaxError(`revocation list: ${reason}`));
+  });
+
+  test("a refused list says nothing that is in it", () => {
+    // A person may have pasted the token itself, in any place.
+    const SECRET = "FAKE-raw-token-5f0c";
+    const lists = [
+      `"${SECRET}"`,
+      `{"${SECRET}":"${SECRET}"}`,
+      `["${SECRET}"]`,
+      `[{"${SECRET}":1}]`,
+      `[{"jwt_sha256":"${SECRET}"}]`,
+      `[{"jwt_sha256":"${H1}","token":"${SECRET}"}]`,
+      `[{"agent":"${SECRET} ","issued_before":${AT}}]`,
+      `[{"agent":"${SECRET}","issued_before":"${SECRET}"}]`,
+    ];
+    const texts = [SECRET, `[{"agent":${SECRET}}]`, `["${SECRET}" x]`, `[,"${SECRET}"]`, `[{"agent":"${SECRET}`, `[{"${SECRET}":1,"${SECRET}":2}]`];
+    const refused = [...lists.flatMap((text) => [() => loadRevocations(text), () => liveRevocations(JSON.parse(text))]), ...texts.map((text) => () => loadRevocations(text))];
+    for (const f of refused) {
+      const e = thrown(f);
+      expect(e.message).toStartWith("revocation");
+      expect(e.cause).toBeUndefined();
+      for (const secret of [SECRET, "5f0c", H1]) expect(said(e)).not.toContain(secret);
+    }
+  });
+
+  test("the list is a copy: changing it afterwards changes nothing", async () => {
+    const token = await sign({});
+    const rule = { jwt_sha256: await hashJwt(token) };
+    const list: Revocation[] = [rule];
+    const checks = [jwtTokens({ issuer: ISSUER, jwks, revocations: list }), jwtTokens({ issuer: ISSUER, jwks, revocations: liveRevocations(list).list })];
+    rule.jwt_sha256 = H1;
+    list.pop();
+    for (const check of checks) expect(await check(token, RES_A)).toBeUndefined();
+  });
+});
+
+describe("jwtTokens with a revocation list", () => {
+  const S = Math.floor(Date.now() / 1000) - 60;
+  const using = (revocations: NonNullable<JwtTokensOptions["revocations"]>, more: Partial<JwtTokensOptions> = {}) =>
+    jwtTokens({ issuer: ISSUER, jwks, revocations, ...more });
+
+  test("a listed JWT is refused in every form of its signature, and the agent's others are not", async () => {
+    const [token, other] = [await sign({ jti: "a" }), await sign({ jti: "b" })];
+    const check = using([{ jwt_sha256: await hashJwt(token) }]);
+    for (const form of [token, ...otherForms(token)]) expect(await check(form, RES_A)).toBeUndefined();
+    expect(await check(other, RES_A)).toMatchObject({ agent: "alice" });
+  });
+
+  test("an agent's JWTs issued before the time are refused; later ones and other agents' are not", async () => {
+    const token = await sign({}, { iat: S });
+    const before = (issued_before: number) => using([{ agent: "alice", issued_before }]);
+    expect(await before(S * 1000)(token, RES_A)).toMatchObject({ agent: "alice" });
+    expect(await before(S * 1000 + 1)(token, RES_A)).toBeUndefined();
+    expect(await before(S * 1000 + 1)(await sign({}, { iat: S + 1 }), RES_A)).toMatchObject({ agent: "alice" });
+    expect(await before(S * 1000 + 1)(await sign({ sub: "bob" }, { iat: S }), RES_A)).toMatchObject({ agent: "bob" });
+    // An `iat` with a fraction counts as milliseconds.
+    const half = await sign({}, { iat: S + 0.5 });
+    expect(await before(S * 1000 + 500)(half, RES_A)).toMatchObject({ agent: "alice" });
+    expect(await before(S * 1000 + 501)(half, RES_A)).toBeUndefined();
+  });
+
+  test("of two rules for one agent the later time counts, whatever their order", async () => {
+    const rules = [{ agent: "alice", issued_before: (S - 100) * 1000 }, { agent: "alice", issued_before: (S + 1) * 1000 }];
+    const token = await sign({}, { iat: S });
+    expect(await using(rules)(token, RES_A)).toBeUndefined();
+    expect(await using([...rules].reverse())(token, RES_A)).toBeUndefined();
+  });
+
+  test("a JWT without iat is refused once its agent has a rule", async () => {
+    const token = await sign({}, { iat: null });
+    expect(await using([{ agent: "alice", issued_before: 1_000_000_000_000 }])(token, RES_A)).toBeUndefined();
+    expect(await using([{ agent: "bob", issued_before: 1_000_000_000_000 }])(token, RES_A)).toMatchObject({ agent: "alice" });
+  });
+
+  test("clockTolerance gives a revoked token nothing", async () => {
+    const check = using([{ agent: "alice", issued_before: (S + 1) * 1000 }], { clockTolerance: 120 });
+    expect(await check(await sign({}, { iat: S }), RES_A)).toBeUndefined();
+  });
+
+  test("the agent rule reads the agentClaim", async () => {
+    const token = await sign({ sub: "alice", agent: "builder-1" }, { iat: S });
+    const rule = (agent: string) => using([{ agent, issued_before: (S + 1) * 1000 }], { agentClaim: "agent", warn: () => {} });
+    expect(await rule("alice")(token, RES_A)).toMatchObject({ agent: "builder-1" });
+    expect(await rule("builder-1")(token, RES_A)).toBeUndefined();
+  });
+
+  test("a function is asked at each check, and only for a JWT that is otherwise good", async () => {
+    let asked = 0;
+    let list: Revocation[] = [];
+    const check = using(async () => (asked++, list));
+    const token = await sign({});
+    const past = Math.floor(Date.now() / 1000) - 60;
+    const bad = ["", "not.a.jwt", await sign({}, { key: otherPriv }), await sign({ aud: RES_B }), await sign({}, { exp: past }), await sign({ sub: "@board" })];
+    for (const b of bad) expect(await check(b, RES_A)).toBeUndefined();
+    expect(asked).toBe(0);
+    // Its streams cannot be told of a change, so it gives no standing.
+    expect(Object.keys((await check(token, RES_A)) as object)).toEqual(["agent", "expiresAt"]);
+    list = [{ jwt_sha256: await hashJwt(token) }];
+    expect(await check(token, RES_A)).toBeUndefined();
+    list = [];
+    expect(await check(token, RES_A)).toMatchObject({ agent: "alice" });
+    expect(asked).toBe(3);
+    // A plain list, without a promise, is as good.
+    expect(await using(() => [])(token, RES_A)).toMatchObject({ agent: "alice" });
+  });
+
+  test("a list that fails lets nobody in", async () => {
+    const good = await sign({});
+    const answers: [string, () => unknown][] = [
+      ["throws", () => { throw new Error("store down"); }],
+      ["rejects", async () => { throw new Error("store down"); }],
+      ...[undefined, null, "[]", {}, [{ jwt_sha256: H1 }, { jwt_sha256: H1, agent: "alice" }]].map((v): [string, () => unknown] => [Bun.inspect(v), async () => v]),
+    ];
+    for (const [what, answer] of answers) {
+      const check = using(answer as () => Revocation[]);
+      for (const ask of [() => check(good, RES_A), () => authenticate(check, RES_A)(good), () => resourceValidator(check)(RES_A, good)]) {
+        const outcome = await Promise.resolve(ask()).then(() => "let in or refused", () => "rejected");
+        expect([what, outcome]).toEqual([what, "rejected"]);
+      }
+      // The client's own fault is still told as such.
+      expect(await check(await sign({}, { key: otherPriv }), RES_A)).toBeUndefined();
+    }
+  });
+
+  test("a function that does not settle in 5 seconds rejects, and what it does later is ignored", async () => {
+    const token = await sign({});
+    const unhandled: unknown[] = [];
+    const onUnhandled = (e: unknown) => void unhandled.push(e);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const late = [Promise.withResolvers<Revocation[]>(), Promise.withResolvers<Revocation[]>(), Promise.withResolvers<Revocation[]>()];
+      const start = performance.now();
+      const asked = late.map(({ promise }) => using(() => promise)(token, RES_A).then(() => "answered", (e: Error) => e.message));
+      const limit = "jwtTokens: the revocations function gave no list within 5 seconds";
+      expect(await Promise.all(asked)).toEqual([limit, limit, limit]);
+      expect(performance.now() - start).toBeGreaterThan(4_900);
+      // One answers late, one fails late, one never does.
+      late[0]!.resolve([]);
+      late[1]!.reject(new Error("store down"));
+      await Bun.sleep(20);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  }, 20_000);
+
+  test("a function that has answered leaves no timer behind", async () => {
+    const [set, clear] = [spyOn(globalThis, "setTimeout"), spyOn(globalThis, "clearTimeout")];
+    try {
+      const token = await sign({});
+      await using(() => [])(token, RES_A);
+      await expect(using(async () => { throw new Error("store down"); })(token, RES_A)).rejects.toThrow("store down");
+      const timers = set.mock.results.filter((_, i) => set.mock.calls[i]![1] === 5_000).map((r) => r.value);
+      expect(timers).toHaveLength(2);
+      for (const timer of timers) expect(clear).toHaveBeenCalledWith(timer);
+    } finally {
+      set.mockRestore();
+      clear.mockRestore();
+    }
+  });
+
+  test("a revocations option of another type throws when the check is built", () => {
+    const message = new TypeError("revocations must be a list, the list of liveRevocations, or a function that gives a list");
+    const live = liveRevocations([]);
+    // The last ones are the likely slips: the whole object, and a member it does not have.
+    for (const revocations of [null, "x", 7, {}, Promise.resolve([]), { revokes: () => false }, live, (live as unknown as { check: undefined }).check]) {
+      expect(() => jwtTokens({ issuer: ISSUER, jwks, revocations } as unknown as JwtTokensOptions)).toThrow(message);
+    }
+    expect(() => jwtTokens({ issuer: ISSUER, jwks })).not.toThrow();
+  });
+
+  test("without the option the answer is as before", async () => {
+    const exp = Math.floor(Date.now() / 1000) + 300;
+    expect(await jwtTokens({ issuer: ISSUER, jwks })(await sign({}, { exp }), RES_A)).toEqual({ agent: "alice", expiresAt: exp });
+  });
+
+  test("boardRestricted does not change", () => {
+    expect(boardRestricted(using([]))).toBe(true);
+    expect(boardRestricted(using([], { audience: "caravanserai" }))).toBe(false);
   });
 });
 

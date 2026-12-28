@@ -6,10 +6,11 @@
 //
 // Every check refuses a subject outside the agent_id grammar of section 2,
 // `@board` included. A refusal resolves to undefined; an error the token is
-// not to blame for (an unreachable JWKS) is thrown, so a host can fail
-// closed with a server error rather than tell the client its token is bad.
-// Tokens are never logged, and an error about a token list quotes nothing
-// from it: someone may have pasted a token where its hash belongs.
+// not to blame for (an unreachable JWKS or revocation list) is thrown, so a
+// host can fail closed with a server error rather than tell the client its
+// token is bad. Tokens are never logged, and an error about a token list or a
+// revocation list quotes nothing from it: someone may have pasted a token
+// where its hash belongs.
 
 import { parse, PlainJsonError, type Reason } from "@caravanserai/jcs";
 import { createLocalJWKSet, createRemoteJWKSet, errors, type JSONWebKeySet, type JWTPayload, type JWTVerifyGetKey, jwtVerify } from "jose";
@@ -36,7 +37,7 @@ export interface Verified {
   expiresAt?: number;
   /** The only boards the token was accepted for. Absent: every board. */
   boards?: readonly string[];
-  /** From a check whose list can be replaced (liveTokens): whether the token is still good. */
+  /** From a check whose list can be replaced (liveTokens, or jwtTokens with liveRevocations): whether the token is still good. */
   standing?: TokenStanding;
 }
 
@@ -88,6 +89,48 @@ export function boardRestricted(check: TokenCheck): boolean | undefined {
 export type Warn = (message: string) => void;
 
 const consoleWarn: Warn = (message) => console.warn(message);
+
+/** For a list that is in force: a broken sink must not make it look refused. */
+function safely(warn: Warn): Warn {
+  return (message) => {
+    try {
+      warn(message);
+    } catch {
+      // Nobody is left to tell.
+    }
+  };
+}
+
+/** Who hears that the list of `name` was replaced. */
+class Listeners {
+  readonly #all = new Set<() => void>();
+  readonly #name: string;
+  readonly #warn: Warn;
+
+  constructor(name: string, warn: Warn) {
+    this.#name = name;
+    this.#warn = warn;
+  }
+
+  /** Returns the unsubscribe function. */
+  add(listener: () => void): () => void {
+    // Its own entry, so one function may listen twice.
+    const entry = () => listener();
+    this.#all.add(entry);
+    return () => void this.#all.delete(entry);
+  }
+
+  tell(): void {
+    for (const listener of [...this.#all]) {
+      try {
+        listener();
+      } catch {
+        // Its error is not quoted: what it holds is unknown here.
+        this.#warn(`${this.#name}: a listener given to a token's onChange threw, so what it guards may still be open. The new list is in force.`);
+      }
+    }
+  }
+}
 
 /** The board id of a board resource URL, or undefined if it is not one. */
 function resourceBoard(resource: string): string | undefined {
@@ -151,24 +194,34 @@ const ENTRY_MEMBERS: ReadonlySet<PropertyKey> = new Set(["agent", "sha256", "boa
 
 /**
  * The years 2001 to 9999 in milliseconds. A time of today in seconds is
- * below them, and would read as long expired; one in microseconds is above,
- * and would read as never.
+ * below them, and would read as long past: a token has expired, and a
+ * revocation refuses nothing. One in microseconds is above, and would read
+ * as never.
  */
-const EXPIRES_MIN = 1_000_000_000_000;
-const EXPIRES_MAX = 253_402_300_799_999;
+const TIME_MIN = 1_000_000_000_000;
+const TIME_MAX = 253_402_300_799_999;
+
+/** Whether `value` is a time as the lists have them. */
+function isTime(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= TIME_MIN && value <= TIME_MAX;
+}
+
+/** Plain objects only: another prototype can hold members that are not the entry's own. */
+function isPlain(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
 
 function tokenEntry(value: unknown, i: number): StaticToken {
   const refuse = (reason: string) => new TypeError(`static token ${i}: ${reason}`);
-  if (value === null || typeof value !== "object" || Array.isArray(value)) throw refuse("must be an object");
-  // Plain objects only: another prototype can hold members that are not the entry's own.
-  const proto = Object.getPrototypeOf(value);
-  if (proto !== Object.prototype && proto !== null) throw refuse("must be an object");
+  if (!isPlain(value)) throw refuse("must be an object");
   // An ignored member could be a misspelt `boards`, and the token then good for every board.
   if (!Reflect.ownKeys(value).every((k) => ENTRY_MEMBERS.has(k))) {
     throw refuse("unknown member; an entry has only agent, sha256, boards and expires_at");
   }
   // Read each member once: what is checked is what is returned.
-  const { agent, sha256, boards, expires_at } = value as Record<string, unknown>;
+  const { agent, sha256, boards, expires_at } = value;
   if (!isAgentId(agent)) throw refuse("agent is not an agent_id");
   if (typeof sha256 !== "string" || !SHA256_HEX.test(sha256)) throw refuse("sha256 must be 64 lowercase hex digits");
   const entry: StaticToken = { agent, sha256 };
@@ -180,9 +233,7 @@ function tokenEntry(value: unknown, i: number): StaticToken {
     });
   }
   if (expires_at !== undefined) {
-    if (typeof expires_at !== "number" || !Number.isInteger(expires_at) || expires_at < EXPIRES_MIN || expires_at > EXPIRES_MAX) {
-      throw refuse("expires_at must be whole milliseconds since the Unix epoch");
-    }
+    if (!isTime(expires_at)) throw refuse("expires_at must be whole milliseconds since the Unix epoch");
     entry.expires_at = expires_at;
   }
   return entry;
@@ -224,6 +275,17 @@ function parseFailure(reason: Reason): string {
   }
 }
 
+/** The value of a list file's text. `what` names the list in the SyntaxError. */
+function parseText(text: string, what: string): unknown {
+  try {
+    return parse(text);
+  } catch (e) {
+    if (!(e instanceof PlainJsonError)) throw e;
+    const line = e.offset === undefined ? "" : `, line ${text.slice(0, e.offset).split(/\r\n|\r|\n/).length}`;
+    throw new SyntaxError(`${what}: ${parseFailure(e.reason)}${line}`);
+  }
+}
+
 /**
  * Parse the text of a token list file, then parseTokens. The parser refuses
  * duplicate member names, where JSON.parse would silently keep the last one,
@@ -232,15 +294,7 @@ function parseFailure(reason: Reason): string {
  * quotes nothing from the text.
  */
 export function loadTokens(text: string): StaticToken[] {
-  let value: unknown;
-  try {
-    value = parse(text);
-  } catch (e) {
-    if (!(e instanceof PlainJsonError)) throw e;
-    const line = e.offset === undefined ? "" : `, line ${text.slice(0, e.offset).split(/\r\n|\r|\n/).length}`;
-    throw new SyntaxError(`static token list: ${parseFailure(e.reason)}${line}`);
-  }
-  return parseTokens(value);
+  return parseTokens(parseText(text, "static token list"));
 }
 
 /** One entry in the form the checks use. */
@@ -341,14 +395,8 @@ export interface LiveTokens {
 export function liveTokens(entries: StaticToken[], options: { warn?: Warn } = {}): LiveTokens {
   let table = tableOf(entries);
   const wildcards = new Set<() => boolean>();
-  const listeners = new Set<() => void>();
-  const warn = (message: string) => {
-    try {
-      (options.warn ?? consoleWarn)(message);
-    } catch {
-      // The list is in force: a broken sink must not make it look refused.
-    }
-  };
+  const warn = safely(options.warn ?? consoleWarn);
+  const listeners = new Listeners("liveTokens", warn);
 
   /** The standing of the token of `row`, which the check accepted at `resource` with `expiresAt`. */
   const standing = ({ agent, sha256 }: Row, resource: string | undefined, expiresAt: number | undefined): TokenStanding => ({
@@ -357,12 +405,7 @@ export function liveTokens(entries: StaticToken[], options: { warn?: Warn } = {}
       const row = table.byHash.get(sha256);
       return row?.agent === agent ? accept(row, resource) : undefined;
     },
-    onChange(listener) {
-      // Its own entry, so one function may listen twice.
-      const entry = () => listener();
-      listeners.add(entry);
-      return () => void listeners.delete(entry);
-    },
+    onChange: (listener) => listeners.add(listener),
   });
 
   const check = tokenCheck(
@@ -382,14 +425,7 @@ export function liveTokens(entries: StaticToken[], options: { warn?: Warn } = {}
     replace(next) {
       const before = table;
       table = tableOf(next);
-      for (const listener of [...listeners]) {
-        try {
-          listener();
-        } catch {
-          // Its error is not quoted: what it holds is unknown here.
-          warn("liveTokens: a listener given to a token's onChange threw, so what it guards may still be open. The new list is in force.");
-        }
-      }
+      listeners.tell();
       if (hasUnbound(table) && !hasUnbound(before) && [...wildcards].some((inForce) => inForce())) {
         warn(
           "liveTokens: the new list has tokens without `boards`, and a policy built with this check has rows with subject \"*\", which now grant those tokens on every board. " +
@@ -398,6 +434,170 @@ export function liveTokens(entries: StaticToken[], options: { warn?: Warn } = {}
       }
     },
   };
+}
+
+/**
+ * One rule of a revocation list: a single JWT by its hash, or every JWT of
+ * an agent issued before a moment. Holds no token.
+ */
+export type Revocation = RevokedJwt | RevokedAgent;
+
+export interface RevokedJwt {
+  /** SHA-256 of the JWT without its signature, 64 lowercase hex digits (see hashJwt). */
+  jwt_sha256: string;
+}
+
+export interface RevokedAgent {
+  /** The agent id the check reads from the token. */
+  agent: string;
+  /**
+   * Refuses the agent's JWTs whose `iat` is before this, and those without
+   * an `iat`: whole milliseconds since the Unix epoch, as every time in the
+   * spec (section 2). It may be in the future.
+   */
+  issued_before: number;
+}
+
+/** Three parts, the first two in base64url: a token with `Bearer ` or a quote in front is not one. */
+const JWT = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[^.]+$/;
+
+/** The hash of what a JWT's signature covers: its text before the last dot. */
+const hashSigned = (jwt: string) => hashToken(jwt.slice(0, jwt.lastIndexOf(".")));
+
+/**
+ * The hash a revocation list names a JWT by: the SHA-256, as 64 lowercase
+ * hex digits, of its text before the last dot. Not of the whole token, as
+ * hashToken makes: whoever holds a JWT can write its signature in other
+ * ways that verify too, but cannot change what is signed. Rejects with a
+ * TypeError, which does not quote it, for text that is not a JWT: three
+ * parts joined by dots, with nothing around them.
+ */
+export async function hashJwt(token: string): Promise<string> {
+  if (typeof token !== "string" || !JWT.test(token)) throw new TypeError("hashJwt: not a JWT of three parts joined by dots");
+  return hashSigned(token);
+}
+
+function revocation(value: unknown, i: number): Revocation {
+  const refuse = (reason: string) => new TypeError(`revocation ${i}: ${reason}`);
+  if (!isPlain(value)) throw refuse("must be an object");
+  // The names first, then each value once: what is checked is what is returned.
+  const names = Reflect.ownKeys(value);
+  const only = (...members: string[]) => names.length === members.length && members.every((m) => names.includes(m));
+  if (only("jwt_sha256")) {
+    const { jwt_sha256 } = value;
+    if (typeof jwt_sha256 !== "string" || !SHA256_HEX.test(jwt_sha256)) throw refuse("jwt_sha256 must be 64 lowercase hex digits");
+    return { jwt_sha256 };
+  }
+  // An ignored member could be a misspelt one, and the rule then not the one that was meant.
+  if (!only("agent", "issued_before")) throw refuse("must have either jwt_sha256, or agent and issued_before, and no other member");
+  const { agent, issued_before } = value;
+  if (!isAgentId(agent)) throw refuse("agent is not an agent_id");
+  if (!isTime(issued_before)) throw refuse("issued_before must be whole milliseconds since the Unix epoch");
+  return { agent, issued_before };
+}
+
+/** Validates strictly, and returns a fresh copy. Rules may repeat: each one counts. */
+function parseRevocations(value: unknown): Revocation[] {
+  if (!Array.isArray(value)) throw new TypeError("revocation list: must be an array");
+  // Array.from also visits the holes of a sparse array, which are no rules.
+  return Array.from(value, revocation);
+}
+
+/**
+ * Parse the text of a revocation list file. As strict as loadTokens: text
+ * that does not parse, or has a member name twice, throws a SyntaxError
+ * with the reason and the line, and a bad rule a TypeError with its index,
+ * from 0. Neither quotes the text. Rules may repeat: each one counts.
+ */
+export function loadRevocations(text: string): Revocation[] {
+  return parseRevocations(parseText(text, "revocation list"));
+}
+
+/** What a rule is tested against: what the check knows of a JWT that verified. Holds no token. */
+export interface RevocableJwt {
+  agent: string;
+  /** See hashJwt. */
+  jwt_sha256: string;
+  /** The JWT's `iat`, in seconds. Absent when it has none. */
+  iat?: number;
+}
+
+/** The test that a list makes of a JWT. Validates the list, as parseRevocations does. */
+function rulesOf(entries: unknown): (jwt: RevocableJwt) => boolean {
+  const jwts = new Set<string>();
+  /** The latest `issued_before` of each agent. */
+  const before = new Map<string, number>();
+  for (const rule of parseRevocations(entries)) {
+    if ("jwt_sha256" in rule) jwts.add(rule.jwt_sha256);
+    else before.set(rule.agent, Math.max(rule.issued_before, before.get(rule.agent) ?? 0));
+  }
+  // A plain lookup will do, unlike for static tokens: a match only refuses.
+  return ({ agent, jwt_sha256, iat }) => {
+    if (jwts.has(jwt_sha256)) return true;
+    const time = before.get(agent);
+    // Without an `iat`, nothing shows that the token is new enough.
+    return time !== undefined && !(iat !== undefined && iat * 1000 >= time);
+  };
+}
+
+/** The rules in force, for jwtTokens. Made by liveRevocations. */
+export interface RevocationList {
+  /** Whether a rule refuses this JWT now. */
+  revokes(jwt: RevocableJwt): boolean;
+  /** Call `listener` after each change. Returns the unsubscribe function. */
+  onChange(listener: () => void): () => void;
+}
+
+/** A revocation list that can be replaced while the host runs. */
+export interface LiveRevocations {
+  /** For the `revocations` of jwtTokens. One list may serve several checks. */
+  readonly list: RevocationList;
+  /**
+   * Put another list in force, in place of the whole one before. A list with
+   * a mistake throws and changes nothing. Otherwise the new list decides on
+   * every JWT from here on, and then, before this returns, each open wake
+   * stream of the Bun host whose JWT it refuses is closed with 4401. A rule
+   * that is left out lets its tokens in again, if they have not expired. A
+   * call whose token was accepted before may still finish.
+   */
+  replace(entries: Revocation[]): void;
+}
+
+/**
+ * A revocation list to replace while the host runs. The first list is held
+ * to the same rules, so one with a mistake throws here. `warn` hears of a
+ * listener that failed when the list was replaced.
+ */
+export function liveRevocations(entries: Revocation[], options: { warn?: Warn } = {}): LiveRevocations {
+  let revokes = rulesOf(entries);
+  const listeners = new Listeners("liveRevocations", safely(options.warn ?? consoleWarn));
+  return {
+    list: {
+      revokes: (jwt) => revokes(jwt),
+      onChange: (listener) => listeners.add(listener),
+    },
+    replace(next) {
+      revokes = rulesOf(next);
+      listeners.tell();
+    },
+  };
+}
+
+/** How long a function may take to give the list: as long as jose lets a JWKS fetch take. */
+const LIST_TIMEOUT_MS = 5_000;
+
+/** The list a function gives, or a rejection: also when it hangs, since the client would then get no answer at all. */
+async function askList(give: () => unknown): Promise<unknown> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`jwtTokens: the revocations function gave no list within ${LIST_TIMEOUT_MS / 1000} seconds`)), LIST_TIMEOUT_MS);
+  });
+  try {
+    // The race goes on listening to the one that lost, so a failure after the limit is no unhandled rejection.
+    return await Promise.race([(async () => give())(), late]);
+  } finally {
+    clearTimeout(timer!);
+  }
 }
 
 /** Asymmetric signature algorithms only: never `none`, never HS*. */
@@ -425,8 +625,19 @@ export interface JwtTokensOptions {
    * claim but `sub` logs a warning when the check is built.
    */
   agentClaim?: string;
-  /** Leeway for `exp` and `nbf`, in seconds or a jose duration string. */
+  /** Leeway for `exp` and `nbf`, in seconds or a jose duration string. None for `revocations`. */
   clockTolerance?: number | string;
+  /**
+   * JWTs to refuse before their `exp`: a list, the `list` of
+   * liveRevocations, or a function that gives the list. A function is asked
+   * at every check of a JWT that is otherwise good. If it throws, takes more
+   * than 5 seconds, or gives anything but a well-formed list, the check
+   * rejects, so the host answers 503 and lets nobody in. Only with
+   * liveRevocations are open wake streams closed; with a function they last
+   * until the token's `exp`. Leave the member out for no list: one that is
+   * there but undefined throws, as it is likely a slip.
+   */
+  revocations?: Revocation[] | RevocationList | (() => Revocation[] | Promise<Revocation[]>);
   /** Where load-time warnings go. Default: console.warn. */
   warn?: Warn;
 }
@@ -447,11 +658,38 @@ const TOKEN_ERRORS: ReadonlySet<string> = new Set([
   errors.JWKSNoMatchingKey.code,
 ]);
 
+/** What a verified token gets from `revocations`: its answer, with a standing if the list can say more later, or undefined. */
+type AskRevocations = (jwt: RevocableJwt, answer: Verified) => Verified | undefined | Promise<Verified | undefined>;
+
+/** The `revocations` option as one question. Throws for a value of another type, and for a list with a mistake. */
+function revocationsOf(options: JwtTokensOptions): AskRevocations | undefined {
+  if (!("revocations" in options)) return undefined;
+  const given: unknown = options.revocations;
+  if (typeof given === "function") {
+    return async (jwt, answer) => (rulesOf(await askList(given as () => unknown))(jwt) ? undefined : answer);
+  }
+  const list = Array.isArray(given) ? liveRevocations(given).list : (given as RevocationList | null | undefined);
+  if (typeof list?.revokes !== "function" || typeof list.onChange !== "function") {
+    // Undefined too: `revoked.check` for `revoked.list` would else mean no list at all.
+    throw new TypeError("revocations must be a list, the list of liveRevocations, or a function that gives a list");
+  }
+  return (jwt, answer) => {
+    if (list.revokes(jwt)) return undefined;
+    const standing: TokenStanding = {
+      ...(answer.expiresAt !== undefined && { expiresAt: answer.expiresAt }),
+      current: () => (list.revokes(jwt) ? undefined : answer),
+      onChange: (listener) => list.onChange(listener),
+    };
+    return { ...answer, standing };
+  };
+}
+
 /**
  * A token check for any OAuth issuer that issues JWT access tokens. Verifies
- * signature, `iss`, `exp` (required) and `aud`, then reads the agent id from
- * `agentClaim`. Resolves undefined for an invalid token; rejects when the
- * JWKS cannot be fetched or is not a key set, so the Worker answers 503
+ * signature, `iss`, `exp` (required) and `aud`, reads the agent id from
+ * `agentClaim`, and then asks `revocations`, if given. Resolves undefined for
+ * an invalid or revoked token; rejects when the JWKS cannot be fetched or is
+ * not a key set, or when the revocation list fails, so the Worker answers 503
  * rather than 401.
  */
 export function jwtTokens(options: JwtTokensOptions): TokenCheck {
@@ -470,6 +708,7 @@ export function jwtTokens(options: JwtTokensOptions): TokenCheck {
         "must be one the issuer sets and the user cannot change; a user-chosen claim lets a user pick their agent id (threat model F-04).",
     );
   }
+  const revocations = revocationsOf(options);
   // With no fallback audience, a token is accepted only when its `aud`
   // names the board resource it was presented to.
   const restricted = options.audience === undefined;
@@ -517,7 +756,12 @@ export function jwtTokens(options: JwtTokensOptions): TokenCheck {
     const agent = payload[agentClaim];
     if (!isAgentId(agent)) return undefined;
     const boards = resource === undefined ? audienceBoards(audience, payload.aud) : undefined;
-    return { agent, ...(typeof payload.exp === "number" && { expiresAt: payload.exp }), ...(boards && { boards }) };
+    const answer: Verified = { agent, ...(typeof payload.exp === "number" && { expiresAt: payload.exp }), ...(boards && { boards }) };
+    if (revocations === undefined) return answer;
+    // Asked last: a bad token is refused also while the list is down, and only a good one can make a host fetch it.
+    const jwt: RevocableJwt = { agent, jwt_sha256: await hashSigned(token), ...(typeof payload.iat === "number" && { iat: payload.iat }) };
+    // Nothing waits between a live list's answer and this one: a list replaced meanwhile decides.
+    return revocations(jwt, answer);
   }, { restricted: () => restricted });
 }
 

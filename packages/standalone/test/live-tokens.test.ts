@@ -1,17 +1,34 @@
-// A static token list replaced while it is in use: the check alone, the
-// warning of a policy that relied on the list, and a Bun host whose MCP, A2A
-// and wake handlers share one list. The host part needs the release wasm build.
+// A static token list, or a revocation list for JWTs, replaced while it is in
+// use: the check alone, the warning of a policy that relied on the list, and a
+// Bun host whose MCP, A2A and wake handlers share one list. The host part needs
+// the release wasm build.
 
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { exportJWK, generateKeyPair, SignJWT } from "jose";
+import { exportJWK, generateKeyPair, type JWTPayload, SignJWT } from "jose";
 import { a2aHandler } from "@caravanserai/core/a2a";
 import { BoardHost } from "@caravanserai/core/host";
 import { mcpHandler } from "@caravanserai/core/mcp";
 import { wakeHandler } from "@caravanserai/core/wake";
-import { authenticate, boardRestricted, hashToken, jwtTokens, liveTokens, loadTokens, type StaticToken, standalonePolicy, type TokenCheck, type Verified } from "../src";
+import {
+  authenticate,
+  boardRestricted,
+  hashJwt,
+  hashToken,
+  type JwtTokensOptions,
+  jwtTokens,
+  liveRevocations,
+  liveTokens,
+  loadRevocations,
+  loadTokens,
+  type Revocation,
+  type StaticToken,
+  standalonePolicy,
+  type TokenCheck,
+  type Verified,
+} from "../src";
 
 const BOARD_A = "01JABCDEFGHJKMNPQRSTVWXYZ0";
 const BOARD_B = "01JZZZZZZZZZZZZZZZZZZZZZZZ";
@@ -19,6 +36,23 @@ const resource = (board: string) => `https://board.test/boards/${board}`;
 
 const entry = async (agent: string, token: string, more: Partial<StaticToken> = {}): Promise<StaticToken> => ({ agent, sha256: await hashToken(token), ...more });
 const full = async (check: TokenCheck, token: string, board?: string) => (await check(token, board && resource(board))) as Verified | undefined;
+
+/** An issuer of JWTs with a key of its own, and a check of them over a revocation list. */
+async function newIssuer(issuer = "https://issuer.test") {
+  const { publicKey, privateKey } = await generateKeyPair("ES256");
+  const jwks = { keys: [{ ...(await exportJWK(publicKey)), alg: "ES256" }] };
+  return {
+    check: (revocations: NonNullable<JwtTokensOptions["revocations"]>, more: Partial<JwtTokensOptions> = {}) => jwtTokens({ issuer, jwks, revocations, ...more }),
+    /** A JWT of `sub` for `board`, issued `age` seconds ago. */
+    sign: (sub: string, board: string, age = 0, claims: JWTPayload = {}) =>
+      new SignJWT({ sub, aud: resource(board), ...claims })
+        .setProtectedHeader({ alg: "ES256" })
+        .setIssuer(issuer)
+        .setIssuedAt(Math.floor(Date.now() / 1000) - age)
+        .setExpirationTime("5m")
+        .sign(privateKey),
+  };
+}
 
 describe("liveTokens", () => {
   test("a replaced list is in force at once, whole", async () => {
@@ -138,6 +172,111 @@ describe("liveTokens", () => {
   });
 });
 
+describe("liveRevocations", () => {
+  test("a replaced list is in force at once, whole", async () => {
+    const { check, sign } = await newIssuer();
+    const revoked = liveRevocations([]);
+    const ask = check(revoked.list);
+    const [a, b] = [await sign("alice", BOARD_A), await sign("bob", BOARD_A)];
+    expect([(await full(ask, a, BOARD_A))?.agent, (await full(ask, b, BOARD_A))?.agent]).toEqual(["alice", "bob"]);
+    revoked.replace([{ jwt_sha256: await hashJwt(a) }]);
+    expect(await full(ask, a, BOARD_A)).toBeUndefined();
+    // A rule that is left out lets its tokens in again.
+    revoked.replace([{ agent: "bob", issued_before: Date.now() + 60_000 }]);
+    expect((await full(ask, a, BOARD_A))?.agent).toBe("alice");
+    expect(await full(ask, b, BOARD_A)).toBeUndefined();
+  });
+
+  test("a list with a mistake throws and changes nothing", async () => {
+    const { check, sign } = await newIssuer();
+    const [a, b] = [await sign("alice", BOARD_A), await sign("bob", BOARD_A)];
+    const said: string[] = [];
+    const revoked = liveRevocations([{ jwt_sha256: await hashJwt(a) }], { warn: (m) => said.push(m) });
+    const ask = check(revoked.list);
+    let told = 0;
+    (await full(ask, b, BOARD_A))!.standing!.onChange(() => told++);
+    const good = { jwt_sha256: await hashJwt(b) };
+    for (const list of [undefined, "[]", Promise.resolve([]), [good, {}], [good, { agent: "carol", issued_before: 1 }]]) {
+      expect(() => revoked.replace(list as Revocation[])).toThrow(TypeError);
+    }
+    expect(() => revoked.replace(loadRevocations("[{"))).toThrow(SyntaxError);
+    expect(await full(ask, a, BOARD_A)).toBeUndefined();
+    expect((await full(ask, b, BOARD_A))?.agent).toBe("bob");
+    expect([told, said]).toEqual([0, []]);
+  });
+
+  test("a list replaced while a JWT is being checked decides on that JWT", async () => {
+    const { check, sign } = await newIssuer();
+    const revoked = liveRevocations([]);
+    const token = await sign("alice", BOARD_A);
+    const rules = [{ jwt_sha256: await hashJwt(token) }];
+    const asked = check(revoked.list)(token, resource(BOARD_A));
+    revoked.replace(rules);
+    expect(await asked).toBeUndefined();
+  });
+
+  test("standing: what the list says now of a JWT the check accepted before", async () => {
+    const { check, sign } = await newIssuer();
+    const revoked = liveRevocations([]);
+    // Without a resource, the answer names the board of the fallback audience.
+    const { standing, ...answer } = (await full(check(revoked.list, { audience: resource(BOARD_A) }), await sign("alice", BOARD_A)))!;
+    expect(answer).toEqual({ agent: "alice", expiresAt: expect.any(Number), boards: [BOARD_A] });
+    expect(standing!.current()).toEqual(answer);
+    expect(standing!.expiresAt).toBe(answer.expiresAt!);
+    const seen: unknown[] = [];
+    const stop = standing!.onChange(() => seen.push(standing!.current()?.agent));
+    revoked.replace([{ agent: "bob", issued_before: Date.now() + 60_000 }]);
+    revoked.replace([{ agent: "alice", issued_before: Date.now() + 60_000 }]);
+    expect(standing!.current()).toBeUndefined();
+    revoked.replace([]);
+    stop();
+    revoked.replace([{ agent: "alice", issued_before: Date.now() + 60_000 }]);
+    expect(seen).toEqual(["alice", undefined, "alice"]);
+  });
+
+  test("standing holds no token", async () => {
+    const { check, sign } = await newIssuer();
+    const token = await sign("alice", BOARD_A, 0, { note: "FAKE-claim" });
+    const answer = (await full(check(liveRevocations([]).list), token, BOARD_A))!;
+    const shown = Bun.inspect([answer, answer.standing!.current()], { depth: 10 });
+    for (const part of [token, ...token.split("."), "FAKE-claim"]) expect(shown).not.toContain(part);
+  });
+
+  test("a listener that throws costs neither the swap nor the other listeners", async () => {
+    const { check, sign } = await newIssuer();
+    const said: string[] = [];
+    const revoked = liveRevocations([], {
+      warn: (m) => {
+        said.push(m);
+        throw new Error("no sink");
+      },
+    });
+    const token = await sign("alice", BOARD_A);
+    const standing = (await full(check(revoked.list), token, BOARD_A))!.standing!;
+    let told = 0;
+    standing.onChange(() => {
+      throw new Error("FAKE-secret");
+    });
+    standing.onChange(() => told++);
+    revoked.replace([{ jwt_sha256: await hashJwt(token) }]);
+    expect(told).toBe(1);
+    expect(standing.current()).toBeUndefined();
+    expect(said).toEqual(["liveRevocations: a listener given to a token's onChange threw, so what it guards may still be open. The new list is in force."]);
+  });
+
+  test("one list serves two checks", async () => {
+    const [one, two] = [await newIssuer("https://one.test"), await newIssuer("https://two.test")];
+    const revoked = liveRevocations([]);
+    const asks = [
+      [one.check(revoked.list), await one.sign("alice", BOARD_A)],
+      [two.check(revoked.list), await two.sign("alice", BOARD_A)],
+    ] as const;
+    for (const [ask, token] of asks) expect((await full(ask, token, BOARD_A))?.agent).toBe("alice");
+    revoked.replace([{ agent: "alice", issued_before: Date.now() + 60_000 }]);
+    for (const [ask, token] of asks) expect(await full(ask, token, BOARD_A)).toBeUndefined();
+  });
+});
+
 describe("a policy with a subject * row over a live list (F-05)", () => {
   const wildcard = { edges: [{ subject: "*", action: "send:message", resource: "bob" }] };
   const bound = async () => [await entry("alice", "ta", { boards: [BOARD_A] })];
@@ -200,7 +339,7 @@ const WASM = new URL("../../../target/wasm32-unknown-unknown/release/caravansera
 const present = existsSync(WASM);
 if (!present && process.env.CI) throw new Error(`wasm module missing at ${WASM.pathname}`);
 
-describe.skipIf(!present)("a Bun host on a live token list", () => {
+describe.skipIf(!present)("a Bun host on a live list", () => {
   const cleanup: (() => Promise<void> | void)[] = [];
   afterEach(async () => {
     for (const fn of cleanup.splice(0).reverse()) await fn();
@@ -382,5 +521,103 @@ describe.skipIf(!present)("a Bun host on a live token list", () => {
     go.resolve();
     expect(await call).toBe(200);
     expect(await s.mcp(board, "ta")).toBe(401);
+  });
+
+  test("a revoked JWT gets 401 on its next call everywhere, and its streams close with 4401; the others go on", async () => {
+    const { check, sign } = await newIssuer();
+    const revoked = liveRevocations([]);
+    const jwts = check(revoked.list);
+    const statics = liveTokens([await entry("alice", "ta")]);
+    const s = await serve(async (token, r) => (await statics.check(token, r)) ?? (await jwts(token, r)));
+    const board = await s.board();
+    const [old, young, bob] = [await sign("alice", board, 60), await sign("alice", board), await sign("bob", board, 60)];
+    const good = [
+      ["alice", young],
+      ["bob", bob],
+      ["alice", "ta"],
+    ] as const;
+    for (const token of [old, young, bob, "ta"]) expect([await s.mcp(board, token), await s.a2a(board, token)]).toEqual([200, 200]);
+    const dead = await s.wake(board, "alice", old);
+    const alive = await Promise.all(good.map(([agent, token]) => s.wake(board, agent, token)));
+
+    revoked.replace([{ agent: "alice", issued_before: Date.now() - 30_000 }]);
+    expect(await dead.closed).toEqual({ code: 4401, reason: "token no longer accepted" });
+    expect([await s.mcp(board, old), await s.a2a(board, old)]).toEqual([401, 401]);
+    expect((await s.wake(board, "alice", old)).frames).toEqual([]);
+    const goOn = async () => {
+      for (const [, token] of good) expect([await s.mcp(board, token), await s.a2a(board, token)]).toEqual([200, 200]);
+      for (const stream of alive) expect(await stream.alive()).toBe(true);
+    };
+    await goOn();
+
+    // A list with a mistake changes nothing.
+    expect(() => revoked.replace(loadRevocations('[{"agent":"bob"}]'))).toThrow(TypeError);
+    expect(await s.mcp(board, old)).toBe(401);
+    await goOn();
+  });
+
+  test("a JWT revoked while its stream is being opened gets no stream", async () => {
+    const { check, sign } = await newIssuer();
+    const revoked = liveRevocations([]);
+    const jwts = check(revoked.list);
+    const accepted = Promise.withResolvers<void>();
+    const go = Promise.withResolvers<void>();
+    const s = await serve(async (token, r) => {
+      const answer = await jwts(token, r);
+      accepted.resolve();
+      await go.promise;
+      return answer;
+    });
+    const board = await s.board();
+    const token = await sign("alice", board);
+    const opening = s.wake(board, "alice", token);
+    await accepted.promise;
+    revoked.replace([{ jwt_sha256: await hashJwt(token) }]);
+    go.resolve();
+    const stream = await opening;
+    expect(await stream.closed).toEqual({ code: 4401, reason: "token no longer accepted" });
+    expect(stream.frames).toEqual([]);
+  });
+
+  test("a revocation list that fails or hangs gives 503, never access", async () => {
+    const { check, sign } = await newIssuer();
+    let list: () => Promise<Revocation[]> = async () => [];
+    const s = await serve(check(() => list()));
+    const board = await s.board();
+    const token = await sign("alice", board);
+    const refused = async () => {
+      const [mcp, a2a, stream] = await Promise.all([s.mcp(board, token), s.a2a(board, token), s.wake(board, "alice", token)]);
+      expect([mcp, a2a, (await stream.closed).code, stream.frames]).toEqual([503, 503, 1011, []]);
+    };
+    const log = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      list = async () => {
+        throw new Error("store down");
+      };
+      await refused();
+      list = () => new Promise(() => {});
+      await refused();
+      // The operator hears of each of them, but not the token.
+      expect(log).toHaveBeenCalledTimes(6);
+      expect(Bun.inspect(log.mock.calls)).not.toContain(token.split(".")[1]!);
+    } finally {
+      log.mockRestore();
+    }
+    list = async () => [];
+    expect([await s.mcp(board, token), await s.a2a(board, token)]).toEqual([200, 200]);
+    expect(await (await s.wake(board, "alice", token)).alive()).toBe(true);
+  }, 20_000);
+
+  test("a list from a function counts for the next call, and closes no stream", async () => {
+    const { check, sign } = await newIssuer();
+    let list: Revocation[] = [];
+    const s = await serve(check(() => list));
+    const board = await s.board();
+    const token = await sign("alice", board);
+    const stream = await s.wake(board, "alice", token);
+    list = [{ jwt_sha256: await hashJwt(token) }];
+    expect([await s.mcp(board, token), await s.a2a(board, token)]).toEqual([401, 401]);
+    expect((await s.wake(board, "alice", token)).frames).toEqual([]);
+    expect(await stream.alive()).toBe(true);
   });
 });
