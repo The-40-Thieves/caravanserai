@@ -1299,6 +1299,276 @@ describe.skipIf(!built)("agent list", () => {
   });
 });
 
+/** The start of the SHA-256 of a token, as the commands show it. */
+const idFor = async (token: string) => (await hashToken(token)).slice(0, 8);
+
+describe.skipIf(!built)("token rotate", () => {
+  /** A setup with a token for alice, and that token. */
+  async function withAlice(...options: string[]) {
+    const dir = scratch();
+    const { board } = ticket((await run(["init", dir, "--url", URL_GIVEN])).out);
+    expect(await run(["agent", "add", "alice", dir, ...options])).toMatchObject({ code: 0 });
+    return { dir, board, old: tokenIn(tokenFile("alice")) };
+  }
+
+  test("puts the new token in the same file, and ends the old one", async () => {
+    const { dir, board, old } = await withAlice();
+    writeFileSync(join(dir, "board.json"), "not looked at");
+    const rotated = await run(["token", "rotate", "alice", dir]);
+    expect(rotated, rotated.err).toMatchObject({ code: 0, out: `${tokenFile("alice")}\n` });
+    const token = tokenIn(tokenFile("alice"));
+    expect(token).not.toBe(old);
+    expectPrivate(tokenFile("alice"));
+    expect(readdirSync(join(home(), ".config", "caravanserai"))).toEqual(["alice.token"]);
+    expect(tokensOf(dir)).toEqual([{ agent: "alice", sha256: await hashToken(token), boards: [board] }]);
+    for (const secret of [old, token]) expect(rotated.err).not.toContain(secret);
+    expect(rotated.err).toContain(`the old one, ${await idFor(old)}, is out of tokens.json`);
+    expect(rotated.err).toContain(`no server was seen on ${dir}`);
+
+    writeFileSync(join(dir, "board.json"), '{"edges":[]}');
+    const server = await serve(dir);
+    expect([await letIn(server.origin, board, old), await letIn(server.origin, board, token)]).toEqual([false, true]);
+  });
+
+  test("keeps the old one for as long as it is told to, and prints the command that ends it sooner", async () => {
+    const { dir, board, old } = await withAlice();
+    const rotated = await run(["token", "rotate", "alice", dir, "--keep-old", "24h"]);
+    expect(rotated, rotated.err).toMatchObject({ code: 0, out: `${tokenFile("alice")}\n` });
+    const token = tokenIn(tokenFile("alice"));
+    const [first, second] = tokensOf(dir);
+    expect(first).toMatchObject({ agent: "alice", sha256: await hashToken(old), boards: [board] });
+    expect(Math.abs(first!.expires_at! - (Date.now() + 86_400_000))).toBeLessThan(60_000);
+    expect(second).toEqual({ agent: "alice", sha256: await hashToken(token), boards: [board] });
+    expect(rotated.err).toContain(`works until ${new Date(first!.expires_at!).toISOString()}`);
+
+    const server = await serve(dir);
+    expect([await letIn(server.origin, board, old), await letIn(server.origin, board, token)]).toEqual([true, true]);
+    await server.end();
+    const revoke = shown(rotated.err);
+    expect(revoke).toEqual(["token", "revoke", "alice", dir, "--id", await idFor(old)]);
+    expect(await run(revoke)).toMatchObject({ code: 0, out: "" });
+    expect(tokensOf(dir)).toEqual([second!]);
+  });
+
+  test("beside a running server, says that it takes the old token and refuses the new one, and that is so", async () => {
+    const { dir, board, old } = await withAlice();
+    let server = await serve(dir);
+    const rotated = await run(["token", "rotate", "alice", dir]);
+    // The old token should be dead, and is not.
+    expect(rotated).toMatchObject({ code: 1, out: `${tokenFile("alice")}\n` });
+    const token = tokenIn(tokenFile("alice"));
+    expect(rotated.err).toContain(`has ${dir} open`);
+    expect(rotated.err).toContain("restart it now: until then it takes the old token and refuses the new one");
+    expect([await letIn(server.origin, board, old), await letIn(server.origin, board, token)]).toEqual([true, false]);
+    await server.end();
+    server = await serve(dir);
+    expect([await letIn(server.origin, board, old), await letIn(server.origin, board, token)]).toEqual([false, true]);
+
+    // With an overlap nothing should be dead yet. But that server knows of no end.
+    const kept = await run(["token", "rotate", "alice", dir, "--keep-old", "1h"]);
+    expect(kept, kept.err).toMatchObject({ code: 0, out: `${tokenFile("alice")}\n` });
+    expect(kept.err).toContain("restart it now");
+    expect(kept.err).not.toMatch(/works until|\d{4}-\d\d-\d\dT/);
+  });
+
+  test("makes the file when there is none, and leaves one with any other content", async () => {
+    const { dir, old } = await withAlice();
+    const path = join(home(), "new.token");
+    writeFileSync(path, "mine\n");
+    const before = both(dir);
+    const refused = await run(["token", "rotate", "alice", dir, "--token-file", path]);
+    expectLines(refused, 1);
+    expect(refused.err).toContain(`does not hold the token ${await idFor(old)}`);
+    expect(refused.err).not.toContain(path);
+    expect(readFileSync(path, "utf8")).toBe("mine\n");
+    expect(both(dir)).toEqual(before);
+    expect(existsSync(`${path}.new`)).toBe(false);
+
+    rmSync(path);
+    expect(await run(["token", "rotate", "alice", dir, "--token-file", path])).toMatchObject({ code: 0, out: `${path}\n` });
+    expect(tokensOf(dir)[0]!.sha256).toBe(await hashToken(tokenIn(path)));
+    expectPrivate(path);
+  });
+
+  test("asks which token when several work, and repeats no ID that it does not know", async () => {
+    const { dir, board, old } = await withAlice();
+    const other = "made-up-second-token";
+    writeFileSync(join(dir, "tokens.json"), JSON.stringify([...tokensOf(dir), { agent: "alice", sha256: await hashToken(other) }, { agent: "bob", sha256: "b".repeat(64) }]));
+    const asks = await run(["token", "rotate", "alice", dir]);
+    expectLines(asks, 1);
+    for (const token of [old, other]) expect(asks.err).toContain(await idFor(token));
+    expect(asks.err).toContain("--id");
+    for (const command of ["rotate", "revoke"]) {
+      const unknown = await run(["token", command, "alice", dir, "--id", "0123456789abcdef"]);
+      expectLines(unknown, 1);
+      expect(unknown.err).toContain(await idFor(old));
+      expect(unknown.err).not.toContain("01234567");
+    }
+    expect(await run(["token", "rotate", "alice", dir, "--id", await idFor(old)])).toMatchObject({ code: 0 });
+    // Each keeps what it had: the other one is still good on every board.
+    expect(tokensOf(dir)).toEqual([
+      { agent: "alice", sha256: await hashToken(other) },
+      { agent: "bob", sha256: "b".repeat(64) },
+      { agent: "alice", sha256: await hashToken(tokenIn(tokenFile("alice"))), boards: [board] },
+    ]);
+  });
+
+  test("asks for an end when the old token has one, and drops the agent's expired entries alone", async () => {
+    const { dir, old } = await withAlice("--expires-in", "90d");
+    const past = 1_000_000_000_000;
+    writeFileSync(join(dir, "tokens.json"), JSON.stringify([{ agent: "alice", sha256: "a".repeat(64), expires_at: past }, { agent: "bob", sha256: "b".repeat(64), expires_at: past }, ...tokensOf(dir)]));
+    const refused = await run(["token", "rotate", "alice", dir]);
+    expectLines(refused, 1);
+    expect(refused.err).toContain("--expires-in");
+    expect(tokenIn(tokenFile("alice"))).toBe(old);
+    expect(await run(["token", "rotate", "alice", dir, "--expires-in", "30d"])).toMatchObject({ code: 0 });
+    expect(tokensOf(dir).map(({ agent }) => agent)).toEqual(["bob", "alice"]);
+    expect(Math.abs(tokensOf(dir)[1]!.expires_at! - (Date.now() + 30 * 86_400_000))).toBeLessThan(60_000);
+
+    const none = await run(["token", "rotate", "bob", dir]);
+    expectLines(none, 1);
+    expect(shown(none.err)).toEqual(["agent", "add", "bob", dir]);
+  });
+
+  test("when it is killed, leaves every token that works in a file, and the next run says where", async () => {
+    const path = tokenFile;
+    for (const keep of [[], ["--keep-old", "1h"]]) {
+      const { dir, old } = await withAlice();
+      const [, before] = both(dir);
+      // Before tokens.json: nothing has changed but a file that works nowhere.
+      expect((await run(["token", "rotate", "alice", dir, ...keep], { failing: "kill 1" })).code).toBe(137);
+      expect(both(dir)[1]).toBe(before!);
+      expect(tokenIn(path("alice"))).toBe(old);
+      const first = await run(["token", "rotate", "alice", dir, ...keep]);
+      expectLines(first, 1);
+      expect(first.err).toContain(`${path("alice")}.new exists`);
+      expect(first.err).toContain("remove it");
+      rmSync(`${path("alice")}.new`);
+
+      // After it: the new token works, and is beside its place.
+      expect((await run(["token", "rotate", "alice", dir, ...keep], { failing: "kill 2" })).code).toBe(137);
+      const token = tokenIn(`${path("alice")}.new`);
+      expect(tokensOf(dir).at(-1)!.sha256).toBe(await hashToken(token));
+      expect(tokenIn(path("alice"))).toBe(old);
+      const second = await run(["token", "rotate", "alice", dir, ...keep]);
+      expectLines(second, 1);
+      expect(second.err).toContain(`${path("alice")}.new is left from a rotation that was cut short. It holds the token ${await idFor(token)} of alice`);
+      expect(second.err).toContain(`Move it to ${path("alice")}`);
+      rmSync(join(home(), ".config"), { recursive: true });
+    }
+
+    // With no file to replace, the new one is in its place from the start.
+    const { dir } = await withAlice();
+    rmSync(path("alice"));
+    expect((await run(["token", "rotate", "alice", dir], { failing: "kill 1" })).code).toBe(137);
+    const next = await run(["token", "rotate", "alice", dir]);
+    expectLines(next, 1);
+    expect(next.err).toContain(`${path("alice")} does not hold the token`);
+    expect(next.err).toContain("remove it");
+  });
+
+  test("when a file cannot be written, keeps the old token, or says where the new one is", async () => {
+    const { dir, old } = await withAlice();
+    const before = both(dir);
+    for (const failing of ["write 1", "write 2", "rename 1", process.platform === "win32" ? "spawn 5" : "modes 1"]) {
+      const refused = await run(["token", "rotate", "alice", dir], { failing });
+      expectLines(refused, 1);
+      expect(refused.out).toBe("");
+      expect(both(dir)).toEqual(before);
+      expect(tokenIn(tokenFile("alice"))).toBe(old);
+      expect([failing, ...readdirSync(join(home(), ".config", "caravanserai"))]).toEqual([failing, "alice.token"]);
+    }
+    const left = await run(["token", "rotate", "alice", dir], { failing: "rename 2" });
+    expect(left).toMatchObject({ code: 1, out: "" });
+    expect(left.err).toContain(`is still in ${tokenFile("alice")}.new (ENOSPC). Move it to ${tokenFile("alice")}`);
+    expect(tokensOf(dir)[0]!.sha256).toBe(await hashToken(tokenIn(`${tokenFile("alice")}.new`)));
+  });
+});
+
+describe.skipIf(!built)("token revoke", () => {
+  /** A list with three tokens, written by hand. */
+  const list = async (dir: string) => {
+    const entries = [["alice", "made-up-1"], ["bob", "made-up-2"], ["alice", "made-up-3"]].map(async ([agent, token]) => `  { "agent": "${agent}",\n    "sha256": "${await hashToken(token!)}" }`);
+    const text = `[\n${(await Promise.all(entries)).join(",\n\n")}\n]\n`;
+    writeFileSync(join(dir, "tokens.json"), text);
+    return text;
+  };
+
+  test("removes every token of the agent, or the one with the ID, also when board.json is bad", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    writeFileSync(join(dir, "board.json"), "{");
+    const text = await list(dir);
+    const ids = [await idFor("made-up-1"), await idFor("made-up-3")];
+    const one = await run(["token", "revoke", "alice", dir, "--id", ids[0]!]);
+    expect(one, one.err).toMatchObject({ code: 0, out: "" });
+    expect(one.err).toContain(`removed 1 token of alice from ${join(dir, "tokens.json")}: ${ids[0]}\n`);
+    // The others stay as they were written.
+    expect(readFileSync(join(dir, "tokens.json"), "utf8")).toBe(`[\n${text.slice(text.indexOf('  { "agent": "bob"'))}`);
+
+    await list(dir);
+    const all = await run(["token", "revoke", "alice", dir]);
+    expect(all, all.err).toMatchObject({ code: 0, out: "" });
+    expect(all.err).toContain(ids.join(", "));
+    expect(all.err).toContain("editor");
+    expect(all.err).toContain(`no server was seen on ${dir}`);
+    expect(tokensOf(dir).map(({ agent }) => agent)).toEqual(["bob"]);
+  });
+
+  test("fails for an agent without a token, and repeats no name that it does not know", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    const text = await list(dir);
+    for (const command of ["rotate", "revoke"]) {
+      const refused = await run(["token", command, "made-up-value", dir]);
+      expectLines(refused, 1);
+      expect(refused.err).toContain("that agent has no token in");
+      expect(refused.err).not.toContain("made-up-value");
+    }
+    expect(both(dir)[1]).toBe(text);
+  });
+
+  test("says that a running server still takes the token, and it does, until it is restarted", async () => {
+    const dir = scratch();
+    const { board } = ticket((await run(["init", dir, "--url", URL_GIVEN])).out);
+    await list(dir);
+    const server = await serve(dir);
+    const revoked = await run(["token", "revoke", "alice", dir]);
+    expect(revoked).toMatchObject({ code: 1, out: "" });
+    expect(revoked.err).toContain("removed 2 tokens of alice");
+    expect(revoked.err).toContain(`has ${dir} open`);
+    expect(revoked.err).toContain("restart it now: until then it still takes what you removed");
+    expect(await letIn(server.origin, board, "made-up-1")).toBe(true);
+    // The second time there is nothing to remove, and the token still works.
+    const again = await run(["token", "revoke", "alice", dir]);
+    expectLines(again, 2);
+    expect(again.err).toContain("that agent has no token in");
+    expect(again.err).toContain("a token that was removed since it started");
+    expect(await letIn(server.origin, board, "made-up-1")).toBe(true);
+
+    // A server that was killed holds nothing any more.
+    await server.end("SIGKILL");
+    expect(await run(["token", "revoke", "bob", dir])).toMatchObject({ code: 0 });
+    expect(await letIn((await serve(dir)).origin, board, "made-up-1")).toBe(false);
+  });
+
+  test("when it is killed or cannot write, has changed nothing, and can be run again", async () => {
+    const dir = scratch();
+    await run(["init", dir]);
+    const text = await list(dir);
+    expect((await run(["token", "revoke", "alice", dir], { failing: "kill 1" })).code).toBe(137);
+    expect(both(dir)[1]).toBe(text);
+    for (const failing of ["write 1", "rename 1"]) {
+      const refused = await run(["token", "revoke", "alice", dir], { failing });
+      expectLines(refused, 1);
+      expect(refused.err).toContain("is left as it is");
+      expect(both(dir)[1]).toBe(text);
+    }
+    expect(await run(["token", "revoke", "alice", dir])).toMatchObject({ code: 0 });
+    expect(tokensOf(dir)).toHaveLength(1);
+  });
+});
+
 describe("the command line", () => {
   test("has help for the command and for each subcommand, on stdout", async () => {
     const all = await run(["--help"]);
@@ -1334,6 +1604,15 @@ describe("the command line", () => {
       ["agent", "add", "carol", dir, "--board", "made-up-value"],
       ["agent", "add", "carol", dir, "--expires-in", "made-up-value"],
       ["agent", "list", dir, "made-up-value"],
+      ["token"],
+      ["token", "made-up-value"],
+      ["token", "rotate"],
+      ["token", "rotate", "alice", dir, "--id", "made-up-value"],
+      ["token", "rotate", "alice", dir, "--keep-old", "0"],
+      ["token", "rotate", "alice", dir, "--expires-in", "made-up-value"],
+      ["token", "revoke"],
+      ["token", "revoke", "alice", dir, "--id", "made-up-value"],
+      ["token", "revoke", "alice", dir, "--id=ABCDEF01"],
       ["init", dir, "--tokn=made-up-value"],
       ["init", dir, "--url"],
       ["init", dir, "--url", "https://a.example", "--url", "https://b.example"],
@@ -1353,9 +1632,11 @@ describe("the command line", () => {
       expect(PROGRAM).toStartWith("bun ");
     }
     // A failure repeats no value either: someone may give a token where a directory goes.
-    const nowhere = await run(["agent", "add", "carol", "made-up-value"], { cwd: dir });
-    expectLines(nowhere, 1);
-    expect(nowhere.err).not.toContain("made-up-value");
+    for (const words of [["agent", "add"], ["token", "rotate"], ["token", "revoke"]]) {
+      const nowhere = await run([...words, "carol", "made-up-value"], { cwd: dir });
+      expectLines(nowhere, 1);
+      expect(nowhere.err).not.toContain("made-up-value");
+    }
     expect(readdirSync(dir)).toEqual([]);
   });
 });

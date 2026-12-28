@@ -109,6 +109,9 @@ export function serverNote(state: ServerState, root: string, until: string): str
   return `nobody can tell whether a server is running on ${root} (${state.unknown}). If one is, restart it now: until then ${until}`;
 }
 
+/** What to say when no server was seen after a token was taken away. */
+export const unseenNote = (root: string): string => `no server was seen on ${root}. One in WSL, in a container or on another machine may not show here: if there is one, restart it`;
+
 /** Make `dir` and each directory above it that is missing, for its owner only whatever the umask. Puts each one it makes in `made`, the innermost first, also when a later one fails. */
 export function makeDirs(dir: string, made: string[]): void {
   const missing: string[] = [];

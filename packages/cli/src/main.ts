@@ -8,10 +8,11 @@ import { agentAdd, agentListed } from "./commands/agent";
 import { init } from "./commands/init";
 import { serve } from "./commands/serve";
 import { ticket } from "./commands/ticket";
+import { tokenRevoke, tokenRotate } from "./commands/token";
 import { CliError, errorCode, reason, result, say } from "./output";
 
 /** Every command, in the order the help lists them. */
-export const COMMANDS: readonly Command[] = [init, agentAdd, agentListed, serve, ticket];
+export const COMMANDS: readonly Command[] = [init, agentAdd, agentListed, tokenRotate, tokenRevoke, serve, ticket];
 
 async function main(argv: string[]): Promise<void> {
   const chosen = choose(COMMANDS, argv);

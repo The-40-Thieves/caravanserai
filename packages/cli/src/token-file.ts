@@ -56,6 +56,19 @@ export function tokenFile(agent: string, given: string | undefined): TokenFile {
 /** Whether there is anything at the path of `file`. */
 export const isThere = (file: TokenFile): boolean => look(file.path, file.name) !== undefined;
 
+/** The token in `file`, or undefined when there is no such file. */
+export function tokenIn(file: TokenFile): string | undefined {
+  const stat = look(file.path, file.name);
+  if (!stat) return undefined;
+  if (stat.isSymbolicLink()) throw new CliError(`${file.name} is a link. Give the real path with --token-file`);
+  if (!stat.isFile()) throw new CliError(`${file.name} is not a file`);
+  try {
+    return readFileSync(file.path, "utf8").trim();
+  } catch (e) {
+    throw new CliError(`${file.name} cannot be read (${errorCode(e) ?? reason(e)})`);
+  }
+}
+
 /** Remove a file whose token never got into the list, or say that it is left. */
 export function removeToken(file: TokenFile): void {
   try {
@@ -67,26 +80,30 @@ export function removeToken(file: TokenFile): void {
 
 const failed = (file: TokenFile, why: string) => new CliError(`the token file cannot be made in ${file.folder}, and no token was written: ${why}`);
 
-/** Write `token` to a new file for its owner only, and flush it. On failure there is no file. */
-export function writeToken(file: TokenFile, token: string): void {
+/** Write `token` to a new file for its owner only, and flush it. On failure there is no file. `instead` is the file whose place it will take, and whose owner it gets. */
+export function writeToken(file: TokenFile, token: string, instead?: TokenFile): void {
   try {
     makeDirs(dirname(file.path), []);
     if (process.platform === "win32") writeOnWindows(file, token);
-    else writeOnUnix(file, token);
+    else writeOnUnix(file, token, instead);
     syncDir(dirname(file.path));
   } catch (e) {
     throw e instanceof CliError ? e : failed(file, errorCode(e) ?? reason(e));
   }
 }
 
-function writeOnUnix(file: TokenFile, token: string): void {
+function writeOnUnix(file: TokenFile, token: string, instead: TokenFile | undefined): void {
   // This refuses a link too, also one that points nowhere.
   const opened = openSync(file.path, "wx", 0o600);
   try {
     // The umask may have taken the owner's own rights away.
     fchmodSync(opened, 0o600);
+    const made = fstatSync(opened);
     // A Windows drive under WSL is such a file system.
-    if (fstatSync(opened).mode & 0o077) throw failed(file, "its file system keeps no file modes, so other users could read it. Say another place with --token-file");
+    if (made.mode & 0o077) throw failed(file, "its file system keeps no file modes, so other users could read it. Say another place with --token-file");
+    // Root replaces the token of the user that the agent runs as.
+    const owner = instead && lstatSync(instead.path);
+    if (owner && owner.uid !== made.uid) fchownSync(opened, owner.uid, owner.gid);
     writeFileSync(opened, `${token}\n`);
     fsyncSync(opened);
   } catch (e) {

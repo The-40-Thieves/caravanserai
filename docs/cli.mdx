@@ -78,6 +78,11 @@ Each command takes the board's directory, after the agent if it takes one, or us
 | `agent add` | `--board <boards>` | The IDs of the boards the token is for, with commas between. Needed when the directory has several. |
 | `agent add` | `--expires-in <time>` | When the token ends: a time such as `90d`, `12h` or `30m`, or `never`, the default. |
 | `agent add` | `--token-file <path>` | The new file for the token. The default is `~/.config/caravanserai/<agent>.token`. |
+| `token rotate` | `--id <id>` | The ID of the token to replace, as `agent list` shows it. Needed when several of the agent's tokens work. |
+| `token rotate` | `--keep-old <time>` | How long the old token still works, such as `24h`. Without it, the old token ends at once. |
+| `token rotate` | `--expires-in <time>` | When the new token ends, as for `agent add`. Needed when the old one has an end. |
+| `token rotate` | `--token-file <path>` | The file with the old token, or a new one. The default is `~/.config/caravanserai/<agent>.token`. |
+| `token revoke` | `--id <id>` | The ID of the only token to remove. Without it, every token of the agent goes. |
 | `serve` | `--host <address>` | The address to listen on. The default, `127.0.0.1`, is for this machine only. |
 | `serve` | `--port <number>` | The port to listen on, or `0` for any free one. The default is `8787`. |
 
@@ -122,6 +127,34 @@ bun packages/cli/src/main.ts agent list ../team-board
 `agent list` prints one line for each token, with tabs between: the agent, the token's ID, the boards it is for (`*` for all of them) and when it ends (a time in UTC, `never` or `expired`). An agent that has no token, but a row in `board.json`, has `-` in the other three. It shows what is in the files, which a server that is running may not have read yet.
 
 The ID is the start of the token's SHA-256. To find which token a string is, hash it as [Static tokens](/standalone#static-tokens) shows and compare the first 8 digits. A short token that a person made up can be guessed from its hash, so use tokens that `agent add` makes.
+
+### token rotate
+
+```bash
+bun packages/cli/src/main.ts token rotate alice ../team-board
+```
+
+`token rotate` makes a new token for the agent, good on the same boards. It puts the token in the same file, in place of the old one, and prints the path of the file. If there is no file, it makes one. It leaves a file with anything else in it alone. The new file is closed to others as [`agent add`](#agent-add) closes it.
+
+- **If the token may have leaked**, run it as shown. The old token is out of the list at once.
+- **If the token has to be carried to another machine first**, add `--keep-old 24h`, and both work for that time. Do not use it for a token that someone else may have.
+- **If a server is running**, it takes the old token and refuses the new one until you restart it, and so it refuses every program that reads the file. The command says so when it sees a server: restart it then. The exit code is 1 when the old token should be dead by now.
+
+If it is cut short, a token that works is always in a file. The new one can still be in the file with `.new` after its name: run the command again, and it says what to do.
+
+### token revoke
+
+```bash
+bun packages/cli/src/main.ts token revoke alice ../team-board
+```
+
+`token revoke` removes every token of the agent from `tokens.json`, or the one that `--id` names. A mistake in `board.json` does not stop it. The agent's rows and the file with the token stay.
+
+It exits with 1 when it sees a server, or cannot tell: the token is out of the file, but a server that is running takes it until you restart it. When the list has no such token, the exit code is 1 too, and the message says so.
+
+If you have `tokens.json` open in an editor, load it again there. An old copy that you save lets the token in again.
+
+Neither command can see [every server](#agent-add), such as one in WSL or in a container. If there is one, restart it too.
 
 ### serve
 
