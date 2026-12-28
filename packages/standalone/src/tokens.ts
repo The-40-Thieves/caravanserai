@@ -126,7 +126,7 @@ class Listeners {
         listener();
       } catch {
         // Its error is not quoted: what it holds is unknown here.
-        this.#warn(`${this.#name}: a listener given to a token's onChange threw, so what it guards may still be open. The new list is in force.`);
+        this.#warn(`${this.#name}: a listener given to onChange threw, so what it guards may still be open. The new list is in force.`);
       }
     }
   }

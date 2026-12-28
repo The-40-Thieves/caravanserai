@@ -167,8 +167,7 @@ describe("liveTokens", () => {
     standing.onChange(() => told++);
     tokens.replace([]);
     expect(told).toBe(1);
-    expect(said).toEqual([expect.stringContaining("onChange")]);
-    expect(said[0]).not.toContain("FAKE-secret");
+    expect(said).toEqual(["liveTokens: a listener given to onChange threw, so what it guards may still be open. The new list is in force."]);
   });
 });
 
@@ -258,10 +257,15 @@ describe("liveRevocations", () => {
       throw new Error("FAKE-secret");
     });
     standing.onChange(() => told++);
+    // One given to the list itself, which has no token.
+    revoked.list.onChange(() => {
+      throw new Error("FAKE-secret");
+    });
     revoked.replace([{ jwt_sha256: await hashJwt(token) }]);
     expect(told).toBe(1);
     expect(standing.current()).toBeUndefined();
-    expect(said).toEqual(["liveRevocations: a listener given to a token's onChange threw, so what it guards may still be open. The new list is in force."]);
+    const warning = "liveRevocations: a listener given to onChange threw, so what it guards may still be open. The new list is in force.";
+    expect(said).toEqual([warning, warning]);
   });
 
   test("one list serves two checks", async () => {
