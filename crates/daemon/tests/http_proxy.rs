@@ -1,6 +1,8 @@
 //! A proxy set in the environment never sees a loopback call. Alone in its
 //! own test binary, because it sets the process's environment.
 
+mod common;
+
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::mpsc;
@@ -75,7 +77,7 @@ fn a_loopback_call_does_not_go_to_the_environments_proxy() {
     let dial = Endpoint::new(move |home| home.replacen("https://b.example", &origin, 1));
     let locator = "https://b.example/boards/01JF3Q2Z8X5V7W9Y0A1B2C3D4E";
     let token = std::env::temp_dir().join(format!("caravanserai-proxy-{}", std::process::id()));
-    std::fs::write(&token, "t").unwrap();
+    common::write_token(&token, "t");
     let source = TokenSource::File(token.clone());
     rt.block_on(async {
         let fetcher = HttpFetcher::new(dial.clone()).unwrap();

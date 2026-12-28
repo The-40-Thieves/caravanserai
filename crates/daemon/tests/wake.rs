@@ -190,7 +190,7 @@ fn start_to(
 ) -> Rig {
     let dir = common::temp_dir("wake");
     let token = dir.join("token");
-    std::fs::write(&token, "secret-token\n").unwrap();
+    common::write_token(&token, "secret-token\n");
     let store = Store::open(&dir.join("daemon.sqlite")).unwrap();
     let factory = FakeFactory::new(board.clone());
     let fetcher = Arc::new(FakeFetcher::default());
@@ -637,7 +637,7 @@ impl Pair {
         ];
         let dir = common::temp_dir("wake-two");
         let token = dir.join("token");
-        std::fs::write(&token, "secret-token\n").unwrap();
+        common::write_token(&token, "secret-token\n");
         let healthy = FakeBoard::with_page(EPOCH, vec![]);
         let mut boards = HashMap::from([(B, healthy.clone())]);
         boards.extend(second.map(|b| (B2, b)));

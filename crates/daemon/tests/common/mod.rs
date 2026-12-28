@@ -3,7 +3,7 @@
 #![allow(dead_code)]
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -34,6 +34,20 @@ pub fn temp_dir(name: &str) -> PathBuf {
     // Private, as the daemon requires of its state directory.
     caravanserai_daemon::store::private_dir(&dir).unwrap();
     dir
+}
+
+/// Make the token file `path` as its owner should: on Unix with mode 0600.
+pub fn write_token(path: &Path, token: &str) {
+    std::fs::write(path, token).unwrap();
+    #[cfg(unix)]
+    set_mode(path, 0o600);
+}
+
+/// Give the file `path` the mode `mode`.
+#[cfg(unix)]
+pub fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
 /// Run this binary's test `name` again in a process of its own, as `setup`

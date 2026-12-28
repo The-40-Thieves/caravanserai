@@ -34,7 +34,7 @@ fn setup(name: &str, boards: &[(&str, &str, &String)]) -> PathBuf {
         );
     }
     std::fs::write(dir.join("daemon.toml"), config).unwrap();
-    std::fs::write(dir.join("token"), "t").unwrap();
+    common::write_token(&dir.join("token"), "t");
     dir
 }
 

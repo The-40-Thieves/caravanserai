@@ -390,7 +390,7 @@ fn the_federation_section_names_the_key_host_and_relay() {
 fn a_token_is_read_fresh_and_never_shown() {
     let dir = common::temp_dir("token");
     let path = dir.join("token");
-    std::fs::write(&path, "first-token\n").unwrap();
+    common::write_token(&path, "first-token\n");
     let source = TokenSource::File(path.clone());
     let token = source.read().unwrap();
     assert_eq!(token.secret(), "first-token");

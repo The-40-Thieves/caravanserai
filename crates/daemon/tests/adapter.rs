@@ -517,7 +517,7 @@ async fn serve(answer: Answer) -> (String, Arc<Seen>) {
 /// A token file, removed when the returned guard drops.
 fn token_file(value: &str) -> (TokenSource, TempFile) {
     let path: PathBuf = std::env::temp_dir().join(format!("cvs-token-{}", ulid::Ulid::new()));
-    std::fs::write(&path, value).unwrap();
+    common::write_token(&path, value);
     (TokenSource::File(path.clone()), TempFile(path))
 }
 
