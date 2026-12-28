@@ -368,7 +368,7 @@ export function configEvaluator(rules: EdgeRule[]): AccessEvaluator {
     }
     return { decision: false };
   };
-  evaluate.list = (agent) => ({ edges: [agent, "*"].flatMap((subject) => bySubject.get(subject) ?? []), complete: true });
+  evaluate.list = (agent) => ({ edges: [agent, "*"].flatMap((subject) => (bySubject.get(subject) ?? []).map((row) => ({ ...row }))), complete: true });
   return evaluate;
 }
 

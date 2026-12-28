@@ -263,6 +263,16 @@ describe("the list of an agent's edges", () => {
     expect(checked).toBe(6);
   });
 
+  test("is the caller's own: a change to it shows in no later list, of that agent or another", () => {
+    const e = edge(RULES);
+    const [alice, dave] = [structuredClone(e.list!("alice")), structuredClone(e.list!("dave"))];
+    const given = e.list!("alice")!.edges as { action: string; resource: string }[];
+    for (const row of given) row.resource = "mallory";
+    given.length = 1;
+    expect(e.list!("alice")).toEqual(alice);
+    expect(e.list!("dave")).toEqual(dave);
+  });
+
   test("goes with the edge function it describes", () => {
     const policy = standalonePolicy({ edges: RULES });
     expect(policy.edge.list?.("bob")?.edges).toHaveLength(3);
