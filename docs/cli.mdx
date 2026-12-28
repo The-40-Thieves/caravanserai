@@ -63,7 +63,7 @@ The command is not published yet. Run it from a clone of the repository, as `bun
 
 `boards` also gets a file `edit.lock`. The commands lock it so that only one at a time changes the files above. Nothing is ever in it, and it stays there.
 
-On Linux and macOS only you can open `boards` and `tokens.json`. On Windows they have the permissions of the directory they are in, so make the board inside your user profile. A command there that changes one of these files gives it the permissions of the directory again, so close the directory and not the files. Back up `boards` as you would a private key, and stop the server first.
+On Linux and macOS only you can open `boards` and `tokens.json`. On Windows they have the permissions of the directory they are in, so make the board inside your user profile. A command there that changes one of these files gives it the permissions of the directory again, so close the directory and not the files. On Linux and macOS it loses an access list of its own, and on Linux its group can then open it if that list let anyone else in. Back up `boards` as you would a private key, and stop the server first.
 
 ## Commands
 
@@ -110,11 +110,11 @@ bun packages/cli/src/main.ts agent add carol ../team-board --assign-from alice -
 
 `agent add` makes a token for the agent, and rows in the policy if it has none. It prints the path of the token's file, and never the token.
 
-- **What the agent may do.** An agent that `board.json` does not name yet may claim cards, and nothing else. It can then read the title and body of every card it may claim, so the command says which agents may create cards. Read [Agents that run tools](/standalone#agents-that-run-tools) before you use `--assign-from` for an agent with a shell or write tools. For any other right, edit `board.json`.
+- **What the agent may do.** An agent that `board.json` does not name yet gets the rows to claim cards and to finish or release those it holds. The same rows let it cancel or reject a card that it owns, and approve or send back one that it reviews. It can read the title and body of every card it may claim, so the command says which agents may create cards. Read [Agents that run tools](/standalone#agents-that-run-tools) before you use `--assign-from` for an agent with a shell or write tools. For any other right, edit `board.json`.
 - **The token file.** It is new: the command writes over no file. Only you can open it, whatever its folder allows. On Windows the system and administrators can too. Someone who can change the folder can still replace or delete the file, so keep it in [a folder that is yours alone](/connect#keep-the-token-out-of-files). On macOS do not use a folder whose access list lets others in: they could open the file in the moment it is made. If the command sees that it cannot close the file to others, it writes no token. On Windows it makes the file with Windows PowerShell 5.1, which is a part of Windows. If a policy of the machine blocks that, the command says so and writes no token.
 - **A Windows folder that Linux sees.** Keep tokens off a Windows folder that a container uses through Docker Desktop. The file looks closed in the container, but on Windows it has the permissions of its folder. Expect the same in WSL on a Windows drive that is mounted with file modes turned on (`metadata`), which was not tested. Without them, the command refuses such a drive.
 - **The board.** The token is good only on the board it was made for. For another board, add the agent again with `--board` and a `--token-file` of its own. While a token still works on a board, the agent gets no second one for it.
-- **Your text.** The command changes only the entries it is about. Your order and your blank lines stay. If you have a file open in an editor, load it again there after the command: saving an old copy undoes the change.
+- **Your text.** The command changes only the entries it is about. Your order stays, and so do your blank lines, but for those next to an entry that it removes. If you have a file open in an editor, load it again there after the command: saving an old copy undoes the change.
 - **An `iroh:` home.** Its agents have no token, so there is nothing to add here. See [Peers](/standalone#peers).
 
 `serve` reads its files at the start only, so a server that is running refuses the new token until you restart it. The command says when it sees one. It cannot see every server: one that runs in WSL, in a container or on another machine, on the same directory, may not show. Run the command where the server runs.
@@ -125,7 +125,7 @@ bun packages/cli/src/main.ts agent add carol ../team-board --assign-from alice -
 bun packages/cli/src/main.ts agent list ../team-board
 ```
 
-`agent list` prints one line for each token, with tabs between: the agent, the token's ID, the boards it is for (`*` for all of them) and when it ends (a time in UTC, `never` or `expired`). An agent that has no token, but a row in `board.json`, has `-` in the other three. It shows what is in the files, which a server that is running may not have read yet.
+`agent list` prints one line for each token, with tabs between: the agent, the token's ID, the boards it is for (`*` for all of them, `-` for none) and when it ends (a time in UTC, `never` or `expired`). An agent that has no token, but a row in `board.json`, has `-` in the other three. It shows what is in the files, which a server that is running may not have read yet.
 
 The ID is the start of the token's SHA-256. To find which token a string is, hash it as [Static tokens](/standalone#static-tokens) shows and compare the first 8 digits. A short token that a person made up can be guessed from its hash, so use tokens that `agent add` makes.
 
