@@ -1,9 +1,11 @@
-// The expiry of a wake stream whose board object has left memory. In a file
-// of its own, with its own `wrangler dev`: it waits for the object to go
-// idle, and Bun kills every child process when a test runs out of time.
+// A board object that has left memory: the end of its wake streams, and the
+// policy it wakes on. In a file of its own, with its own `wrangler dev`: it
+// waits for the object to go idle, and Bun kills every child process when a
+// test runs out of time.
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
+import { configHome, doc, edge, P1, P2 } from "./config-home";
 import { freePort, rawPartyline, startWrangler, WASM } from "./wrangler";
 
 const present = existsSync(WASM);
@@ -42,5 +44,109 @@ describe.skipIf(!present)("a hibernated board object in workerd", () => {
     expect(closed).toBe(0);
     expect(await instance()).not.toBe(before);
     forged.close(1000);
+  }, 120_000);
+
+  // Home /h reads its token list and its policies from a store. Each hook of
+  // the fixture wakes the object, and so does each request: a test asks for
+  // the instance before the sleep and after what it looks at, never between.
+  const sleepy = () => configHome(new URL(`http://${host}/`), "/h");
+  /** Longer than an idle object stays in memory (10 seconds), on a slow machine too. */
+  const IDLE_MS = 15_000;
+  const SENT = { sender: "alice", sig: expect.any(String) };
+
+  test("the stream of a token that was removed while the object slept ends, with nothing to drive it", async () => {
+    const home = sleepy();
+    await home.tokens("alice", "bob");
+    const { board } = await home.create(P1);
+    const { instance } = await home.storage(board);
+    const start = Date.now();
+    const stream = rawPartyline(home.wakeUrl(board, "bob"));
+    await stream.opened;
+    await Bun.sleep(IDLE_MS);
+    await home.tokens("alice");
+    const closed = await stream.closed;
+    expect(closed).toMatchObject({ code: 1012, reason: "connect again" });
+    expect(closed.at - start).toBeWithin(24_990, 28_000);
+    stream.end();
+    expect((await home.storage(board)).instance).not.toBe(instance);
+    const again = rawPartyline(home.wakeUrl(board, "bob"));
+    expect(await again.closed).toMatchObject({ code: 4401, reason: "token refused" });
+    again.end();
+  }, 120_000);
+
+  test("a board wakes on the document in the store, or on the last good one it read", async () => {
+    const home = sleepy();
+    await home.tokens("alice", "bob");
+    const P1_CARDS = doc([edge("alice", "bob"), edge("alice", "@board", "card.create"), edge("bob", "@board", "card.claim"), edge("alice", "bob", "card.notify")]);
+    /** A board that is open on `first`, and then has read `then`. */
+    const open = async (first: string, then?: string) => {
+      const { board } = await home.create(first);
+      if (then !== undefined) {
+        await home.policy(board, then);
+        await Bun.sleep(1_100);
+        expect((await home.send(board, "before")).error).toBe(then === P2 ? "no_edge" : undefined);
+      }
+      return { board, ...(await home.storage(board)) };
+    };
+    const [changed, badAfterP2, downAfterP1, unread, other, hung, lease] = await Promise.all([
+      open(P1),
+      open(P1, P2),
+      open(P2, P1),
+      open(P1),
+      open(P1),
+      open(P1),
+      open(P1_CARDS),
+    ]);
+
+    // One board has a lease that ends while the object sleeps, and a stream to see it on.
+    const card = { v: 1, board: lease.board, message_id: "create-L", recipient: "@board", kind: "card.create", card: { id: "L" }, payload: { title: "L" } };
+    const watch = rawPartyline(home.wakeUrl(lease.board, "alice"));
+    await watch.opened;
+    expect(await home.call(lease.board, "tok-alice", "send", { envelope: card })).toMatchObject(SENT);
+    const claim = await home.call(lease.board, "tok-bob", "claim", { board: lease.board, message_id: "claim-L", card_id: "L", generation: 1, lease_ms: 18_000 });
+    expect(claim).toMatchObject({ card: { id: "L" } });
+    const expired = () => watch.frames.some((f) => f.t === "event" && f.event.kind === "card.expire" && f.event.card === "L");
+
+    await Bun.sleep(IDLE_MS);
+    await home.policy(changed.board, P2);
+    await home.policy(badAfterP2.board, "not json");
+    await home.policy(downAfterP1.board, "!throw");
+    // This board never reads the P2: it follows the last good document that it read itself.
+    await home.policy(unread.board, P2);
+    await home.policy(unread.board, "not json");
+    await home.policy(hung.board, "!hang");
+    await home.policy(lease.board, "!throw");
+
+    const sent = async (b: { board: string; instance: string }) => {
+      const answer = await home.send(b.board, "after");
+      const { errors } = await home.boardErrors(b.board);
+      expect((await home.storage(b.board)).instance).not.toBe(b.instance);
+      return { answer, errors };
+    };
+    const start = Date.now();
+    const woken = await Promise.all([changed, badAfterP2, downAfterP1, unread, other].map(sent));
+    // A store that hangs holds up its own board alone.
+    expect(Date.now() - start).toBeLessThan(4_000);
+    const NO_EDGE = { error: "no_edge" };
+    expect(woken).toMatchObject([
+      { answer: NO_EDGE, errors: [] },
+      { answer: NO_EDGE, errors: [{ during: "policy refresh" }] },
+      { answer: SENT, errors: [{ during: "policy refresh", message: "the store is down" }] },
+      { answer: SENT, errors: [{ during: "policy refresh" }] },
+      { answer: SENT, errors: [] },
+    ]);
+    const late = await sent(hung);
+    expect(late.answer).toMatchObject(SENT);
+    // Once at the wake, and again by the send, since a read is old after a second here.
+    expect(new Set(late.errors.map((e) => `${e.during}: ${e.message}`))).toEqual(new Set(["policy refresh: the policy source gave no document within 5 seconds"]));
+
+    // The lease job wakes its board by itself, and its policy from before lets it work.
+    for (const end = Date.now() + 15_000; !expired() && Date.now() < end; ) await Bun.sleep(50);
+    expect(expired()).toBe(true);
+    const { errors } = await home.boardErrors(lease.board);
+    expect(errors.length).toBeGreaterThan(0);
+    expect(new Set(errors.map((e) => `${e.during}: ${e.message}`))).toEqual(new Set(["policy refresh: the store is down"]));
+    expect((await home.storage(lease.board)).instance).not.toBe(lease.instance);
+    watch.end();
   }, 120_000);
 });

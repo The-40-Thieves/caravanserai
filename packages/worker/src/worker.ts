@@ -18,6 +18,7 @@
 import { A2A_PATH, AGENT_CARD_PATH, a2aCall, type AgentCardOptions, agentCardResponse, type CardSigner } from "@caravanserai/core/a2a";
 import { ULID } from "@caravanserai/core/ulid";
 import {
+  OAuthError,
   OAuthResourceServer,
   type OAuthResourceAuth,
   type OAuthResourceContext,
@@ -57,7 +58,10 @@ export interface BoardWorkerOptions<Env, Props> {
   authorizationServers: (env: Env) => string[];
   /**
    * The token check (spec section 14): validates a bearer token for one
-   * board's resource. See OAuthResourceServerOptions.validateToken.
+   * board's resource. See OAuthResourceServerOptions.validateToken. One
+   * that throws lets nobody in: the request gets 503, and `onError` hears of
+   * it. An `OAuthError` is a refusal of your own: it keeps its status and
+   * is not reported.
    */
   validateToken: (env: Env, request: Request) => OAuthResourceTokenValidator<Props>;
   /**
@@ -78,8 +82,9 @@ export interface BoardWorkerOptions<Env, Props> {
   requiredScopes?: string[];
   /**
    * Called for failures the Worker handles on its own: a board RPC that
-   * failed (the client gets a fixed message) or an `identify` that threw.
-   * Default: console.error.
+   * failed (the client gets a fixed message), a token check that failed
+   * (`during: "token check"`; the client gets 503 with no body) or an
+   * `identify` that threw. Default: console.error.
    */
   onError?: (error: unknown, context: { board: string; during: string }) => void;
   /** Server name and version reported in the MCP handshake. */
@@ -267,7 +272,22 @@ export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown
       },
       ...(options.requiredScopes && { requiredScopes: options.requiredScopes }),
       handler: handler(url),
-      validateToken: options.validateToken,
+      // The resource server answers 503 for an error out of the check and
+      // tells nobody. Both calls are in the `try`: either may throw.
+      validateToken: (env, request) => async (resource, token) => {
+        try {
+          return await options.validateToken(env, request)(resource, token);
+        } catch (e) {
+          if (!(e instanceof OAuthError)) {
+            try {
+              report(e, { board, during: "token check" });
+            } catch {
+              // The check's own error decides the answer.
+            }
+          }
+          throw e;
+        }
+      },
     });
   }
 

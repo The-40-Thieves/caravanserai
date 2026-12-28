@@ -1,0 +1,91 @@
+// The fixture's homes /l and /h, whose token list and policies are in a KV
+// namespace (test/fixture/main.ts), for worker.test.ts and hibernation.test.ts.
+
+import { connect } from "node:net";
+import { ulid } from "@caravanserai/core/ulid";
+import { hashToken, type StandaloneConfig, type StaticToken } from "../../standalone/src";
+
+type Structured = Record<string, any>;
+
+export const edge = (subject: string, resource: string, action = "message") => ({ subject, action: `send:${action}`, resource });
+/** The text of a policy document. */
+export const doc = (edges: StandaloneConfig["edges"], limits?: StandaloneConfig["limits"]) => JSON.stringify({ edges, ...(limits && { limits }) });
+/** Lets alice send a message to bob. */
+export const P1 = doc([edge("alice", "bob")]);
+/** Lets nobody do anything. */
+export const P2 = doc([]);
+
+/** A list with one token, `tok-{agent}`, for each agent. */
+export const tokenList = (...agents: string[]): Promise<StaticToken[]> =>
+  Promise.all(agents.map(async (agent) => ({ agent, sha256: await hashToken(`tok-${agent}`) })));
+
+/** The HTTP status a WebSocket upgrade is answered with. */
+export function upgradeStatus(url: string): Promise<number> {
+  const { hostname, port, pathname, search, host } = new URL(url);
+  return new Promise((resolve, reject) => {
+    const socket = connect(Number(port), hostname);
+    socket.on("error", reject);
+    socket.once("data", (d) => {
+      resolve(Number(d.toString().split(" ")[1]));
+      socket.destroy();
+    });
+    socket.write(
+      [`GET ${pathname}${search} HTTP/1.1`, `Host: ${host}`, "Upgrade: websocket", "Connection: Upgrade", "Sec-WebSocket-Version: 13", "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==", "", ""].join("\r\n"),
+    );
+  });
+}
+
+/** The home at `prefix` of the fixture at `base`. */
+export function configHome(base: URL, prefix: "/l" | "/h") {
+  const at = (path: string) => new URL(`${prefix}${path}`, base);
+  const json = async <T>(path: string, init?: RequestInit) => (await (await fetch(at(path), init)).json()) as T;
+
+  const config = async (key: string, value: string | null) => {
+    const r = await fetch(at("/test/config"), { method: "POST", body: JSON.stringify({ key, value }) });
+    if (r.status !== 204) throw new Error(`config: ${r.status} ${await r.text()}`);
+  };
+  const policy = (board: string, text: string | null) => config(`policy:${board}`, text);
+  const tryCreate = (board: string) => json<Structured>(`/test/boards?id=${board}`, { method: "POST" });
+  const post = (board: string, route: "mcp" | "a2a", token: string, method: string, params: object = {}) =>
+    fetch(at(`/boards/${board}/${route}`), {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json", accept: "application/json, text/event-stream", "a2a-version": "1.0" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    });
+  /** What a tool answers: its result or its refusal. */
+  const call = async (board: string, token: string, name: string, args: object): Promise<Structured> => {
+    const r = await post(board, "mcp", token, "tools/call", { name, arguments: args });
+    const text = await r.text();
+    // One event of a stream, or plain JSON.
+    const body = JSON.parse(/^data: (.*)$/m.exec(text)?.[1] ?? text) as { result?: { structuredContent?: Structured } };
+    if (body.result?.structuredContent === undefined) throw new Error(`${name}: ${r.status} ${text}`);
+    return body.result.structuredContent;
+  };
+
+  return {
+    config,
+    policy,
+    tokens: async (...agents: string[]) => config("tokens", JSON.stringify(await tokenList(...agents))),
+    tryCreate,
+    /** A new board, whose policy document is `text`. */
+    create: async (text: string) => {
+      const board = ulid();
+      await policy(board, text);
+      const created = await tryCreate(board);
+      if (created.error !== undefined) throw new Error(created.error);
+      return { board };
+    },
+    post,
+    call,
+    /** alice sends a message, to bob if nobody else is named. */
+    send: (board: string, message_id: string, recipient = "bob") =>
+      call(board, "tok-alice", "send", { envelope: { v: 1, board, message_id, recipient, kind: "message", payload: {} } }),
+    wakeUrl: (board: string, agent: string, token = `tok-${agent}`) => `ws://${base.host}${prefix}/boards/${board}/partyline/wake/${agent}?v=1&token=${token}`,
+    /** What the Worker reported. */
+    errors: () => json<{ during: string; message: string }[]>("/test/errors"),
+    /** What the board's object reported, and how often it read its policy. */
+    boardErrors: (board: string) => json<{ errors: { during: string; message: string }[]; reads: number }>(`/test/boards/${board}/errors`),
+    /** Wakes the object: `instance` is another one after each hibernation. */
+    storage: (board: string) => json<{ tables: string[]; instance: string }>(`/test/boards/${board}/storage`),
+  };
+}

@@ -16,6 +16,7 @@ import { createSealKey, openSeed, sealSeed, withMaxExport } from "@caravanserai/
 import { ulid } from "@caravanserai/core/ulid";
 import { verifyAgentCard } from "@caravanserai/core/a2a";
 import { DOWN, HANGS, JWT_KEY, LISTED } from "./fixture/jwt";
+import { configHome, doc, edge, P1, P2, tokenList, upgradeStatus } from "./config-home";
 import { freePort, partyline, rawPartyline, startWrangler, WASM } from "./wrangler";
 
 const present = existsSync(WASM);
@@ -749,5 +750,270 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ListTasks" }),
     });
     expect(await listed.json()).toEqual({ jsonrpc: "2.0", id: 1, result: { tasks: [], nextPageToken: "", pageSize: 50, totalSize: 0 } });
+  });
+
+  // ---------- a token list and policies in a store (home /l) ----------
+
+  test("boardObject refuses a wakeStreamMs or maxAgeMs out of range", async () => {
+    const error = async (options: object) => ((await (await fetch(new URL("/test/options", base), { method: "POST", body: JSON.stringify(options) })).json()) as { error: string | null }).error;
+    for (const wakeStreamMs of [999, 1.5, 86_400_001]) {
+      expect(await error({ wakeStreamMs })).toBe("RangeError: wakeStreamMs must be null or a whole number from 1000 to 86400000");
+    }
+    for (const maxAgeMs of [-1, 3_600_001]) {
+      expect(await error({ maxAgeMs })).toBe("RangeError: the policy source's maxAgeMs must be a whole number from 0 to 3600000");
+    }
+    for (const good of [{}, { wakeStreamMs: null }, { maxAgeMs: 0 }]) expect(await error(good)).toBeNull();
+  });
+
+  test("by default a wake stream lasts 10 minutes at most, also when its token has no expiry", async () => {
+    const { board: b } = await newBoard();
+    const sockets = async () => (await (await fetch(new URL(`/test/boards/${b}/sockets`, base))).json()) as { expiresAt?: number; until?: number }[];
+    const open = async (token: string) => {
+      const before = Date.now();
+      const socket = partyline(`ws://${base.host}/boards/${b}/partyline/wake/bob?v=1&token=${token}`);
+      await socket.until(() => socket.frames.length > 0, "hello");
+      return { socket, before };
+    };
+    const plain = await open("tok-bob");
+    const [first] = await sockets();
+    expect(Object.keys(first!)).toEqual(["until"]);
+    expect(first!.until! - plain.before).toBeWithin(600_000, 605_001);
+    const exp = Math.ceil(Date.now() / 1_000) + 300;
+    const expiring = await open(`tok-bob~${exp}`);
+    const second = (await sockets()).find((a) => a.expiresAt !== undefined)!;
+    expect(Object.keys(second).sort()).toEqual(["expiresAt", "until"]);
+    expect(second.expiresAt).toBe(exp * 1_000);
+    expect(second.until! - expiring.before).toBeWithin(600_000, 605_001);
+    plain.socket.close();
+    expiring.socket.close();
+  });
+
+  const live = () => configHome(base, "/l");
+  /** What a send that is taken answers: its receipt. */
+  const SENT = { sender: "alice", sig: expect.any(String) };
+
+  test("a token list in a store counts from the next request on", async () => {
+    const home = live();
+    await home.tokens("alice", "bob");
+    const { board: b } = await home.create(P1);
+    const ping = async (agent: string) => {
+      const r = await home.post(b, "mcp", `tok-${agent}`, "ping");
+      return [r.status, r.status === 200 ? undefined : await r.json()];
+    };
+    expect([await ping("alice"), await ping("bob")]).toEqual([[200, undefined], [200, undefined]]);
+    await home.tokens("bob");
+    expect(await ping("alice")).toEqual([401, { error: "unauthenticated", message: "token refused" }]);
+    expect(await ping("bob")).toEqual([200, undefined]);
+    await home.tokens("alice", "bob");
+    expect(await ping("alice")).toEqual([200, undefined]);
+  });
+
+  test("a token list that cannot be read lets nobody in, on every route, and is reported", async () => {
+    const home = live();
+    await home.tokens("alice", "bob");
+    const { board: b } = await home.create(P1);
+    const statuses = (token: string) =>
+      Promise.all([
+        home.post(b, "mcp", token, "ping").then((r) => r.status),
+        home.post(b, "a2a", token, "ListTasks").then((r) => r.status),
+        upgradeStatus(home.wakeUrl(b, "alice", token)),
+      ]);
+    for (const list of ["!throw", "!hang", "{}", null]) {
+      await home.config("tokens", list);
+      const before = (await home.errors()).length;
+      expect([list, await Promise.all([statuses("tok-alice"), statuses("tok-junk")])]).toEqual([list, [[503, 503, 503], [503, 503, 503]]]);
+      const heard = (await home.errors()).slice(before);
+      expect(heard.map((e) => e.during)).toEqual(Array(6).fill("token check"));
+      if (list === "!throw") expect(heard[0]!.message).toBe("the store is down");
+      if (list === "!hang") expect(heard[0]!.message).toBe("staticTokens: the function gave no list within 5 seconds");
+    }
+    // The answer says nothing of why.
+    expect(await (await home.post(b, "mcp", "tok-alice", "ping")).text()).toBe("");
+    await home.tokens("alice", "bob");
+    expect(await statuses("tok-alice")).toEqual([200, 200, 101]);
+  });
+
+  test("a policy in a store counts for a board that is open, without a deploy", async () => {
+    const home = live();
+    await home.tokens("alice", "bob");
+    const { board: b } = await home.create(P1);
+    const { instance } = await home.storage(b);
+    expect(await home.send(b, "m1")).toMatchObject(SENT);
+    await home.policy(b, P2);
+    await Bun.sleep(1_100);
+    expect(await home.send(b, "m2")).toMatchObject({ error: "no_edge" });
+    expect((await home.storage(b)).instance).toBe(instance);
+    expect((await home.boardErrors(b)).errors).toEqual([]);
+  });
+
+  test("a board's policy and its failures are its own", async () => {
+    const home = live();
+    await home.tokens("alice", "bob");
+    const [a, b] = [(await home.create(P1)).board, (await home.create(P1)).board];
+    await home.policy(a, "not json");
+    await Bun.sleep(1_100);
+    expect(await home.send(a, "m1")).toMatchObject(SENT);
+    expect(await home.send(b, "m1")).toMatchObject(SENT);
+    expect((await home.boardErrors(a)).errors[0]).toMatchObject({ during: "policy refresh" });
+    expect((await home.boardErrors(b)).errors).toEqual([]);
+    await home.policy(a, P2);
+    await Bun.sleep(1_100);
+    expect(await home.send(a, "m2")).toMatchObject({ error: "no_edge" });
+    expect(await home.send(b, "m2")).toMatchObject(SENT);
+
+    // Limits too, and a new document hands out no fresh allowance.
+    const limits = { writesPerSender: { perSecond: 0.001, burst: 1 } };
+    await home.policy(a, doc([edge("alice", "bob")], limits));
+    await Bun.sleep(1_100);
+    const both = await Promise.all([home.send(a, "m3"), home.send(a, "m4")]);
+    expect(both.map((r) => r.error ?? "sent").sort()).toEqual(["rate_limited", "sent"]);
+    const ten = await Promise.all(Array.from({ length: 10 }, (_, i) => home.send(b, `ten-${i}`)));
+    expect(ten.filter((r) => r.error !== undefined)).toEqual([]);
+    await home.policy(a, doc([edge("alice", "bob"), edge("alice", "carol")], limits));
+    await Bun.sleep(1_100);
+    const { reads } = await home.boardErrors(a);
+    expect(await home.send(a, "m5", "carol")).toMatchObject({ error: "rate_limited" });
+    expect((await home.boardErrors(a)).reads).toBeGreaterThan(reads);
+  });
+
+  test("a document the object cannot store is in force all the same, and reported once", async () => {
+    const home = live();
+    await home.tokens("alice", "bob");
+    const { board: b } = await home.create(P1);
+    // Over what a row takes, all of it white space.
+    await home.policy(b, P2 + " ".repeat(9_000_000));
+    await Bun.sleep(1_100);
+    for (const id of ["m1", "m2"]) {
+      expect(await home.send(b, id)).toMatchObject({ error: "no_edge" });
+      await Bun.sleep(1_100);
+    }
+    expect((await home.boardErrors(b)).errors.map((e) => e.during)).toEqual(["policy store"]);
+  });
+
+  test("a board with no policy document is not made, and one with a mistake is not quoted", async () => {
+    const home = live();
+    await home.tokens("alice", "bob");
+    const b = ulid();
+    for (const text of [null, '{"edges": "a secret plan"}']) {
+      await home.policy(b, text);
+      const refused = await home.tryCreate(b);
+      expect(refused).toEqual({ error: `board ${b} has no policy in force; see onError` });
+      expect((await home.storage(b)).tables).toEqual([]);
+    }
+    expect((await home.boardErrors(b)).errors.map((e) => e.during)).toEqual(["policy load", "policy load"]);
+    expect((await home.boardErrors(b)).errors[0]!.message).toBe("the policy source gave no document");
+    await home.policy(b, P1);
+    expect(await home.tryCreate(b)).toMatchObject({ board: b });
+    expect(await home.send(b, "m1")).toMatchObject(SENT);
+    // Made twice at once: one is refused.
+    const c = ulid();
+    await home.policy(c, P1);
+    const twice = await Promise.all([home.tryCreate(c), home.tryCreate(c)]);
+    expect(twice.filter((r) => "key" in r)).toHaveLength(1);
+    expect(twice.filter((r) => String(r.error).includes("already exists"))).toHaveLength(1);
+  });
+
+  test("an import needs a policy document too, and is refused with its key kept", async () => {
+    const home = live();
+    await home.tokens("alice", "bob");
+    const { board: b } = await newBoard();
+    const locator = `https://l.home.test/boards/${b}`;
+    const { key: to } = (await (await hook(b, "prepare", undefined, "/l")).json()) as { key: string };
+    const moved = (await (await hook(b, "move", { locator, to })).json()) as { export: string; sealedSeed: string };
+    const refused = await hook(b, "import", { ...moved, locator }, "/l");
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toEqual({ during: "import", refused: { host_error: `board ${b} has no policy in force; see onError` } });
+    expect((await home.storage(b)).tables).toEqual(["_cv_host"]);
+    // The key it is sealed to is still there: the same export goes in.
+    expect(await (await hook(b, "prepare", undefined, "/l")).json()).toEqual({ key: to });
+    await home.policy(b, P1);
+    expect((await hook(b, "import", { ...moved, locator }, "/l")).status).toBe(200);
+    expect(await home.send(b, "m1")).toMatchObject(SENT);
+  });
+
+  test("a board with a policy in a store moves away, and its policy stays behind", async () => {
+    const home = live();
+    await home.tokens("alice", "bob");
+    const { board: b } = await home.create(P1);
+    expect(await home.send(b, "m1")).toMatchObject(SENT);
+    const to = await prepare(b);
+    const first = await hook(b, "move", { locator: homeB(b), to }, "/l");
+    expect(first.status).toBe(200);
+    const moved = (await first.json()) as { export: string; sealedSeed: string };
+    expect(moved.export).not.toContain("send:message");
+    // Exported again, it reads its policy once more; a caller's request reads nothing.
+    expect(((await (await hook(b, "move", { locator: homeB(b), to }, "/l")).json()) as { export: string }).export).toBe(moved.export);
+    const { reads } = await home.boardErrors(b);
+    await Bun.sleep(1_100);
+    expect((await home.post(b, "mcp", "tok-alice", "ping")).status).toBe(409);
+    expect(await (await fetch(new URL(`/l/boards/${b}/home`, base))).json()).toMatchObject({ home: homeB(b) });
+    expect((await home.boardErrors(b)).reads).toBe(reads);
+    expect((await hook(b, "import", { ...moved, locator: homeB(b) }, "/b")).status).toBe(200);
+  });
+
+  test("a request for an unknown board reads no policy, and those for one board share a read", async () => {
+    const home = live();
+    await home.tokens("alice", "bob");
+    const ghost = ulid();
+    await home.policy(ghost, P1);
+    expect((await fetch(new URL(`/l/boards/${ghost}/home`, base))).status).toBe(404);
+    expect(await home.call(ghost, "tok-alice", "inbox", { board: ghost })).toMatchObject({ error: "wrong_board" });
+    expect((await home.boardErrors(ghost)).reads).toBe(0);
+    const { board: b } = await home.create(P1);
+    await Bun.sleep(1_100);
+    const before = (await home.boardErrors(b)).reads;
+    const start = Date.now();
+    const homes = await Promise.all(Array.from({ length: 10 }, () => fetch(new URL(`/l/boards/${b}/home`, base))));
+    expect(Date.now() - start).toBeLessThan(1_000);
+    expect(homes.map((r) => r.status)).toEqual(Array(10).fill(200));
+    expect((await home.boardErrors(b)).reads - before).toBeWithin(1, 3);
+  });
+
+  test("a wake stream ends with 1012 at its longest life, and no event is lost", async () => {
+    const home = live();
+    await home.tokens("alice", "bob");
+    const { board: b } = await home.create(P1);
+    const start = Date.now();
+    const stream = rawPartyline(home.wakeUrl(b, "bob"));
+    await stream.opened;
+    const cursor = stream.frames[0]!.head as string;
+    const closed = await stream.closed;
+    expect(closed).toMatchObject({ code: 1012, reason: "connect again" });
+    expect(closed.at - start).toBeWithin(2_990, 6_000);
+    stream.end();
+    expect(await home.send(b, "while-away")).toMatchObject(SENT);
+    const back = partyline(`${home.wakeUrl(b, "bob")}&cursor=${cursor}`);
+    await back.until(() => back.frames.length >= 2, "the event");
+    await Bun.sleep(300);
+    expect(back.frames.map((f) => f.t)).toEqual(["hello", "event"]);
+    back.close();
+  });
+
+  test("the wake stream of a removed token ends, and it opens no other", async () => {
+    const home = live();
+    await home.tokens("alice", "bob");
+    const { board: b } = await home.create(P1);
+    const stream = rawPartyline(home.wakeUrl(b, "bob"));
+    await stream.opened;
+    await home.tokens("alice");
+    expect(await stream.closed).toMatchObject({ code: 1012, reason: "connect again" });
+    expect(await home.send(b, "too-late")).toMatchObject(SENT);
+    await Bun.sleep(300);
+    expect(stream.frames.map((f) => f.t)).toEqual(["hello"]);
+    stream.end();
+    expect(await partyline(home.wakeUrl(b, "bob")).closedWith()).toMatchObject({ code: 4401, reason: "token refused" });
+  });
+
+  test("a token that expires before the stream's longest life closes it with 4401", async () => {
+    const home = live();
+    const { board: b } = await home.create(P1);
+    const expires_at = Date.now() + 2_000;
+    await home.config("tokens", JSON.stringify([{ ...(await tokenList("bob"))[0]!, expires_at }]));
+    const stream = rawPartyline(home.wakeUrl(b, "bob"));
+    await stream.opened;
+    const closed = await stream.closed;
+    expect(closed).toMatchObject({ code: 4401, reason: "token expired" });
+    expect(closed.at - expires_at).toBeWithin(-10, 900);
+    stream.end();
   });
 });
