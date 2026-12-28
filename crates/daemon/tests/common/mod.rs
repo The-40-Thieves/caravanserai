@@ -24,9 +24,11 @@ pub const B: &str = "01JF3Q2Z8X5V7W9Y0A1B2C3D4E";
 pub const EPOCH: &str = "01JF3Q2Z8X5V7W9Y0A1B2C3D4F";
 pub const EPOCH2: &str = "01JF3Q2Z8X5V7W9Y0A1B2C3D4G";
 
-/// A fresh directory under the system temp dir.
+/// A fresh directory under the system temp dir, by its absolute path, so that
+/// a program started in another directory finds it too.
 pub fn temp_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
+    let temp = std::path::absolute(std::env::temp_dir()).unwrap();
+    let dir = temp.join(format!(
         "caravanserai-daemon-{name}-{}-{}",
         std::process::id(),
         ulid::Ulid::new()
@@ -37,13 +39,16 @@ pub fn temp_dir(name: &str) -> PathBuf {
 }
 
 /// Make the token file `path` as its owner should: on Unix with mode 0600
-/// from the start.
+/// before the token is in it.
 pub fn write_token(path: &Path, token: &str) {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut file = options.open(path).unwrap();
+    // A file that was there kept its mode.
+    #[cfg(unix)]
+    set_mode(path, 0o600);
     std::io::Write::write_all(&mut file, token.as_bytes()).unwrap();
 }
 
