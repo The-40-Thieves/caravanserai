@@ -109,9 +109,9 @@ export const unconfirmedNote = (why: string, until: string): string =>
 export const unseenNote = (root: string): string =>
   `no server was seen on ${root}. One in WSL, in a container or on another machine may not show here. It takes the change by itself, and its log says so. If it is of an older build, restart it`;
 
-/** What to say when the token list no longer has a change that was made a moment ago. */
-export const undoneNote = (tokens: string): string =>
-  `${tokens} was changed again since, and no longer says what this command wrote. An editor that saves an old copy does that. Look at the file, then run this again`;
+/** What to say when `file` no longer has a change that was made a moment ago, and what to do once the person has looked at it. */
+export const undoneNote = (file: string, then = "Look at the file, then run this again"): string =>
+  `${file} was changed again since, and no longer says what this command wrote. An editor that saves an old copy does that. ${then}`;
 
 /** Make `dir` and each directory above it that is missing, for its owner only whatever the umask. Puts each one it makes in `made`, the innermost first, also when a later one fails. */
 export function makeDirs(dir: string, made: string[]): void {
@@ -195,6 +195,8 @@ export function replaceFile(file: Read<unknown>, text: string): void {
     } catch (e) {
       // A network file system can say so of a rename that it made.
       if (readFileSync(target, "utf8") !== text) throw e;
+      // It is still there when another program wrote the same text.
+      rmSync(path, { force: true });
     }
     syncDir(dirname(target));
   } catch (e) {

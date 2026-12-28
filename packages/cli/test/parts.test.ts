@@ -234,6 +234,16 @@ describe("a change to a file of a set-up", () => {
     expect(readFileSync(paths.tokens, "utf8")).toBe("[]\n");
   });
 
+  test("leaves no file behind when the text it was to write is there already", () => {
+    const paths = setupPaths(scratch());
+    writeFileSync(paths.tokens, "[]");
+    const file = readTokens(paths);
+    // As after a rename that a network file system made and called a failure, or when another program was as quick.
+    writeFileSync(paths.tokens, "[ ]\n");
+    replaceFile(file, "[ ]\n");
+    expect(readdirSync(paths.root)).toEqual(["tokens.json"]);
+  });
+
   test.skipIf(process.platform === "win32")("keeps the mode of the file, and a link stays a link", () => {
     const paths = files();
     const real = join(scratch(), "real.json");
@@ -486,6 +496,21 @@ describe("the looks at files that change", () => {
     expect(log).toEqual([`${file.path} cannot be read within 0.05 seconds. The old one stays`, `${file.path}: took new`]);
   });
 
+  test("say that a read was over its limit also when it ended before a look, or right after the only one that saw it", async () => {
+    // A look waits half a second for the second file. With the first limit the read is over it, and ends, between two looks.
+    for (const [limit, ends] of [[700, 850], [100, 300]] as const) {
+      const files = [watched("a", []), watched("b", [])];
+      const { path } = files[1]!;
+      let reads = 0;
+      const read = async (from: string) => {
+        if (from === path && ++reads === 1) await Bun.sleep(ends);
+        return readFile(from);
+      };
+      const log = await looks(files, 5, () => {}, { read, limit, every: 1_000, again: 60_000 });
+      expect(log).toEqual([`${path} cannot be read within ${limit / 1_000} seconds. The old one stays`, `${path}: this is the version in force again`]);
+    }
+  });
+
   test("stop at once, whichever file has a read that hangs, and take nothing from it later", async () => {
     for (const held of [0, 1]) {
       const taken: string[] = [];
@@ -627,10 +652,10 @@ describe("what a server has in force", () => {
   test("confirms the token list alone while it does not name the policy", async () => {
     const paths = setup();
     await withHost(paths, async () => {
-      for (const [policyToo, outcome] of [[false, "confirmed"], [true, { unconfirmed: expect.stringContaining("has not confirmed this within 10 seconds") }]] as const) {
+      for (const [rows, outcome] of [[undefined, "confirmed"], [() => true, { unconfirmed: expect.stringContaining("has not confirmed this within 10 seconds") }]] as const) {
         const asked = askServer(paths);
         writeInForce(paths.boards, bytes("[]"), undefined);
-        expect(await outcomeOf(paths, asked, isEmpty, policyToo)).toEqual(outcome);
+        expect(await outcomeOf(paths, asked, isEmpty, rows)).toEqual(outcome);
       }
     });
   });
@@ -683,12 +708,14 @@ describe("what a server has in force", () => {
   test.skipIf(process.platform !== "win32")("is asked for also when a program that reads the file keeps it for a moment, which Windows then does not remove", async () => {
     const paths = setup();
     say(paths, "[]");
-    const hold = "$file = [IO.File]::Open($env:HELD, 'Open', 'Read', 'Read'); [Console]::Out.WriteLine('held'); Start-Sleep -Milliseconds 400; $file.Dispose()";
+    // With no cmdlet: the first one loads a module, and on a busy machine that alone takes longer than the command tries.
+    const hold = "$file = [IO.File]::Open($env:HELD, 'Open', 'Read', 'Read'); [Console]::Out.WriteLine('held'); [Threading.Thread]::Sleep(400); $file.Dispose()";
     const program = Bun.spawn(["powershell", "-NoProfile", "-NonInteractive", "-Command", hold], { stdin: "ignore", stdout: "pipe", stderr: "ignore", env: { ...process.env, HELD: inForce(paths) } });
     await program.stdout.getReader().read();
-    expect(askServer(paths)).toEqual({ seen: "unseen", left: true });
-    expect(existsSync(inForce(paths))).toBe(false);
+    const asked = askServer(paths);
     await program.exited;
+    expect(asked).toEqual({ seen: "unseen", left: true });
+    expect(existsSync(inForce(paths))).toBe(false);
   });
 
   test("says so when a server that is not seen puts the file back, and has not taken the change", async () => {
@@ -708,7 +735,7 @@ describe("what a server has in force", () => {
     writeFileSync(paths.tokens, TOKENS);
     say(paths, TOKENS);
     const began = performance.now();
-    expect(await outcomeOf(paths, asked, isEmpty)).toBe("undone");
+    expect(await outcomeOf(paths, asked, isEmpty)).toEqual({ undone: paths.tokens });
     expect(performance.now() - began).toBeLessThan(1_000);
   });
 
@@ -719,7 +746,46 @@ describe("what a server has in force", () => {
     say(paths, "[]");
     writeFileSync(paths.policy, '{"edges":[] }');
     expect(await outcomeOf(paths, asked, isEmpty)).toBe("confirmed");
-    expect(await outcomeOf(paths, asked, isEmpty, true)).toHaveProperty("unconfirmed");
+    expect(await outcomeOf(paths, asked, isEmpty, () => true)).toHaveProperty("unconfirmed");
+  });
+
+  test("says so when the policy in force has not the rows that a command added, whatever else changed in it", async () => {
+    const paths = setup("[]");
+    const row = '{"subject":"alice","action":"send:card.claim","resource":"@board"}';
+    const other = row.replace("alice", "bob");
+    for (const [policy, outcome] of [[`{"edges":[${other},${row}]}`, "confirmed"], [`{"edges":[${other}]}`, { undone: paths.policy }]] as const) {
+      say(paths, "[]");
+      const asked = askServer(paths);
+      writeFileSync(paths.policy, policy);
+      writeInForce(paths.boards, bytes("[]"), bytes(policy));
+      expect(await outcomeOf(paths, asked, isEmpty, (edges) => edges.some(({ subject }) => subject === "alice"))).toEqual(outcome);
+    }
+  });
+
+  test.skipIf(process.platform === "win32")("is waited for no longer than ever while a file cannot be read, and board.json is not read when it says nothing of it", async () => {
+    for (const held of ["tokens", "policy"] as const) {
+      const paths = setup("[]");
+      say(paths, "[]");
+      const asked = askServer(paths);
+      const pipe = paths[held];
+      rmSync(pipe);
+      expect(Bun.spawnSync(["mkfifo", pipe]).exitCode).toBe(0);
+      try {
+        const began = performance.now();
+        // While the read of board.json hangs, the server leaves its digest out.
+        writeInForce(paths.boards, bytes("[]"), undefined);
+        expect(await outcomeOf(paths, asked, isEmpty, () => true)).toEqual({
+          unconfirmed: held === "tokens" ? `the files in ${paths.root} cannot be read within 10 seconds, so nobody can tell what a server has taken` : `a server is running on ${paths.root}, and has not taken this within 10 seconds`,
+        });
+        if (held === "policy") {
+          say(paths, "[]");
+          expect(await outcomeOf(paths, asked, isEmpty, () => true)).toEqual({ unconfirmed: `the files in ${paths.root} cannot be read within 10 seconds, so nobody can tell what a server has taken` });
+        }
+        expect(performance.now() - began).toBeLessThan(held === "tokens" ? 13_000 : 26_000);
+      } finally {
+        closeSync(openSync(pipe, constants.O_WRONLY | constants.O_NONBLOCK));
+      }
+    }
   });
 
   test.skipIf(!built)("is not known of a host that does not write the file", async () => {

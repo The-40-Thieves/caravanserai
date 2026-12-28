@@ -115,7 +115,7 @@ and a server may still take it.`,
       const tokens = readTokens(paths);
       // Before any file, whose name has the agent in it: a token may have been given there.
       entriesOf(paths, tokens.value, agent, undefined);
-      const file = tokenFile(agent, options["token-file"]);
+      const file = tokenFile(agent, options["token-file"], paths.boards);
       const next: TokenFile = { ...file, path: `${file.path}.new`, name: options["token-file"] === undefined ? `${file.path}.new` : `${file.name}, with .new after its name,` };
       // Before the rest: what a kill has left also gets in the way of the checks below.
       await refuseLeft(paths, tokens.value, agent, file, next);
@@ -154,14 +154,17 @@ and a server may still take it.`,
       const failed: string[] = [];
       try {
         if (at !== file) renameOver(at.path, file.path);
-        syncDir(dirname(file.path));
-        result(file.path);
       } catch (e) {
         failed.push(`the new token is still in ${at.name} (${errorCode(e) ?? reason(e)}). Move it to ${file.name}`);
       }
+      const inPlace = failed.length === 0;
+      if (inPlace) {
+        syncDir(dirname(file.path));
+        result(file.path);
+      }
 
       const ends = end.expires_at === undefined ? "" : `, until ${new Date(end.expires_at).toISOString()}`;
-      say(`${agent} has a new token${ends}, with the ID ${idOf(sha256)}. It is only in its file`);
+      say(`${agent} has a new token${ends}, with the ID ${idOf(sha256)}${inPlace ? ". It is only in its file" : ""}`);
       if (until === undefined) say(`the old one, ${idOf(old.sha256)}, is out of tokens.json`);
       // With no advice on the mode: `caravanserai-stdio` refuses the file of its own user when others can open it.
       if (held !== undefined && process.platform !== "win32" && (held.mode & 0o077) !== 0) {
@@ -172,7 +175,7 @@ and a server may still take it.`,
 
     const listed = (list: readonly StaticToken[], hash: string) => list.some((entry) => entry.sha256 === hash);
     const outcome = await outcomeOf(paths, asked, (list) => listed(list, sha256) && (until !== undefined || !listed(list, old.sha256)));
-    if (outcome === "undone") throw new CliError([...failed, undoneNote(paths.tokens)]);
+    if (typeof outcome === "object" && "undone" in outcome) throw new CliError([...failed, undoneNote(outcome.undone)]);
     const note = typeof outcome === "string" ? undefined : unconfirmedNote(outcome.unconfirmed, "it may take the old token and refuse the new one, and so every program that reads the file");
     if (outcome === "confirmed") say(`the server has confirmed it: the new token works${until === undefined ? ", and the old one is refused" : ""}`);
     if (until !== undefined) {
@@ -232,12 +235,16 @@ still take the token, and also when there is no such token.`,
       return { gone, asked };
     });
 
-    const outcome = await outcomeOf(paths, asked, (list) => !list.some(({ sha256 }) => gone.some((entry) => entry.sha256 === sha256)));
+    // With nothing removed, whether one that would have been has come back.
+    const back = (entry: StaticToken) => (gone.length === 0 ? entry.agent === agent && entry.sha256.startsWith(id ?? "") : gone.some(({ sha256 }) => sha256 === entry.sha256));
+    const outcome = await outcomeOf(paths, asked, (list) => !list.some(back));
+    const undone = typeof outcome === "object" && "undone" in outcome;
     if (gone.length === 0) {
+      if (undone) throw new CliError(`${outcome.undone} was changed since, and such a token is in it now. Run this again to remove it`);
       if (outcome === "confirmed") throw new CliError("the server has the list as it is now in force, so it refuses every token that is not in it");
       throw new CliError(typeof outcome === "string" ? [] : unconfirmedNote(outcome.unconfirmed, "it may take a token that was removed before"));
     }
-    if (outcome === "undone") throw new CliError(undoneNote(paths.tokens));
+    if (undone) throw new CliError(undoneNote(outcome.undone));
     if (outcome === "unseen") return say(unseenNote(paths.root));
     if (outcome !== "confirmed") throw new CliError(unconfirmedNote(outcome.unconfirmed, "it may still take what you removed"));
     say("the server has confirmed it: what you removed is refused from now on, and its wake streams are closed");

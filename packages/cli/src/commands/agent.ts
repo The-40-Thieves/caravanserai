@@ -121,7 +121,7 @@ A server that is running takes the change by itself, within about a second.`,
         ...to.map((resource) => ({ subject: agent, action: "send:assign", resource })),
       ];
       const rows = wanted.filter((row, i) => !edges.some(same(row)) && wanted.findIndex(same(row)) === i);
-      const file = tokenFile(agent, options["token-file"]);
+      const file = tokenFile(agent, options["token-file"], paths.boards);
       if (isThere(file)) {
         throw new CliError(`${file.name} already exists, and is left as it is. A second token of an agent needs a file of its own: say where with --token-file. If the token in this one is of no use any more, remove the file`);
       }
@@ -164,10 +164,11 @@ A server that is running takes the change by itself, within about a second.`,
       return { sha256, server, rows };
     });
 
-    const outcome = await outcomeOf(paths, server, (list) => list.some((entry) => entry.sha256 === sha256), rows.length > 0);
-    if (outcome === "undone") throw new CliError(undoneNote(paths.tokens));
+    const outcome = await outcomeOf(paths, server, (list) => list.some((entry) => entry.sha256 === sha256), rows.length === 0 ? undefined : (edges) => rows.every((row) => edges.some(same(row))));
     if (outcome === "confirmed") say(`the server has confirmed it: ${agent} can connect now`);
-    else if (outcome !== "unseen") say(unconfirmedNote(outcome.unconfirmed, "it may refuse this token"));
+    else if (outcome === "unseen") return;
+    else if ("undone" in outcome) throw new CliError(undoneNote(outcome.undone, outcome.undone === paths.policy ? `${agent} has its token, and lacks a row that is listed above. Put it back in the file` : undefined));
+    else say(unconfirmedNote(outcome.unconfirmed, "it may refuse this token"));
   },
 };
 
