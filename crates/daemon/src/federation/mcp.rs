@@ -116,9 +116,61 @@ pub(crate) fn unknown_argument(tool: &str, args: &Map<String, Value>) -> Option<
     }))
 }
 
+/// What an agent does after each refusal: the file `tools.ts` reads too.
+const ERROR_RETRY: &str = include_str!("../../../../spec/error-retry.json");
+
+/// The three classes: repeat the call, correct it first, or not send it again.
+const RETRIES: [&str; 3] = ["same", "changed", "no"];
+
+/// The class of a refusal (spec section 10), or `None` for a code that the
+/// section does not have. As `retryClass` in `tools.ts`.
+fn retry_class(code: &str, details: Option<&Map<String, Value>>) -> Option<&'static str> {
+    static TABLE: OnceLock<Value> = OnceLock::new();
+    // Compiled in, so this fails only on a broken build; the unit tests read it.
+    let table = TABLE
+        .get_or_init(|| serde_json::from_str(ERROR_RETRY).expect("the table of retries is JSON"));
+    let unless = table["unless"].get(code).and_then(Value::as_object);
+    let other = unless.into_iter().flatten().find_map(|(member, values)| {
+        let value = details?.get(member)?.as_str()?;
+        values.get(value)?.as_str()
+    });
+    other.or_else(|| table["codes"].get(code)?.as_str())
+}
+
+/// Set `details.retry` of a refusal. One of the three classes that is there
+/// already stays, as the home knows its own refusal best.
+fn mark_retry(refusal: &mut Value) {
+    let Some(refusal) = refusal.as_object_mut() else {
+        return;
+    };
+    let details = match refusal.get("details") {
+        None => None,
+        Some(Value::Object(details)) => Some(details),
+        Some(_) => return,
+    };
+    let given = details.and_then(|d| d.get("retry")).and_then(Value::as_str);
+    if given.is_some_and(|r| RETRIES.contains(&r)) {
+        return;
+    }
+    let code = refusal.get("error").and_then(Value::as_str);
+    let Some(class) = code.and_then(|code| retry_class(code, details)) else {
+        return;
+    };
+    let details = refusal.entry("details").or_insert_with(|| json!({}));
+    if let Some(details) = details.as_object_mut() {
+        details.insert("retry".into(), json!(class));
+    }
+}
+
 /// A tool call's result. structuredContent is for clients that read it; the
-/// same JSON as text for those that do not.
-pub(crate) fn tool_result(structured: Value, is_error: bool) -> Value {
+/// same JSON as text for those that do not. Every refusal that the daemon
+/// gives an agent goes through here, whether its own or one from a frame, and
+/// gets its `details.retry`. An HTTPS home's own answers do not: they are
+/// passed on as they are.
+pub(crate) fn tool_result(mut structured: Value, is_error: bool) -> Value {
+    if is_error {
+        mark_retry(&mut structured);
+    }
     let mut result = json!({
         "content": [{"type": "text", "text": structured.to_string()}],
         "structuredContent": structured,
@@ -129,18 +181,10 @@ pub(crate) fn tool_result(structured: Value, is_error: bool) -> Value {
     result
 }
 
-const SCHEMA_FILES: [(&str, &str); 5] = [
+const SCHEMA_FILES: [(&str, &str); 3] = [
     (
         "common.schema.json",
         include_str!("../../../../spec/schemas/common.schema.json"),
-    ),
-    (
-        "envelope.schema.json",
-        include_str!("../../../../spec/schemas/envelope.schema.json"),
-    ),
-    (
-        "error.schema.json",
-        include_str!("../../../../spec/schemas/error.schema.json"),
     ),
     (
         "receipt.schema.json",
@@ -228,8 +272,11 @@ fn build_tools() -> Result<Value, String> {
     let tools = schema_file("tools.schema.json")?;
     let text: Value =
         serde_json::from_str(TOOL_TEXT).map_err(|e| format!("tool-text.json: {e}"))?;
-    let error = inline(&schema_file("error.schema.json")?, "error.schema.json", &[])?;
     let defs = tools.get("$defs").ok_or("tools.schema.json has no $defs")?;
+    let refusal = defs
+        .get("refusal")
+        .ok_or("tools.schema.json has no refusal")?;
+    let refusal = inline(refusal, "tools.schema.json", &[])?;
     let mut out = Vec::new();
     for name in TOOL_NAMES {
         let def = |suffix: &str| {
@@ -239,14 +286,17 @@ fn build_tools() -> Result<Value, String> {
                 .ok_or_else(|| format!("tools.schema.json has no {key}"))?;
             inline(schema, "tools.schema.json", &[])
         };
+        let short = defs.get(format!("{name}_output_advertised")).is_some();
+        let output = def(if short { "output_advertised" } else { "output" })?;
         out.push(json!({
             "name": name,
             "description": text["tools"][name]["description"],
             "annotations": text["tools"][name]["annotations"],
             "inputSchema": def("input")?,
-            // A refusal is structuredContent too, and clients check every
-            // structuredContent against outputSchema.
-            "outputSchema": {"type": "object", "anyOf": [def("output")?, error.clone()]},
+            // A refusal is structuredContent too, and some clients check that
+            // against outputSchema as well. Both are short forms where the
+            // full schema is long, as in `tools.ts`.
+            "outputSchema": {"type": "object", "anyOf": [output, refusal.clone()]},
         }));
     }
     Ok(Value::Array(out))
@@ -666,6 +716,80 @@ mod tests {
             claim,
             &json!(["board", "message_id", "card_id", "generation"])
         );
+    }
+
+    #[test]
+    fn every_error_code_has_one_class_of_retry() {
+        let table: Value = serde_json::from_str(ERROR_RETRY).unwrap();
+        let schema: Value =
+            serde_json::from_str(include_str!("../../../../spec/schemas/error.schema.json"))
+                .unwrap();
+        let codes = schema["properties"]["error"]["enum"].as_array().unwrap();
+        assert_eq!(table["codes"].as_object().unwrap().len(), codes.len());
+        for code in codes {
+            let code = code.as_str().unwrap();
+            let class = table["codes"][code].as_str();
+            assert!(RETRIES.contains(&class.unwrap()), "{code}");
+            assert_eq!(retry_class(code, None), class, "{code}");
+            let other = json!({"added_later": 1});
+            assert_eq!(retry_class(code, other.as_object()), class, "{code}");
+        }
+        for (code, members) in table["unless"].as_object().unwrap() {
+            for (member, values) in members.as_object().unwrap() {
+                for (value, class) in values.as_object().unwrap() {
+                    let details = json!({ member: value });
+                    let got = retry_class(code, details.as_object());
+                    assert_eq!(got, class.as_str(), "{code} {value}");
+                }
+            }
+        }
+        // Beside the table, so that a mistake in it shows.
+        assert_eq!(retry_class("home_unreachable", None), Some("same"));
+        assert_eq!(retry_class("stale_lease", None), Some("no"));
+        let full = json!({"retry_after_ms": 60_000, "limit": "stored_bytes"});
+        assert_eq!(retry_class("rate_limited", full.as_object()), Some("no"));
+        for limit in [json!("reads_per_agent"), json!(7), Value::Null] {
+            let details = json!({ "limit": limit });
+            let got = retry_class("rate_limited", details.as_object());
+            assert_eq!(got, Some("same"), "{details}");
+        }
+        assert_eq!(retry_class("new_code", None), None);
+    }
+
+    #[test]
+    fn a_refusal_gets_a_retry_once() {
+        let cases = [
+            // None yet: added, with `details` if there is none.
+            (json!(null), json!({"retry": "no"})),
+            (json!({"extra": 1}), json!({"extra": 1, "retry": "no"})),
+            // One of the three stays; any other value does not.
+            (json!({"retry": "same"}), json!({"retry": "same"})),
+            (json!({"retry": "later"}), json!({"retry": "no"})),
+            (json!({"retry": null}), json!({"retry": "no"})),
+            // Not an object: nothing to add it to.
+            (json!("text"), json!("text")),
+        ];
+        for (given, expected) in cases {
+            let mut refusal = json!({"error": "no_edge", "message": "m"});
+            if !given.is_null() {
+                refusal["details"] = given.clone();
+            }
+            let first = tool_result(refusal, true);
+            let body = &first["structuredContent"];
+            assert_eq!(body["details"], expected, "{given}");
+            let text = first["content"][0]["text"].as_str().unwrap();
+            assert_eq!(&serde_json::from_str::<Value>(text).unwrap(), body);
+            assert_eq!(tool_result(body.clone(), true), first);
+        }
+        // A code that section 10 does not have, and a result that is no refusal.
+        for (body, is_error) in [
+            (json!({"error": "new_code", "message": "m"}), true),
+            (json!({"error": "no_edge", "message": "m"}), false),
+            (json!("no object"), true),
+        ] {
+            let said = tool_result(body.clone(), is_error);
+            assert_eq!(said["structuredContent"], body);
+        }
     }
 
     /// The home serves these definitions from `packages/core/src/tools.ts`.

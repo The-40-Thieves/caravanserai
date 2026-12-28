@@ -1,0 +1,40 @@
+{
+  "$comment": "Section 10 of v1.md: what an agent does after a refusal. `codes` has the class of every error code. `unless` has the exceptions: for a code, a member of `details` and the string values that give another class. The hosts (packages/core/src/tools.ts) and the daemon (crates/daemon/src/federation/mcp.rs) both read this file.",
+  "codes": {
+    "unauthenticated": "no",
+    "moved": "no",
+    "home_unreachable": "same",
+    "not_plain_json": "changed",
+    "unsupported_version": "changed",
+    "too_large": "changed",
+    "bad_envelope": "changed",
+    "wrong_board": "changed",
+    "sender_mismatch": "changed",
+    "conflict": "changed",
+    "rate_limited": "same",
+    "no_edge": "no",
+    "approval_denied": "no",
+    "approval_pending": "same",
+    "invalid_reply": "changed",
+    "unknown_card": "changed",
+    "illegal_transition": "changed",
+    "card_exists": "changed",
+    "undeclared_prerequisite": "changed",
+    "prerequisite_failed": "changed",
+    "duplicate_prerequisite": "changed",
+    "role_denied": "no",
+    "not_holder": "no",
+    "stale_generation": "changed",
+    "stale_lease": "no",
+    "not_ready": "changed",
+    "cycle": "changed",
+    "stale_epoch": "changed",
+    "bad_request": "changed",
+    "reentrant_write": "same"
+  },
+  "unless": {
+    "rate_limited": { "limit": { "lease_ms": "changed", "stored_bytes": "no", "stored_bytes_per_sender": "no" } },
+    "invalid_reply": { "reason": { "closed": "no" } },
+    "illegal_transition": { "from": { "completed": "no", "failed": "no", "canceled": "no", "rejected": "no" } }
+  }
+}

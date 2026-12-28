@@ -1,6 +1,7 @@
-// Section 16 items 9, 10, 11, 13 and 23: prerequisite refusals, generation
+// Section 16 items 9, 10, 11, 13, 23 and 24: prerequisite refusals, generation
 // and lease epoch checks, readiness, blocked cards and cascade order, the
-// reviewer rules, and get_card. Lease expiry (item 12) is cases/leases.ts.
+// reviewer rules, get_card, and `details.retry`. Lease expiry (item 12) is
+// cases/leases.ts.
 
 import { expect, test } from "bun:test";
 import type { Agent, BoardHandle, Call, HostDriver, Out } from "../driver";
@@ -264,9 +265,11 @@ export default function (driver: () => HostDriver): void {
     await claimAnd(b, bob, "P1", 1, "completed");
     const p2 = ok(await bob.call("claim", { board: b.board, message_id: "claim-P2", card_id: "P2", generation: 1 }));
     expect(await readyIds(b, bob)).toEqual([]);
-    refused(await bob.call("claim", { board: b.board, message_id: "cd1", card_id: "D", generation: 1 }), "not_ready");
+    const early = { board: b.board, message_id: "cd1", card_id: "D", generation: 1 };
+    refused(await bob.call("claim", early), "not_ready", { retry: "changed" });
 
-    // P2 completed: D is ready, at its unchanged generation.
+    // P2 completed: D is ready, at its unchanged generation. So the board has
+    // changed, and the claim it refused passes with identical bytes (section 10).
     ok(
       await bob.call("transition", {
         board: b.board,
@@ -278,7 +281,7 @@ export default function (driver: () => HostDriver): void {
       }),
     );
     expect(ok(await bob.call("ready", { board: b.board })).cards).toEqual([{ id: "D", generation: 1, title: "D", owner: "alice" }]);
-    ok(await bob.call("claim", { board: b.board, message_id: "cd2", card_id: "D", generation: 1 }));
+    ok(await bob.call("claim", early));
     await alice.close();
     await bob.close();
   });
@@ -519,6 +522,33 @@ export default function (driver: () => HostDriver): void {
     const missing = refused(await read(carol, "T2"), "unknown_card", { card: "T2" });
     expect(JSON.stringify(hidden)).toBe(JSON.stringify(missing).replaceAll("T2", "T1"));
     refused(await carol.call("get_card", { board: b.board, card_id: "not a card" }), "bad_request", { path: "card_id" });
+    for (const a of [alice, bob, carol]) await a.close();
+  });
+
+  // ---------- item 24: details.retry ----------
+
+  // That every refusal has one is checked on each call the suite makes (../schemas.ts).
+  test("24: a refusal says whether to repeat the call, by its code and by what is in its details", async () => {
+    const b = await driver().board();
+    const [alice, bob] = [await b.agent("alice"), await b.agent("bob")];
+    const move = (a: Agent, message_id: string, args: Record<string, unknown>) => a.call("transition", { board: b.board, message_id, card_id: "T", ...args });
+    ok(await create(b, alice, "T"));
+    await b.knobs({ approvals: { "bob claim-T": "hold" }, rate: { carol: 5000 } });
+    const claim = { board: b.board, message_id: "claim-T", card_id: "T", generation: 1 };
+    refused(await bob.call("claim", claim), "approval_pending", { retry: "same" });
+    const carol = await b.agent("carol");
+    refused(await carol.call("claim", { ...claim, message_id: "claim-carol" }), "rate_limited", { retry: "same" });
+    await b.knobs({});
+    const { generation, lease_epoch } = ok(await bob.call("claim", claim)).card;
+
+    refused(await move(alice, "old", { generation: 1, to: "canceled" }), "stale_generation", { retry: "changed" });
+    refused(await move(bob, "submit", { generation, lease_epoch, to: "input-required", awaiting: "review" }), "illegal_transition", { from: "working", retry: "changed" });
+    refused(await bob.call("inbox", { board: b.board, limit: 0 }), "bad_request", { retry: "changed" });
+    refused(await carol.call("heartbeat", { board: b.board, message_id: "h", card_id: "T", lease_epoch }), "not_holder", { retry: "no" });
+    refused(await alice.call("send", { envelope: { v: 1, board: b.board, message_id: "m", recipient: "carol", kind: "message", payload: {} } }), "no_edge", { retry: "no" });
+    // The same code on a card that is finished.
+    const done = ok(await move(alice, "cancel", { generation, to: "canceled" })).card;
+    refused(await move(alice, "again", { generation: done.generation, to: "rejected" }), "illegal_transition", { from: "canceled", retry: "no" });
     for (const a of [alice, bob, carol]) await a.close();
   });
 }

@@ -1091,10 +1091,11 @@ async fn an_agent_is_told_when_the_home_does_not_have_a_tool() {
     assert_eq!(result["isError"], true, "{said}");
     assert_eq!(
         result["structuredContent"],
-        json!({"error": "bad_request", "message": "no such tool", "details": {"path": "tool"}})
+        json!({"error": "bad_request", "message": "no such tool", "details": {"path": "tool", "retry": "changed"}})
     );
 
-    // One this machine does not know either goes to the host by its name.
+    // One this machine does not know either goes to the host by its name. The
+    // frame it answers with has no `retry`: only the agent's MCP server adds it.
     let body = json!({"agent": "bob", "tool": "whoami", "args": {"verbose": true}});
     let reply = client
         .request(
@@ -1123,7 +1124,10 @@ async fn an_agent_is_told_when_the_home_does_not_have_a_tool() {
         .await;
     let refused = &said.unwrap()["result"]["structuredContent"];
     assert_eq!(refused["error"], "bad_request");
-    assert_eq!(refused["details"], json!({"path": "name"}));
+    assert_eq!(
+        refused["details"],
+        json!({"path": "name", "retry": "changed"})
+    );
     assert_eq!(host.calls.lock().unwrap().len(), calls);
 }
 
@@ -1818,6 +1822,9 @@ impl Handler for NewerHome {
                 "details" => {
                     json!({"error": {"error": "no_edge", "message": "m", "details": {"extra": 1}}})
                 }
+                "retry" => {
+                    json!({"error": {"error": "no_edge", "message": "m", "details": {"retry": "same"}}})
+                }
                 _ => return None,
             };
             let mut body = body;
@@ -1850,6 +1857,7 @@ async fn a_dropped_request_is_unreachable_and_a_dropped_reply_is_an_internal_err
         let said = ask("silent", tool, args.clone()).await;
         let refusal = &said["result"]["structuredContent"];
         assert_eq!(refusal["error"], "home_unreachable", "{tool}: {said}");
+        assert_eq!(refusal["details"]["retry"], "same", "{tool}: {said}");
         // This machine drops the reply.
         for agent in ["code", "error"] {
             let said = ask(agent, tool, args.clone()).await;
@@ -1860,7 +1868,12 @@ async fn a_dropped_request_is_unreachable_and_a_dropped_reply_is_an_internal_err
         let said = ask("details", tool, args.clone()).await;
         let refusal = &said["result"]["structuredContent"];
         assert_eq!(refusal["error"], "no_edge", "{tool}: {said}");
-        assert_eq!(refusal["details"]["extra"], 1, "{tool}: {said}");
+        let details = json!({"extra": 1, "retry": "no"});
+        assert_eq!(refusal["details"], details, "{tool}: {said}");
+        // The home's own word on it stays.
+        let said = ask("retry", tool, args.clone()).await;
+        let refusal = &said["result"]["structuredContent"];
+        assert_eq!(refusal["details"], json!({"retry": "same"}), "{said}");
     }
     let said = ask("page", "inbox", inbox).await;
     assert_eq!(said["error"]["code"], -32603, "{said}");
@@ -2094,7 +2107,11 @@ async fn an_envelope_that_is_not_plain_json_is_refused_with_its_reason() {
     for (tool, args, reason) in not_plain {
         let e = refused(tool, args.clone()).await;
         assert_eq!(e["error"], "not_plain_json", "{args}: {e}");
-        assert_eq!(e["details"], json!({"reason": reason}), "{args}");
+        assert_eq!(
+            e["details"],
+            json!({"reason": reason, "retry": "changed"}),
+            "{args}"
+        );
     }
 
     // Plain JSON that names no board: version, size, then shape.
@@ -2102,11 +2119,11 @@ async fn an_envelope_that_is_not_plain_json_is_refused_with_its_reason() {
     old["v"] = json!(2);
     let e = refused("send", json!({"envelope": old})).await;
     assert_eq!(e["error"], "unsupported_version", "{e}");
-    assert_eq!(e["details"], json!({"supported": [1]}));
+    assert_eq!(e["details"], json!({"supported": [1], "retry": "changed"}));
     let large = envelope(None, json!("x".repeat(262_144)));
     let e = refused("send", json!({"envelope": large})).await;
     assert_eq!(e["error"], "too_large", "{e}");
-    assert_eq!(e["details"], json!({"limit": 262_144}));
+    assert_eq!(e["details"], json!({"limit": 262_144, "retry": "changed"}));
     let e = refused("send", json!({"envelope": envelope(None, json!(1))})).await;
     assert_eq!(e["error"], "bad_envelope", "{e}");
 

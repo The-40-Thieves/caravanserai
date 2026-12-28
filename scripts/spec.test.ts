@@ -160,6 +160,74 @@ describe("the schemas follow section 15", () => {
     expect(`${signed}, "sig"`).toBe(members!);
   });
 
+  test("an advertised output is the tool's output, less what is inside an envelope", () => {
+    const defs = schema("tools").$defs as Record<string, any>;
+    const advertised = defs.inbox_output_advertised;
+    const expected = structuredClone(defs.inbox_output);
+    expected.properties.items.items.properties.envelope = advertised.properties.items.items.properties.envelope;
+    expect(advertised).toEqual(expected);
+    // It names no member, so it takes whatever the full schema takes.
+    expect(Object.keys(advertised.properties.items.items.properties.envelope).sort()).toEqual(["description", "type"]);
+    expect(Object.keys(defs).filter((name) => name.endsWith("_output_advertised"))).toEqual(["inbox_output_advertised"]);
+  });
+
+  test("the short refusal takes all that the error schema takes", () => {
+    const { refusal } = schema("tools").$defs as Record<string, any>;
+    const full = schema("error") as Record<string, any>;
+    expect(Object.keys(refusal).sort()).toEqual(["description", "properties", "required", "type"]);
+    expect(refusal.required).toEqual(full.required);
+    expect(refusal.properties).toEqual({ error: { type: "string" }, message: { type: "string" }, details: { type: "object" } });
+    expect(Object.keys(refusal.properties)).toEqual(Object.keys(full.properties));
+  });
+
+  test("every error code has one class of retry, the same in the table, the spec and the docs", () => {
+    const text = read("spec/error-retry.json");
+    const { codes, unless } = JSON.parse(text) as { codes: Record<string, string>; unless: Schema };
+    const { error } = schema("error").properties as { error: { enum: string[] } };
+    expect(Object.keys(codes).sort()).toEqual([...error.enum].sort());
+    // JSON.parse keeps the last of two members with one name, and says nothing.
+    const block = /"codes": \{([^}]*)\}/.exec(text)![1]!;
+    expect([...block.matchAll(/"(\w+)":/g)]).toHaveLength(Object.keys(codes).length);
+    expect([...new Set(Object.values(codes))].sort()).toEqual(["changed", "no", "same"]);
+
+    const docs = /^## Codes$[\s\S]*?(?=^## )/m.exec(read("docs/reference/errors.mdx"))![0];
+    for (const table of [section("10"), docs]) {
+      const [head, , ...rows] = table.match(/^\|.*\|$/gm)!.map((row) => row.split("|").slice(1, -1).map((cell) => cell.trim()));
+      const at = head!.indexOf("Retry");
+      const shown = rows.map((row) => [row[0]!.replaceAll("`", ""), /^`(\w+)`(, see below)?$/.exec(row[at] ?? "")] as const);
+      expect(Object.fromEntries(shown.map(([code, cell]) => [code, cell?.[1]]))).toEqual(codes);
+      expect(shown.filter(([, cell]) => cell?.[2]).map(([code]) => code).sort()).toEqual(Object.keys(unless).sort());
+    }
+  });
+
+  // An agent that reads only one of them must not give up a call that may still pass.
+  test("the spec, the docs and the server instructions say when a call with `no` may be sent again", () => {
+    const bullet = (text: string) => /^- `no`: .*(?:\n {2}- .*)*/m.exec(text)![0];
+    const entries = [...bullet(section("10")).matchAll(/^ {2}- (.*?):/gm)].map(([, entry]) => [...entry!.matchAll(/`(\w+)`/g)].map((m) => m[1]!));
+    expect(entries).toEqual([["moved"], ["rate_limited", "limit", "stored_bytes", "stored_bytes_per_sender"], ["stale_lease"]]);
+    expect(bullet(section("10"))).toContain("Three entries do:");
+    const docs = bullet(read("docs/reference/errors.mdx"));
+    for (const name of ["moved", "stored_bytes", "stored_bytes_per_sender", "stale_lease"]) expect(docs).toContain(`\`${name}\``);
+    // `stale_lease` is not here: an agent that has read no more than this stops work.
+    const instructions = (JSON.parse(read("spec/tool-text.json")) as { instructions: string[] }).instructions.join("\n");
+    for (const name of ["moved", "stored_bytes"]) expect(instructions).toMatch(new RegExp(`\`${name}\`[^(.]*\\([^)]+\\)`));
+  });
+
+  test("the exceptions to a code's class of retry name values that exist", () => {
+    const { codes, unless } = JSON.parse(read("spec/error-retry.json")) as { codes: Record<string, string>; unless: Record<string, Record<string, Record<string, string>>> };
+    for (const [code, members] of Object.entries(unless)) {
+      for (const other of Object.values(members).flatMap((values) => Object.values(values))) {
+        expect(["same", "changed", "no"].filter((c) => c !== codes[code])).toContain(other);
+      }
+    }
+    const reasons = /`reason`: ([^|]+)/.exec(section("10"))![1]!;
+    for (const reason of Object.keys(unless.invalid_reply!.reason!)) expect(reasons).toContain(`\`${reason}\``);
+    const { terminal_status } = schema("common").$defs as { terminal_status: { enum: string[] } };
+    expect(Object.keys(unless.illegal_transition!.from!)).toEqual(terminal_status.enum);
+    const admission = read("packages/core/src/admission.ts");
+    for (const limit of Object.keys(unless.rate_limited!.limit!)) expect(admission).toContain(`limit: "${limit}"`);
+  });
+
   test("the error codes are the ones in the core", () => {
     const { error } = schema("error").properties as { error: { enum: string[] } };
     const table = /pub const CODES: [^=]+= \[([\s\S]*?)\n\];/.exec(read("crates/core/src/error.rs"))?.[1] ?? "";

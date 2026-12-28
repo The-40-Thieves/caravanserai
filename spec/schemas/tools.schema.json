@@ -2,8 +2,27 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/The-40-Thieves/caravanserai/spec/schemas/tools.schema.json",
   "title": "caravanserai v1 MCP tools",
-  "description": "Section 11. Input and output schemas per tool under $defs. On refusal every tool returns isError with error.schema.json as structuredContent.",
+  "description": "Section 11. Input and output schemas per tool under $defs. On refusal every tool returns isError with error.schema.json as structuredContent. What a server advertises may say less: `refusal` in place of error.schema.json, and `<tool>_output_advertised`, where there is one, in place of `<tool>_output`.",
   "$defs": {
+    "refusal": {
+      "type": "object",
+      "description": "A refusal.",
+      "required": [
+        "error",
+        "message"
+      ],
+      "properties": {
+        "error": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "details": {
+          "type": "object"
+        }
+      }
+    },
     "send_input": {
       "type": "object",
       "additionalProperties": false,
@@ -12,8 +31,230 @@
       ],
       "properties": {
         "envelope": {
-          "$ref": "envelope.schema.json",
-          "description": "The envelope. `v` is 1. Leave out `sender`: the board fills it in."
+          "type": "object",
+          "description": "The envelope.",
+          "additionalProperties": false,
+          "required": [
+            "v",
+            "board",
+            "message_id",
+            "recipient",
+            "kind",
+            "payload"
+          ],
+          "properties": {
+            "v": {
+              "type": "integer",
+              "const": 1,
+              "description": "Always 1."
+            },
+            "board": {
+              "$ref": "common.schema.json#/$defs/board_id",
+              "description": "The board's ID. The server's instructions give it when this endpoint serves one board."
+            },
+            "message_id": {
+              "$ref": "common.schema.json#/$defs/agent_message_id",
+              "description": "Your permanent ID for this write: 1 to 128 characters from A-Z a-z 0-9 . _ : -, not starting with `board.`. New for each new write; the same one only to repeat the identical call."
+            },
+            "sender": {
+              "$ref": "common.schema.json#/$defs/agent_id",
+              "description": "Leave it out: the board fills in your agent ID."
+            },
+            "recipient": {
+              "type": "string",
+              "description": "For `message`, `assign`, `progress`, `result` and `cancel`, the other agent's ID. For the card kinds, `@board`."
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "message",
+                "assign",
+                "progress",
+                "result",
+                "cancel",
+                "card.create",
+                "card.claim",
+                "card.heartbeat",
+                "card.transition",
+                "card.link",
+                "card.handoff"
+              ],
+              "description": "`card.claim`, `card.heartbeat`, `card.transition` and `card.link` have tools of their own: use those."
+            },
+            "reply_to": {
+              "$ref": "common.schema.json#/$defs/message_id",
+              "description": "With `progress` and `result`, required: the `message_id` of the `assign`. With `message`, optional. With no other kind."
+            },
+            "card": {
+              "type": "object",
+              "description": "Required with the card kinds. With the others, the card it is about, if any: `id` only.",
+              "additionalProperties": false,
+              "required": [
+                "id"
+              ],
+              "properties": {
+                "id": {
+                  "$ref": "common.schema.json#/$defs/card_id",
+                  "description": "The card's ID. With `card.create`, a new one you choose: 1 to 128 characters from A-Z a-z 0-9 . _ : -."
+                },
+                "generation": {
+                  "$ref": "common.schema.json#/$defs/seq",
+                  "description": "The card's current generation. Required with `card.claim`, `card.transition`, `card.link` and `card.handoff`."
+                },
+                "lease_epoch": {
+                  "$ref": "common.schema.json#/$defs/counter",
+                  "description": "Your lease epoch. Required with `card.heartbeat`, and with `card.transition` if you hold the card."
+                }
+              }
+            },
+            "payload": {
+              "type": "object",
+              "description": "What the kind takes. The card kinds take only the members listed.",
+              "anyOf": [
+                {
+                  "type": "object",
+                  "description": "`message`, `assign`, `progress`: any members."
+                },
+                {
+                  "type": "object",
+                  "description": "`result`: also any other members.",
+                  "required": [
+                    "status"
+                  ],
+                  "properties": {
+                    "status": {
+                      "$ref": "common.schema.json#/$defs/terminal_status",
+                      "description": "How the work ended."
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "description": "`cancel`: also any other members.",
+                  "required": [
+                    "target"
+                  ],
+                  "properties": {
+                    "target": {
+                      "$ref": "common.schema.json#/$defs/message_id",
+                      "description": "The `message_id` of the `assign` to call off."
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "description": "`card.create`: only these members. Put anything else in `body`.",
+                  "required": [
+                    "title"
+                  ],
+                  "properties": {
+                    "title": {
+                      "type": "string",
+                      "description": "What the card is about."
+                    },
+                    "body": {
+                      "type": "object",
+                      "description": "The details: any members."
+                    },
+                    "owner": {
+                      "$ref": "common.schema.json#/$defs/agent_id",
+                      "description": "The agent that owns the card. Left out, you."
+                    },
+                    "reviewer": {
+                      "$ref": "common.schema.json#/$defs/agent_id",
+                      "description": "The agent that must approve the finished work."
+                    },
+                    "prerequisites": {
+                      "type": "array",
+                      "description": "The cards that must be `completed` before this one can be claimed.",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "card",
+                          "on_failure"
+                        ],
+                        "properties": {
+                          "card": {
+                            "$ref": "common.schema.json#/$defs/card_id",
+                            "description": "The other card's ID."
+                          },
+                          "on_failure": {
+                            "$ref": "common.schema.json#/$defs/on_failure",
+                            "description": "If that card does not complete: `block` keeps this one waiting, `cancel` cancels it."
+                          }
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "description": "`card.handoff`.",
+                  "required": [
+                    "to"
+                  ],
+                  "properties": {
+                    "to": {
+                      "$ref": "common.schema.json#/$defs/agent_id",
+                      "description": "The agent that becomes the card's owner."
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "description": "`card.claim`, `card.heartbeat`.",
+                  "properties": {
+                    "lease_ms": {
+                      "$ref": "common.schema.json#/$defs/lease_ms",
+                      "description": "How long the lease lasts, in milliseconds. Left out, it is 300000."
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "description": "`card.transition`.",
+                  "required": [
+                    "to"
+                  ],
+                  "properties": {
+                    "to": {
+                      "$ref": "common.schema.json#/$defs/card_state",
+                      "description": "The new state."
+                    },
+                    "awaiting": {
+                      "type": "string",
+                      "enum": [
+                        "input",
+                        "review"
+                      ],
+                      "description": "What the card waits for. Required with `input-required`, and only then."
+                    },
+                    "reason": {
+                      "type": "string",
+                      "description": "Why."
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "description": "`card.link`.",
+                  "required": [
+                    "prerequisite"
+                  ],
+                  "properties": {
+                    "prerequisite": {
+                      "$ref": "common.schema.json#/$defs/card_id",
+                      "description": "The card to wait for."
+                    },
+                    "on_failure": {
+                      "$ref": "common.schema.json#/$defs/on_failure",
+                      "description": "As in `prerequisites`. Left out, it is `block`."
+                    }
+                  }
+                }
+              ]
+            }
+          }
         }
       }
     },
@@ -70,6 +311,47 @@
               },
               "envelope": {
                 "$ref": "envelope.schema.json"
+              },
+              "receipt": {
+                "$ref": "receipt.schema.json"
+              }
+            }
+          }
+        }
+      }
+    },
+    "inbox_output_advertised": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "epoch",
+        "cursor",
+        "items"
+      ],
+      "properties": {
+        "epoch": {
+          "$ref": "common.schema.json#/$defs/ulid"
+        },
+        "cursor": {
+          "$ref": "common.schema.json#/$defs/counter"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "dseq",
+              "envelope",
+              "receipt"
+            ],
+            "properties": {
+              "dseq": {
+                "$ref": "common.schema.json#/$defs/seq"
+              },
+              "envelope": {
+                "type": "object",
+                "description": "The envelope as it was sent, with its `sender`."
               },
               "receipt": {
                 "$ref": "receipt.schema.json"
@@ -369,7 +651,7 @@
         },
         "to": {
           "$ref": "common.schema.json#/$defs/card_state",
-          "description": "The state to move the card to."
+          "description": "The state to move the card to. `input-required` needs `awaiting` too."
         },
         "awaiting": {
           "description": "What the card waits for. Required with `input-required`, and only then.",

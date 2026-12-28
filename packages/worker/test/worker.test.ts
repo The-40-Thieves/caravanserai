@@ -10,6 +10,7 @@ import type { ChildProcess } from "node:child_process";
 import { createPrivateKey, sign } from "node:crypto";
 import { existsSync } from "node:fs";
 import { connect } from "node:net";
+import { checkResult } from "@caravanserai/conformance/schemas";
 import { verifyChain } from "@caravanserai/conformance/verify";
 import { createSealKey, openSeed, sealSeed, withMaxExport } from "@caravanserai/core/seal";
 import { ulid } from "@caravanserai/core/ulid";
@@ -57,6 +58,7 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
     return {
       async call(name: string, args: Record<string, unknown>) {
         const r = await c.callTool({ name, arguments: args });
+        checkResult(name, r.isError === true, r.structuredContent);
         return { error: r.isError === true, out: r.structuredContent as Structured, text: r.content };
       },
       close: () => c.close(),
@@ -210,7 +212,7 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
     const created = await fetch(new URL("/test/boards", base), { method: "POST" });
     const other = ((await created.json()) as { board: string }).board;
     const alice = await client("tok-alice");
-    expect(await alice.call("inbox", { board: other })).toMatchObject({ error: true, out: { error: "wrong_board" } });
+    expect(await alice.call("inbox", { board: other })).toMatchObject({ error: true, out: { error: "wrong_board", details: { retry: "changed" } } });
     const sent = await alice.call("send", {
       envelope: { v: 1, board: other, message_id: "x", recipient: "bob", kind: "message", payload: {} },
     });

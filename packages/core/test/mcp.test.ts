@@ -1,15 +1,21 @@
 // The MCP tool surface: the nine tools over Streamable HTTP on a real
 // BoardHost, driven by the SDK's own client (which also checks every result
-// against the tool's outputSchema). Needs the release wasm build.
+// against the tool's outputSchema). Each result is checked against the spec's
+// full schemas too. Needs the release wasm build.
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
+import { checkResult } from "@caravanserai/conformance/schemas";
 import { canonicalize, type Value } from "@caravanserai/jcs";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BoardHost } from "../src/host";
+import envelopeSchema from "../../../spec/schemas/envelope.schema.json";
+import errorSchema from "../../../spec/schemas/error.schema.json";
+import retries from "../../../spec/error-retry.json";
 import text from "../../../spec/tool-text.json";
 import { mcpHandler } from "../src/mcp";
 import { callTool, onlyBoards, serverInstructions, TOOL_DEFINITIONS, TOOL_NAMES, type ToolHost } from "../src/tools";
@@ -31,6 +37,12 @@ const EDGES = new Set(
 );
 
 type Structured = Record<string, any>;
+
+/** Whether a value fits an advertised schema, as the SDK's client checks it. */
+function fits(schema: Structured): (value: unknown) => boolean {
+  const check = new AjvJsonSchemaValidator().getValidator(schema);
+  return (value) => check(value).valid;
+}
 
 describe.skipIf(!present)("MCP tools over HTTP", () => {
   let dir: string;
@@ -71,6 +83,7 @@ describe.skipIf(!present)("MCP tools over HTTP", () => {
     return {
       async call(name: string, args: Record<string, unknown>) {
         const r = await c.callTool({ name, arguments: args });
+        checkResult(name, r.isError === true, r.structuredContent);
         return { error: r.isError === true, out: r.structuredContent as Structured, text: r.content };
       },
       close: () => c.close(),
@@ -349,6 +362,62 @@ describe("tool layer", () => {
     await expect(callTool(host, "a", "claim", { board: "B", message_id: "m", card_id: "C", generation: 1 })).rejects.toThrow("disk full");
   });
 
+  /** What an MCP client gets when the host answers every send with `answer`. */
+  async function refusedWith(answer: Structured): Promise<Structured> {
+    const { isError, structuredContent } = await callTool({ ...recorder().host, send: async () => answer }, "a", "send", { envelope: {} });
+    expect(isError).toBe(true);
+    return structuredContent as Structured;
+  }
+
+  test("every refusal says whether to repeat the call", async () => {
+    const retry = async (error: string, details?: Structured) => (await refusedWith({ error, message: "m", details, status: 400 })).details.retry;
+    for (const code of errorSchema.properties.error.enum) {
+      const expected = (retries.codes as Record<string, string>)[code];
+      expect([code, await retry(code), await retry(code, { added_later: 1 })]).toEqual([code, expected, expected]);
+    }
+    for (const [code, members] of Object.entries(retries.unless)) {
+      for (const [member, values] of Object.entries(members)) {
+        for (const [value, expected] of Object.entries(values)) expect([code, value, await retry(code, { [member]: value })]).toEqual([code, value, expected]);
+      }
+    }
+    // A few beside the table, so that a mistake in it shows.
+    expect(await retry("home_unreachable", { retry_after_ms: 1000 })).toBe("same");
+    expect(await retry("stale_generation", { current: 8 })).toBe("changed");
+    expect(await retry("stale_lease", { current: 2 })).toBe("no");
+    expect(await retry("rate_limited", { retry_after_ms: 60_000, limit: "stored_bytes" })).toBe("no");
+    // A host's own policy names the limit: one that every object has a member of is no exception.
+    for (const limit of ["constructor", "toString", "__proto__", 7, null]) expect(await retry("rate_limited", { retry_after_ms: 1, limit })).toBe("same");
+  });
+
+  test("a retry that is there already stays, and nothing else in details changes", async () => {
+    const details = Object.freeze({ retry: "same", extra: 1 });
+    expect(await refusedWith({ error: "no_edge", message: "m", details })).toEqual({ error: "no_edge", message: "m", details: { retry: "same", extra: 1 } });
+    // Frozen, as a host may answer with one object many times: a write to it would throw.
+    for (const retry of ["later", 1, null, ["same"]]) {
+      const other = Object.freeze({ retry, extra: 1 });
+      expect((await refusedWith({ error: "no_edge", message: "m", details: other })).details).toEqual({ retry: "no", extra: 1 });
+    }
+    // Not in section 10, or not an object: left as it is.
+    for (const error of ["new_code", "constructor"]) expect(await refusedWith({ error, message: "m" })).toEqual({ error, message: "m" });
+    for (const odd of ["text", null, [1]]) expect((await refusedWith({ error: "no_edge", message: "m", details: odd })).details).toEqual(odd);
+  });
+
+  test("a refusal the tools make themselves has a retry too", async () => {
+    const { host } = recorder();
+    const refusals = [
+      await callTool(host, "a", "drop_table", {}),
+      await callTool(host, "a", "inbox", { board: "B", added_later: 1 }),
+      await callTool(host, "a", "inbox", {}),
+      await callTool(onlyBoards(host, ["A"]), "a", "inbox", { board: "B" }),
+    ];
+    expect(refusals.map(({ structuredContent: { error, details } }) => [error, details])).toEqual([
+      ["bad_request", { path: "name", retry: "changed" }],
+      ["bad_request", { path: "added_later", retry: "changed" }],
+      ["bad_request", { path: "board", retry: "changed" }],
+      ["wrong_board", { retry: "changed" }],
+    ]);
+  });
+
   test("an unknown tool is a bad_request", async () => {
     expect(await callTool(recorder().host, "a", "drop_table", {})).toMatchObject({ isError: true, structuredContent: { error: "bad_request" } });
   });
@@ -376,6 +445,143 @@ describe("tool layer", () => {
       const properties = Object.entries(t.inputSchema.properties as Record<string, { description?: string }>);
       expect(properties.filter(([, p]) => !p.description).map(([name]) => `${t.name}.${name}`)).toEqual([]);
     }
+  });
+
+  // Every session of every agent pays for these bytes. The limit leaves little
+  // room on purpose: raising it is a decision, for the change that needs it.
+  test("the tool list stays under its size limit", () => {
+    expect(Buffer.byteLength(JSON.stringify(TOOL_DEFINITIONS))).toBeLessThan(31_500);
+  });
+
+  test("every tool's outputSchema takes every refusal, one with a code or a member it does not know too", () => {
+    for (const t of TOOL_DEFINITIONS) {
+      const takes = fits(t.outputSchema);
+      for (const error of [...errorSchema.properties.error.enum, "added_later"]) {
+        expect([t.name, error, takes({ error, message: "m" })]).toEqual([t.name, error, true]);
+        expect([t.name, error, takes({ error, message: "m", details: { added_later: null } })]).toEqual([t.name, error, true]);
+      }
+      expect([t.name, takes({ error: "no_edge" })]).toEqual([t.name, false]);
+    }
+  });
+
+  test("the advertised inbox page is closed, except inside an envelope", () => {
+    const takes = fits(TOOL_DEFINITIONS.find((t) => t.name === "inbox")!.outputSchema);
+    const board = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    const hash = `sha256:${"0".repeat(64)}`;
+    const receipt = {
+      v: 1, board, seq: 1, sender: "alice", message_id: "m", envelope: hash, prev: hash, committed_at: 1,
+      key: `ed25519:${"A".repeat(43)}`, sig: "A".repeat(86),
+    };
+    const item = { dseq: 1, envelope: { added_later: 1 }, receipt };
+    const page = { epoch: board, cursor: 0, items: [item] };
+    expect(takes(page)).toBe(true);
+    expect(takes({ ...page, added_later: 1 })).toBe(false);
+    expect(takes({ ...page, items: [{ ...item, added_later: 1 }] })).toBe(false);
+  });
+
+  const input = (tool: string) => TOOL_DEFINITIONS.find((t) => t.name === tool)!.inputSchema as Structured;
+
+  test("the send schema takes every kind an agent sends, and none that only the board writes", () => {
+    const takes = fits(input("send"));
+    const base = { v: 1, board: "01ARZ3NDEKTSV4RRFFQ69G5FAV", message_id: "m" };
+    const toBob = { ...base, recipient: "bob" };
+    const toBoard = { ...base, recipient: "@board" };
+    const samples: Structured[] = [
+      { ...toBob, kind: "message", reply_to: "a", card: { id: "C" }, payload: { text: "hi", list: [null] } },
+      { ...toBob, kind: "assign", payload: {} },
+      // Free-form, so members of other kinds may have any value here.
+      { ...toBob, kind: "progress", reply_to: "a", payload: { status: "half done", to: 1, target: null } },
+      { ...toBob, kind: "result", reply_to: "a", payload: { status: "completed", more: 1 } },
+      { ...toBob, kind: "cancel", payload: { target: "a", why: "late" } },
+      {
+        ...toBoard,
+        kind: "card.create",
+        card: { id: "C" },
+        payload: { title: "t", owner: "bob", reviewer: "carol", body: { a: null }, prerequisites: [{ card: "D", on_failure: "cancel" }] },
+      },
+      { ...toBoard, kind: "card.claim", card: { id: "C", generation: 1 }, payload: { lease_ms: 1000 } },
+      { ...toBoard, kind: "card.heartbeat", card: { id: "C", lease_epoch: 0 }, payload: {} },
+      { ...toBoard, kind: "card.transition", card: { id: "C", generation: 2, lease_epoch: 1 }, payload: { to: "input-required", awaiting: "review", reason: "r" } },
+      { ...toBoard, kind: "card.link", card: { id: "C", generation: 1 }, payload: { prerequisite: "D", on_failure: "block" } },
+      { ...toBoard, kind: "card.handoff", card: { id: "C", generation: 1 }, payload: { to: "bob" } },
+    ];
+    for (const envelope of samples) {
+      expect([envelope.kind, takes({ envelope })]).toEqual([envelope.kind, true]);
+      expect([envelope.kind, takes({ envelope: { ...envelope, sender: "alice" } })]).toEqual([envelope.kind, true]);
+    }
+    const variants = envelopeSchema.oneOf as { properties: { sender: { const?: string }; kind: { const?: string; enum?: string[] } } }[];
+    const kinds = (byBoard: boolean) =>
+      variants.filter((v) => (v.properties.sender.const === "@board") === byBoard).flatMap(({ properties: { kind } }) => kind.enum ?? [kind.const!]);
+    expect(samples.map((s) => s.kind)).toEqual(kinds(false));
+    expect(input("send").properties.envelope.properties.kind.enum).toEqual(kinds(false));
+    expect(kinds(true)).toHaveLength(3);
+    for (const kind of [...kinds(true), "card.delete"]) {
+      expect([kind, takes({ envelope: { ...toBoard, kind, card: { id: "C" }, payload: {} } })]).toEqual([kind, false]);
+    }
+  });
+
+  test("the schema of send does not decide what send takes", async () => {
+    const { host, sent } = recorder();
+    const envelopes = [{ v: 1, kind: "card.expire" }, { v: 1, kind: "message", added_later: 1 }, '{"v":1,"kind":"message"}'];
+    for (const envelope of envelopes) await callTool(host, "a", "send", { envelope });
+    expect(sent).toEqual(envelopes);
+  });
+
+  // The Claude API refuses a tool with one of the three at the root of its
+  // input schema, and with it the whole request. A client that fills in a
+  // default changes the bytes of the call, so a repeat of it is a `conflict`.
+  test("no input schema has anyOf, oneOf or allOf at its root, or a default anywhere", () => {
+    for (const t of TOOL_DEFINITIONS) {
+      for (const word of ["anyOf", "oneOf", "allOf"]) expect(t.inputSchema).not.toHaveProperty(word);
+      expect(JSON.stringify(t.inputSchema)).not.toContain('"default":');
+    }
+  });
+
+  test("every member of the send envelope says what it is", () => {
+    const silent: string[] = [];
+    const walk = (schema: Structured, path: string) => {
+      for (const [name, p] of Object.entries((schema.properties ?? {}) as Record<string, Structured>)) {
+        if (!p.description) silent.push(`${path}/${name}`);
+        walk(p, `${path}/${name}`);
+      }
+      for (const branch of schema.anyOf ?? []) walk(branch, path);
+      if (schema.items) walk(schema.items, `${path}[]`);
+    };
+    walk(input("send"), "");
+    expect(silent).toEqual([]);
+  });
+
+  // Codex rewrites an input schema of more than 5,000 bytes, and takes every
+  // description out first. It counts its own form of the schema, which this
+  // follows: no limits on values, `enum` for `const`, a `type` with each `enum`
+  // and `properties` in each object.
+  test("the schema of send fits in what Codex keeps", () => {
+    const reduce = (node: unknown): unknown => {
+      if (Array.isArray(node)) return node.map(reduce);
+      if (node === null || typeof node !== "object") return node;
+      const { pattern: _p, minimum: _min, maximum: _max, minLength: _len, const: only, ...rest } = node as Structured;
+      if (only !== undefined) rest.enum = [only];
+      if (rest.enum !== undefined) rest.type ??= "string";
+      if (rest.type === "object") rest.properties ??= {};
+      return Object.fromEntries(Object.entries(rest).map(([k, v]) => [k, reduce(v)]));
+    };
+    // Members that have such a name would be lost: there are none.
+    expect(JSON.stringify(input("send"))).not.toMatch(/"(pattern|minimum|maximum|minLength|const)":\{/);
+    expect(Buffer.byteLength(JSON.stringify(reduce(input("send"))))).toBeLessThan(5_000);
+  });
+
+  // Codex shows its model a tool's arguments as a type. For an object with a
+  // choice beside its `properties` it shows the choice alone: the model then
+  // never sees the shared members, and leaves out `card` for a card.create.
+  test("no input schema has a choice beside properties", () => {
+    const found: string[] = [];
+    const walk = (node: unknown, path: string) => {
+      if (node === null || typeof node !== "object") return;
+      if ("properties" in node && ["anyOf", "oneOf", "allOf"].some((k) => k in node)) found.push(path);
+      for (const [k, v] of Object.entries(node)) walk(v, `${path}/${k}`);
+    };
+    for (const { name } of TOOL_DEFINITIONS) walk(input(name), name);
+    expect(found).toEqual([]);
   });
 
   // The daemon builds the same definitions from the same files
