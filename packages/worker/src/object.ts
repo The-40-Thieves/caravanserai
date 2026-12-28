@@ -196,11 +196,11 @@ export function closedSocket(code: number, reason: string): Response {
  * Worker's entry module under the class name its wrangler config binds.
  */
 export function boardObject<Env extends object = Cloudflare.Env>(options: BoardObjectOptions<Env>): BoardObjectClass<Env> {
-  const report = options.onError ?? ((e, c) => console.error(`board ${c.board}: ${c.during} failed`, e));
-  /** For where a throw must not get out: an `onError` that throws is not heard. */
-  const tell: typeof report = (e, c) => {
+  const onError: NonNullable<typeof options.onError> = options.onError ?? ((e, c) => console.error(`board ${c.board}: ${c.during} failed`, e));
+  /** An `onError` that throws is not heard: it must not fail a startup, or a call whose write has committed. */
+  const report: typeof onError = (e, c) => {
     try {
-      report(e, c);
+      onError(e, c);
     } catch {
       // Nobody is left to tell.
     }
@@ -523,7 +523,7 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
           // The move has committed: a failing read of the new home, a
           // failing warning, or a failing report
           // of it, must not lose the export.
-          tell(e, { board, during: "warn" });
+          report(e, { board, during: "warn" });
         }
       }
       return {
@@ -675,7 +675,7 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
         this.#live();
         await this.#scheduleWake();
       } catch (e) {
-        tell(e, { board: this.ctx.id.name ?? "?", during: "wake expiry" });
+        report(e, { board: this.ctx.id.name ?? "?", during: "wake expiry" });
       }
       await this.#refreshPolicy();
       // A throw here would fail every later call: report it instead, and let
@@ -782,7 +782,7 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
         this.#hostRow("INSERT OR REPLACE", "policy", text);
       } catch (e) {
         this.#kept = text;
-        tell(e, { board: this.#name(), during: "policy store" });
+        report(e, { board: this.#name(), during: "policy store" });
       }
     }
 
@@ -806,8 +806,9 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
     #load(identity: Identity): Open & { key: string } {
       const board = this.#name();
       const given = policyOf ? policyOf(board, this.env) : this.#keeper?.policy;
-      if (!given) throw new NoPolicy(board);
-      let policy = limited(given, options.admission);
+      // Only a source has reported why. A function that gives nothing fails below, as `open`.
+      if (!given && !policyOf) throw new NoPolicy(board);
+      let policy = limited(given!, options.admission);
       let open: Record<string, string>;
       if (identity.name === "seed") {
         if (!/^[0-9a-f]{64}$/.test(identity.value)) throw new Error(`board ${board} has a malformed signing seed`);

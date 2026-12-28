@@ -88,6 +88,11 @@ export function configHome(base: URL, prefix: "/l" | "/h") {
     errors: () => json<{ during: string; message: string }[]>("/test/errors"),
     /** What the board's object reported, and how often it read its policy. */
     boardErrors: (board: string) => json<{ errors: { during: string; message: string }[]; reads: number }>(`/test/boards/${board}/errors`),
+    /** Writes a row of the object's own table, or deletes it (null). */
+    row: async (board: string, name: string, value: string | null) => {
+      const r = await ask(`/test/boards/${board}/row`, { method: "POST", body: JSON.stringify({ name, value }) });
+      if (r.status !== 204) throw new Error(`row: ${r.status} ${await r.text()}`);
+    },
     /** Wakes the object: `instance` is another one after each hibernation. */
     storage: (board: string) => json<{ tables: string[]; instance: string }>(`/test/boards/${board}/storage`),
   };

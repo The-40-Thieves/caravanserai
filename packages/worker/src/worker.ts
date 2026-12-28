@@ -122,7 +122,15 @@ export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown
 ): ExportedHandler<Env> {
   const info = { name: options.name ?? "caravanserai", version: options.version ?? "1" };
   const identify = options.identify ?? ((auth: OAuthResourceAuth) => auth.userId);
-  const report = options.onError ?? ((e, c) => console.error(`board ${c.board}: ${c.during} failed`, e));
+  const onError: NonNullable<typeof options.onError> = options.onError ?? ((e, c) => console.error(`board ${c.board}: ${c.during} failed`, e));
+  /** An `onError` that throws is not heard, and changes no answer. */
+  const report: typeof onError = (e, c) => {
+    try {
+      onError(e, c);
+    } catch {
+      // Nobody is left to tell.
+    }
+  };
   const servedAt = originOf(options.origin);
 
   /** `GET /boards/{board}/home`: the newest home record, for anyone. */
@@ -278,13 +286,7 @@ export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown
         try {
           return await options.validateToken(env, request)(resource, token);
         } catch (e) {
-          if (!(e instanceof OAuthError)) {
-            try {
-              report(e, { board, during: "token check" });
-            } catch {
-              // The check's own error decides the answer.
-            }
-          }
+          if (!(e instanceof OAuthError)) report(e, { board, during: "token check" });
           throw e;
         }
       },

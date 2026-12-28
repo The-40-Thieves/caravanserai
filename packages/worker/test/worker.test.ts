@@ -788,6 +788,13 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
     expiring.socket.close();
   });
 
+  test("a policy function that gives nothing makes no board, and its error does not speak of a source", async () => {
+    const { error } = (await (await fetch(new URL("/test/nopolicy", base), { method: "POST" })).json()) as { error: string | null };
+    expect(error).toContain("Error");
+    expect(error).not.toContain("see onError");
+  });
+
+  // The `onError` of this home always throws: none of what follows may show it.
   const live = () => configHome(base, "/l");
   /** What a send that is taken answers: its receipt. */
   const SENT = { sender: "alice", sig: expect.any(String) };
@@ -1002,6 +1009,40 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
     expect(stream.frames.map((f) => f.t)).toEqual(["hello"]);
     stream.end();
     expect(await partyline(home.wakeUrl(b, "bob")).closedWith()).toMatchObject({ code: 4401, reason: "token refused" });
+  });
+
+  test("a policy read that hangs adds nothing to a stream's life, nor to its token's", async () => {
+    const home = live();
+    const { board: b } = await home.create(P1);
+    const expires_at = Date.now() + 3_500;
+    const [alice, bob] = await tokenList("alice", "bob");
+    await home.config("tokens", JSON.stringify([alice, { ...bob!, expires_at }]));
+    await home.policy(b, "!hang");
+    await Bun.sleep(1_100);
+    const start = Date.now();
+    const [stream, expired] = [rawPartyline(home.wakeUrl(b, "alice")), rawPartyline(home.wakeUrl(b, "bob"))];
+    const closed = await Promise.all([stream.closed, expired.closed]);
+    expect(closed).toMatchObject([{ code: 1012, reason: "connect again" }, { code: 4401, reason: "token expired" }]);
+    // 5 seconds for the read, and not another 3 after it.
+    for (const { at } of closed) expect(at - start).toBeWithin(4_900, 7_000);
+    expect([stream.frames.map((f) => f.t), expired.frames]).toEqual([["hello"], []]);
+    stream.end();
+    expired.end();
+    expect((await home.boardErrors(b)).errors[0]).toEqual({ during: "policy refresh", message: "the policy source gave no document within 5 seconds" });
+  });
+
+  test("a board that cannot open answers as such when onError throws", async () => {
+    const home = live();
+    await home.tokens("alice", "bob");
+    const b = ulid();
+    await home.policy(b, P1);
+    await home.row(b, "seed", "not a seed");
+    expect(await partyline(home.wakeUrl(b, "alice")).closedWith()).toMatchObject({ code: 1011, reason: "board unavailable" });
+    const answer = await (await home.post(b, "mcp", "tok-alice", "tools/call", { name: "inbox", arguments: { board: b } })).text();
+    expect(answer).toContain("the board is unavailable");
+    expect(answer).not.toContain("seed");
+    // Each call tried to open it, the wake after a startup that went through.
+    expect((await home.boardErrors(b)).errors.map((e) => `${e.during}: ${e.message}`)).toEqual(Array(3).fill(`open: board ${b} has a malformed signing seed`));
   });
 
   test("a token that expires before the stream's longest life closes it with 4401", async () => {

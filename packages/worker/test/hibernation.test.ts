@@ -64,6 +64,8 @@ describe.skipIf(!present)("a hibernated board object in workerd", () => {
     await stream.opened;
     await Bun.sleep(IDLE_MS);
     await home.tokens("alice");
+    // The object reads its policy when it wakes to close the stream: that must not hold the close up.
+    await home.policy(board, "!hang");
     const closed = await stream.closed;
     expect(closed).toMatchObject({ code: 1012, reason: "connect again" });
     expect(closed.at - start).toBeWithin(24_990, 28_000);
@@ -88,10 +90,11 @@ describe.skipIf(!present)("a hibernated board object in workerd", () => {
       }
       return { board, ...(await home.storage(board)) };
     };
-    const [changed, badAfterP2, downAfterP1, unread, other, hung, lease] = await Promise.all([
+    const [changed, badAfterP2, downAfterP1, unread, other, hung, none, lease] = await Promise.all([
       open(P1),
       open(P1, P2),
       open(P2, P1),
+      open(P1),
       open(P1),
       open(P1),
       open(P1),
@@ -106,8 +109,11 @@ describe.skipIf(!present)("a hibernated board object in workerd", () => {
     const claim = await home.call(lease.board, "tok-bob", "claim", { board: lease.board, message_id: "claim-L", card_id: "L", generation: 1, lease_ms: 18_000 });
     expect(claim).toMatchObject({ card: { id: "L" } });
     const expired = () => watch.frames.some((f) => f.t === "event" && f.event.kind === "card.expire" && f.event.card === "L");
+    // One board has read no document that it could keep.
+    await home.row(none.board, "policy", null);
 
     await Bun.sleep(IDLE_MS);
+    await home.policy(none.board, '{"edges": "a secret plan"}');
     await home.policy(changed.board, P2);
     await home.policy(badAfterP2.board, "not json");
     await home.policy(downAfterP1.board, "!throw");
@@ -139,6 +145,21 @@ describe.skipIf(!present)("a hibernated board object in workerd", () => {
     expect(late.answer).toMatchObject(SENT);
     // Once at the wake, and again by the send, since a read is old after a second here.
     expect(new Set(late.errors.map((e) => `${e.during}: ${e.message}`))).toEqual(new Set(["policy refresh: the policy source gave no document within 5 seconds"]));
+
+    // With no policy at all the board runs no call, and says no more than that.
+    const refused = await (await home.post(none.board, "mcp", "tok-alice", "tools/call", { name: "inbox", arguments: { board: none.board } })).text();
+    expect(refused).toContain("the board is unavailable");
+    expect(refused).not.toMatch(/secret|policy/);
+    const unavailable = rawPartyline(home.wakeUrl(none.board, "alice"));
+    expect(await unavailable.closed).toMatchObject({ code: 1011, reason: "board unavailable" });
+    unavailable.end();
+    expect(unavailable.frames).toEqual([]);
+    const failed = (await home.boardErrors(none.board)).errors.map((e) => e.during);
+    expect(new Set(failed)).toEqual(new Set(["policy load"]));
+    expect((await home.storage(none.board)).instance).not.toBe(none.instance);
+    // The next call tries the source again.
+    await home.policy(none.board, P1);
+    expect(await home.send(none.board, "after")).toMatchObject(SENT);
 
     // The lease job wakes its board by itself, and its policy from before lets it work.
     for (const end = Date.now() + 15_000; !expired() && Date.now() < end; ) await Bun.sleep(50);
