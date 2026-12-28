@@ -33,6 +33,27 @@ test("a body of the limit is held whole, and a larger one stays too large", asyn
   expect((await (await withBody(post(stream([half, half, bytes(" "), half])))).arrayBuffer()).byteLength).toBe(LIMIT + 1);
 });
 
+test("a body in many small chunks takes the memory of its bytes, not of its chunks", async () => {
+  // Each chunk is a view of one buffer that the next chunk overwrites, so a
+  // body made of chunks that were kept would be the last byte over and over.
+  const buffer = new Uint8Array(4096);
+  const length = 200_000;
+  let sent = 0;
+  const small = new ReadableStream<Uint8Array>(
+    {
+      pull(c) {
+        if (sent === length) return c.close();
+        buffer[0] = sent++ % 251;
+        c.enqueue(buffer.subarray(0, 1));
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  const held = new Uint8Array(await (await withBody(post(small))).arrayBuffer());
+  expect(held.byteLength).toBe(length);
+  expect(held.findIndex((byte, i) => byte !== i % 251)).toBe(-1);
+});
+
 test("a body that breaks off is never taken for a whole one", async () => {
   const held = await withBody(post(stream([bytes('{"a":1}')], new Error("the sender is gone"))));
   await expect(held.text()).rejects.toThrow("the sender is gone");
