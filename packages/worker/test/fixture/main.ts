@@ -54,6 +54,7 @@
 //
 //   POST /test/config                 { key, value } into CONFIG (null: delete it)
 //   GET  /test/errors                 what `onError` of the Worker heard
+//   GET  /test/reads                  how often a token check read the token list
 //   GET  /test/boards/{id}/errors     what `onError` of the board heard, and how often
 //                                     its policy was read: { errors, reads }
 //   POST /test/boards/{id}/row        { name, value } into the object's own table, _cv_host
@@ -288,6 +289,8 @@ type Heard = { during: string; message: string };
 const heard = (error: unknown, during: string): Heard => ({ during, message: error instanceof Error ? error.message : String(error) });
 /** What the Workers of `/l` and `/h` reported. */
 const WORKER_ERRORS: Heard[] = [];
+/** How often their Workers read the token list. */
+let tokenReads = 0;
 /** What their boards reported and how often each read its policy, by board. Here, since an object's fields go when it hibernates. */
 const BOARD_ERRORS = new Map<string, Heard[]>();
 const POLICY_READS = new Map<string, number>();
@@ -383,7 +386,13 @@ const configWorker = (boards: (env: Env) => Namespace, origin: string) =>
     boards,
     origin,
     authorizationServers: () => ["https://issuer.test"],
-    validateToken: (env) => resourceValidator(staticTokens(async () => loadTokens((await config(env, "tokens")) ?? ""))),
+    validateToken: (env) =>
+      resourceValidator(
+        staticTokens(async () => {
+          tokenReads++;
+          return loadTokens((await config(env, "tokens")) ?? "");
+        }),
+      ),
     onError: (e, { during }) => {
       WORKER_ERRORS.push(heard(e, during));
       throw new Error("onError is down");
@@ -465,6 +474,7 @@ export default {
         return new Response(null, { status: 204 });
       }
       if (request.method === "GET" && url.pathname === "/test/errors") return Response.json(WORKER_ERRORS);
+      if (request.method === "GET" && url.pathname === "/test/reads") return Response.json(tokenReads);
       const errors = /^\/test\/boards\/([^/]+)\/errors$/.exec(url.pathname);
       if (errors) return Response.json(await (boards.getByName(errors[1]!) as unknown as ConfigBoard).errors(errors[1]!));
       const row = /^\/test\/boards\/([^/]+)\/row$/.exec(url.pathname);

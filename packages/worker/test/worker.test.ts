@@ -840,6 +840,118 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
     expect(await statuses("tok-alice")).toEqual([200, 200, 101]);
   });
 
+  const envelope = (b: string, message_id: string) => ({ v: 1, board: b, message_id, recipient: "bob", kind: "message", payload: {} });
+  /** A call for each route that takes a body. */
+  const CALLS = [
+    ["mcp", "tools/call", (b: string) => ({ name: "send", arguments: { envelope: envelope(b, "late") } })],
+    ["a2a", "ListTasks", () => ({})],
+  ] as const;
+  const inboxOf = async (home: ReturnType<typeof live>, b: string) =>
+    ((await home.call(b, "tok-bob", "inbox", { board: b })).items as Structured[]).map((item) => item.envelope.message_id);
+
+  for (const [route, method, params] of CALLS) {
+    test(`a token removed while a body is on its way is refused when the body has come (${route})`, async () => {
+      const home = live();
+      await home.tokens("alice", "bob");
+      const { board: b } = await home.create(P1);
+      const late = await home.postHalf(b, route, "tok-alice", method, params(b));
+      await home.tokens("bob");
+      const answer = await late.finish(1_200);
+      const refused = await home.post(b, route, "tok-alice", method, params(b));
+      expect(answer.status).toBe(401);
+      expect(await answer.json()).toEqual({ error: "unauthenticated", message: "token refused" });
+      expect(answer.headers.get("www-authenticate")).toBe(refused.headers.get("www-authenticate"));
+      expect(answer.headers.get("cache-control")).toBe(refused.headers.get("cache-control"));
+      expect(await inboxOf(home, b)).toEqual([]);
+    });
+
+    test(`a token that is another agent's when the body has come is refused (${route})`, async () => {
+      const home = live();
+      await home.tokens("alice", "bob");
+      const { board: b } = await home.create(doc([edge("alice", "bob"), edge("carol", "bob")]));
+      const late = await home.postHalf(b, route, "tok-alice", method, params(b));
+      const [alice, bob] = await tokenList("alice", "bob");
+      await home.config("tokens", JSON.stringify([{ ...alice, agent: "carol" }, bob]));
+      const answer = await late.finish(1_200);
+      const refused = await home.post(b, route, "tok-nobody", method, params(b));
+      expect([answer.status, await answer.json()]).toEqual([401, await refused.json()]);
+      expect(answer.headers.get("www-authenticate")).toBe(refused.headers.get("www-authenticate"));
+      expect(await inboxOf(home, b)).toEqual([]);
+    });
+
+    test(`a second token check that fails gives 503, and is reported (${route})`, async () => {
+      const home = live();
+      await home.tokens("alice", "bob");
+      const { board: b } = await home.create(P1);
+      const late = await home.postHalf(b, route, "tok-alice", method, params(b));
+      await home.config("tokens", "!throw");
+      const before = (await home.errors()).length;
+      const answer = await late.finish(1_200);
+      expect([answer.status, await answer.text()]).toEqual([503, ""]);
+      expect((await home.errors()).slice(before)).toEqual([{ during: "token check", message: "the store is down" }]);
+      await home.tokens("alice", "bob");
+      expect(await inboxOf(home, b)).toEqual([]);
+    });
+
+    test(`a body that takes over a second has its token checked twice, and a quick one once (${route})`, async () => {
+      const home = live();
+      await home.tokens("alice", "bob");
+      const { board: b } = await home.create(P1);
+      const start = await home.reads();
+      const late = await home.postHalf(b, route, "tok-alice", method, params(b));
+      const answer = await late.finish(1_200);
+      expect(answer.status).toBe(200);
+      expect(await answer.text()).toContain(route === "mcp" ? "committed_at" : '"tasks":[]');
+      expect((await home.reads()) - start).toBe(2);
+      expect((await home.post(b, route, "tok-alice", method, params(b))).status).toBe(200);
+      expect((await home.reads()) - start).toBe(3);
+      expect(await inboxOf(home, b)).toEqual(route === "mcp" ? ["late"] : []);
+    });
+
+    test(`a body that is too large or malformed is answered as such (${route})`, async () => {
+      const home = live();
+      await home.tokens("alice", "bob");
+      const { board: b } = await home.create(P1);
+      // With no declared length, so the limit is found while reading.
+      const chunk = new Uint8Array(1024 * 1024 + 1).fill(32);
+      let left = 4;
+      const large = new ReadableStream<Uint8Array>({ pull: (c) => (left-- > 0 ? c.enqueue(chunk) : c.close()) });
+      const tooLarge = await home.postBody(b, route, "tok-alice", large);
+      expect([tooLarge.status, await tooLarge.json()]).toEqual([
+        413,
+        route === "mcp"
+          ? { jsonrpc: "2.0", id: null, error: { code: -32000, message: "Payload Too Large: Request body must not exceed 4194304 bytes" } }
+          : { error: "too_large", message: "the request body is over 4194304 bytes", details: { limit: 4194304 } },
+      ]);
+      for (const text of ["{", ""]) {
+        const malformed = await home.postBody(b, route, "tok-alice", text);
+        expect([malformed.status, await malformed.json()]).toMatchObject([route === "mcp" ? 400 : 200, { id: null, error: { code: -32700 } }]);
+      }
+    });
+  }
+
+  test("a body that breaks off makes no call, however much of it came", async () => {
+    const home = live();
+    await home.tokens("alice", "bob");
+    const { board: b } = await home.create(P1);
+    for (const ms of [0, 1_200]) {
+      const text = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "send", arguments: { envelope: envelope(b, "broken") } } });
+      const before = await home.reads();
+      const socket = connect(Number(base.port), base.hostname);
+      const head = { host: base.host, authorization: "Bearer tok-alice", "content-type": "application/json", accept: "application/json, text/event-stream", "transfer-encoding": "chunked" };
+      // The whole text, in a chunk after which no last one comes.
+      socket.write(
+        `POST /l/boards/${b}/mcp HTTP/1.1\r\n${Object.entries(head).map(([k, v]) => `${k}: ${v}\r\n`).join("")}\r\n${text.length.toString(16)}\r\n${text}\r\n`,
+      );
+      for (let waited = 0; (await home.reads()) === before && waited < 10_000; waited += 20) await Bun.sleep(20);
+      expect((await home.reads()) - before).toBe(1);
+      await Bun.sleep(ms);
+      socket.destroy();
+      await Bun.sleep(500);
+      expect(await inboxOf(home, b)).toEqual([]);
+    }
+  });
+
   test("a policy in a store counts for a board that is open, without a deploy", async () => {
     const home = live();
     await home.tokens("alice", "bob");

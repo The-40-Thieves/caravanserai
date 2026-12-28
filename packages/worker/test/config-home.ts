@@ -49,12 +49,16 @@ export function configHome(base: URL, prefix: "/l" | "/h") {
   };
   const policy = (board: string, text: string | null) => config(`policy:${board}`, text);
   const tryCreate = (board: string) => json<Structured>(`/test/boards?id=${board}`, { method: "POST" });
-  const post = (board: string, route: "mcp" | "a2a", token: string, method: string, params: object = {}) =>
+  const postBody = (board: string, route: "mcp" | "a2a", token: string, body: string | ReadableStream<Uint8Array>) =>
     ask(`/boards/${board}/${route}`, {
       method: "POST",
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json", accept: "application/json, text/event-stream", "a2a-version": "1.0" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      body,
     });
+  const post = (board: string, route: "mcp" | "a2a", token: string, method: string, params: object = {}) =>
+    postBody(board, route, token, JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }));
+  /** How often a token check read the token list. */
+  const reads = () => json<number>("/test/reads");
   /** What a tool answers: its result or its refusal. */
   const call = async (board: string, token: string, name: string, args: object): Promise<Structured> => {
     const r = await post(board, "mcp", token, "tools/call", { name, arguments: args });
@@ -79,6 +83,32 @@ export function configHome(base: URL, prefix: "/l" | "/h") {
       return { board };
     },
     post,
+    postBody,
+    reads,
+    /**
+     * A request whose body has come only by half, once its token was checked.
+     * `finish` sends the rest, no sooner than `ms` after that, and gives the answer.
+     */
+    postHalf: async (board: string, route: "mcp" | "a2a", token: string, method: string, params: object = {}) => {
+      const text = JSON.stringify({ jsonrpc: "2.0", id: 1, method, params });
+      const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
+      const writer = writable.getWriter();
+      const before = await reads();
+      const answer = postBody(board, route, token, readable);
+      await writer.write(new TextEncoder().encode(text.slice(0, 20)));
+      for (const start = Date.now(); (await reads()) === before; await Bun.sleep(20)) {
+        if (Date.now() - start > 10_000) throw new Error("the token was not checked before the body ended");
+      }
+      const checked = Date.now();
+      return {
+        finish: async (ms: number) => {
+          await Bun.sleep(Math.max(0, checked + ms - Date.now()));
+          await writer.write(new TextEncoder().encode(text.slice(20)));
+          await writer.close();
+          return answer;
+        },
+      };
+    },
     call,
     /** alice sends a message, to bob if nobody else is named. */
     send: (board: string, message_id: string, recipient = "bob") =>
