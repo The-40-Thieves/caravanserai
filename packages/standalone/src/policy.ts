@@ -666,14 +666,19 @@ export function storedPolicy<Env>(read: PolicySource<Env>["read"], options: Stor
    * The boards whose config has a subject `*` row, by the last word of each.
    * An object goes without a word, and the token check keeps what it is
    * given. So it gets one function for all boards, not one at each opening.
+   * Undefined when there is no check that asks.
    */
-  const wildcards = new Set<string>();
-  if (options.tokens !== undefined) RESTRICTIONS.get(options.tokens)?.wildcard?.(() => wildcards.size > 0);
+  let wildcards: Set<string> | undefined;
+  const restriction = options.tokens && RESTRICTIONS.get(options.tokens);
+  if (restriction?.wildcard !== undefined) {
+    const boards = (wildcards = new Set<string>());
+    restriction.wildcard(() => boards.size > 0);
+  }
   return {
     read,
     open(text, board) {
       const live = replaceable(loadConfig(text), { ...rest, warn });
-      const note = () => void (live.wildcard() ? wildcards.add(board) : wildcards.delete(board));
+      const note = () => void (live.wildcard() ? wildcards?.add(board) : wildcards?.delete(board));
       note();
       return {
         policy: live.policy(board),
