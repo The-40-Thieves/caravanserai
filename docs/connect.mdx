@@ -375,7 +375,7 @@ Most clients put the key in front of the names of the tools. In Claude Code the 
 - Put each token in a variable of its own, such as `DOCS_BOARD_TOKEN`. In Grok Build do not end the name in `_TOKEN`, as said above.
 - In Claude and ChatGPT you give the connection a name when you add it. Use a different one for each board.
 
-VS Code's older local agent is the exception we know of. It uses the name that the server announces, in lower case and cut to 13 characters, and numbers the second of two equal ones. Whoever runs the boards can [give each its own](/hosts/durable-object#options).
+VS Code's older local agent is the exception we know of. It uses the name that the server announces, in lower case and cut to 13 characters, and numbers the second of two equal ones. A server of your own can announce one for each board, on [Bun](/hosts/bun#routes) and on [Durable Objects](/hosts/durable-object#server-names). [`caravanserai serve`](/cli#serve) always announces `caravanserai`.
 
 ### What was tested
 
