@@ -4,7 +4,7 @@
 
 import { closeSync, fchmodSync, fchownSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, rmSync, type Stats, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { makeDirs, syncDir } from "./edit";
 import { CliError, errorCode, reason, say } from "./output";
 
@@ -98,6 +98,8 @@ function writeOnUnix(file: TokenFile, token: string, instead: TokenFile | undefi
   try {
     // The umask may have taken the owner's own rights away.
     fchmodSync(opened, 0o600);
+    // There a folder can pass on a list of who else may read, which counts whatever the mode.
+    if (process.platform === "darwin") ask(file, "/bin/chmod", "-N", file.path);
     const made = fstatSync(opened);
     // A Windows drive under WSL is such a file system.
     if (made.mode & 0o077) throw failed(file, "its file system keeps no file modes, so other users could read it. Say another place with --token-file");
@@ -125,7 +127,7 @@ function writeOnWindows(file: TokenFile, token: string): void {
   mkdirSync(folder);
   let linked = false;
   try {
-    const me = /"(S-1-[\d-]+)"\s*$/.exec(ask(file, "whoami.exe", "/user", "/fo", "csv", "/nh"))?.[1];
+    const me = /"(S-1-[\d-]+)"\s*$/.exec(ask(file, ofWindows("whoami.exe"), "/user", "/fo", "csv", "/nh"))?.[1];
     if (me === undefined) throw failed(file, "whoami.exe does not say who you are");
     closeToOthers(file, folder, folder, me, "(OI)(CI)F");
     const path = join(folder, "token");
@@ -150,12 +152,15 @@ function writeOnWindows(file: TokenFile, token: string): void {
   }
 }
 
-/** Run a program of Windows and return what it prints. By its full path: Git Bash has a `whoami` of its own. */
+/** Run a program of the system that helps to close the file, and return what it prints. */
 function ask(file: TokenFile, program: string, ...args: string[]): string {
-  const ran = Bun.spawnSync([join(process.env.SystemRoot ?? "C:\\Windows", "System32", program), ...args], { stdin: "ignore", stdout: "pipe", stderr: "ignore", windowsHide: true });
-  if (ran.exitCode !== 0) throw failed(file, `${program}, which closes it to other users, ended with ${ran.exitCode}`);
+  const ran = Bun.spawnSync([program, ...args], { stdin: "ignore", stdout: "pipe", stderr: "ignore", windowsHide: true });
+  if (ran.exitCode !== 0) throw failed(file, `${basename(program)}, which closes it to other users, ended with ${ran.exitCode}`);
   return ran.stdout.toString();
 }
+
+/** A program of Windows by its full path: Git Bash has a `whoami` of its own. */
+const ofWindows = (name: string): string => join(process.env.SystemRoot ?? "C:\\Windows", "System32", name);
 
 const SYSTEM = "S-1-5-18";
 const ADMINISTRATORS = "S-1-5-32-544";
@@ -171,9 +176,9 @@ const short = (sid: string): string => SHORT[sid] ?? (/^S-1-5-21-.*-500$/.test(s
  */
 function closeToOthers(file: TokenFile, path: string, scratch: string, me: string, rights: string): void {
   const allowed = [me, SYSTEM, ADMINISTRATORS];
-  ask(file, "icacls.exe", path, "/inheritance:r", "/grant:r", ...allowed.map((sid) => `*${sid}:${rights}`));
+  ask(file, ofWindows("icacls.exe"), path, "/inheritance:r", "/grant:r", ...allowed.map((sid) => `*${sid}:${rights}`));
   const saved = join(scratch, "rights");
-  ask(file, "icacls.exe", path, "/save", saved);
+  ask(file, ofWindows("icacls.exe"), path, "/save", saved);
   // The name of the file, and then its list: D, P for "nothing from the folder", and an entry for each account.
   const list = /^D:P(?:AI)?((?:\(A;(?:OICI)?;FA;;;[^;()]+\))+)$/.exec(readFileSync(saved, "utf16le").trimEnd().split(/\r?\n/).at(-1)!)?.[1];
   rmSync(saved);

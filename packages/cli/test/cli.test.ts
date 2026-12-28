@@ -901,11 +901,14 @@ function aclOf(path: string): string {
 }
 /** Give everyone all rights to `dir` and to what is made in it. */
 const openToAll = (dir: string) => {
+  if (process.platform === "darwin") expect(Bun.spawnSync(["/bin/chmod", "+a", "everyone allow read,file_inherit", dir]).exitCode).toBe(0);
   if (process.platform !== "win32") return chmodSync(dir, 0o777);
   expect(Bun.spawnSync([join(process.env.SystemRoot!, "System32", "icacls.exe"), dir, "/grant", "*S-1-1-0:(OI)(CI)F"]).exitCode).toBe(0);
 };
 /** Expect that only the user can open the file, and on Windows the system and administrators, whatever its folder allows. */
 function expectPrivate(path: string) {
+  // macOS lists the entries of an access list below the file.
+  if (process.platform === "darwin") expect(Bun.spawnSync(["/bin/ls", "-le", path]).stdout.toString().trimEnd()).not.toContain("\n");
   if (process.platform !== "win32") return expect(statSync(path).mode & 0o777).toBe(0o600);
   const acl = aclOf(path);
   // Protected from the rights of the folder, and three entries: the user, SYSTEM and Administrators.
@@ -974,7 +977,8 @@ describe.skipIf(!built)("agent add", () => {
     const before = both(dir);
     const folder = scratch();
     // On Windows: who the user is, and then to close and to read back the folder, and the file.
-    for (const failing of process.platform === "win32" ? [1, 2, 3, 4, 5].map((n) => `spawn ${n}`) : ["modes 1"]) {
+    const failures = process.platform === "win32" ? [1, 2, 3, 4, 5].map((n) => `spawn ${n}`) : ["modes 1", ...(process.platform === "darwin" ? ["spawn 1"] : [])];
+    for (const failing of failures) {
       const refused = await run(["agent", "add", "carol", dir, "--token-file", join(folder, "carol.token")], { failing });
       expectLines(refused, 1);
       expect(refused.out).toBe("");
