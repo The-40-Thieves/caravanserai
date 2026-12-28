@@ -61,7 +61,7 @@ The command is not published yet. Run it from a clone of the repository, as `bun
 { "url": "https://boards.example.com" }
 ```
 
-`boards` also gets a file `edit.lock`. The commands lock it so that only one at a time changes the files above. Nothing is ever in it, and it stays there. While `serve` runs, `boards` also has `in-force.json`. It has the SHA-256 of the two files that are in force, `tokens.json` and `board.json`, and the commands read it to learn whether the server has taken a change. It holds no secret. Who can write in `boards` can take the board itself, so keep that directory yours alone.
+`boards` also gets a file `edit.lock`. The commands lock it so that only one at a time changes the files above. Nothing is ever in it, and it stays there. While `serve` runs, `boards` also has `in-force.json`. It has the SHA-256 of the two files that are in force, `tokens.json` and `board.json`, and the commands read it to learn whether the server has taken a change. While a slow read of `board.json` is under way, it leaves out the one of that file. It holds no secret. Who can write in `boards` can take the board itself, so keep that directory yours alone.
 
 On Linux and macOS only you can open `boards` and `tokens.json`. On Windows they have the permissions of the directory they are in, so make the board inside your user profile. A command there that changes one of these files gives it the permissions of the directory again, so close the directory and not the files. On Linux and macOS it loses an access list of its own and gets the one its directory gives to new files, so give the directory no list that lets others in. On Linux its group can open it afterwards if its own list let anyone else in. Back up `boards` as you would a private key, and stop the server first.
 
@@ -172,6 +172,7 @@ Neither command can see [every server](#agent-add), such as one in WSL or in a c
 
 - It looks at `tokens.json` and `board.json` twice a second, and takes a change within about a second. A save counts at once, so finish an edit before you save it. See [when a change takes effect](/reload#bun-host).
 - If a changed file has a mistake, or is missing, the version before it stays in force, whole. The log says so every minute until the file is right. So a token that you took out of a bad file still works.
+- A read that takes longer than 5 seconds, as on a network drive that is gone, counts as failed: the version before it stays in force, and the log names the file every minute. While it names `tokens.json`, a token that you removed still works. If it goes on after the file can be read again, restart the server.
 - Two files that you save by hand can come in force up to a second apart. A program that writes a file in steps should write a new one and rename it into place. On a network drive a change can take longer, as the system may keep an old copy for a while.
 - It keeps the address it started with when `server.json` changes, and says so. That file, `--host` and `--port` need a restart.
 - It waits up to 10 seconds for a command that is changing the directory, and starts with what that wrote.
