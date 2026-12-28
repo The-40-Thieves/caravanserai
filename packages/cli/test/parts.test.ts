@@ -473,6 +473,17 @@ describe("what a server has in force", () => {
     expect(outcome).toEqual({ unconfirmed: expect.stringMatching(/in-force\.json cannot be removed \(E[A-Z]+\), so no server can be asked$/) });
   });
 
+  test.skipIf(process.platform !== "win32")("is asked for also when a program that reads the file keeps it for a moment, which Windows then does not remove", async () => {
+    const paths = setup();
+    say(paths, "[]");
+    const hold = "$file = [IO.File]::Open($env:HELD, 'Open', 'Read', 'Read'); [Console]::Out.WriteLine('held'); Start-Sleep -Milliseconds 400; $file.Dispose()";
+    const program = Bun.spawn(["powershell", "-NoProfile", "-NonInteractive", "-Command", hold], { stdin: "ignore", stdout: "pipe", stderr: "ignore", env: { ...process.env, HELD: inForce(paths) } });
+    await program.stdout.getReader().read();
+    expect(askServer(paths)).toEqual({ seen: "unseen", left: true });
+    expect(existsSync(inForce(paths))).toBe(false);
+    await program.exited;
+  });
+
   test("says so when a server that is not seen puts the file back, and has not taken the change", async () => {
     const paths = setup("[]");
     say(paths, TOKENS);
@@ -511,6 +522,13 @@ describe("what a server has in force", () => {
       expect(asked).toEqual({ seen: "open", left: false });
       expect(await outcomeOf(paths, asked, isEmpty)).toEqual({ unconfirmed: `a server has ${paths.root} open, and has not confirmed this within 10 seconds` });
     });
+  });
+
+  test("is not known when the lock of the host cannot be read", async () => {
+    const paths = setup("[]");
+    writeFileSync(join(paths.boards, "host.lock"), "not a database, and long enough to be looked at as one".repeat(100));
+    const outcome = await outcomeOf(paths, askServer(paths), isEmpty);
+    expect(outcome).toEqual({ unconfirmed: `nobody can tell whether a server is running on ${paths.root} (SQLITE_NOTADB), and none has confirmed this within 10 seconds` });
   });
 
   test.skipIf(!built)("confirms a change only once it names the new list", async () => {

@@ -13,7 +13,7 @@ import { createHash } from "node:crypto";
 import { closeSync, constants, fchmodSync, fchownSync, fstatSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { StaticToken } from "@caravanserai/standalone";
-import { type ServerState, serverState } from "./edit";
+import { insist, type ServerState, serverState } from "./edit";
 import { CliError, errorCode, reason, say } from "./output";
 import { type Read, readTokens, type SetupPaths } from "./setup";
 
@@ -83,7 +83,8 @@ export interface Asked {
 export function askServer({ boards }: SetupPaths): Asked {
   const seen = serverState(boards);
   try {
-    return { seen, left: remove(fileIn(boards)) };
+    // Another command that waits may be reading it.
+    return { seen, left: insist(() => remove(fileIn(boards))) };
   } catch (e) {
     return { seen, left: true, failed: errorCode(e) ?? reason(e) };
   }
