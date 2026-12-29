@@ -5,7 +5,7 @@ import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { CHECKS, type CheckId, ITEMS } from "../../src/live/items";
 import type { Report } from "../../src/live/report";
 import { type RunOptions, runLive } from "../../src/live/run";
-import { letsIn } from "./faults";
+import { accepts, letsIn, refuses } from "./faults";
 import { built, type Fault, type LiveHome, liveHome, TOKENS } from "./home";
 
 // The usual 5 s are too few on a busy machine.
@@ -91,5 +91,35 @@ describe.skipIf(!built)("item 1", () => {
     const answers = (status: number) => ({ http: (req: Request) => (req.method === "POST" && !req.headers.has("authorization") ? new Response("no", { status }) : undefined) });
     expect(await check(await start(answers(401)), "1.no-token")).toMatchObject({ status: "failed", reason: expect.stringContaining("got HTTP 401 with another body") });
     expect(await check(await start(answers(502)), "1.no-token")).toMatchObject({ status: "not_checked", kind: "not_reached" });
+  });
+});
+
+describe.skipIf(!built)("items 4 to 6", () => {
+  test("a server without a limit for heartbeats is not wrong", async () => {
+    const home = await start(accepts(({ tool }, { out }) => tool === "heartbeat" && out.error === "rate_limited"));
+    expect(await check(home, "6.limited")).toMatchObject({ status: "not_checked", kind: "not_offered", reason: "the server does not limit heartbeats" });
+  });
+
+  test("a heartbeat that is refused in time fails, and one that comes too late does not", async () => {
+    const refusal = refuses(({ tool }) => tool === "heartbeat", "not_holder");
+    expect(await check(await start(refusal), "5.tools")).toMatchObject({ status: "failed", reason: expect.stringContaining("got not_holder") });
+    const slow = await start({
+      async answer(real, call, answered) {
+        if (call.tool === "heartbeat") await Bun.sleep(1_000);
+        return refusal.answer!(real, call, answered);
+      },
+    });
+    expect(await check(slow, "6.limited")).toMatchObject({ status: "not_checked", kind: "not_reached", reason: expect.stringContaining("too long for a lease of 1000 ms") });
+  });
+
+  test("a second delivery of the same envelope fails", async () => {
+    const home = await start({
+      answer(real, { by, tool }) {
+        if (by !== "worker" || tool !== "inbox" || real.error || real.out.items.length < 2) return real;
+        const [first, second] = real.out.items;
+        return { error: false, out: { ...real.out, items: [first, { ...first, dseq: second.dseq }, second] } };
+      },
+    });
+    expect(await check(home, "5.send")).toMatchObject({ status: "failed", reason: expect.stringMatching(/^the messages in the inbox of the worker: wanted/) });
   });
 });

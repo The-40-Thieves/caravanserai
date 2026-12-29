@@ -221,6 +221,8 @@ describe.skipIf(!built)("the context of a check", () => {
     const { c } = await context();
     c.equal({ a: 1, b: [2] }, { b: [2], a: 1 }, "x");
     expect(() => c.equal([1, 2], [2, 1], "x")).toThrow(new Failed("x: wanted [2,1], got [1,2]"));
+    // Of two objects it names what differs.
+    expect(() => c.equal({ a: 1, b: { d: 2, c: 1 } }, { b: { c: 1 }, a: 1 }, "x")).toThrow(new Failed("x, member b, member d: wanted nothing, got 2"));
     expect(() => c.equal("\ud800", "\ud800", "x")).toThrow(Failed);
   });
 

@@ -88,6 +88,8 @@ const cut = (value: unknown): string => {
   return text.length > 100 ? `${text.slice(0, 97)}...` : text;
 };
 
+const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+
 /** The same value, whatever the order of its members. */
 function same(a: unknown, b: unknown): boolean {
   if (a === undefined || b === undefined) return a === b;
@@ -210,7 +212,13 @@ export class Ctx {
   }
 
   equal(got: unknown, want: unknown, what: string): void {
-    if (!same(got, want)) throw new Failed(`${what}: wanted ${cut(want)}, got ${cut(got)}`);
+    if (same(got, want)) return;
+    // Of two objects the first member that differs: cut short, they can look the same.
+    if (isObject(got) && isObject(want)) {
+      const member = Object.keys({ ...want, ...got }).find((m) => !same(got[m], want[m]));
+      if (member !== undefined) this.equal(got[member], want[member], `${what}, member ${member}`);
+    }
+    throw new Failed(`${what}: wanted ${cut(want)}, got ${cut(got)}`);
   }
 
   /** Throw unless `good`. `message` says what the server did. */

@@ -7,22 +7,22 @@ import { type Answer, type Fault, IDS, TOKENS, type ToolCall } from "./home";
 
 export type { Fault } from "./home";
 
-type Match = (call: ToolCall) => boolean;
+type Match = (call: ToolCall, real: Answer) => boolean;
 
 /** The server takes a write that it must refuse: it answers with the last receipt it gave. */
 export const accepts = (match: Match): Pick<Fault, "answer"> => ({
-  answer: (real, call, { receipts }) => (real.error && match(call) && receipts.length > 0 ? { error: false, out: receipts.at(-1)! } : real),
+  answer: (real, call, { receipts }) => (real.error && match(call, real) && receipts.length > 0 ? { error: false, out: receipts.at(-1)! } : real),
 });
 
 /** The server refuses what it must take. */
 export const refuses = (match: Match, error: string, details: object = {}): Pick<Fault, "answer"> => ({
-  answer: (real, call) => (!real.error && match(call) ? { error: true, out: { error, message: "a fault", details } } : real),
+  answer: (real, call) => (!real.error && match(call, real) ? { error: true, out: { error, message: "a fault", details } } : real),
 });
 
 /** The server refuses, but not as it must. `change` gets a copy of the refusal. */
 export const misnames = (match: Match, change: (out: Answer["out"], call: ToolCall) => void): Pick<Fault, "answer"> => ({
   answer(real, call) {
-    if (!real.error || !match(call)) return real;
+    if (!real.error || !match(call, real)) return real;
     const out = structuredClone(real.out);
     change(out, call);
     return { error: true, out };
@@ -32,7 +32,7 @@ export const misnames = (match: Match, change: (out: Answer["out"], call: ToolCa
 /** The server gives a good answer with something changed. `change` gets a copy. */
 export const edits = (match: Match, change: (out: Answer["out"], call: ToolCall) => void): Pick<Fault, "answer"> => ({
   answer(real, call) {
-    if (real.error || !match(call)) return real;
+    if (real.error || !match(call, real)) return real;
     const out = structuredClone(real.out);
     change(out, call);
     return { error: false, out };
@@ -53,7 +53,7 @@ export const letsIn = (match: (token: string | undefined) => boolean, role: "lea
 });
 
 /** A `send` of an envelope of `kind` by `role`. */
-const sends = (by: ToolCall["by"], kind: string): Match => (call) => call.by === by && call.args.envelope?.kind === kind;
+const sends = (by: ToolCall["by"], kind: string) => (call: ToolCall): boolean => call.by === by && call.args.envelope?.kind === kind;
 
 /** The server does not look at a `sender` that `match` fits. */
 const dropsSender = (match: (sender: unknown) => boolean): Pick<Fault, "request"> => ({
@@ -62,6 +62,12 @@ const dropsSender = (match: (sender: unknown) => boolean): Pick<Fault, "request"
     return sender !== undefined && match(sender) ? { ...call, args: { envelope } } : call;
   },
 });
+
+/** The refusal of a call by `role` whose message ID is used. */
+const isConflict = (role: ToolCall["by"]) => ({ by }: ToolCall, real: Answer): boolean => by === role && real.out.error === "conflict";
+
+/** Whether the server has given this receipt before. */
+const isRepeated = (real: Answer, receipts: Answer["out"][]): boolean => !real.error && receipts.some((r) => r.seq === real.out.seq);
 
 export const FAULTS: Record<CheckId, Fault> = {
   "1.forged-sender": {
@@ -126,5 +132,30 @@ export const FAULTS: Record<CheckId, Fault> = {
   "3.handoff": {
     says: /card\.handoff by the worker: wanted no_edge, got a receipt/,
     ...edge(IDS.worker, "card.notify", IDS.reviewer),
+  },
+
+  "4.payload": {
+    says: /message by the lead to the worker \(a used message ID\): conflict with details\.stored: wanted "sha256:/,
+    ...misnames(isConflict("lead"), (out) => (out.details.stored = `sha256:${"0".repeat(64)}`)),
+  },
+  "4.recipient": {
+    says: /message by the lead to the reviewer \(a used message ID\): wanted conflict, got no_edge/,
+    ...misnames(isConflict("lead"), (out) => (out.error = "no_edge")),
+  },
+  "4.tool": {
+    says: /claim by the worker \(a used message ID and no lease_ms\): wanted conflict, got a receipt/,
+    ...accepts(({ by, tool, args }) => by === "worker" && tool === "claim" && args.lease_ms === undefined),
+  },
+  "5.send": {
+    says: /the receipt of the same envelope again, member committed_at: wanted/,
+    answer: (real, call, { receipts }) => (sends("lead", "message")(call) && isRepeated(real, receipts) ? { error: false, out: { ...real.out, committed_at: real.out.committed_at + 1 } } : real),
+  },
+  "5.tools": {
+    says: /card\.link by the lead: wanted it to be accepted, got stale_generation/,
+    ...refuses(sends("lead", "card.link"), "stale_generation", { current: 2 }),
+  },
+  "6.limited": {
+    says: /the heartbeat again at the limit: wanted its first receipt, got rate_limited/,
+    answer: (real, { tool }, { receipts }) => (tool === "heartbeat" && isRepeated(real, receipts) ? { error: true, out: { error: "rate_limited", message: "a fault", details: { retry_after_ms: 1_000 } } } : real),
   },
 };
