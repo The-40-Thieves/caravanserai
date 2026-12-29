@@ -87,16 +87,29 @@ export function usableKey(key: string): Uint8Array<ArrayBuffer> | undefined {
   return raw && strictPoint(raw) && onCurve(raw) ? raw : undefined;
 }
 
+/** Whether `sig` is a signature over `message`, which starts with its domain prefix. */
+export type Verifier = (message: string, sig: Value | undefined) => Promise<boolean>;
+
 /**
- * Whether `sig` is a strict Ed25519 signature (section 8.5) over `message` by
- * the key that `key` names. `message` starts with its domain prefix.
+ * Checks strict Ed25519 signatures (section 8.5) by the key that `key` names.
+ * Undefined when section 8.5 refuses the key. A key takes longer to check than
+ * a signature, so for more than one message, keep the verifier.
  */
-export async function verifySig(key: string, message: string, sig: Value | undefined): Promise<boolean> {
+export async function verifierOf(key: string): Promise<Verifier | undefined> {
   const raw = usableKey(key);
-  const bytes = typeof sig === "string" ? b64url(sig, 64) : undefined;
-  if (!raw || !bytes || !strictPoint(bytes.subarray(0, 32))) return false;
+  if (!raw) return undefined;
   const pub = await crypto.subtle.importKey("raw", raw, { name: "Ed25519" }, false, ["verify"]);
-  return crypto.subtle.verify({ name: "Ed25519" }, pub, bytes, new TextEncoder().encode(message));
+  return async (message, sig) => {
+    const bytes = typeof sig === "string" ? b64url(sig, 64) : undefined;
+    if (!bytes || !strictPoint(bytes.subarray(0, 32))) return false;
+    return crypto.subtle.verify({ name: "Ed25519" }, pub, bytes, new TextEncoder().encode(message));
+  };
+}
+
+/** One signature by the key that `key` names, as `verifierOf` checks it. */
+export async function verifySig(key: string, message: string, sig: Value | undefined): Promise<boolean> {
+  const verify = await verifierOf(key);
+  return verify !== undefined && verify(message, sig);
 }
 
 type Receipt = Record<string, Value>;
@@ -110,7 +123,8 @@ type Receipt = Record<string, Value>;
 export async function verifyChain(receipts: string[], key: string, envelopes?: string[]): Promise<Verdict> {
   const fail = (check: number, message: string): Verdict => ({ ok: false, check, message });
   const parsed = receipts.map((r) => parsePlain(r) as Receipt);
-  if (!usableKey(key)) return fail(1, "the trusted key is not a usable key_id");
+  const verify = await verifierOf(key);
+  if (!verify) return fail(1, "the trusted key is not a usable key_id");
 
   for (const [i, r] of parsed.entries()) {
     if (r?.key !== key) return fail(1, `receipt ${i + 1}: key is not the trusted board key`);
@@ -128,7 +142,7 @@ export async function verifyChain(receipts: string[], key: string, envelopes?: s
     if (parsed[i]!.prev !== (await H(bodies[i - 1]!))) return fail(5, `receipt ${i + 1}: prev`);
   }
   for (const [i, r] of parsed.entries()) {
-    if (!(await verifySig(key, DOMAIN + canonicalize(bodies[i]!), r.sig))) return fail(6, `receipt ${i + 1}: sig`);
+    if (!(await verify(DOMAIN + canonicalize(bodies[i]!), r.sig))) return fail(6, `receipt ${i + 1}: sig`);
   }
   if (envelopes) {
     if (envelopes.length !== parsed.length) return fail(7, "envelope count");
@@ -179,9 +193,10 @@ export async function verifyHomeRecord(record: string, key: string, board?: stri
   if (!isHomeOf(r.home, r.board)) return fail("home");
   if (!Number.isSafeInteger(r.since) || (r.since as number) < 1) return fail("since");
   if (!Number.isSafeInteger(r.issued_at) || (r.issued_at as number) < 0) return fail("issued_at");
-  if (!usableKey(key)) return fail("trusted key");
+  const verify = await verifierOf(key);
+  if (!verify) return fail("trusted key");
   const { sig, ...body } = r;
-  if (!(await verifySig(key, HOME_DOMAIN + canonicalize(body), sig))) return fail("sig");
+  if (!(await verify(HOME_DOMAIN + canonicalize(body), sig))) return fail("sig");
   return { ok: true };
 }
 
