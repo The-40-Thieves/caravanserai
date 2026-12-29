@@ -3,6 +3,7 @@
 // the operator did not give, no redirect is followed, and every answer has a
 // limit of time and size.
 
+import { isLoopback } from "./args";
 import { Failed, messageOf, NotChecked } from "./outcome";
 
 export interface NetLimits {
@@ -275,9 +276,11 @@ export class Net {
 
   /** The headers of the answer. A request that is lost before them is sent once more: a write with a used `message_id` gives its first receipt. */
   async #open(url: URL, { method, headers, body }: Ask, signal: AbortSignal): Promise<Response> {
+    // Bun gives these to the proxy that the environment names too, in plain text and with the token.
+    const direct = isLoopback(url) && { proxy: false };
     for (let again = false; ; again = true) {
       try {
-        return await raced(fetch(url, { method, redirect: "manual", signal, ...(headers !== undefined && { headers }), ...(body !== undefined && { body }) }), signal);
+        return await raced(fetch(url, { method, redirect: "manual", signal, ...direct, ...(headers !== undefined && { headers }), ...(body !== undefined && { body }) }), signal);
       } catch (e) {
         if (signal.aborted) throw signal.reason;
         this.#count();

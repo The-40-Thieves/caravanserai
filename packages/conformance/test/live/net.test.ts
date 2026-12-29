@@ -199,6 +199,21 @@ test("timeouts count as network errors", async () => {
   expect(net.stopped).toContain("three times in a row");
 });
 
+test("a request to this machine does not go to the proxy that the environment names", async () => {
+  const proxy = await serve((_req, res) => json(res, ANSWER));
+  const { url, got } = await serve((_req, res) => json(res, ANSWER));
+  // Bun looks at the environment when it starts.
+  const script = `const { Net } = await import(${JSON.stringify(new URL("../../src/live/net.ts", import.meta.url).href)});
+    const url = new URL(${JSON.stringify(url.href)});
+    const { status } = await new Net([url.origin]).post(url, ${JSON.stringify(ASK)}, { authorization: "Bearer t" });
+    process.exit(status === 200 ? 0 : 1);`;
+  const at = proxy.url.origin;
+  const child = Bun.spawn([process.execPath, "-e", script], { env: { ...process.env, HTTP_PROXY: at, http_proxy: at, NO_PROXY: "", no_proxy: "" }, stderr: "inherit" });
+  expect(await child.exited).toBe(0);
+  expect(proxy.got).toEqual([]);
+  expect(got).toEqual([`POST /mcp ${ASK}`]);
+});
+
 test("an address that the operator did not give gets no request", async () => {
   const { url } = await serve((_req, res) => json(res, ANSWER));
   const other = await serve((_req, res) => json(res, ANSWER));

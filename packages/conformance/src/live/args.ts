@@ -66,6 +66,7 @@ const usage = (message: string) => new UsageError(`${message}. For what it takes
 const BOARD_ID = /^[0-9A-HJKMNP-TV-Z]{26}$/;
 /** The hosts of this machine, as a URL parser writes them. */
 const LOOPBACK = ["127.0.0.1", "[::1]", "localhost"];
+export const isLoopback = (url: URL): boolean => LOOPBACK.includes(url.hostname);
 
 /** The URL that `--name` gives, if a token may go to it. */
 function address(name: string, text: string): URL {
@@ -75,7 +76,7 @@ function address(name: string, text: string): URL {
   } catch {
     throw usage(`--${name} is not a URL`);
   }
-  if (url.protocol !== "https:" && !(url.protocol === "http:" && LOOPBACK.includes(url.hostname))) {
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && isLoopback(url))) {
     throw usage(`--${name} must start with https:// (http:// is for 127.0.0.1, [::1] and localhost)`);
   }
   if (url.username !== "" || url.password !== "") throw usage(`--${name} must not have a user or a password`);
