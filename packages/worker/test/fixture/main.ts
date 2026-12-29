@@ -21,7 +21,10 @@
 // never end, and a value after `!slow ` comes half a second late. Their wake
 // streams end after 3 seconds, and 25 under `/h`, which is long enough for the
 // object to hibernate first. Their `onError` always throws, once it has kept
-// what it heard.
+// what it heard. Their token check throws for `tok-unlisted` unless it is asked
+// about the address of an MCP endpoint, as an issuer does that knows only that one,
+// and refuses `tok-foreign` and `tok-limited` there with an error of its own.
+// For an MCP endpoint, it answers `tok-limited` with a 429.
 // Test-only routes, per home (prefixed with `/b` for home B):
 //
 //   POST /test/boards                 create a board, with the id of `?id=` if given;
@@ -70,6 +73,7 @@
 // An operator call the board object refuses answers 409
 // `{ refused: <refusal>, during }`; any other failure is thrown.
 
+import { OAuthError } from "@cloudflare/workers-oauth-provider";
 import { createPrivateKey, sign } from "node:crypto";
 import { type Span, type SpanOptions, trace, type Tracer } from "@opentelemetry/api";
 import wasm from "../../../../target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm";
@@ -366,6 +370,8 @@ const worker = (boards: (env: Env) => Namespace, origin: string | undefined, sig
     authorizationServers: () => ["https://issuer.test"],
     identify: (auth, props) => {
       if (props.broken) throw new Error("identify is misconfigured");
+      // Whichever of a board's addresses the token is for, identify gets the board's own.
+      if (!/\/boards\/[^/]+$/.test(auth.audience)) throw new Error(`identify was given ${auth.audience}`);
       return auth.userId;
     },
     validateToken: () => async (resource, token) => {
@@ -379,10 +385,14 @@ const worker = (boards: (env: Env) => Namespace, origin: string | undefined, sig
       if (token === "tok-elsewhere") {
         return { props: {}, audience: "https://elsewhere.test/boards/x", userId: "alice", clientId: "test-client", scope: [] };
       }
+      // Issued for the address of the board's MCP endpoint, whatever is asked.
+      if (token === "tok-mcp-only") {
+        return { props: {}, audience: `${resource.replace(/\/mcp$/, "")}/mcp`, userId: "alice", clientId: "test-client", scope: [] };
+      }
       // Issued for one board's resource: refused at every other one.
       const bound = boardTokenOf(token);
       if (bound) {
-        const audience = resource.slice(0, resource.lastIndexOf("/") + 1) + bound.board;
+        const audience = resource.replace(/\/boards\/[^/]+/, `/boards/${bound.board}`);
         return { props: {}, audience, userId: bound.agent, clientId: "test-client", scope: [] };
       }
       // Three parts: a JWT, for the standalone package's own check.
@@ -402,13 +412,20 @@ const configWorker = (boards: (env: Env) => Namespace, origin: string) =>
     boards,
     origin,
     authorizationServers: () => ["https://issuer.test"],
-    validateToken: (env) =>
-      resourceValidator(
+    validateToken: (env) => {
+      const validate = resourceValidator(
         staticTokens(async () => {
           tokenReads++;
           return loadTokens((await config(env, "tokens")) ?? "");
         }),
-      ),
+      );
+      return async (resource, token) => {
+        if (token === "tok-unlisted" && !resource.endsWith("/mcp")) throw new Error("the resource is not listed");
+        if ((token === "tok-foreign" || token === "tok-limited") && !resource.endsWith("/mcp")) throw new OAuthError("invalid_token", { description: "issued for another resource" });
+        if (token === "tok-limited") throw new OAuthError("temporarily_unavailable", { description: "ask later", statusCode: 429, headers: { "Retry-After": "7" } });
+        return validate(resource, token);
+      };
+    },
     name: () => {
       throw new Error("no names today");
     },

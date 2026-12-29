@@ -20,6 +20,7 @@
     "./mcp": "./src/mcp.ts",
     "./metrics": "./src/metrics.ts",
     "./metrics-endpoint": "./src/metrics-endpoint.ts",
+    "./resource-metadata": "./src/resource-metadata.ts",
     "./seal": "./src/seal.ts",
     "./telemetry": "./src/telemetry.ts",
     "./ulid": "./src/ulid.ts",

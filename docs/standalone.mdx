@@ -299,7 +299,7 @@ const check = jwtTokens({
 | -- | -- |
 | `issuer` | Expected `iss`, compared exactly. Required. |
 | `jwks` | A JWKS URL (fetched and cached) or the key set itself. |
-| `audience` | Expected `aud` when the host gives no resource. With a resource, `aud` must include the resource instead, and the resource must be a board resource (`https://{host}/boards/{board}`). With neither, every token is refused. A token accepted for a fallback `audience` that is a board resource acts on that board only. |
+| `audience` | Expected `aud` when the host gives no resource. With a resource, `aud` must include the resource instead, and the resource must be a board resource: `https://{host}/boards/{board}`, or its MCP endpoint, `https://{host}/boards/{board}/mcp`. For the MCP endpoint, an `aud` with the board's address is good too, but not the other way round. With neither, every token is refused. A token accepted for a fallback `audience` that is a board resource, in either form, acts on that board only. |
 | `algorithms` | Accepted `alg` values. Default: asymmetric algorithms (RS, PS, ES, EdDSA). `none` and `HS*` are refused, even if listed. |
 | `agentClaim` | The claim holding the agent ID. Default `sub`. Any other claim logs a warning when the check is built. |
 | `clockTolerance` | Leeway for `exp` and `nbf`. |
@@ -373,11 +373,11 @@ The list is for JWTs only. To revoke a static token, take it off [its list](#rep
 
 | Host | Adapter |
 | -- | -- |
-| Bun MCP endpoint | `authenticate(check, boardResourceUrl)` for an endpoint that serves one board, or `authenticate(check)` for one that serves every board. |
+| Bun MCP endpoint | `authenticate(check, boardResourceUrl)` for an endpoint that serves one board, or `authenticate(check)` for one that serves every board. With [an OAuth issuer](/hosts/bun#tokens-from-an-oauth-issuer), give it the MCP endpoint's own address, `/mcp` under the board's. |
 | Bun wake stream and A2A endpoint | `(token, board) => authenticate(check, resourceUrl(board))(token)`. The same function fits `mcpHandler` with its `board` option. |
 | Durable Object Worker | `validateToken: () => resourceValidator(check)` |
 
-`authenticate` passes on the token's boards and expiry, so a Bun handler refuses calls that name another board, and closes a wake stream when its token expires. It throws on a resource that is not a board resource (`https://{host}/boards/{board}`). `resourceValidator` passes on the expiry, and the Worker binds each token to the board it was presented for.
+`authenticate` passes on the token's boards and expiry, so a Bun handler refuses calls that name another board, and closes a wake stream when its token expires. It throws on a resource that is not a board resource (`https://{host}/boards/{board}`, or `/mcp` under it). `resourceValidator` passes on the expiry, and the Worker binds each token to the board it was presented for.
 
 ### Combining checks
 

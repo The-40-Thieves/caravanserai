@@ -28,7 +28,7 @@ A policy that brings no `admission` gets `HOSTED_LIMITS` from `@caravanserai/cor
 
 ## Routes
 
-Each board is one OAuth protected resource, `{origin}/boards/{board}`. A token is bound to one board through its audience. `OAuthResourceServer` (workers-oauth-provider) checks the token before anything else runs, with three exceptions: `/boards/{board}/home` and `/boards/{board}/.well-known/agent-card.json` are served with no token, and every other request under a board first asks the board object `moved()` (spec section 10, step 1), so a moved board answers 409 `moved` whatever the token. The resource server publishes the resource's RFC 9728 metadata at `/.well-known/oauth-protected-resource/boards/{board}`.
+Each board is an OAuth protected resource, `{origin}/boards/{board}`, and so is its MCP endpoint, `{origin}/boards/{board}/mcp`. A token is bound to one board through its audience: one for the board's address is good at every endpoint, one for the MCP endpoint's address only there. On the MCP endpoint `validateToken` is asked about the board's address first, then about the endpoint's own. `OAuthResourceServer` (workers-oauth-provider) checks the token before anything else runs, with three exceptions: `/boards/{board}/home` and `/boards/{board}/.well-known/agent-card.json` are served with no token, and every other request under a board first asks the board object `moved()` (spec section 10, step 1), so a moved board answers 409 `moved` whatever the token. The resource server publishes each resource's RFC 9728 metadata at `/.well-known/oauth-protected-resource` followed by the resource's path, and a 401 points to the document of the resource that was asked for.
 
 | Path | Serves |
 | -- | -- |

@@ -305,6 +305,37 @@ describe.skipIf(!present)("MCP tools over HTTP", () => {
 
 // Needs no wasm: the token check runs before any tool does.
 describe("MCP handler", () => {
+  test("with `resource`, a 401 names its metadata, and nothing else does", async () => {
+    const board = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    const home = "https://new.test/boards/01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    // The request comes to another hostname than the public one, as behind a proxy.
+    const ask = async (resource: string | undefined, token?: string, moved?: string) => {
+      const res = await mcpHandler({
+        host: { moved: async () => moved } as unknown as ToolHost,
+        board,
+        ...(resource !== undefined && { resource }),
+        authenticate: (t) => {
+          if (t === "throws") throw new Error("jwks down");
+          return undefined;
+        },
+        onError: () => {},
+      })(new Request("http://127.0.0.1:8787/mcp", { method: "POST", headers: token === undefined ? {} : { authorization: `Bearer ${token}` } }));
+      return [res.status, res.headers.get("www-authenticate")];
+    };
+    const named = `Bearer realm="caravanserai", resource_metadata="https://a.test/.well-known/oauth-protected-resource/boards/${board}/mcp"`;
+    const resource = `https://a.test/boards/${board}/mcp`;
+    expect([await ask(resource), await ask(resource, "nope")]).toEqual([[401, named], [401, named]]);
+    expect([await ask(undefined), await ask(undefined, "nope")]).toEqual([[401, 'Bearer realm="caravanserai"'], [401, 'Bearer realm="caravanserai"']]);
+    expect(await ask(resource, "throws")).toEqual([503, null]);
+    expect(await ask(resource, "nope", home)).toEqual([409, null]);
+  });
+
+  test("a `resource` that is no address throws when the handler is made", () => {
+    for (const resource of ["", "/boards/x/mcp", "http://a.test/mcp", "https://a.test/mcp?x=1", "https://a.test/mcp#x", "https://A.test/mcp", "https://a.test:443/mcp"]) {
+      expect(() => mcpHandler({ host: {} as ToolHost, resource, authenticate: () => undefined })).toThrow(TypeError);
+    }
+  });
+
   test("a token check that throws fails closed with 503, not 401, even if reporting throws", async () => {
     const errors: unknown[] = [];
     const handle = mcpHandler({

@@ -48,6 +48,12 @@
 //     },
 //   });
 //
+//   With an OAuth issuer (jwtTokens), a client that signs in finds it through
+//   resourceMetadataHandler (@caravanserai/core/resource-metadata). The MCP
+//   handler then gets its own address, `${origin}/boards/${board}/mcp`, as its
+//   `resource` option and as the resource of `authenticate`. The wake and A2A
+//   handlers keep the board's address.
+//
 //   A handler with no `board` serves every board of the host. It takes
 //   authenticate(tokens.check), which refuses a token restricted with `boards`,
 //   since it cannot say which board a request is for.
