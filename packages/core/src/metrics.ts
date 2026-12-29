@@ -306,7 +306,7 @@ export class Metrics {
   );
   readonly toolDuration = this.registry.histogram(
     "caravanserai_mcp_request_duration_seconds",
-    "MCP tool call wall time in seconds, by tool.",
+    "MCP tool call wall time in seconds, by tool, without the time an inbox call was held for a delivery.",
     { tool: TOOL_LABELS },
   );
 

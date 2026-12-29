@@ -49,7 +49,7 @@ async function newIssuer(issuer = "https://issuer.test") {
         .setProtectedHeader({ alg: "ES256" })
         .setIssuer(issuer)
         .setIssuedAt(Math.floor(Date.now() / 1000) - age)
-        .setExpirationTime("5m")
+        .setExpirationTime(claims.exp ?? "5m")
         .sign(privateKey),
   };
 }
@@ -353,7 +353,13 @@ describe.skipIf(!present)("a Bun host on a live list", () => {
   async function serve(check: TokenCheck, policy: Parameters<typeof standalonePolicy>[0] = { edges: [] }) {
     const dir = mkdtempSync(join(tmpdir(), "caravanserai-live-tokens-"));
     cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
-    const host = await BoardHost.start({ dir, wasm: readFileSync(WASM), policy: () => standalonePolicy(policy), onError: () => {} });
+    // A wait of an `inbox` call sets a timer of its time, and these boards have no lease that would set another.
+    let waiting = 0;
+    const timers = {
+      set: (fn: () => void, ms: number) => (waiting++, setTimeout(fn, ms)),
+      clear: (timer: unknown) => (waiting--, clearTimeout(timer as Timer)),
+    };
+    const host = await BoardHost.start({ dir, wasm: readFileSync(WASM), policy: () => standalonePolicy(policy), onError: () => {}, timers });
     cleanup.push(() => host.close());
     const auth = (token: string, board: string) => authenticate(check, resource(board))(token);
     const wake = wakeHandler({ host, authenticate: auth });
@@ -382,6 +388,15 @@ describe.skipIf(!present)("a Bun host on a live list", () => {
       host,
       board: async () => (await host.create()).board,
       mcp: async (board: string, token: string) => (await post(`${board}/mcp`, token, "tools/list", {})).status,
+      /** An `inbox` call that waits up to 50 seconds, once the host holds it. */
+      async inbox(board: string, token: string, more: object = {}) {
+        const before = waiting;
+        const call = post(`${board}/mcp`, token, "tools/call", { name: "inbox", arguments: { board, wait_ms: 50_000, ...more } }).then(async (r) => ((await r.json()) as { result: { structuredContent: object } }).result.structuredContent);
+        for (const end = Date.now() + 5_000; waiting === before; await Bun.sleep(2)) if (Date.now() > end) throw new Error("not held");
+        return { call };
+      },
+      /** How many calls the host holds. */
+      waiting: () => waiting,
       a2a: async (board: string, token: string) => (await post(`${board}/a2a`, token, "ListTasks", {})).status,
       async wake(board: string, agent: string, token: string) {
         const ws = new WebSocket(`ws://${at}/boards/${board}/partyline/wake/${agent}?v=1`, { headers: { Authorization: `Bearer ${token}` } } as unknown as string[]);
@@ -525,6 +540,69 @@ describe.skipIf(!present)("a Bun host on a live list", () => {
     go.resolve();
     expect(await call).toBe(200);
     expect(await s.mcp(board, "ta")).toBe(401);
+  });
+
+  const REFUSED = { error: "unauthenticated", message: "token refused after the wait: send the same call again", details: { retry: "same" } };
+
+  test("a removed token ends the waits of its `inbox` calls at once, with no page; the others go on waiting", async () => {
+    const [alice, bob] = [await entry("alice", "ta"), await entry("bob", "tb")];
+    const tokens = liveTokens([alice, bob, await entry("bob", "tb2")]);
+    const s = await serve(tokens.check, { edges: [{ subject: "alice", action: "send:message", resource: "bob" }] });
+    const board = await s.board();
+    const [stays, goes] = [await s.inbox(board, "tb"), await s.inbox(board, "tb2")];
+    tokens.replace([alice, bob]);
+    expect(await goes.call).toEqual(REFUSED);
+    // The same call again gets the HTTP 401 at which a client renews its token, or reads a new one.
+    expect(await s.mcp(board, "tb2")).toBe(401);
+    expect(s.waiting()).toBe(1);
+    await s.host.send("alice", { v: 1, board, message_id: "m1", recipient: "bob", kind: "message", payload: {} });
+    expect(await stays.call).toMatchObject({ items: [{ envelope: { message_id: "m1" } }] });
+    expect(s.waiting()).toBe(0);
+  });
+
+  test("a call that waits ends when its token goes to another agent, loses the board, or reaches a new expires_at", async () => {
+    const tokens = liveTokens([]);
+    const s = await serve(tokens.check);
+    const [one, two] = [await s.board(), await s.board()];
+    tokens.replace([await entry("alice", "ta", { boards: [one, two] }), await entry("bob", "tb"), await entry("carol", "tc")]);
+    const [a1, a2, b, c] = [await s.inbox(one, "ta"), await s.inbox(two, "ta"), await s.inbox(one, "tb"), await s.inbox(one, "tc")];
+    tokens.replace([await entry("alice", "ta", { boards: [one] }), await entry("dave", "tb"), await entry("carol", "tc", { expires_at: Date.now() + 400 })]);
+    expect(await Promise.all([a2.call, b.call, c.call])).toEqual([REFUSED, REFUSED, REFUSED]);
+    expect(s.waiting()).toBe(1);
+    tokens.replace([]);
+    expect(await a1.call).toEqual(REFUSED);
+  });
+
+  test("a revoked JWT ends the wait of its `inbox` call at once", async () => {
+    const { check, sign } = await newIssuer();
+    const revoked = liveRevocations([]);
+    const s = await serve(check(revoked.list));
+    const board = await s.board();
+    const token = await sign("alice", board);
+    const { call } = await s.inbox(board, token);
+    revoked.replace([{ jwt_sha256: await hashJwt(token) }]);
+    expect(await call).toEqual(REFUSED);
+  });
+
+  test("a JWT that `clockTolerance` lets in after its `exp` may wait too, until the check refuses it", async () => {
+    const { check, sign } = await newIssuer();
+    const revoked = liveRevocations([]);
+    // A list that can say more later, and one that is asked at each check.
+    for (const list of [revoked.list, async () => []]) {
+      const tolerant = check(list, { clockTolerance: 60 });
+      let good = true;
+      const s = await serve(async (token, r) => (good ? tolerant(token, r) : undefined), { edges: [{ subject: "alice", action: "send:message", resource: "bob" }] });
+      const board = await s.board();
+      const token = await sign("bob", board, 10, { exp: Math.floor(Date.now() / 1_000) - 2 });
+      const { call } = await s.inbox(board, token);
+      await s.host.send("alice", { v: 1, board, message_id: "m1", recipient: "bob", kind: "message", payload: {} });
+      expect(await call).toMatchObject({ items: [{ envelope: { message_id: "m1" } }] });
+
+      const last = await s.inbox(board, token, { seen: 1 });
+      good = false;
+      await s.host.send("alice", { v: 1, board, message_id: "m2", recipient: "bob", kind: "message", payload: {} });
+      expect(await last.call).toEqual(REFUSED);
+    }
   });
 
   test("a revoked JWT gets 401 on its next call everywhere, and its streams close with 4401; the others go on", async () => {

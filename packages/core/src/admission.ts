@@ -81,6 +81,8 @@ export interface Limits {
   readsPerAgent: Rate | null;
   /** Open wake streams per (board, agent). Default 4. */
   wakeConnections: number | null;
+  /** `inbox` calls held at once for a delivery, per (board, agent). They are not wake streams. One more ends the oldest. Default 3. */
+  heldCalls: number | null;
 }
 
 export const DEFAULT_LIMITS: Readonly<Limits> = Object.freeze({
@@ -96,6 +98,7 @@ export const DEFAULT_LIMITS: Readonly<Limits> = Object.freeze({
   cascadeBatch: 10,
   readsPerAgent: { perSecond: 20, burst: 50 },
   wakeConnections: 4,
+  heldCalls: 3,
 });
 
 /** The defaults for a hosted board: leases of at most 30 minutes. */
@@ -265,6 +268,7 @@ export function checkLimits(limits: Limits): void {
   checkCount(limits.leaseMsMax, "leaseMsMax");
   checkCount(limits.cascadeBatch, "cascadeBatch");
   checkCount(limits.wakeConnections, "wakeConnections");
+  checkCount(limits.heldCalls, "heldCalls");
 }
 
 /** Every limit, checked: the ones given over `DEFAULT_LIMITS`. */
@@ -287,14 +291,20 @@ export interface Pacer {
 }
 
 /**
- * The limits a host applies outside the write path: reads, wake streams
- * and cascade pacing. A policy carries them as `admission`.
+ * The limits a host applies outside the write path: reads, wake streams,
+ * waiting `inbox` calls and cascade pacing. A policy carries them as `admission`.
  */
 export interface HostLimits {
   /** Admit an `inbox`, `ready`, `get_card`, `list_cards`, `whoami`, `ack` or A2A card read, or say how long to wait. */
   read(board: string, agent: string): Limited | undefined;
   /** Whether an agent with `open` wake streams on a board may open another. */
   wake(open: number): Limited | undefined;
+  /**
+   * Whether an agent with `held` waiting `inbox` calls on a board may have
+   * another beside them. If not, the host ends the oldest, early and with an
+   * ordinary page. Optional: a host puts no limit on them without it.
+   */
+  hold?(held: number): boolean;
   /** The cascade pacer for one board. */
   pacer(board: string): Pacer;
   /**
@@ -344,7 +354,8 @@ export class Admission implements HostLimits {
    * Nobody gets a fresh allowance: what a bucket holds stays, cut to the new
    * burst, and fills at the new rate. A limit that is turned off and on
    * again goes on where it stopped (`Buckets.change`), so its buckets do not
-   * refill meanwhile. A lower `wakeConnections` closes no open stream.
+   * refill meanwhile. A lower `wakeConnections` closes no open stream, and a
+   * lower `heldCalls` ends no wait before the agent's next one.
    */
   replace(limits: Partial<Limits>): void {
     const all = complete(limits);
@@ -429,6 +440,12 @@ export class Admission implements HostLimits {
   wake(open: number): Limited | undefined {
     const max = this.limits.wakeConnections;
     return max !== null && open >= max ? { retry_after_ms: 1_000, limit: "wake_connections" } : undefined;
+  }
+
+  /** Whether an agent with `held` waiting `inbox` calls on a board may have another beside them. */
+  hold(held: number): boolean {
+    const max = this.limits.heldCalls;
+    return max === null || held < max;
   }
 
   /** The cascade pacer for one board. It follows `replace`. */

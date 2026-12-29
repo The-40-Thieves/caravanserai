@@ -40,6 +40,7 @@ function only(limits: Partial<Limits>, clock: { t: number }): Admission {
     cascades: null,
     readsPerAgent: null,
     wakeConnections: null,
+    heldCalls: null,
   };
   return new Admission({ ...off, ...limits }, () => clock.t);
 }
@@ -66,6 +67,7 @@ describe("Admission", () => {
       cascadeBatch: 10,
       readsPerAgent: { perSecond: 20, burst: 50 },
       wakeConnections: 4,
+      heldCalls: 3,
     });
     expect(HOSTED_LIMITS.leaseMsMax).toBe(1_800_000);
     expect(new Admission().limits).toEqual(DEFAULT_LIMITS);
@@ -220,6 +222,15 @@ describe("Admission", () => {
     expect(a.wake(3)).toBeUndefined();
     expect(a.wake(4)).toEqual({ retry_after_ms: 1_000, limit: "wake_connections" });
     expect(only({}, { t: 0 }).wake(1_000)).toBeUndefined();
+  });
+
+  test("held calls", () => {
+    const a = only({ heldCalls: 3 }, { t: 0 });
+    expect([a.hold(2), a.hold(3)]).toEqual([true, false]);
+    a.replace({ heldCalls: 1 });
+    expect([a.hold(0), a.hold(1)]).toEqual([true, false]);
+    expect(only({}, { t: 0 }).hold(1_000)).toBe(true);
+    expect(() => a.replace({ heldCalls: 0 })).toThrow("heldCalls");
   });
 
   test("the cascade pacer spends one token per cascade written, per board", () => {

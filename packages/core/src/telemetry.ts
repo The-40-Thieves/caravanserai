@@ -32,6 +32,7 @@ export const SPAN_ATTR = {
   errorCode: "caravanserai.error_code",
   seq: "caravanserai.seq",
   durationMs: "caravanserai.duration_ms",
+  heldMs: "caravanserai.held_ms",
 } as const;
 
 /** What a host records to. Both members are optional. */
@@ -137,15 +138,18 @@ export function toolOutcome(result: { structuredContent: Json; isError?: true } 
 /**
  * Run one MCP tool call inside a SERVER span `caravanserai.<tool>`, and
  * count it with its latency. A throw (a host failure) is recorded as
- * `error` with code `host_error` and rethrown.
+ * `error` with code `host_error` and rethrown. `run` tells `waited` how long
+ * the host held the call for a delivery (hold.ts). The latency leaves that
+ * out, so a call that waits as it was asked to is not a slow one.
  */
 export async function traceTool<R extends { structuredContent: Json; isError?: true }>(
   t: Telemetry | undefined,
   tool: string,
   args: unknown,
-  run: () => Promise<R>,
+  run: (waited: (ms: number) => void) => Promise<R>,
 ): Promise<R> {
   const started = performance.now();
+  let held = 0;
   const known = (TOOL_LABELS as readonly string[]).includes(tool) ? tool : "unknown";
   const attributes: Record<string, string> = { [SPAN_ATTR.tool]: known };
   const a = (args ?? {}) as { board?: unknown; envelope?: unknown };
@@ -154,12 +158,12 @@ export async function traceTool<R extends { structuredContent: Json; isError?: t
   const span = start(t, `caravanserai.${known}`, SpanKind.SERVER, attributes);
   let result: R | undefined;
   try {
-    result = await within(span, run);
+    result = await within(span, () => run((ms) => void (held += ms)));
     return result;
   } finally {
-    const ms = performance.now() - started;
+    const ms = performance.now() - started - held;
     const end = toolOutcome(result);
     observe(t?.metrics, (m) => m.toolCall(tool, end.status, ms / 1000));
-    finish(span, { [SPAN_ATTR.status]: end.status, [SPAN_ATTR.durationMs]: Math.round(ms) }, end.code);
+    finish(span, { [SPAN_ATTR.status]: end.status, [SPAN_ATTR.durationMs]: Math.round(ms), ...(held > 0 && { [SPAN_ATTR.heldMs]: Math.round(held) }) }, end.code);
   }
 }

@@ -597,14 +597,15 @@ describe("tool layer", () => {
     const { host, asked } = waiter();
     const signal = new AbortController().signal;
     const check = async () => undefined;
+    const waited = expect.any(Function);
     const call = { board: "B", agent: "bob", limit: undefined };
     for (const [args, hold, wait] of [
       [{}, { signal, check }, undefined],
       [{ wait_ms: 0, seen: 4 }, { signal, check }, undefined],
       [{ seen: 4 }, undefined, undefined],
-      [{ wait_ms: 1 }, undefined, { ms: 1 }],
-      [{ wait_ms: 50_000, seen: 2 ** 53 - 1 }, undefined, { ms: 50_000, seen: 2 ** 53 - 1 }],
-      [{ wait_ms: 300, seen: 0 }, { signal, check }, { ms: 300, seen: 0, signal, check }],
+      [{ wait_ms: 1 }, undefined, { ms: 1, waited }],
+      [{ wait_ms: 50_000, seen: 2 ** 53 - 1 }, undefined, { ms: 50_000, seen: 2 ** 53 - 1, waited }],
+      [{ wait_ms: 300, seen: 0 }, { signal, check }, { ms: 300, seen: 0, signal, check, waited }],
     ] as const) {
       asked.length = 0;
       expect(await callTool(host, "bob", "inbox", { board: "B", ...args }, hold)).toEqual({ structuredContent: {} });

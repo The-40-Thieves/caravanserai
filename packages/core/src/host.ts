@@ -40,14 +40,16 @@ import { type HostLimits, rateLimited } from "./admission";
 import { checkKey, movedTo, type Store, storedHomeRecord } from "./board";
 import { BunBoard, type Committed, type Policy } from "./bun";
 import { exportSize } from "./export-size";
+import { Holds, nothingNew, type Timers } from "./hold";
 import { CLOSE, type Cursor, Hub, type HubSocket } from "./hub";
 import { Core, type Signer, type SqlValue } from "./index";
 import { Metrics } from "./metrics";
 import { createSealKey, isSealKey, maxExportOf, openSeed, sealKeyOf, sealSeed } from "./seal";
 import type { Telemetry } from "./telemetry";
-import { type CardListQuery, envelopeBoard } from "./tools";
+import { type CardListQuery, envelopeBoard, type InboxWait } from "./tools";
 import { ULID, ulid } from "./ulid";
 
+export type { Timers } from "./hold";
 export { ulid } from "./ulid";
 
 type Json = Record<string, unknown>;
@@ -70,12 +72,6 @@ export interface WakeEvent {
 /** A wake stream socket, as the host needs it: the hub sends frames, a move closes it. */
 export interface WakeSocket extends HubSocket {
   close(code?: number, reason?: string): void;
-}
-
-/** Timer functions, injectable so tests can drive lease expiry. */
-export interface Timers {
-  set(fn: () => void, ms: number): unknown;
-  clear(handle: unknown): void;
 }
 
 export interface HostOptions {
@@ -227,6 +223,8 @@ interface Open {
   board: BunBoard;
   now: () => number;
   db: Database;
+  /** The same database, for plain SQL. */
+  store: Store;
   /** The board's wake events: one partyline channel per recipient, in the board's store. */
   hub: Hub;
   queue: Queue;
@@ -385,6 +383,8 @@ export class BoardHost {
   readonly #listeners = new Set<(event: WakeEvent) => void>();
   /** Open wake sockets, by board and then by agent. */
   readonly #sockets = new Map<string, Map<string, Set<WakeSocket>>>();
+  /** The `inbox` calls that wait for a delivery. */
+  readonly #holds: Holds;
   /** Frames a write stored in its transaction, delivered once it commits. */
   readonly #staged = new WeakMap<Committed, [string, string][]>();
   /** Boards whose key an import() in this process wrote and has not finished with. */
@@ -405,6 +405,7 @@ export class BoardHost {
       set: (fn, ms) => setTimeout(fn, ms),
       clear: (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
     };
+    this.#holds = new Holds(this.#timers);
     this.#onError = options.onError ?? ((e, c) => console.error(`board ${c.board}: ${c.during} failed`, e));
     this.#warn = options.warn ?? ((m) => console.warn(m));
     this.#locator = options.locator;
@@ -643,6 +644,8 @@ export class BoardHost {
         this.#gone.set(board, gone);
         this.#disarm(open);
         this.#closeSockets(board, CLOSE.forbidden, "board moved");
+        // Each call that waits reads again, and gets `moved`.
+        this.#holds.endBoard(board);
         open.db.close();
       }
     });
@@ -1002,8 +1005,44 @@ export class BoardHost {
     }
   }
 
-  inbox(board: string, agent: string, limit?: number): Promise<Json> {
-    return this.#with(board, (o) => this.#limitRead(o, agent) ?? o.board.read(limit === undefined ? { op: "inbox", agent } : { op: "inbox", agent, limit }));
+  /**
+   * The agent's inbox after its cursor. With `wait`, a call that finds
+   * nothing new is held (hold.ts) until a delivery to the agent commits, its
+   * time is over, its signal fires, the board moves, a later call takes its
+   * place (`heldCalls`) or the host stops. It is then answered by a second
+   * read, which counts against the read limit like the first, once `check`
+   * has said that the caller may have the page. `check` is also asked when the
+   * signal had fired before the call could be held: the token may have ended
+   * since it was accepted.
+   */
+  async inbox(board: string, agent: string, limit?: number, wait?: InboxWait): Promise<Json> {
+    const read = (o: Open) => this.#limitRead(o, agent) ?? o.board.read(limit === undefined ? { op: "inbox", agent } : { op: "inbox", agent, limit });
+    if (!wait) return this.#with(board, read);
+    let over = undefined as Promise<void> | undefined;
+    let ended = false;
+    const page = await this.#with(board, (o) => {
+      const page = read(o);
+      if (nothingNew(o.store, agent, page, wait.seen)) {
+        over = this.#holds.hold(board, agent, wait, o.admission?.hold && ((held) => o.admission!.hold!(held)));
+        ended = !over && wait.signal?.aborted === true;
+      }
+      return page;
+    });
+    if (ended) return (await wait.check?.()) ?? page;
+    if (!over) return page;
+    const began = performance.now();
+    await over;
+    wait.waited?.(performance.now() - began);
+    return (await wait.check?.()) ?? this.#with(board, read);
+  }
+
+  /**
+   * End every wait of an `inbox` call now, each with an ordinary answer, and
+   * hold none from then on. Call it before you wait for the running requests
+   * of a server that stops: a held call would keep it up to 50 seconds.
+   */
+  endHolds(): void {
+    this.#holds.stop();
   }
 
   /** Counts against the read limit: one ack covers a whole inbox page, so an agent needs no more of them than `inbox` calls. */
@@ -1060,10 +1099,11 @@ export class BoardHost {
     });
   }
 
-  /** Stop timers, wait for queued work, close every store and release the lock. */
+  /** End every wait, stop timers, wait for queued work, close every store and release the lock. */
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
+    this.#holds.stop();
     await this.#registry.idle();
     for (const pending of this.#boards.values()) {
       const open = await pending.catch(() => undefined);
@@ -1244,11 +1284,12 @@ export class BoardHost {
       const policy = signer ? { ...this.#policy(board), sign: (m: Uint8Array) => signer.sign(m) } : this.#policy(board);
       const opened = core.call({ ...policy, sql: () => [] }, { op: "open", board, ...key }) as { ok?: { key: string } };
       if (!opened.ok) throw new Error(`board ${board} did not open: ${JSON.stringify(opened)}`);
+      const store: Store = {
+        sql: (statement, params) => db.query(statement).values(...params) as ReturnType<Store["sql"]>,
+        transaction: (fn) => db.transaction(fn)(),
+      };
       const hub = new Hub(
-        {
-          sql: (statement, params) => db.query(statement).values(...params) as ReturnType<Store["sql"]>,
-          transaction: (fn) => db.transaction(fn)(),
-        },
+        store,
         (agent) => this.#sockets.get(board)?.get(agent) ?? [],
         {
           onError: (e) => this.#report(e, { board, during: "wake" }),
@@ -1275,7 +1316,7 @@ export class BoardHost {
       else if (recorded !== opened.ok.key) {
         throw new Error(`board ${board} key ${opened.ok.key} is not its recorded key ${String(recorded)}`);
       }
-      return { id: board, board: bunBoard, now: () => policy.now(), db, hub, queue: new Queue(), timer: undefined, armed: 0, key: opened.ok.key, admission: policy.admission, peer: policy.peer };
+      return { id: board, board: bunBoard, now: () => policy.now(), db, store, hub, queue: new Queue(), timer: undefined, armed: 0, key: opened.ok.key, admission: policy.admission, peer: policy.peer };
     } catch (e) {
       db.close();
       throw e;
@@ -1313,7 +1354,7 @@ export class BoardHost {
     }
   }
 
-  /** After a write commits: send its stored events to open sockets, then to listeners. */
+  /** After a write commits: send its stored events to open sockets, then end the waits of their recipients and tell the listeners. */
   #emit(board: string, hub: Hub, committed: Committed): void {
     const frames = this.#staged.get(committed);
     this.#staged.delete(committed);
@@ -1328,6 +1369,7 @@ export class BoardHost {
     }
     for (const raw of committed.wake) {
       const event = raw as WakeEvent;
+      this.#holds.end(board, event.recipient);
       for (const listener of this.#listeners) {
         try {
           listener(event);

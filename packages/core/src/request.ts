@@ -11,7 +11,8 @@ export interface Verified {
   agent: string;
   /**
    * When the token expires, in seconds since the Unix epoch (a JWT's
-   * `exp`). A wake stream closes then. Absent: the token does not expire.
+   * `exp`). A wake stream closes then, and an `inbox` call that waits ends
+   * without a page. Absent: the token does not expire.
    */
   expiresAt?: number;
   /**
@@ -19,14 +20,17 @@ export interface Verified {
    * another is refused. Absent: every board of the host.
    */
   boards?: readonly string[];
-  /** Set by a check that can stop accepting the token before it expires. A wake stream closes then. */
+  /**
+   * Set by a check that can stop accepting the token before it expires. A
+   * wake stream closes then, and an `inbox` call that waits ends without a page.
+   */
   standing?: TokenStanding;
 }
 
 /**
  * What a check says of a token after it accepted it. A handle in place of
- * the token: whoever holds a connection open asks this, so it need not keep
- * the token to have it checked again.
+ * the token: whoever holds a connection open, a wake stream or the request
+ * of an `inbox` call that waits, asks this and is told of each change.
  */
 export interface TokenStanding {
   /**

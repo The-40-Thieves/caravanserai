@@ -170,7 +170,26 @@ export async function startServer(options: ServerOptions): Promise<Running> {
       const answer = (await home(req)) ?? (await a2a(req));
       if (answer !== undefined) return answer;
       const board = MCP_PATH.exec(new URL(req.url).pathname)?.[1];
-      if (board !== undefined) return mcpHandler({ host, board, authenticate: check, onError: failed("MCP") })(req);
+      if (board !== undefined) {
+        let longer = false;
+        const authenticate = async (token: string, on: string) => {
+          const who = await check(token, on);
+          // An `inbox` call that waits sends nothing for up to 50 seconds, and
+          // Bun's documented limit is 10. More only for a caller whose whole
+          // request is in and whose token is good.
+          if (who) {
+            longer = true;
+            server.timeout(req, 75);
+          }
+          return who;
+        };
+        try {
+          return await mcpHandler({ host, board, authenticate, onError: failed("MCP") })(req);
+        } finally {
+          // The limit is the connection's, which outlives the answer.
+          if (longer) server.timeout(req, 10);
+        }
+      }
       return new Response("Not Found", { status: 404 });
     };
     /** The requests that have no answer yet. */
@@ -261,6 +280,8 @@ export async function startServer(options: ServerOptions): Promise<Running> {
         // that is closed refuses them. Closing it then closes the wake
         // streams, and the last answers get out.
         const drained = server.stop();
+        // An `inbox` call that waits is answered now.
+        host.endHolds();
         const late = Bun.sleep(DRAIN_MS);
         let over = false;
         void late.then(() => (over = true));

@@ -3,7 +3,7 @@
 // changes is taken and confirmed, a set-up that fails half way, and a missing
 // board core.
 
-import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { afterEach, describe, expect, setDefaultTimeout, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { chmodSync, closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
@@ -1072,6 +1072,67 @@ describe.skipIf(!built)("a set-up", () => {
     await Promise.all([over, stopped]);
     expect(answer).toStartWith("HTTP/1.1 200");
     expect(answer).toContain('"seq":1');
+  });
+
+  test("holds an `inbox` call that waits until a delivery, and answers it at once when the server stops", async () => {
+    const dir = scratch();
+    await createSetup(dir, "https://a.example", readWasm());
+    const [alice, bob] = ["made-up-token-of-alice", "made-up-token-of-bob"];
+    writeFileSync(join(dir, "tokens.json"), JSON.stringify([{ agent: "alice", sha256: await hashToken(alice) }, { agent: "bob", sha256: await hashToken(bob) }]));
+    const listens = spyOn(Bun, "serve");
+    const asks = spyOn(BoardHost.prototype, "inbox");
+    let server: Awaited<ReturnType<typeof startServer>> | undefined;
+    try {
+      server = await startServer({ ...loadSetup(dir), wasm: readWasm(), hostname: "127.0.0.1", port: 0, log: () => {} });
+      const limits = spyOn(listens.mock.results[0]!.value as Bun.Server<unknown>, "timeout");
+      const { origin, boards } = server;
+      const board = boards[0]!;
+      const post = (token: string, name: string, args: object) =>
+        fetch(`${origin}/boards/${board}/mcp`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+        });
+      const call = async (token: string, name: string, args: object) => {
+        const response = await post(token, name, args);
+        return { status: response.status, page: ((await response.json()) as { result: { structuredContent: { items: object[] } } }).result.structuredContent };
+      };
+      // The host has each call before the test goes on, however slow the machine is.
+      const waiting = async (calls: number, held: Promise<unknown>) => {
+        let early: { answer: unknown } | undefined;
+        held.then((answer) => (early = { answer }), (error: unknown) => (early = { answer: error }));
+        for (const end = Date.now() + 10_000; asks.mock.calls.length < calls && !early && Date.now() < end; ) await Bun.sleep(5);
+        await Bun.sleep(200);
+        expect(early).toBeUndefined();
+        expect(asks).toHaveBeenCalledTimes(calls);
+      };
+
+      // Bun's own limit on a request in which nothing is sent is shorter than
+      // a wait may be. It stays for whoever has no good token.
+      expect((await post("made-up-token-of-nobody", "inbox", { board, wait_ms: 50_000 })).status).toBe(401);
+      expect(limits).not.toHaveBeenCalled();
+      const first = call(bob, "inbox", { board, wait_ms: 50_000 });
+      await waiting(1, first);
+      expect(limits.mock.calls.map(([, seconds]) => seconds)).toEqual([75]);
+      const envelope = { v: 1, board, message_id: "m1", recipient: "bob", kind: "assign", payload: { task: "Count the pages." } };
+      await call(alice, "send", { envelope });
+      expect((await first).page.items).toHaveLength(1);
+      // Both requests are over, so neither connection keeps the longer limit.
+      expect([...new Map(limits.mock.calls).values()]).toEqual([10, 10]);
+
+      const second = call(bob, "inbox", { board, wait_ms: 50_000, seen: 1 });
+      await waiting(2, second);
+      const asked = performance.now();
+      const stopped = server.stop();
+      expect(await second).toMatchObject({ status: 200, page: { items: [{ envelope: { message_id: "m1" } }] } });
+      // Before the two seconds after which the server gives up on a request.
+      expect(performance.now() - asked).toBeLessThan(1_900);
+      await stopped;
+    } finally {
+      asks.mockRestore();
+      listens.mockRestore();
+      await server?.stop();
+    }
   });
 
   test("answers a request whose Host header makes no URL with a fixed 400", async () => {
