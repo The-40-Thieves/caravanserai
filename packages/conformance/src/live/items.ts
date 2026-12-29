@@ -6,6 +6,8 @@ import retries from "../../../../spec/error-retry.json";
 import type { Seen } from "./agent";
 import type { ReasonKind } from "./outcome";
 
+export { CHECKS, type CheckId } from "./checks/index";
+
 /** Every item, with a short title. The report goes by this list, not by its results. */
 export const ITEMS: Readonly<Record<number, string>> = {
   1: "A sender cannot be forged, and a token is good only where it should be",

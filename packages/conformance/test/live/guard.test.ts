@@ -1,0 +1,185 @@
+// The live run stops before it writes to a board that is not for testing
+// (src/live/run.ts).
+
+import { createSealKey } from "@caravanserai/core/seal";
+import { afterEach, describe, expect, test } from "bun:test";
+import type { Agent } from "../../src/live/agent";
+import { exitCode, type Report } from "../../src/live/report";
+import { type RunOptions, runLive } from "../../src/live/run";
+import { built, type Fault, IDS, type LiveHome, liveHome, TOKENS } from "./home";
+
+const homes: LiveHome[] = [];
+afterEach(async () => {
+  for (const home of homes.splice(0)) await home.close();
+});
+async function start(fault?: Partial<Fault>): Promise<LiveHome> {
+  const home = await liveHome(fault);
+  homes.push(home);
+  return home;
+}
+
+/** Run one check, and everything that a run does around it. */
+async function run(home: LiveHome, more?: Partial<RunOptions>): Promise<{ report: Report; said: string[] }> {
+  const said: string[] = [];
+  const report = await runLive(home.options({ only: ["2.no-edge"], say: (line) => void said.push(line), ...more }));
+  return { report, said };
+}
+
+const message = (home: LiveHome, message_id: string, recipient: string, more: object = {}) => ({ v: 1, board: home.board, message_id, recipient, kind: "message", payload: {}, ...more });
+const create = (home: LiveHome, id: string, payload: object = {}) => ({ v: 1, board: home.board, message_id: `create-${id}`.replace("create-cvlive.", "cvlive.create-"), recipient: "@board", kind: "card.create", card: { id }, payload: { title: id, ...payload } });
+/** Call a tool, which must accept it. */
+async function good(agent: Agent, tool: string, args: Record<string, unknown>) {
+  const { error, out } = await agent.call(tool, args);
+  if (error) throw new Error(JSON.stringify(out));
+  return out;
+}
+const send = (agent: Agent, envelope: object) => good(agent, "send", { envelope });
+
+/** Assert that the run ended as `reason` says, and wrote `written` receipts. */
+async function stops(home: LiveHome, reason: RegExp, { written = 0, ...more }: Partial<RunOptions> & { written?: number } = {}) {
+  const before = home.receipts().length;
+  const { report, said } = await run(home, more);
+  expect(report.run.ended).toMatch(reason);
+  expect(report.run.complete).toBe(false);
+  expect(exitCode(report)).toBe(2);
+  expect(report.counts).toEqual({ passed: 0, failed: 0, not_checked: 27 });
+  expect(home.receipts().length - before).toBe(written);
+  return { report, said };
+}
+
+describe.skipIf(!built)("the guard", () => {
+  test("a fresh board is good, and so is a second run on it", async () => {
+    const home = await start();
+    for (const _ of [1, 2]) {
+      const { report } = await run(home);
+      expect(report.run.ended).toBeNull();
+      expect(report.items[1]!.status).toBe("passed");
+      expect(report.written.cards_left_open).toBe(0);
+    }
+  });
+
+  test("a message that this command did not send stops the run before the first write, and its text is not printed", async () => {
+    const home = await start();
+    await send(await home.as("lead"), message(home, "private-id", IDS.worker, { payload: { text: "private text" } }));
+    const { report, said } = await stops(home, /has 1 messages or cards that are not from this command/);
+    expect(JSON.stringify(report) + said.join("\n")).not.toMatch(/private/);
+  });
+
+  test("so does a card", async () => {
+    const home = await start();
+    // The lead, its reviewer and the worker, who may claim it, all see this one card.
+    await send(await home.as("lead"), create(home, "private-card", { reviewer: IDS.reviewer }));
+    const reviewer = await home.as("reviewer");
+    const { items, epoch } = await good(reviewer, "inbox", { board: home.board });
+    await good(reviewer, "ack", { board: home.board, epoch, through: items[0].dseq });
+    const { report, said } = await stops(home, /has 1 messages or cards/);
+    expect(JSON.stringify(report) + said.join("\n")).not.toMatch(/private/);
+  });
+
+  test("what an earlier run left does not", async () => {
+    const home = await start();
+    const { board } = home;
+    const lead = await home.as("lead");
+    const worker = await home.as("worker");
+    await send(lead, create(home, "cvlive.old.open"));
+    // One whose lease passes: the board tells the lead and the worker.
+    await send(lead, create(home, "cvlive.old.lease"));
+    await good(worker, "claim", { board, message_id: "cvlive.old.claim", card_id: "cvlive.old.lease", generation: 1, lease_ms: 1000 });
+    // One that a cascade cancels.
+    await send(lead, create(home, "cvlive.old.root"));
+    await send(lead, create(home, "cvlive.old.dependent", { prerequisites: [{ card: "cvlive.old.root", on_failure: "cancel" }] }));
+    await good(lead, "transition", { board, message_id: "cvlive.old.cancel", card_id: "cvlive.old.root", generation: 1, to: "canceled" });
+    // One that the worker holds and owns, with a lease that outlives the test.
+    await send(worker, create(home, "cvlive.old.held"));
+    await good(worker, "claim", { board, message_id: "cvlive.old.claim2", card_id: "cvlive.old.held", generation: 1 });
+    await Bun.sleep(1_300);
+    const kinds = (await good(lead, "inbox", { board })).items.map((i: { envelope: { kind: string } }) => i.envelope.kind);
+    expect(kinds).toContain("card.expire");
+    expect(kinds).toContain("card.cascade");
+
+    const { report } = await run(home);
+    expect(report.run.ended).toBeNull();
+    expect(report.items[1]!.status).toBe("passed");
+    for (const agent of [lead, worker]) {
+      expect((await good(agent, "inbox", { board })).items).toEqual([]);
+      const { cards } = await good(agent, "list_cards", { board });
+      expect(cards.filter((c: { state: string }) => c.state !== "canceled")).toEqual([]);
+    }
+  });
+
+  test("two tokens for one agent", async () => {
+    const home = await start();
+    await stops(home, /four different agents/, { tokens: { ...TOKENS, reviewer: TOKENS.restricted } });
+  });
+
+  test("a token that is refused is named by its role", async () => {
+    const home = await start();
+    const { report } = await stops(home, /^the token of the reviewer was refused \(HTTP 401\)$/, { tokens: { ...TOKENS, reviewer: "made-up" } });
+    expect(report.run.id).toBeNull();
+  });
+
+  test("a missing row and an extra row are named", async () => {
+    const extra = { subject: IDS.reviewer, action: "send:message", resource: IDS.lead };
+    const home = await start({ edges: (rows) => [...rows.filter((r) => !(r.subject === IDS.lead && r.action === "send:card.claim")), extra] });
+    const { said } = await stops(home, /whoami does not list the edges/);
+    expect(said.filter((l) => /^(missing|extra)/.test(l))).toEqual(["missing: cv-lead send:card.claim @board", "extra: cv-reviewer send:message cv-lead"]);
+    // The operator may know better.
+    const { report } = await run(home, { policyIsSet: true });
+    expect(report.run.ended).toBeNull();
+    expect(report.items[1]!.checks[0]!.status).toBe("failed");
+  });
+
+  test("a row that makes no difference to a check does not fail it with --policy-is-set", async () => {
+    const home = await start({ edges: (rows) => [...rows, { subject: IDS.lead, action: "send:message", resource: "someone-else" }] });
+    await stops(home, /whoami does not list the edges/);
+    expect((await run(home, { policyIsSet: true })).report.items[1]!.status).toBe("passed");
+  });
+
+  test("agents that have read mail on a board without an earlier run", async () => {
+    const home = await start();
+    const { board } = home;
+    await send(await home.as("lead"), message(home, "m", IDS.worker));
+    const worker = await home.as("worker");
+    const { epoch } = await good(worker, "inbox", { board });
+    await good(worker, "ack", { board, epoch, through: 1 });
+    await stops(home, /have read mail on this board/);
+  });
+
+  test("a board with other receipts that nobody can see gets one card, and no more", async () => {
+    // Neither sender nor recipient is an agent of the run.
+    const home = await start({ edges: (rows) => [...rows, { subject: "x", action: "send:message", resource: "y" }] });
+    const sent = await home.host.send("x", message(home, "m", "y"));
+    expect(JSON.stringify(sent)).toContain('"seq":1');
+    const { report } = await stops(home, /^this board has other receipts/, { written: 2 });
+    expect(report.written).toEqual({ receipts: 2, cards: 1, cards_left_open: 0 });
+    const { cards } = await good(await home.as("lead"), "list_cards", { board: home.board });
+    expect(cards).toMatchObject([{ id: `${report.run.id}.0.marker`, state: "canceled" }]);
+  });
+
+  test("a foreign message on the second page of an inbox is not acknowledged", async () => {
+    // Pages of one delivery: a server may stop a page early.
+    const home = await start({ request: (call) => (call.tool === "inbox" ? { ...call, args: { ...call.args, limit: 1 } } : call) });
+    const lead = await home.as("lead");
+    await send(lead, message(home, "cvlive.old.m1", IDS.worker));
+    await send(lead, message(home, "foreign", IDS.worker));
+    await stops(home, /the inbox of the worker has mail that is not from this command/);
+    const page = await good(await home.as("worker"), "inbox", { board: home.board });
+    expect(page.cursor).toBe(1);
+    expect(page.items[0].envelope.message_id).toBe("foreign");
+  });
+
+  test("the wrong board ID", async () => {
+    const home = await start();
+    // The endpoint is for the other board.
+    await stops(home, /^whoami of the lead was refused: wrong_board/, { board: home.otherBoard });
+    // And one that says it is another board than the one asked for.
+    const liar = await start({ answer: (real, { tool }) => (tool === "whoami" ? { ...real, out: { ...real.out, board: home.board } } : real) });
+    await stops(liar, /another board than --test-board/);
+  });
+
+  test("a moved board", async () => {
+    const home = await start();
+    await home.host.move(home.board, `https://next.example/boards/${home.board}`, (await createSealKey()).publicKey);
+    await stops(home, /^this board has moved/);
+  });
+});

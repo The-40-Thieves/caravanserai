@@ -21,7 +21,7 @@ const TERMINAL: readonly unknown[] = ["completed", "failed", "canceled", "reject
 const MOST_TOOLS = 200;
 /** The least wait before a call that a limit refused is repeated, whatever the server says. */
 const LEAST_PAUSE_MS = 20;
-/** HTTP answers that say nothing about the rules: the token has run out, or a proxy has trouble. */
+/** HTTP answers that say nothing about the rules: the token has run out, the board has moved, or a proxy has trouble. */
 const TROUBLE = [401, 408, 409, 429, 502, 503, 504];
 
 /** What a refusal tells the agent to do next (section 10), as the table of the spec has it. Undefined for a code that is not in it. */
@@ -64,13 +64,15 @@ export class Seen {
     this.rows.push(row);
     this.last = Math.max(this.last, (row.receipt as { seq: number }).seq);
   }
+}
 
-  /** Forget everything: what comes before the run is not a part of it. */
-  clear(): void {
-    this.rows.length = 0;
-    this.refusals.length = 0;
-    this.last = 0;
-    this.open.clear();
+/** An HTTP answer that says nothing about the rules. */
+export class HttpTrouble extends NotChecked {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super("not_reached", message);
   }
 }
 
@@ -220,7 +222,7 @@ export class Agent {
     if (e instanceof Failed || e instanceof NotChecked) throw e;
     if (e instanceof StreamableHTTPError && (e.code ?? 0) > 0) {
       const message = `${what}: the server answered with HTTP ${e.code}: ${e.message}`;
-      throw TROUBLE.includes(e.code!) ? new NotChecked("not_reached", message) : new Failed(message);
+      throw TROUBLE.includes(e.code!) ? new HttpTrouble(e.code!, message) : new Failed(message);
     }
     throw new Failed(`${what}: the answer is no result: ${messageOf(e)}`);
   }

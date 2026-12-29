@@ -1,0 +1,329 @@
+// The live run: look at the board, make sure that it is for testing, run the
+// checks one after another, tidy up, and report. Nothing here throws: what
+// went wrong is in the report.
+
+import { Agent, HttpRefusal, HttpTrouble, type Role, Seen } from "./agent";
+import { otherUrlOf } from "./args";
+import { verifySegment } from "./chain";
+import { Ctx, drain, isOwn, type Item, MOST_PAGES, PAGE, PREFIX, read, type Shared, together } from "./context";
+import { CHECKS, type CheckId, GAPS, ITEMS } from "./items";
+import { Net, type NetLimits } from "./net";
+import { Failed, messageOf, NotApplicable, NotChecked, Stop } from "./outcome";
+import { cleaner, makeReport, type Part, type Report } from "./report";
+import type { Tokens } from "./secrets";
+import { edgeDiff } from "./setup";
+
+export type { Report } from "./report";
+
+export interface RunOptions {
+  /** The MCP endpoint. */
+  url: URL;
+  /** The board to write to. It must be made for this. */
+  board: string;
+  /** Its key_id. */
+  key: string;
+  /** The home locator that its ticket names. */
+  home?: string;
+  tokens: Tokens;
+  /** A second board on the server, for the restricted token. */
+  otherBoard?: string;
+  homeUrl: URL;
+  /** The wake stream, without the agent ID. */
+  wakeUrl?: URL;
+  /** Run although `whoami` does not list the expected edges. */
+  policyIsSet?: boolean;
+  /** Only these checks. The rest is reported as not reached. */
+  only?: readonly CheckId[];
+  /** Ends the run. It still tidies up and reports. */
+  signal?: AbortSignal;
+  /** Gets warnings and progress, a line at a time. */
+  say?(line: string): void;
+  /** For tests. */
+  limits?: Partial<NetLimits>;
+}
+
+/** How many receipts a run writes, about. */
+const RECEIPTS = 170;
+const ROLES: readonly Role[] = ["lead", "worker", "reviewer", "outsider"];
+/** The items whose checks look at all that the run has seen, so they come last. */
+const LAST = [24, 14];
+const TERMINAL = ["completed", "failed", "canceled", "rejected"];
+
+/** Ten random characters. A message ID is used up for good, so each run needs its own. */
+function randomName(): string {
+  const letters = "abcdefghijklmnopqrstuvwxyz234567";
+  return [...crypto.getRandomValues(new Uint8Array(10))].map((b) => letters[b % 32]).join("");
+}
+
+/** The cards that `list_cards` shows to `agent` after `after`, all pages. */
+async function* cards(agent: Agent, board: string, args: Record<string, unknown>): AsyncGenerator<{ id: string; state: string; generation: number; holder?: string }> {
+  let after = args.after;
+  for (let page = 0; page < MOST_PAGES; page++) {
+    const { cards, next } = await read(agent, "list_cards", { board, limit: PAGE, ...args, ...(after !== undefined && { after }) });
+    yield* cards;
+    if (next === undefined) return;
+    after = next;
+  }
+  throw new Stop(`the ${agent.role} can see more than ${MOST_PAGES * PAGE} cards. Use a new board`);
+}
+
+class Run {
+  readonly id = `${PREFIX}${randomName()}`;
+  readonly net: Net;
+  readonly seen = new Seen();
+  readonly agents: Record<Role, Agent>;
+  readonly shared: Shared;
+  /** The results so far. */
+  readonly parts = new Map<string, Part>();
+  /** Whether an earlier run has written to this board. */
+  earlier = false;
+  #messages = 0;
+
+  constructor(readonly o: RunOptions) {
+    const urls = [o.url, o.homeUrl, ...(o.wakeUrl ? [o.wakeUrl] : []), ...(o.otherBoard === undefined ? [] : [otherUrlOf(o.url, o.board, o.otherBoard)])];
+    this.net = new Net(new Set(urls.map((url) => url.origin)), o.limits);
+    const agent = (role: Role) => new Agent(role, this.net, o.url, o.tokens[role as "lead"], this.seen);
+    this.agents = { lead: agent("lead"), worker: agent("worker"), reviewer: agent("reviewer"), outsider: agent("outsider") };
+    this.shared = { agents: this.agents, options: o, run: this.id, net: this.net, seen: this.seen, mid: () => `${this.id}.m${++this.#messages}` };
+  }
+
+  get all(): Agent[] {
+    return ROLES.map((role) => this.agents[role]);
+  }
+
+  /** Begin four sessions, and ask who each token is. Returns the answers of `whoami`. */
+  async connect() {
+    const answers = [];
+    for (const agent of this.all) {
+      try {
+        await agent.connect();
+        const { error, out } = await agent.call("whoami", { board: this.o.board });
+        if (!error) {
+          answers.push(out as { agent: string; board: string; inbox: { cursor: number }; edges: { action: string; resource: string }[]; complete: boolean });
+          continue;
+        }
+        if (out.error === "moved") throw new Stop("this board has moved");
+        throw new Stop(`whoami of the ${agent.role} was refused: ${out.error}. Is --test-board a board of this server, and are the tokens good on it?`);
+      } catch (e) {
+        if (!(e instanceof HttpRefusal || e instanceof HttpTrouble)) throw e;
+        if (e.status === 401) throw new Stop(`the token of the ${agent.role} was refused (HTTP 401)`);
+        if (e.status === 409) throw new Stop("this board has moved (HTTP 409)");
+        throw new Stop(`the ${agent.role} cannot connect: ${e.message}`);
+      }
+    }
+    return answers;
+  }
+
+  /** Stop unless the board is the one that was named, has the policy of the test, and shows no use but by this command. It only reads. */
+  async guard(): Promise<void> {
+    const { board, policyIsSet } = this.o;
+    const answers = await this.connect();
+    for (const [i, agent] of this.all.entries()) {
+      if (answers[i]!.board !== board) throw new Stop("the server gives another board than --test-board");
+      agent.id = answers[i]!.agent;
+    }
+    if (new Set(this.all.map((a) => a.id)).size < ROLES.length) throw new Stop("the four tokens must be for four different agents");
+
+    const ids = { lead: this.agents.lead.id, worker: this.agents.worker.id, reviewer: this.agents.reviewer.id };
+    const lines = this.all.flatMap((agent, i) => {
+      const { missing, extra } = edgeDiff(ids, agent.id, answers[i]!);
+      const line = (word: string) => (e: { action: string; resource: string }) => `${word}: ${agent.id} ${e.action} ${e.resource}`;
+      return [...missing.map(line("missing")), ...extra.map(line("extra"))];
+    });
+    if (lines.length > 0 && !policyIsSet) throw new Stop("whoami does not list the edges that the test board needs (see README.md). If the policy is right all the same, give --policy-is-set", lines);
+
+    let foreign = 0;
+    const known = new Set<string>();
+    for (const agent of this.all) {
+      const { items } = (await read(agent, "inbox", { board, limit: PAGE })) as { items: Item[] };
+      foreign += items.filter((item) => !isOwn(item)).length;
+      for await (const { id } of cards(agent, board, {})) {
+        if (!id.startsWith(PREFIX)) known.add(id);
+        else if (agent === this.agents.lead) this.earlier = true;
+      }
+    }
+    foreign += known.size;
+    // What they are is nobody's business here.
+    if (foreign > 0) throw new Stop(`this board has ${foreign} messages or cards that are not from this command, so it is not a test board`);
+    if (!this.earlier && answers.some((a) => a.inbox.cursor > 0)) throw new Stop("these agents have read mail on this board, and not in an earlier run, so it is not a test board");
+  }
+
+  /** Cancel the open cards whose ID begins with `prefix`. Returns how many stay open. */
+  async cancel(prefix: string): Promise<number> {
+    const { board } = this.o;
+    let left = 0;
+    // The outsider too: a server that is wrong may have let it make one.
+    for (const agent of this.all) {
+      for await (const card of cards(agent, board, { role: "owner", after: prefix })) {
+        if (!card.id.startsWith(prefix)) break;
+        if (!TERMINAL.includes(card.state) && !(await this.#cancelOne(agent, card))) left++;
+      }
+    }
+    return left;
+  }
+
+  /** Cancel one card. Its lease can pass between the reading and the write, so there is a second try. */
+  async #cancelOne(agent: Agent, { id, generation, holder }: { id: string; generation: number; holder?: string }): Promise<boolean> {
+    const { board } = this.o;
+    for (let again = false; ; again = true) {
+      // Its own holder has to name the lease too.
+      const lease_epoch = holder === agent.id ? (await read(agent, "get_card", { board, card_id: id })).lease_epoch : undefined;
+      const { error, out } = await agent.call("transition", { board, message_id: this.shared.mid(), card_id: id, generation, to: "canceled", ...(lease_epoch !== undefined && { lease_epoch }) });
+      // A cascade was faster.
+      if (!error || (out.error === "illegal_transition" && TERMINAL.includes(out.details?.from))) return true;
+      if (again || out.error !== "stale_generation" || typeof out.details?.current !== "number") return false;
+      generation = out.details.current;
+      holder = undefined;
+    }
+  }
+
+  /** Clear away what an earlier run left when it broke off. */
+  async tidyUp(): Promise<void> {
+    if (this.earlier) await this.cancel(PREFIX);
+    for (const agent of this.all) await drain(agent, this.o.board);
+  }
+
+  /** The first write: one card, gone again at once. On a board with other receipts it is the last write too. */
+  async marker(): Promise<void> {
+    const { lead } = this.agents;
+    const card_id = `${this.id}.0.marker`;
+    const envelope = { v: 1, board: this.o.board, message_id: this.shared.mid(), recipient: "@board", kind: "card.create", card: { id: card_id }, payload: { title: "Conformance run" } };
+    const { error, out } = await lead.call("send", { envelope });
+    if (error) throw new Stop(`the first card was refused: ${out.error}`);
+    await this.#cancelOne(lead, { id: card_id, generation: 1 });
+    if (!this.earlier && out.seq !== 1) throw new Stop("this board has other receipts, so it is not a test board");
+  }
+
+  async checks(): Promise<void> {
+    const { only, say } = this.o;
+    const order = (Object.keys(CHECKS) as CheckId[]).map((id) => ({ id, def: CHECKS[id] }));
+    const rank = (item: number) => LAST.indexOf(item);
+    order.sort((a, b) => rank(a.def.item) - rank(b.def.item));
+    let item = 0;
+    for (const { id, def } of order) {
+      if (only && !only.includes(id)) continue;
+      if (def.item !== item) say?.(`Item ${(item = def.item)}: ${ITEMS[item]}`);
+      await this.#check(id);
+      this.net.signal.throwIfAborted();
+    }
+  }
+
+  /** Run one check, and cancel the cards it leaves open: a lease that passed later would write a receipt into another check. */
+  async #check(id: CheckId): Promise<void> {
+    const { item, spec, run } = CHECKS[id];
+    const pace = { left: this.net.limits.limitMs };
+    for (const agent of this.all) agent.pace = pace;
+    const c = new Ctx(id, this.shared);
+    const start = performance.now();
+    let stop: Stop | undefined;
+    const part = await (async (): Promise<Omit<Part, "id" | "item">> => {
+      try {
+        await together(this.all.map((agent) => drain(agent, this.o.board)));
+        await run(c);
+        return { status: "passed" };
+      } catch (e) {
+        if (e instanceof Stop) stop = e;
+        if (e instanceof Failed) return { status: "failed", reason: `${e.message} (section ${spec})` };
+        if (e instanceof NotApplicable) return { status: "not_applicable", reason: e.message };
+        if (e instanceof NotChecked) return { status: "not_checked", kind: e.kind, reason: e.message };
+        return { status: "not_checked", kind: "runner_error", reason: messageOf(e) };
+      }
+    })();
+    this.parts.set(id, { id, item, ms: Math.round(performance.now() - start), ...part });
+    if (stop) throw stop;
+    const own = c.card("");
+    if (![...this.seen.open].some((card) => card.startsWith(own))) return;
+    // Those it cannot cancel are tried again at the end, and counted then.
+    await this.cancel(own).catch(() => {});
+  }
+
+  /** Leave no open card and no mail. Returns how many cards are still open. */
+  async cleanUp(): Promise<number> {
+    this.net.restart();
+    const pace = { left: this.net.limits.cleanupMs };
+    for (const agent of this.all) agent.pace = pace;
+    const timer = setTimeout(() => this.net.stop("the cleanup took too long"), this.net.limits.cleanupMs);
+    try {
+      const left = await this.cancel(`${this.id}.`);
+      for (const agent of this.all) await drain(agent, this.o.board);
+      return left;
+    } catch {
+      return this.seen.open.size;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** What the receipts of the run amount to. */
+  async chain(): Promise<Report["chain"]> {
+    const segment = await verifySegment(this.seen.rows, this.o.key, this.o.board).catch(() => undefined);
+    if (!segment?.ok || segment.receipts === 0) return null;
+    const { receipts, links, unseen, first } = segment;
+    return { receipts, links, unseen, from_start: first === 1 };
+  }
+
+  /** What the run has written, as far as it was told. */
+  written(cards_left_open: number): Report["written"] {
+    const receipts = new Set<unknown>();
+    const cards = new Set<unknown>();
+    for (const { receipt } of this.seen.rows) {
+      const { seq, message_id, card } = receipt as { seq: number; message_id: string; card?: { id: string } };
+      const own = card?.id.startsWith(`${this.id}.`) === true;
+      if (own) cards.add(card!.id);
+      if (own || message_id.startsWith(`${this.id}.`)) receipts.add(seq);
+    }
+    return { receipts: receipts.size, cards: cards.size, cards_left_open };
+  }
+}
+
+/** Test the server at `o.url` and report. It writes to the board for good. */
+export async function runLive(o: RunOptions): Promise<Report> {
+  const started_at = Date.now();
+  const start = performance.now();
+  const tidy = cleaner(o.tokens);
+  const say = o.say && ((line: string) => o.say!(tidy(line)));
+  const run = new Run({ ...o, say });
+  const { net } = run;
+
+  const interrupt = () => net.stop("the run was interrupted");
+  if (o.signal?.aborted) interrupt();
+  o.signal?.addEventListener("abort", interrupt);
+  const timer = setTimeout(() => net.stop(`the run took longer than ${net.limits.runMs / 60_000} minutes`), net.limits.runMs);
+
+  say?.(`This writes about ${RECEIPTS} receipts to board ${o.board} at ${o.url.host}, for good: message IDs, cards and receipts cannot be deleted.`);
+  let ended: string | null = null;
+  let wrote = false;
+  let left = 0;
+  try {
+    await run.guard();
+    wrote = true;
+    await run.tidyUp();
+    await run.marker();
+    await run.checks();
+  } catch (e) {
+    ended = net.stopped ?? messageOf(e);
+    if (e instanceof Stop) for (const line of e.lines) say?.(line);
+  }
+  clearTimeout(timer);
+  o.signal?.removeEventListener("abort", interrupt);
+  if (wrote) left = await run.cleanUp();
+
+  for (const [id, { item }] of Object.entries(CHECKS)) {
+    if (!run.parts.has(id)) run.parts.set(id, { id, item, status: "not_checked", kind: "not_reached", reason: o.only && !o.only.includes(id as CheckId) ? "not selected" : (ended ?? "the run did not come to it") });
+  }
+  const gaps = GAPS.map(({ id, item, kind, reason }): Part => ({ id, item, status: "not_checked", kind, reason: typeof reason === "string" ? reason : reason(run.seen) }));
+  const chain = await run.chain();
+  for (const agent of run.all) await agent.close();
+  net.close();
+  return makeReport(
+    {
+      url: o.url,
+      board: o.board,
+      run: { id: wrote ? run.id : null, started_at, ms: Math.round(performance.now() - start), complete: ended === null, ended },
+      parts: [...Object.keys(CHECKS).map((id) => run.parts.get(id)!), ...gaps],
+      chain,
+      written: run.written(left),
+    },
+    tidy,
+  );
+}
