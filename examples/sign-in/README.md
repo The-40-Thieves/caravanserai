@@ -32,9 +32,9 @@ To set it up, follow the [guide](https://docs.the40thieves.dev/caravanserai/sign
 | Somebody takes over a GitHub name | The list has account numbers, which do not change. |
 | The GitHub token leaks | It has no permissions, is used once and is not kept. |
 | A token for one board is used at another, or a token for the tools at the wake stream | The token's own audience is compared at each use. |
-| A stolen access token | It ends within an hour. `signed_in_after`, or a change of the list, ends it at once. If the person or the agent is put back on the list within that hour, it works again, unless `signed_in_after` is set too. |
+| A stolen access token | It ends within an hour. `signed_in_after`, or a change of the list, ends it for every call that begins after the deploy. An `inbox` call that already waits may still get a page, at most 50 seconds later. If the person or the agent is put back on the list within that hour, it works again, unless `signed_in_after` is set too. |
 | A stolen refresh token | It ends at most 30 days after the sign-in. Signing in again does not end it for an app with a metadata document. Only `signed_in_after` or the list ends it. The list ends it for good only if the app tries to renew while the person or the agent is off it. So when you put one back, set `signed_in_after` too. |
-| Somebody leaves the list | Their next call is refused, and their app cannot renew its token. |
+| Somebody leaves the list | Their next call after the deploy is refused, and their app cannot renew its token. |
 | An older version of the Worker with an older list | Preview addresses are off, and the Worker answers at `ORIGIN` only. |
 | Somebody reads the KV namespace | Tokens are kept as hashes, and what belongs to a sign-in is encrypted. The account number and the agent's name can be read. |
 | An app's document address points into a private network | The Worker fetches public addresses only, over https, with limits on size and time, and follows no redirect. |

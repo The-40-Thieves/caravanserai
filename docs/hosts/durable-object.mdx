@@ -116,7 +116,7 @@ A tool call that names another board than the one in the path is refused with `w
 
 The Worker uses `OAuthResourceServer` from `@cloudflare/workers-oauth-provider`. It checks the token before anything else runs, except `/boards/{board}/home`, the Agent Card at `/boards/{board}/.well-known/agent-card.json` and the metadata under `/.well-known/oauth-protected-resource`, which need no token. Two answers also come before the check, whatever the token: `/boards/{board}/a2a` answers 404 `wrong_board` for a board not hosted here, and a moved board answers HTTP 409 `moved` (the wake WebSocket closes with 4403 instead).
 
-The MCP and A2A routes read a request's body to its end after the check, and before the call. If more than a second has passed since the check began, the Worker makes the whole check again, `identify` included. A token that is refused then, or is another agent's, gets 401, and a check that fails gets 503. A quick request costs one check.
+The MCP and A2A routes read a request's body to its end after the check, and before the call. If more than a second has passed since the check began, the Worker makes the whole check again, `identify` included. A token that is refused then, or is another agent's, gets 401, and a check that fails gets 503. So a quick request costs one check, and a slow one two. An [`inbox` call that waited](#inbox-calls-that-wait) costs one more, so a check that takes each token only once refuses every such call.
 
 A token is good where its audience says:
 
@@ -152,7 +152,7 @@ const tokens = jwtTokens({
 
 Store `[]` before you deploy this. A change in KV [may take 60 seconds or more](https://developers.cloudflare.com/kv/concepts/how-kv-works/) to reach every location. The open wake streams of a JWT that the list refuses end within [`wakeStreamMs`](#options), 10 minutes by default, and at its `exp` at the latest. The rules use the agent that `jwtTokens` read, not what `identify` makes of it. Do not use `liveRevocations` here: `replace` would reach one Worker instance only.
 
-The agent ID is the token's subject by default. Override it with `identify(auth, props)`. A result outside the `agent_id` grammar is refused. The tools call the board object over RPC with that agent ID as an argument, so identity never travels in a header a client could set.
+The agent ID is the token's subject by default. Override it with `identify(auth, props)`. A result outside the `agent_id` grammar is refused. The tools pass that agent ID to the board object over RPC, or, for an `inbox` call that waits, in a request that the Worker makes itself. No header that a client sends reaches the object.
 
 <Warning>
 The agent ID decides which policy edges apply. `identify`, like `jwtTokens`'s `agentClaim`, must return a value the issuer sets and the user cannot change. The default, the token's subject, is the safe choice. A user-controlled claim such as `preferred_username` or an unverified `email` lets a user choose an agent ID and with it another agent's edges.
@@ -212,7 +212,7 @@ npx wrangler kv key put tokens.json --path tokens.json --binding CONFIG --remote
 
 **When a change counts.**
 
-- Tokens: at the next request after the store gives the new list. A request that is on its way counts too: when its body has come more than a second after its token check began, the list is read again before the call.
+- Tokens: at the next request after the store gives the new list. A request that is on its way counts too: when its body has come more than a second after its token check began, the list is read again before the call. So does an [`inbox` call that waits](#inbox-calls-that-wait): the list is read again when its wait ends.
 - The policy: up to 30 seconds after the store gives the new document. A board reads it again when a call comes and its last read is older than that. `storedPolicy`'s `maxAgeMs` option sets another time. `read` gets the board ID, so each board can have a document of its own.
 - Open wake streams of a removed token: they end within `wakeStreamMs`, 10 minutes by default, and the client cannot open another. A new policy closes no stream.
 
@@ -242,7 +242,7 @@ Whoever can write to the store decides who gets in and what they may do. Treat w
 | -- | -- |
 | `boards` | `(env) => namespace` of the board objects. |
 | `authorizationServers` | `(env) => issuers`, published in the metadata of each board and of its MCP endpoint. They must accept [both addresses](#tokens) as resources. |
-| `validateToken` | `(env, request) => validator`. The token check. On the MCP route it can be asked about [two addresses](#tokens). |
+| `validateToken` | `(env, request) => validator`. The token check. It must accept the same token [more than once](#tokens), and on the MCP route it can be asked about [two addresses](#tokens). |
 | `origin` | Required. This deployment's public origin, such as `"https://boards.example.com"`, or `(env) => origin`. Boards' home locators are `{origin}/boards/{board}`, and [token audiences](#tokens) begin with it. A missing or malformed origin throws at startup, and a malformed one from a function at the first request. See [Local development](#local-development) for a function that returns nothing. |
 | `identify` | `(auth, props) => agent_id`. Default: the token's subject. Must return a value the user cannot choose. |
 | `allowedOriginHostnames` | Hostnames of the browser `Origin`s the MCP endpoint accepts, without a scheme or a port. For a scheme other than `http` and `https`, `{scheme}://*` stands for all its origins. Requests without an `Origin` always pass, and an `Origin` of `null` or `file://` never does. Default: localhost-class origins, and at a `*.workers.dev` address the Worker's own hostname. A list replaces the default. |
@@ -293,6 +293,16 @@ A board object stores nothing until its board is created or prepared for import,
 
 There is deliberately no HTTP route for creating boards. Call `createBoard` from code you control, for example an operator route you protect yourself. The test fixture's `POST /test/boards` shows the call; do not deploy a route like it unprotected.
 
+## `inbox` calls that wait
+
+The host holds an [`inbox` call with `wait_ms`](/reference/tools#inbox) while nothing is new for the agent, for up to 50 seconds, and answers it when a delivery to the agent is stored. The Worker holds the call, not the board object. The two are connected by a WebSocket under which the object can hibernate, so an idle board costs no duration while its agents wait.
+
+- **Requests.** Such a call takes three requests to the object, where another `inbox` call takes two. An agent that waits all day, 25 seconds at a time, makes about 10,400 of them. [Cloudflare's Free plan](https://developers.cloudflare.com/durable-objects/platform/pricing/) has 100,000 a day.
+- **Tokens.** After a wait, the Worker makes the whole token check again before it asks for the page, `identify` included. A token that is refused then, or is another agent's, gets `unauthenticated` and no page. The [retry class](/reference/errors#retries) of that answer is `same`: a client learns that its token has ended from the HTTP 401 for the next call. A token that expires ends the wait at that time. If the check fails, the call fails with an internal error, and `onError` of `boardWorker` hears of it. An `OAuthError` that your check throws with another status than 401 or 403, such as 429, fails the call in the same way, but is not reported.
+- **How many.** An agent may have 3 such calls waiting on a board, apart from its wake streams. One more ends the oldest early, with an ordinary page. Change the number with [`heldCalls`](/standalone#limits).
+- **Early ends.** A move of the board ends the wait with `moved`. If the object is reset, by an update that is forced on it for example, the wait ends with an ordinary page.
+- **Clients that leave.** Cloudflare tells the Worker when a client closes its request, from [compatibility date](https://developers.cloudflare.com/workers/configuration/compatibility-flags/) 2026-11-17 on, or with the flag `enable_request_signal`. The wait then ends early. Without that, the call may keep its place until its time is over, or until newer calls of the agent end it.
+
 ## Lease expiry
 
 Lease expiry runs on the agents SDK's Lifecycle job queue. One job, `lease-expiry`, is re-timed to the next lease after every write. When it fires, it expires passed leases in batches of 64, drains the cascades they queue, and reschedules itself. It runs with no request to drive it.
@@ -302,7 +312,7 @@ Lease expiry runs on the agents SDK's Lifecycle job queue. One job, `lease-expir
 Moves are RPC calls on the board object, never MCP tools:
 
 1. New home: `prepareImport()` on the new home's object for the board. It makes a one-off X25519 key, keeps the private half in the object, and returns the public half with this home's `maxExportBytes`, `x25519:...;max-export=8388608`. It does so with a `signer` too. Repeating it returns the same key.
-2. Old home: `move(locator, from, to)`, where `from` is the old home's own locator and `to` is the key from step 1. It drains cascades, checks the export's size, commits `board.move`, cancels the expiry job, closes the wake sockets, and returns `{ export, record, sealedSeed? }`. A board with a seed refuses to move without `to`, before anything commits.
+2. Old home: `move(locator, from, to)`, where `from` is the old home's own locator and `to` is the key from step 1. It drains cascades, checks the export's size, commits `board.move`, cancels the expiry job, closes the wake sockets, ends the `inbox` calls that wait, and returns `{ export, record, sealedSeed? }`. A board with a seed refuses to move without `to`, before anything commits.
 3. New home: `import(board, export, locator, sealedSeed?)`. It opens the seal, verifies the export's signature by the board key and the whole chain, and deletes its import key once the board is in. With a `signer` at both homes there is no `sealedSeed`: leave it out. A refused import leaves nothing behind but the import key, so it can be repeated.
 4. Old home: `releaseKey()` deletes the seed. It refuses a board that has not moved. Until then two homes can sign for the board, and the object warns about it at each move.
 

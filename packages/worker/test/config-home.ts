@@ -19,6 +19,52 @@ export const P2 = doc([]);
 export const tokenList = (...agents: string[]): Promise<StaticToken[]> =>
   Promise.all(agents.map(async (agent) => ({ agent, sha256: await hashToken(`tok-${agent}`) })));
 
+/** Two protocol versions: the MCP endpoint answers the older with a stream, the newer with JSON. */
+export const VERSIONS = ["2025-11-25", "2026-07-28"] as const;
+type Version = (typeof VERSIONS)[number];
+
+/**
+ * An `inbox` call at `mcp`, as a client of `version` makes it. `answer` comes
+ * once all of the response has: `out` is what the tool gave, its answer or a
+ * refusal, and undefined if the call failed.
+ */
+export function inboxCall(mcp: URL, board: string, token: string, args: object, version: Version = "2025-11-25") {
+  const start = Date.now();
+  let done = false;
+  const meta = { "io.modelcontextprotocol/protocolVersion": version, "io.modelcontextprotocol/clientInfo": { name: "test", version: "1" }, "io.modelcontextprotocol/clientCapabilities": {} };
+  const params = { name: "inbox", arguments: { board, ...args }, ...(version === "2026-07-28" && { _meta: meta }) };
+  const ask = async () => {
+    const r = await fetch(mcp, {
+      method: "POST",
+      keepalive: false,
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        "mcp-protocol-version": version,
+        ...(version === "2026-07-28" && { "mcp-method": "tools/call", "mcp-name": "inbox" }),
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params }),
+    });
+    const text = await r.text();
+    done = true;
+    // One event of a stream, or plain JSON.
+    const body = JSON.parse(/^data: (\{.*)$/m.exec(text)?.[1] ?? text) as { result?: { structuredContent?: Structured } };
+    return { status: r.status, type: r.headers.get("content-type"), text, ms: Date.now() - start, out: body.result?.structuredContent };
+  };
+  return { answer: ask(), done: () => done };
+}
+
+/** Waits until a board holds `count` calls. `sockets` is its test route of that name. */
+export async function untilHeld(sockets: URL, count = 1): Promise<void> {
+  for (const end = Date.now() + 10_000; ; await Bun.sleep(20)) {
+    const open = (await (await fetch(sockets, { keepalive: false })).json()) as ({ held?: number } | null)[];
+    const held = open.filter((s) => s?.held !== undefined).length;
+    if (held === count) return;
+    if (Date.now() > end) throw new Error(`the board holds ${held} calls, not ${count}`);
+  }
+}
+
 /** The HTTP status a WebSocket upgrade is answered with. */
 export function upgradeStatus(url: string): Promise<number> {
   const { hostname, port, pathname, search, host } = new URL(url);
@@ -113,7 +159,16 @@ export function configHome(base: URL, prefix: "/l" | "/h") {
     /** alice sends a message, to bob if nobody else is named. */
     send: (board: string, message_id: string, recipient = "bob") =>
       call(board, "tok-alice", "send", { envelope: { v: 1, board, message_id, recipient, kind: "message", payload: {} } }),
+    inbox: (board: string, token: string, args: object, version?: Version) => inboxCall(at(`/boards/${board}/mcp`), board, token, args, version),
+    untilHeld: (board: string, count?: number) => untilHeld(at(`/test/boards/${board}/sockets`), count),
     wakeUrl: (board: string, agent: string, token = `tok-${agent}`) => `ws://${base.host}${prefix}/boards/${board}/partyline/wake/${agent}?v=1&token=${token}`,
+    /** The requests that the last two token checks got. */
+    checks: () => json<{ url: string; method: string; headers: Record<string, string>; cf?: object }[]>("/test/checks"),
+    /** Ends the calls that wait on a board, with no token check. */
+    reset: async (board: string) => {
+      const r = await ask(`/test/boards/${board}/reset`, { method: "POST" });
+      if (r.status !== 204) throw new Error(`reset: ${r.status} ${await r.text()}`);
+    },
     /** What the Worker reported. */
     errors: () => json<{ during: string; message: string }[]>("/test/errors"),
     /** What the board's object reported, and how often it read its policy. */

@@ -5,7 +5,7 @@
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { configHome, doc, edge, P1, P2 } from "./config-home";
+import { configHome, doc, edge, P1, P2, VERSIONS } from "./config-home";
 import { freePort, rawPartyline, startWrangler, WASM } from "./wrangler";
 
 const present = existsSync(WASM);
@@ -186,9 +186,9 @@ describe.skipIf(!present)("a hibernated board object in workerd", () => {
     watch.end();
   }, 120_000);
 
-  test("whoami and list_cards answer from the document that a board wakes on", async () => {
+  test("whoami and list_cards answer from the document that a board wakes on, and a held inbox call from the board that woke", async () => {
     const home = sleepy();
-    await home.tokens("alice", "bob");
+    await home.tokens("alice", "bob", "carol");
     const claim = edge("bob", "@board", "card.claim");
     const create = edge("alice", "@board", "card.create");
     const [WITH, WITHOUT] = [doc([create, claim]), doc([create])];
@@ -204,7 +204,26 @@ describe.skipIf(!present)("a hibernated board object in workerd", () => {
     };
     const [taken, bad, down, unread, none] = await Promise.all([make(WITH), make(WITH, WITHOUT), make(WITHOUT, WITH), make(WITH), make(WITH)]);
     await home.row(none.board, "policy", null);
+    // One more board, on which calls wait through the sleep.
+    const held = await make(doc([create, edge("alice", "bob"), edge("alice", "carol")]));
+    const calls = VERSIONS.map((version) => home.inbox(held.board, "tok-bob", { wait_ms: 50_000 }, version));
+    const revoked = home.inbox(held.board, "tok-carol", { wait_ms: 50_000 });
+    await home.untilHeld(held.board, 3);
     await Bun.sleep(IDLE_MS);
+    expect([...calls, revoked].map((c) => c.done())).toEqual([false, false, false]);
+    await home.tokens("alice", "bob");
+    await home.send(held.board, "late");
+    await home.send(held.board, "carols", "carol");
+    // Well before their time is over: the woken object ends the waits.
+    for (const { out, ms } of await Promise.all(calls.map((c) => c.answer))) {
+      expect(out).toMatchObject({ items: [{ envelope: { message_id: "late" } }] });
+      expect(ms).toBeLessThan(45_000);
+    }
+    const { out, text, ms } = await revoked.answer;
+    expect(ms).toBeLessThan(45_000);
+    expect(out).toMatchObject({ error: "unauthenticated" });
+    expect(text).not.toContain("carols");
+    expect((await home.storage(held.board)).instance).not.toBe(held.instance);
     await home.policy(taken.board, WITHOUT);
     await home.policy(bad.board, "not json");
     await home.policy(down.board, "!throw");

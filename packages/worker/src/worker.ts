@@ -28,7 +28,9 @@ import {
 } from "@cloudflare/workers-oauth-provider";
 import type { AuthInfo } from "@modelcontextprotocol/server";
 import { createMcpHandler } from "agents/mcp/server";
+import { callerHold, type Verified } from "@caravanserai/core/hold";
 import { CHANNEL, CLOSE } from "@caravanserai/core/hub";
+import { HostFailure } from "@caravanserai/core/tools";
 import { AGENT_HEADER, type BoardRpc, closedSocket, EXPIRES_HEADER, movedRefusal } from "./object";
 import { withBody } from "./body";
 import { toolServer } from "./mcp";
@@ -92,7 +94,11 @@ export interface BoardWorkerOptions<Env, Props> {
    * Of two alike, the first counts.
    *
    * The whole check is made again, before the call, when over a second has
-   * passed by the time the body of an MCP or A2A request has come.
+   * passed by the time the body of an MCP or A2A request has come, and after
+   * the wait of an `inbox` call that was held, before it gets its page: so it
+   * must take the same token more than once. For that call only the statuses
+   * 401 and 403 of an `OAuthError` refuse the token. Any other, such as 429,
+   * fails the call, and its agent may repeat it.
    */
   validateToken: (env: Env, request: Request) => OAuthResourceTokenValidator<Props>;
   /**
@@ -117,8 +123,9 @@ export interface BoardWorkerOptions<Env, Props> {
   /**
    * Called for failures the Worker handles on its own: a board RPC that
    * failed (the client gets a fixed message), a token check that failed
-   * (`during: "token check"`; the client gets 503 with no body; see
-   * `validateToken` for two errors in one check), an
+   * (`during: "token check"`; the client gets 503 with no body, or for a
+   * check after an `inbox` call's wait a failed call; see `validateToken`
+   * for two errors in one check), an
    * `identify` that threw, or a `name` function that threw or returned a bad
    * name (the board gets the default name). Default: console.error.
    */
@@ -250,9 +257,12 @@ export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown
    * What the resource server runs behind the token check. `url` is the
    * request's own URL, without its token: the MCP handler checks a local
    * request's Host header against it. `began` is when the token check began.
-   * `first` is set when that check was made again: the agent of the first one.
+   * `left` fires when the client leaves, if the deployment has Cloudflare's
+   * `enable_request_signal`, the default from compatibility date 2026-11-17.
+   * `first` is set when that check was made again: the agent of the first
+   * one. `passed`, if given, then answers in place of the call.
    */
-  const handler = (url: URL, began: number, first?: string) => ({
+  const handler = (url: URL, began: number, left: AbortSignal, first?: string, passed?: (now: Verified) => Response) => ({
     async fetch(request: Request, env: Env, ctx: OAuthResourceContext<Props>): Promise<Response> {
       const [, board, rest = ""] = BOARD_PATH.exec(url.pathname) ?? [];
       if (!board) return new Response("Not Found", { status: 404 });
@@ -270,7 +280,7 @@ export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown
       const { audience } = ctx.auth;
       if (first !== undefined && agent !== first) {
         // Another agent's token by now: answered as any token that is refused.
-        return resourceServer(audience, board, env, handler(url, began, first), () => async () => null).fetch(request, env, ctx);
+        return resourceServer(audience, board, env, handler(url, began, left, first), () => async () => null).fetch(request, env, ctx);
       }
       if (agent === undefined || !AGENT_ID.test(agent)) {
         return isUpgrade(request) ? closedSocket(CLOSE.unauthorized, "token refused") : unauthenticated("token refused");
@@ -281,16 +291,35 @@ export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown
         // after one that took long the whole check is made again.
         request = await withBody(request);
         if (Date.now() - began > CHECK_MS) {
-          return resourceServer(audience, board, env, handler(url, began, agent)).fetch(request, env, ctx);
+          return resourceServer(audience, board, env, handler(url, began, left, agent)).fetch(request, env, ctx);
         }
       }
-      const stub = options.boards(env).getByName(board);
+      const who: Verified = { agent, ...(ctx.auth.expiresAt !== undefined && { expiresAt: ctx.auth.expiresAt }) };
+      if (passed) return passed(who);
+      const fresh = () => options.boards(env).getByName(board);
+      const stub = fresh();
 
       if (rest === MCP_PATH) {
-        const host = boardTools(board, stub, (e) => report(e, { board, during: "board rpc" }));
+        const host = boardTools(board, stub, (e) => report(e, { board, during: "board rpc" }), fresh);
+        // An older client has its 200 before the call ends, so the check
+        // after a wait is made inside the call, and refuses the call only.
+        // It gets all that the first one had but the body, `cf` included.
+        const { url: address, method, headers, cf } = request;
+        const again = async (): Promise<Verified | undefined> => {
+          let now: Verified | undefined;
+          const behind = handler(url, began, left, agent, (found) => {
+            now = found;
+            return new Response();
+          });
+          const { status } = await resourceServer(audience, board, env, behind).fetch(new Request(address, { method, headers, cf }), env, ctx);
+          // Any other status decides nothing about the token: a check that
+          // failed, and was reported there, or one that asks to come later.
+          if (!now && status !== 401 && status !== 403) throw new HostFailure("token check failed");
+          return now;
+        };
         const mcp = createMcpHandler((mctx) => {
           const name = serverName(options.name, env, board, (e) => report(e, { board, during: "server name" }));
-          return toolServer(host, mctx.authInfo, { name, version });
+          return toolServer(host, mctx.authInfo, { name, version }, () => callerHold(who, { board, asked: began, again, left }));
         }, {
           route: "/mcp",
           responseMode: "json",
@@ -422,7 +451,7 @@ export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown
         }
       }
       const endpoint = (path ?? metadata)?.[2] === MCP_PATH ? MCP_PATH : "";
-      const server = resourceServer(`${at.origin}/boards/${board}${endpoint}`, board, env, handler(url, Date.now()));
+      const server = resourceServer(`${at.origin}/boards/${board}${endpoint}`, board, env, handler(url, Date.now(), request.signal));
       // The resource server answers only for the resource's own origin, so it
       // is asked at that origin whatever hostname the request came to.
       const incoming = new Request(new Request(`${at.origin}${url.pathname}${url.search}`, request), { headers });

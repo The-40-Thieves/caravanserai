@@ -17,8 +17,9 @@
 // Under `/l` and `/h` are two homes, at `https://l.home.test` and
 // `https://h.home.test`, whose token list and policies are in the KV namespace
 // CONFIG and change while they run: key `tokens`, and `policy:{board}` for
-// each board. The value `!throw` makes a read of it throw, `!hang` makes it
-// never end, and a value after `!slow ` comes half a second late. Their wake
+// each board. The value `!throw` makes a read of it throw, `!busy` makes it
+// throw an OAuthError with status 429, `!hang` makes it never end, and a value
+// after `!slow ` comes half a second late. Their wake
 // streams end after 3 seconds, and 25 under `/h`, which is long enough for the
 // object to hibernate first. Their `onError` always throws, once it has kept
 // what it heard. Their token check throws for `tok-unlisted` unless it is asked
@@ -43,7 +44,8 @@
 //                                     { version } in, the error and what is stored out
 //   GET  /test/boards/{id}/storage    its object's table names, and the instance
 //                                     (new after hibernation)
-//   GET  /test/boards/{id}/sockets    the attachments of its open wake sockets
+//   GET  /test/boards/{id}/sockets    the attachments of its open sockets
+//   POST /test/boards/{id}/reset      stop its object as a forced update does
 //   POST /test/boards/{id}/pad        { bytes } of filler in its export (0: none)
 //   GET  /test/defaults               one board whose policy sets no admission, and
 //                                     one with admission turned off: how many of 60
@@ -58,6 +60,8 @@
 //   POST /test/config                 { key, value } into CONFIG (null: delete it)
 //   GET  /test/errors                 what `onError` of the Worker heard
 //   GET  /test/reads                  how often a token check read the token list
+//   GET  /test/checks                 what the last two token checks got as their request:
+//                                     { url, method, headers, cf } each
 //   GET  /test/boards/{id}/errors     what `onError` of the board heard, and how often
 //                                     its policy was read: { errors, reads }
 //   POST /test/boards/{id}/row        { name, value } into the object's own table, _cv_host
@@ -73,8 +77,8 @@
 // An operator call the board object refuses answers 409
 // `{ refused: <refusal>, during }`; any other failure is thrown.
 
-import { OAuthError } from "@cloudflare/workers-oauth-provider";
 import { createPrivateKey, sign } from "node:crypto";
+import { OAuthError } from "@cloudflare/workers-oauth-provider";
 import { type Span, type SpanOptions, trace, type Tracer } from "@opentelemetry/api";
 import wasm from "../../../../target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm";
 import { boardTokenOf, type Knobs, THROWING_TOKEN, TOKENS, testPolicy } from "@caravanserai/conformance/policy";
@@ -162,6 +166,7 @@ const OFF: Partial<Limits> = {
   cascades: null,
   readsPerAgent: null,
   wakeConnections: null,
+  heldCalls: null,
 };
 
 /** An object's table names. Local workerd keeps the object's name in a table of its own. */
@@ -189,6 +194,7 @@ function testBoard() {
       const admission: HostLimits = {
         read: (b, agent) => limits.get(board)?.read(b, agent),
         wake: (open) => limits.get(board)?.wake(open),
+        hold: (held) => limits.get(board)?.hold(held) ?? true,
         pacer: (b) => {
           const p = () => limits.get(board)?.pacer(b);
           return {
@@ -213,6 +219,10 @@ function testBoard() {
 
     async sockets(): Promise<unknown[]> {
       return attachments(this.ctx);
+    }
+
+    async reset(): Promise<void> {
+      this.ctx.abort("test reset");
     }
 
     /** Filler that only an export reads: cursors of agents that do not exist. */
@@ -285,6 +295,7 @@ type TestBoard = InstanceType<typeof Board>;
 async function config(env: Env, key: string): Promise<string | null> {
   const value = await env.CONFIG.get(key);
   if (value === "!throw") throw new Error("the store is down");
+  if (value === "!busy") throw new OAuthError("slow_down", { description: "later", statusCode: 429, headers: { "retry-after": "5" } });
   if (value === "!hang") return new Promise(() => {});
   if (value?.startsWith("!slow ")) {
     await scheduler.wait(500);
@@ -299,6 +310,8 @@ const heard = (error: unknown, during: string): Heard => ({ during, message: err
 const WORKER_ERRORS: Heard[] = [];
 /** How often their Workers read the token list. */
 let tokenReads = 0;
+/** The requests of their Workers' last two token checks. */
+let checks: { url: string; method: string; headers: Record<string, string>; cf: unknown }[] = [];
 /** What their boards reported and how often each read its policy, by board. Here, since an object's fields go when it hibernates. */
 const BOARD_ERRORS = new Map<string, Heard[]>();
 const POLICY_READS = new Map<string, number>();
@@ -329,6 +342,10 @@ function configBoard(wakeStreamMs: number) {
 
     async sockets(): Promise<unknown[]> {
       return attachments(this.ctx);
+    }
+
+    async reset(): Promise<void> {
+      this.ctx.abort("test reset");
     }
 
     async errors(board: string): Promise<{ errors: Heard[]; reads: number }> {
@@ -412,7 +429,8 @@ const configWorker = (boards: (env: Env) => Namespace, origin: string) =>
     boards,
     origin,
     authorizationServers: () => ["https://issuer.test"],
-    validateToken: (env) => {
+    validateToken: (env, { url, method, headers, cf }) => {
+      checks = [...checks.slice(-1), { url, method, headers: Object.fromEntries(headers), cf }];
       const validate = resourceValidator(
         staticTokens(async () => {
           tokenReads++;
@@ -513,6 +531,7 @@ export default {
       }
       if (request.method === "GET" && url.pathname === "/test/errors") return Response.json(WORKER_ERRORS);
       if (request.method === "GET" && url.pathname === "/test/reads") return Response.json(tokenReads);
+      if (request.method === "GET" && url.pathname === "/test/checks") return Response.json(checks);
       const errors = /^\/test\/boards\/([^/]+)\/errors$/.exec(url.pathname);
       if (errors) return Response.json(await (boards.getByName(errors[1]!) as unknown as ConfigBoard).errors(errors[1]!));
       const row = /^\/test\/boards\/([^/]+)\/row$/.exec(url.pathname);
@@ -529,7 +548,7 @@ export default {
         return new Response(null, { status: 204 });
       }
     }
-    const hook = /^\/test\/boards\/([^/]+)\/(knobs|limits|dump|prepare|move|import|release|schema|newer|storage|sockets|pad)$/.exec(url.pathname);
+    const hook = /^\/test\/boards\/([^/]+)\/(knobs|limits|dump|prepare|move|import|release|schema|newer|storage|sockets|reset|pad)$/.exec(url.pathname);
     if (hook) {
       const [, board, what] = hook as unknown as [string, string, string];
       const stub = boards.getByName(board) as unknown as TestBoard;
@@ -562,6 +581,11 @@ export default {
         }
         if (what === "storage" && request.method === "GET") return Response.json(await stub.storage());
         if (what === "sockets" && request.method === "GET") return Response.json(await stub.sockets());
+        if (what === "reset" && request.method === "POST") {
+          // The object stops under the call.
+          await stub.reset().catch(() => {});
+          return new Response(null, { status: 204 });
+        }
         if (what === "pad" && request.method === "POST") {
           await stub.pad(((await request.json()) as { bytes: number }).bytes);
           return new Response(null, { status: 204 });
