@@ -6,7 +6,7 @@ import { ITEMS, RECEIPTS } from "../../src/live/items";
 import { exitCode } from "../../src/live/report";
 import { runLive } from "../../src/live/run";
 import { again, EXPECTED, outcome } from "./expected";
-import { built, type LiveHome, liveHome } from "./home";
+import { built, IDS, type LiveHome, liveHome } from "./home";
 
 // A run waits for real leases.
 setDefaultTimeout(180_000);
@@ -44,7 +44,8 @@ describe.skipIf(!built)("a whole run against a good home", () => {
         expect(cards.filter((c: { state: string }) => !["completed", "failed", "canceled", "rejected"].includes(c.state))).toEqual([]);
       }
     }
-    // The second board is only read.
-    expect(home.receipts().length).toBeGreaterThan(0);
+    // Nobody but the four and the board has written.
+    const senders = new Set(home.receipts().map(({ sender }) => sender));
+    expect([...senders].sort()).toEqual(["@board", IDS.lead, IDS.reviewer, IDS.worker]);
   });
 });

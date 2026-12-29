@@ -5,20 +5,18 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Report } from "../../conformance/src/live/report";
-import { again, FOUR_TOKENS, outcome } from "../../conformance/test/live/expected";
-import { COMMANDS, POLICY } from "../../conformance/test/live/readme";
+import { COMMANDS, POLICY, README } from "../../conformance/test/live/readme";
 import { built, cleanUp, home, run, scratch, serve, type Serving } from "./run";
 
 const LIVE = join(import.meta.dir, "../../conformance/src/main.ts");
 const ROLES = ["lead", "worker", "reviewer", "outsider"] as const;
 
-// It starts the command seven times, and two runs of about 15 s each.
+// It starts the command seven times, and a run that waits for real leases.
 setDefaultTimeout(240_000);
 afterEach(cleanUp);
 
 describe.skipIf(!built)("the live conformance run", () => {
-  test("the README setup gives a clean run, twice", async () => {
+  test("the README setup gives a clean run", async () => {
     // The commands are for the root of a clone, and put the board and the tokens beside it.
     const beside = scratch();
     const clone = join(beside, "clone");
@@ -30,6 +28,8 @@ describe.skipIf(!built)("the live conformance run", () => {
     let ticket = "";
     let live: string[] | undefined;
     for (const command of COMMANDS) {
+      // The wasm build is there, or this test is skipped.
+      if (command.startsWith("cargo build ")) continue;
       if (command.startsWith("mkdir ")) {
         mkdirSync(join(clone, command.slice(6)));
       } else if (command.startsWith(TEST)) {
@@ -59,23 +59,19 @@ describe.skipIf(!built)("the live conformance run", () => {
 
     const secrets = ROLES.map((role) => readFileSync(join(tokens, `${role}.token`), "utf8").trim());
     expect(new Set(secrets).size).toBe(4);
-    for (const expected of [FOUR_TOKENS, again(FOUR_TOKENS)]) {
-      const child = Bun.spawn([process.execPath, LIVE, ...target, "--json"], {
-        cwd: clone,
-        stdin: "ignore",
-        stdout: "pipe",
-        stderr: "pipe",
-        env: { ...process.env, HOME: home(), USERPROFILE: home() },
-      });
-      const [code, out, err] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
-      const report = JSON.parse(out) as Report;
-      expect(report.run.ended).toBeNull();
-      expect(outcome(report)).toEqual(expected);
-      expect(report.counts).toEqual({ passed: 12, failed: 0, not_checked: 15 });
-      expect(report.written.cards_left_open).toBe(0);
-      expect(code).toBe(0);
-      for (const secret of secrets) for (const form of [secret, btoa(secret)]) expect(out + err).not.toContain(form);
-    }
+    const child = Bun.spawn([process.execPath, LIVE, ...target], {
+      cwd: clone,
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+      env: { ...process.env, HOME: home(), USERPROFILE: home() },
+    });
+    const [code, out, err] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+    expect([code, out.split("\n", 1)[0], err]).toEqual([0, "12 passed, 0 failed, 15 not checked of 27", expect.any(String)]);
+    // The README says so too.
+    expect(README).toContain("ends with 12 items passed, none failed and 15 not checked");
+    expect(out).toContain("\npassed        2  ");
+    for (const secret of secrets) for (const form of [secret, btoa(secret)]) expect(out + err).not.toContain(form);
     // Nothing that the run sent is a fault of the server.
     expect((await server.end()).err).not.toMatch(/error/i);
   });

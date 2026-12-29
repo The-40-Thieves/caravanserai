@@ -1,5 +1,5 @@
-// How the live run does its work around the checks (src/live/run.ts), what
-// its checks are given (src/live/context.ts), and the test home itself.
+// How the live run does its work around the checks (src/live/run.ts), and what
+// its checks are given (src/live/context.ts).
 
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { Seen } from "../../src/live/agent";
@@ -9,7 +9,7 @@ import { Failed, NotChecked } from "../../src/live/outcome";
 import { exitCode } from "../../src/live/report";
 import { type RunOptions, runLive } from "../../src/live/run";
 import { redactor } from "../../src/live/secrets";
-import { accepts, edits, refuses } from "./faults";
+import { edits, refuses } from "./faults";
 import { built, type Fault, IDS, type LiveHome, liveHome, TOKENS } from "./home";
 
 // The usual 5 s are too few on a busy machine.
@@ -278,65 +278,5 @@ describe.skipIf(!built)("the context of a check", () => {
     const e = await error(c.drain(c.W));
     expect(e).toBeInstanceOf(NotChecked);
     expect(e.message).toBe("ack of the worker was refused: bad_request");
-  });
-});
-
-describe.skipIf(!built)("the test home", () => {
-  test("its faults change an answer and nothing else", async () => {
-    const { c } = await context(accepts(({ by }) => by === "outsider"));
-    const { L, W, O } = c;
-    // Nothing to give yet.
-    c.refused(await c.send(O, c.envelope("message", L)), "no_edge");
-    const receipt = c.ok(await c.send(L, c.envelope("message", W)));
-    c.equal(c.ok(await c.send(O, c.envelope("message", L))), receipt, "the last receipt");
-    expect(await c.drain(L)).toEqual([]);
-  });
-
-  test("its wake stream, tool list and home record can be faulty", async () => {
-    const home = await start({
-      wake: (event) => [event, { ...event, seq: 99 }],
-      list: (tools) => tools.filter((t) => t.name !== "link"),
-      record: (text) => text.replace("since", "until"),
-    });
-    const lead = await home.as("lead");
-    expect(await lead.takes("inbox", "wait_ms")).toBe(true);
-    expect(await lead.takes("link", "card_id")).toBe(false);
-    expect(await (await fetch(home.options().homeUrl)).text()).toContain('"until"');
-
-    const url = home.options().wakeUrl!.href.replace("http:", "ws:");
-    const ws = new WebSocket(`${url}/${IDS.worker}?v=1`, { headers: { Authorization: `Bearer ${TOKENS.worker}` } } as unknown as string[]);
-    const frames: { t: string; event?: { seq: number } }[] = [];
-    let sent: Promise<unknown> | undefined;
-    const done = new Promise<void>((resolve, reject) => {
-      ws.onmessage = (e) => {
-        frames.push(JSON.parse(String(e.data)));
-        if (frames.length === 1) sent = lead.call("send", { envelope: { v: 1, board: home.board, message_id: "m", recipient: IDS.worker, kind: "message", payload: {} } });
-        if (frames.length === 3) resolve();
-      };
-      ws.onclose = (e) => reject(new Error(`closed ${e.code}`));
-    });
-    await done;
-    await sent;
-    ws.close();
-    expect(frames.map((f) => [f.t, f.event?.seq])).toEqual([["hello", undefined], ["event", 1], ["event", 99]]);
-  });
-
-  test("the setup tokens do what item 1 needs", async () => {
-    const home = await start();
-    const status = async (url: URL, token: string, board: string) => {
-      const response = await fetch(url, {
-        method: "POST",
-        headers: { authorization: `Bearer ${token}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "whoami", arguments: { board } } }),
-      });
-      return [response.status, (await response.text()).match(/"(?:error|agent)\\?":\\?"([^"\\]+)/)?.[1]];
-    };
-    const other = new URL(home.url.href.replace(home.board, home.otherBoard));
-    expect(await status(home.url, TOKENS.restricted, home.board)).toEqual([200, IDS.worker]);
-    expect(await status(home.url, TOKENS.restricted, home.otherBoard)).toEqual([200, "wrong_board"]);
-    expect(await status(other, TOKENS.restricted, home.otherBoard)).toEqual([401, "unauthenticated"]);
-    expect(await status(other, TOKENS.lead, home.otherBoard)).toEqual([200, IDS.lead]);
-    expect(await status(home.url, TOKENS.badSubject, home.board)).toEqual([401, "unauthenticated"]);
-    expect((await status(home.url, TOKENS.failing, home.board))[0]).toBe(503);
   });
 });

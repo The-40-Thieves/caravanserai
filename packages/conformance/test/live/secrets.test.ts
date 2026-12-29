@@ -5,6 +5,7 @@ import { afterAll, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fromFile, type NoToken } from "../../../cli/src/stdio/target";
 import { readTokens, redactor, TokenError } from "../../src/live/secrets";
 
 const made: string[] = [];
@@ -61,6 +62,26 @@ test("a token that is missing, empty, two tokens or not a token is refused by it
   expect(refusal(files({ ...FOUR, failing: "" }))).toContain("failing.token");
   // CI sets a variable for a secret that is not there to nothing.
   expect(readTokens(undefined, { ...ENV, CARAVANSERAI_FAILING_TOKEN: "" }).failing).toBeUndefined();
+});
+
+test("a token file is good or bad for the reasons that the bridge has", () => {
+  const bridge = (text: string): string | undefined => {
+    try {
+      return fromFile(join(files({ lead: text }), "lead.token")).read();
+    } catch (e) {
+      return (e as NoToken).reason;
+    }
+  };
+  const command = (text: string): string | undefined => {
+    try {
+      return readTokens(files({ ...FOUR, lead: text }), {}).lead;
+    } catch (e) {
+      return (e as TokenError).message.replace("lead.token ", "");
+    }
+  };
+  for (const text of ["", " \r\n", "token-abcd", "\ufeff token-abcd\r\n", "token-abcd\ntoken-efgh", "token-ab\tcd", "token-ab\u0007cd", "token-ab\u00e9", "~!-token/+="]) expect([text, command(text)]).toEqual([text, bridge(text)]);
+  // The command refuses two more.
+  for (const [text, why] of [["short", /fewer than 8/], ["t\0o\0k\0e\0n\0", /UTF-16/]] as const) expect(command(text)).toMatch(why);
 });
 
 test("two roles with one token are refused", () => {

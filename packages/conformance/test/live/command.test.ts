@@ -9,9 +9,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HELP } from "../../src/live/args";
 import { main } from "../../src/live/command";
-import { CHECKS, type CheckId } from "../../src/live/items";
+import type { CheckId } from "../../src/live/items";
 import { edits, refuses } from "./faults";
-import { built, type Fault, IDS, type LiveHome, liveHome, TOKENS } from "./home";
+import { built, type Fault, type LiveHome, liveHome, TOKENS } from "./home";
 
 // The usual 5 s are too few on a busy machine.
 setDefaultTimeout(60_000);
@@ -58,21 +58,13 @@ test("a token that is missing ends it before any request", async () => {
 });
 
 describe.skipIf(!built)("the command against a home", () => {
-  test("the text report", async () => {
-    const home = await start();
-    const { code, out, err } = await command(argsFor(home), ENV, Object.keys(CHECKS) as CheckId[]);
-    expect(code).toBe(0);
-    expect(out).toMatch(/^\d+ passed, 0 failed, \d+ not checked of 27\n/);
-    expect(out).toContain("\npassed        2  ");
-    expect(err).toStartWith(`This writes about 340 receipts to board ${home.board} at ${home.url.host}, for good: `);
-    expect(err).toContain("\nItem 2: ");
-  });
-
   test("the JSON report, also when a guard stops the run", async () => {
     const good = await start();
     const { code, out, err } = await command([...argsFor(good), "--json"]);
     // Not every check was made.
     expect(code).toBe(2);
+    expect(err).toStartWith(`This writes about 340 receipts to board ${good.board} at ${good.url.host}, for good: `);
+    expect(err).toContain("\nItem 2: ");
     expect(err).toMatch(/\ncaravanserai-conformance: exit code 2: \d+ checks did not get their answer: 1\.forged-sender, .* and more\n$/);
     expect(JSON.parse(out)).toMatchObject({ v: 1, target: { url: good.url.href, board: good.board }, run: { complete: true, ended: null } });
 
@@ -197,16 +189,16 @@ describe.skipIf(!built)("the command against a home", () => {
   });
 
   test("the program itself, with token files", async () => {
-    const home = await start();
+    // The policy is not that of the test, which ends the run before its first write.
+    const home = await start({ edges: (rows) => rows.slice(1) });
     const dir = mkdtempSync(join(tmpdir(), "caravanserai-tokens-"));
     ends.push(() => rmSync(dir, { recursive: true, force: true }));
     for (const role of ["lead", "worker", "reviewer", "outsider"] as const) writeFileSync(join(dir, `${role}.token`), `${TOKENS[role]}\n`, { mode: 0o600 });
     // A variable that is set beside the files is not read.
     const child = Bun.spawn([process.execPath, join(import.meta.dir, "../../src/main.ts"), ...argsFor(home), "--tokens", dir, "--json"], { stdout: "pipe", stderr: "pipe", env: { ...process.env, CARAVANSERAI_LEAD_TOKEN: "wrong" } });
     const [code, out, err] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
-    expect([code, JSON.parse(out).run.ended]).toEqual([0, null]);
+    expect([code, JSON.parse(out).run.ended]).toEqual([2, expect.stringMatching(/^whoami does not list the edges/)]);
+    expect(err).toContain("missing: cv-lead send:message cv-worker");
     for (const token of Object.values(TOKENS)) expect(out + err).not.toContain(token);
-    const senders = [...Object.values(IDS), "@board"];
-    expect(home.receipts().every((r) => senders.includes(r.sender as string))).toBe(true);
   });
 });
