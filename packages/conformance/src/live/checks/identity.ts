@@ -6,7 +6,7 @@ import { otherUrlOf } from "../args";
 import { type CheckDef, type Ctx, WRITES } from "../context";
 import type { Reply } from "../net";
 import { Failed, NotChecked } from "../outcome";
-import { claim, create, expiry, move } from "./steps";
+import { claim, create, expiry, move, otherStatus } from "./steps";
 
 /**
  * What the server answers to `whoami` with `token`, over HTTP. A request that
@@ -85,10 +85,12 @@ export const identity = {
       const own = [{ ...expire, message_id: c.mid() }, cascade(), { ...cascade(), sender: "@board" }];
       // The shape comes before the sender, so @board makes no difference.
       for (const envelope of [...own, expire, { ...expire, sender: "@board" }]) c.refused(await c.send(L, envelope as typeof expire), "bad_envelope");
-      // This one has nothing wrong but its kind, or a refusal would not show that the kind is refused. A server that
-      // took it would move the board away, so it comes from the agent without an edge, and with a seq that is used.
-      const away = { ...c.envelope("board.move", "@board", { home: `https://board.invalid/boards/${c.board}` }), message_id: "board.move.1" };
-      for (const envelope of [away, { ...away, sender: "@board" }]) c.refused(await c.send(O, envelope), "bad_envelope");
+      // The first of these has nothing wrong but its kind, or a refusal would not show that the kind is refused. A server that
+      // took it would move the board away, so it comes from the agent without an edge. The others have the ID that the
+      // board gives it, with a seq that is used.
+      const away = c.envelope("board.move", "@board", { home: `https://board.invalid/boards/${c.board}` });
+      const named = { ...away, message_id: "board.move.1" };
+      for (const envelope of [away, named, { ...named, sender: "@board" }]) c.refused(await c.send(O, envelope), "bad_envelope");
       // The others have an ID that no agent may use.
       await mark.nothingStored([...own.map(({ message_id }) => ({ by: L, message_id })), { by: O, message_id: away.message_id }]);
       // The holder's write shows that the lease is still there. A heartbeat would not do: a host may refuse one that comes soon.
@@ -198,7 +200,7 @@ export const identity = {
       const { failing } = c.options.tokens;
       if (failing === undefined) throw needs("failing.token");
       const { status } = await present(c, failing);
-      if (status !== 503) throw new Failed(`a request with failing.token: wanted HTTP 503, got HTTP ${status}`);
+      if (status !== 503) throw otherStatus(status, `a request with failing.token: wanted HTTP 503, got HTTP ${status}`, TROUBLE);
     },
   },
 

@@ -105,6 +105,18 @@ describe.skipIf(!built)("item 1", () => {
     expect(await check(home, "1.board-kinds")).toMatchObject({ status: "failed", reason: expect.stringMatching(new RegExp(`^${kind} by the \\w+: wanted bad_envelope, got a receipt`)) });
   });
 
+  test("a server that refuses board.move only for its message ID or its edge fails", async () => {
+    // Without a look at the kind, the edge is the next thing that is wrong with it.
+    const home = await start(misnames(({ args }) => args.envelope?.kind === "board.move" && !args.envelope.message_id.startsWith("board."), (out) => Object.assign(out, { error: "no_edge", details: { retry: "no" } })));
+    expect(await check(home, "1.board-kinds")).toMatchObject({ status: "failed", reason: expect.stringMatching(/^board\.move by the outsider: wanted bad_envelope, got no_edge/) });
+  });
+
+  test("a host in trouble does not fail the check for a token check that cannot decide", async () => {
+    const answers = (status: number): Partial<Fault> => ({ http: (req) => (req.headers.get("authorization")?.endsWith(TOKENS.failing) ? new Response("no", { status }) : undefined) });
+    for (const status of [429, 502, 504]) expect(await check(await start(answers(status)), "1.check-unavailable")).toMatchObject({ status: "not_checked", kind: "not_reached", reason: `a request with failing.token: wanted HTTP 503, got HTTP ${status}` });
+    expect(await check(await start(answers(503)), "1.check-unavailable")).toMatchObject({ status: "passed" });
+  });
+
   test("a token may be refused only when a tool is called, but not by the tool", async () => {
     const none = letsIn((token) => token === undefined, "lead");
     let begun = 0;
