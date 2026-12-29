@@ -39,6 +39,11 @@ export const ITEMS: Readonly<Record<number, string>> = {
   27: "An inbox call can wait for a delivery",
 };
 
+/** How many receipts all checks write together, about. */
+export const RECEIPTS = 270;
+/** How long all checks take together, about, with a server on the same machine. Most of it is waiting for real leases. */
+export const SECONDS = 15;
+
 /** A part of an item that no check covers. */
 export interface Gap {
   id: string;

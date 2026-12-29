@@ -6,7 +6,7 @@ import { Agent, HttpRefusal, HttpTrouble, type Role, Seen } from "./agent";
 import { otherUrlOf } from "./args";
 import { verifySegment } from "./chain";
 import { Ctx, drain, isOwn, type Item, MOST_PAGES, PAGE, PREFIX, read, type Shared, together } from "./context";
-import { CHECKS, type CheckId, GAPS, ITEMS } from "./items";
+import { CHECKS, type CheckId, GAPS, ITEMS, RECEIPTS, SECONDS } from "./items";
 import { Net, type NetLimits } from "./net";
 import { Failed, messageOf, NotApplicable, NotChecked, Stop } from "./outcome";
 import { cleaner, makeReport, type Part, type Report } from "./report";
@@ -42,8 +42,6 @@ export interface RunOptions {
   limits?: Partial<NetLimits>;
 }
 
-/** How many receipts a run writes, about. */
-const RECEIPTS = 270;
 const ROLES: readonly Role[] = ["lead", "worker", "reviewer", "outsider"];
 /** The items whose checks look at all that the run has seen, so they come last. */
 const LAST = [24, 14];
@@ -291,7 +289,7 @@ export async function runLive(o: RunOptions): Promise<Report> {
   o.signal?.addEventListener("abort", interrupt);
   const timer = setTimeout(() => net.stop(`the run took longer than ${net.limits.runMs / 60_000} minutes`), net.limits.runMs);
 
-  say?.(`This writes about ${RECEIPTS} receipts to board ${o.board} at ${o.url.host}, for good: message IDs, cards and receipts cannot be deleted.`);
+  say?.(`This writes about ${RECEIPTS} receipts to board ${o.board} at ${o.url.host}, for good: message IDs, cards and receipts cannot be deleted. It takes about ${SECONDS} seconds, and longer over a slow network.`);
   let ended: string | null = null;
   let wrote = false;
   let left = 0;

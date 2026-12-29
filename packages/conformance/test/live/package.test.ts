@@ -1,10 +1,16 @@
-// The live command runs on Node and Bun without a test runner.
+// The live command runs on Node and Bun without a test runner, and its README
+// says what it does.
 
 import { expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import manifest from "../../package.json";
+import { OPTIONS } from "../../src/live/args";
+import { GAPS, RECEIPTS, SECONDS } from "../../src/live/items";
+import { KIND } from "../../src/live/report";
+import { liveEdges } from "../../src/live/setup";
 import { SUITE_VERSION } from "../../src/version";
+import { policyEdges, README, section } from "./readme";
 
 const SRC = join(import.meta.dir, "../../src");
 
@@ -31,4 +37,35 @@ test("nothing the command imports needs a test runner or Bun", () => {
 
 test("SUITE_VERSION is the package's version", () => {
   expect(SUITE_VERSION).toBe(manifest.version);
+});
+
+test("the board.json in the README is liveEdges()", () => {
+  expect(policyEdges()).toEqual(liveEdges({ lead: "cv-lead", worker: "cv-worker", reviewer: "cv-reviewer" }));
+  expect(README).toContain(`exactly the ${policyEdges().length} edges`);
+});
+
+test("every option in the README is one the command takes, and the other way round", () => {
+  const shown = [...section("Options").matchAll(/^\| `(--.*?)` \|/gm)].map((m) => m[1]);
+  expect(shown).toEqual(Object.entries(OPTIONS).map(([name, { value }]) => `--${name}${value === undefined ? "" : ` <${value}>`}`));
+});
+
+test("the README names every token file and every variable", () => {
+  const names = (text: string, name: RegExp) => [...new Set(text.match(name))].sort();
+  const code = readFileSync(join(SRC, "live/secrets.ts"), "utf8");
+  for (const name of [/\b[a-z-]+\.token\b/g, /\bCARAVANSERAI_\w+/g]) {
+    expect(names(code, name)).toHaveLength(7);
+    expect(names(README, name)).toEqual(names(code, name));
+  }
+});
+
+test("the README has every part that is not checked, and every reason", () => {
+  const ids = [...section("What it cannot check").matchAll(/`(\d+\.[a-z-]+)`/g)].map((m) => m[1]!);
+  expect(ids.sort()).toEqual(GAPS.map((g) => g.id).sort());
+  const reasons = [...section("Read the result").matchAll(/^\| ([a-z ]+) \| `([a-z_]+)` \|/gm)].map(([, text, kind]) => [kind, text]);
+  expect(Object.fromEntries(reasons)).toEqual(KIND);
+});
+
+test("the README says how much a run writes and how long it takes, as the command does", () => {
+  expect(README.match(/about \d+ receipts/g)).toEqual([`about ${RECEIPTS} receipts`]);
+  expect([...new Set(README.match(/about \d+ seconds/g))]).toEqual([`about ${SECONDS} seconds`]);
 });

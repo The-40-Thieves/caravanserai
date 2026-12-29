@@ -107,7 +107,8 @@ export function makeReport({ url, board, run, parts, chain, written }: Facts, ti
 }
 
 const WORD: Record<Status, string> = { passed: "passed", failed: "FAILED", not_checked: "not checked" };
-const KIND: Record<ReasonKind, string> = {
+/** The reasons in words. */
+export const KIND: Record<ReasonKind, string> = {
   needs_hook: "needs a hook inside the server",
   needs_setup: "needs more setup",
   not_offered: "the server does not have it",

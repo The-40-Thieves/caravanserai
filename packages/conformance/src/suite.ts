@@ -46,6 +46,9 @@
 //
 // Beyond section 16: cases/a2a.ts, the outward A2A projection (section 13).
 //
+// A server that no driver can reach into is tested from outside, by the
+// command caravanserai-conformance (main.ts, live/). Its checks are its own.
+//
 // A few cases need a hook that a driver may leave out (the optional members
 // of BoardHandle in driver.ts), or an argument that a home may lack. Without
 // it they are reported as skipped.

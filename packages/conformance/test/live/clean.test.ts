@@ -2,7 +2,7 @@
 // not check less than before (expected.ts).
 
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { ITEMS } from "../../src/live/items";
+import { ITEMS, RECEIPTS } from "../../src/live/items";
 import { exitCode } from "../../src/live/report";
 import { runLive } from "../../src/live/run";
 import { again, EXPECTED, outcome } from "./expected";
@@ -28,6 +28,8 @@ describe.skipIf(!built)("a whole run against a good home", () => {
       expect(report.counts).toEqual({ passed: 13, failed: 0, not_checked: 14 });
       expect(exitCode(report)).toBe(0);
       expect(report.written.cards_left_open).toBe(0);
+      // The number that the command and the README name is near enough.
+      expect(Math.abs(report.written.receipts - RECEIPTS)).toBeLessThan(15);
 
       // The items come in order, but for the two that look back at the whole run.
       const gapsOnly = [7, 15, 18, 19, 20, 22];
