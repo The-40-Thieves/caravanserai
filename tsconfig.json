@@ -18,12 +18,14 @@
   "include": [
     "packages/*/src",
     "packages/*/test",
+    "examples/*/test",
     "spec/vectors/*.ts",
     "scripts/*.ts",
     "crates/daemon/tests/fixture/*.ts"
   ],
   "exclude": [
     "packages/worker/src",
-    "packages/worker/test/fixture"
+    "packages/worker/test/fixture",
+    "examples/*/test/entry.ts"
   ]
 }

@@ -100,7 +100,7 @@ Each threat lists what holds today (with code references), what is missing, and 
 
 **Decision.**
 
-- Hosted boards (outside users) use JWT tokens with `exp` at most 24 hours. Static tokens are for a single operator's own machines.
+- Hosted boards (outside users) use tokens that end at most 24 hours after they are issued: JWTs with `exp`, or opaque tokens whose expiry the token check returns as `expiresAt`. Static tokens are for a single operator's own machines.
 - The `?token=` path stays for browsers, documented as "logged by intermediaries", and the token it carries should be short-lived (F-08).
 - Binding tokens to a key (DPoP, mTLS) is deferred to the agent-signed envelopes of a later version (spec 17).
 
