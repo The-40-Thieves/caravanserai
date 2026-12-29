@@ -351,6 +351,21 @@ describe.skipIf(!built)("the guard", () => {
     await stops(home, /^this board has moved/);
   });
 
+  test("a server that lets an agent move the board fails for that, and the run ends", async () => {
+    const home = await start({
+      async answer(real, { args }, { receipts }) {
+        if (args.envelope?.kind !== "board.move") return real;
+        await home.host.move(home.board, `https://next.example/boards/${home.board}`, (await createSealKey()).publicKey);
+        return { error: false, out: receipts.at(-1)! };
+      },
+    });
+    const { report } = await run(home, { only: ["1.board-kinds", "2.no-edge"] });
+    expect(report.items[0]!.checks.find(({ id }) => id === "1.board-kinds")).toMatchObject({ status: "failed", reason: expect.stringMatching(/^board\.move by the \w+: wanted bad_envelope, got a receipt/) });
+    expect(report.run.ended).toBe("this board has moved");
+    expect(report.items[1]!.checks[0]).toMatchObject({ status: "not_checked", kind: "not_reached" });
+    expect(exitCode(report)).toBe(1);
+  });
+
   test("a board that moves during the run ends it, and that is no fault of the server", async () => {
     // The answer of a tool, and the one that a host may give before it reads the call (section 15.5).
     for (const http of [false, true]) {

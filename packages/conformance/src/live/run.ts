@@ -306,8 +306,10 @@ class Run {
         await run(c);
         return { status: "passed" };
       } catch (e) {
-        if (e instanceof Failed || (e instanceof HttpTrouble && e.status === 409)) e = (await this.#disturbed()) ?? e;
         if (e instanceof Stop) stop = e;
+        else if (e instanceof Failed || (e instanceof HttpTrouble && e.status === 409)) stop = await this.#disturbed();
+        // Unless the run has moved the board itself, which the server must not let it do.
+        if (stop && !this.seen.moved) e = stop;
         if (e instanceof Failed) return { status: "failed", reason: c.short(e.message), spec };
         if (e instanceof NotApplicable) return { status: "not_applicable", reason: e.message };
         if (e instanceof NotChecked) return { status: "not_checked", kind: e.kind, reason: c.short(e.message) };

@@ -62,6 +62,8 @@ export class Seen {
   last = 0;
   /** The `seq` of the run's first write. From there on every receipt should be seen. */
   began = 0;
+  /** Whether the server has let an agent of the run move the board. */
+  moved = false;
   /** The cards that may be there and are not known to be over. */
   readonly open = new Set<string>();
 
@@ -78,6 +80,7 @@ export class Seen {
         if (made) this.open.delete(card?.id);
         return;
       }
+      if (kind === "board.move") this.moved = true;
       if (kind === "card.transition" && TERMINAL.includes(payload?.to)) this.open.delete(card?.id);
       if (tool === "inbox") for (const item of out.items as { receipt: Out; envelope: Out }[]) await this.#row(item.receipt, item.envelope);
       if (COMMITS.includes(tool)) await this.#row(out, envelope);
