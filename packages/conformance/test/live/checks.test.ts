@@ -84,6 +84,17 @@ describe.skipIf(!built)("item 1", () => {
     expect(await check(forbids, "1.restricted")).toMatchObject({ status: "passed" });
   });
 
+  test("a server that refuses the session may say after that only that there is none", async () => {
+    for (const status of [400, 404]) {
+      let other = "";
+      let n = 0;
+      const home = await start({ http: (req) => (req.url.includes(other) && req.headers.get("authorization")?.endsWith(TOKENS.restricted) ? new Response("no", { status: ++n === 1 ? 403 : status }) : undefined) });
+      other = home.otherBoard;
+      expect(await check(home, "1.restricted")).toMatchObject({ status: "passed" });
+      expect(n).toBeGreaterThan(10);
+    }
+  });
+
   test.each(["get_card", "heartbeat", "transition", "link"])("a restricted token that gets through to the cards of the other board with %s fails", async (name) => {
     const home = await start({ answer: (real, { by, tool, args }) => (by === undefined && tool === name ? { error: true, out: { error: "unknown_card", message: "none", details: { card: args.card_id, retry: "changed" } } } : real) });
     expect(await check(home, "1.restricted")).toMatchObject({ status: "failed", reason: expect.stringMatching(new RegExp(`^${name} on --other-board .* got unknown_card`)) });
@@ -445,6 +456,12 @@ describe.skipIf(!built)("item 14", () => {
   test("on an older board it says that seq 1 is missing", async () => {
     const home = await start();
     await check(home, "14.segment");
+    // Mail that a run left when it broke off, with a receipt between that nobody sees.
+    const lead = await home.as("lead");
+    const left = (id: string, more: object) => lead.call("send", { envelope: { v: 1, board: home.board, message_id: `cvlive.earlierrun.${id}`, ...more } });
+    const mail = { recipient: IDS.worker, kind: "message", payload: {} };
+    const card = { recipient: "@board", kind: "card.create", card: { id: "cvlive.earlierrun.a" }, payload: { title: "a" } };
+    expect([await left("m1", mail), await left("m2", card), await left("m3", mail)].map(({ error }) => error)).toEqual([false, false, false]);
     expect(await check(home, "14.segment")).toMatchObject({ status: "not_checked", kind: "needs_setup", reason: expect.stringMatching(/use a new board$/) });
   });
 });
@@ -550,6 +567,16 @@ describe.skipIf(!built)("item 27", () => {
     }
   });
 
+  test("a call that is held only when the page has no room for what is new fails", async () => {
+    const home = await start({
+      async answer(real, { tool, args }) {
+        if (tool === "inbox" && args.wait_ms >= 20_000 && args.seen > 0 && args.limit === 1) await Bun.sleep(2_000);
+        return real;
+      },
+    });
+    expect(await check(home, "27.not-held")).toMatchObject({ status: "failed", reason: expect.stringMatching(/^inbox by the worker \(\{"wait_ms":20000,"seen":\d+,"limit":1\}\): the answer took/) });
+  });
+
   test("a call that is held although the delivery is there, and gives an empty page then, fails", async () => {
     let n = 0;
     const home = await start({
@@ -613,6 +640,18 @@ describe.skipIf(!built)("item 24", () => {
   test.each(["card_exists", "unsupported_version", "stale_epoch", "wrong_board", "too_large"])("a server with another retry class for %s fails", async (code) => {
     const home = await start(misnames((_, { out }) => out.error === code, (out) => (out.details.retry = "same")));
     expect(await check(home, "24.retry")).toMatchObject({ status: "failed", reason: expect.stringContaining(`: ${code} with details.retry: wanted "changed", got "same"`) });
+  });
+
+  test("a held call whose token ran out may say that the same call is good again", async () => {
+    const ranOut = (tool: string, retry: string) => {
+      let n = 0;
+      return start({ answer: (real, call) => (call.by === "worker" && call.tool === tool && (tool !== "inbox" || call.args.wait_ms === 300) && ++n === 1 ? { error: true, out: { error: "unauthenticated", message: "ran out", details: { retry } } } : real) });
+    };
+    const retries = async (home: LiveHome) => part(await runLive(home.options({ only: ["2.one-way", "27.same-page", "24.retry"] })), "24.retry");
+    expect(await retries(await ranOut("inbox", "same"))).toMatchObject({ status: "passed" });
+    for (const [tool, retry] of [["inbox", "changed"], ["send", "same"]] as const) {
+      expect([tool, await retries(await ranOut(tool, retry))]).toMatchObject([tool, { status: "failed", reason: expect.stringContaining(`${tool}: unauthenticated with details.retry: wanted "no", got "${retry}"`) }]);
+    }
   });
 
   test("a large body and another board may be refused before the tools", async () => {
@@ -746,6 +785,8 @@ describe.skipIf(!built)("item 26", () => {
         return { error: false, out: { ...out, cards: out.cards.filter(({ owner }: Card) => owner === IDS.lead) } };
       },
     });
+    const known = await start(edits(({ tool, args }) => tool === "list_cards" && /\.26\.pages\.T13$/.test(args.after), ({ cards }) => cards.shift()));
+    expect(await check(known, "26.pages")).toMatchObject({ status: "failed", reason: expect.stringMatching(/^the first card after an ID that no card has: wanted "T2"/) });
     expect(await check(cuts, "26.pages")).toMatchObject({ status: "failed", reason: expect.stringMatching(/^the cards on the pages of list_cards by role owner|^next, on a page of list_cards by role owner/) });
   });
 });

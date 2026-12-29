@@ -115,4 +115,12 @@ test("a token is taken out of a text in every form it is likely to have there", 
     }
   }
   expect(redact("no token here")).toBe("no token here");
+  // One with the two characters that the forms of base64 do not share, wherever it begins.
+  const other = "ab>>>???>>>???cd";
+  for (const before of ["", "u", "us"]) {
+    const [plain, url] = (["base64", "base64url"] as const).map((form) => Buffer.from(before + other).toString(form));
+    expect(plain).toMatch(/\+.*\/|\/.*\+/);
+    expect(url).toMatch(/-.*_|_.*-/);
+    for (const text of [plain!, url!]) expect(redactor({ ...FOUR, lead: other })(text)).toMatch(/^.{0,4}\[token\].{0,4}$/);
+  }
 });

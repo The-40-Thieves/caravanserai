@@ -77,10 +77,13 @@ describe.skipIf(!built)("a live run", () => {
     expect(reason(await run(card))).toMatch(/^card x after refused writes: wanted "unknown_card", got \{"id"/);
   });
 
-  test("a refusal by the host's own limits is not a failure", async () => {
-    const home = await start({ answer: (real, { by, tool }) => (by === "outsider" && tool === "send" ? { error: true, out: { error: "approval_pending", message: "held", details: { approval: "a", retry: "same" } } } : real) });
+  test.each([
+    ["approval_pending", { approval: "a", retry: "same" }],
+    ["home_unreachable", { retry_after_ms: 1000, retry: "same" }],
+  ])("a refusal by the host's own limits is not a failure: %s", async (code, details) => {
+    const home = await start({ answer: (real, { by, tool }) => (by === "outsider" && tool === "send" ? { error: true, out: { error: code, message: "held", details } } : real) });
     const report = await run(home);
-    expect(report.items[1]!.checks[0]).toMatchObject({ status: "not_checked", kind: "not_reached", reason: "message by the outsider to the lead: wanted no_edge, got approval_pending (held)" });
+    expect(report.items[1]!.checks[0]).toMatchObject({ status: "not_checked", kind: "not_reached", reason: `message by the outsider to the lead: wanted no_edge, got ${code} (held)` });
     expect(exitCode(report)).toBe(2);
   });
 
@@ -90,6 +93,26 @@ describe.skipIf(!built)("a live run", () => {
     const report = await run(home);
     expect(report.run.ended).toMatch(/^inbox: the output does not fit the spec's schema/);
     expect(exitCode(report)).toBe(2);
+  });
+
+  test("the cards that a check leaves open are canceled before the next one", async () => {
+    const home = await start();
+    const report = await run(home, { only: ["26.pages", "27.same-page"] });
+    expect(report.counts.failed).toBe(0);
+    // Seven cards, each made and canceled, and then a message.
+    const receipts = home.receipts().slice(2) as { message_id: string; card?: { id: string } }[];
+    expect(receipts.map(({ card }) => card?.id.includes(".26.pages.") ?? false)).toEqual([...Array(14).fill(true), false]);
+  });
+
+  test("a card that is over is not looked for", async () => {
+    const seen = new Seen();
+    const tell = async (tool: string, args: Record<string, unknown>, seq: number) => (await seen.asks("cv-lead", tool, args))({ error: false, out: { seq } });
+    await tell("send", { envelope: { kind: "card.create", card: { id: "a" }, payload: {} } }, 1);
+    expect([...seen.open]).toEqual(["a"]);
+    await tell("transition", { card_id: "a", to: "working" }, 2);
+    expect([...seen.open]).toEqual(["a"]);
+    await tell("transition", { card_id: "a", to: "canceled" }, 3);
+    expect([...seen.open]).toEqual([]);
   });
 
   test("Ctrl+C ends the run and exits 2", async () => {

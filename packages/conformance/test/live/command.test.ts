@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { HELP } from "../../src/live/args";
 import { main } from "../../src/live/command";
 import type { CheckId } from "../../src/live/items";
-import { edits, refuses } from "./faults";
+import { edits, letsIn, refuses } from "./faults";
 import { built, type Fault, type LiveHome, liveHome, TOKENS } from "./home";
 
 // The usual 5 s are too few on a busy machine.
@@ -186,6 +186,23 @@ describe.skipIf(!built)("the command against a home", () => {
     const { cards } = (await (await home.as("lead")).call("list_cards", { board: home.board })).out;
     expect(cards.length).toBeLessThan(20);
     expect(cards.every(({ state }: { state: string }) => ["rejected", "canceled"].includes(state))).toBe(true);
+  });
+
+  test("and exits 2 then, also when a check has failed", async () => {
+    // The server takes a request without a token. The command writes its next line after item 1.
+    const { http } = letsIn((token) => token === undefined, "lead");
+    const home = await start({
+      http(req) {
+        const taken = http!(req);
+        if (taken) child.stderr!.destroy();
+        return taken;
+      },
+    });
+    const child = spawn(process.execPath, [join(import.meta.dir, "../../src/main.ts"), ...argsFor(home), "--json"], { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...ENV } });
+    let out = "";
+    child.stdout!.on("data", (text) => (out += text));
+    expect(await new Promise((resolve) => child.on("close", resolve))).toBe(2);
+    expect(JSON.parse(out).counts.failed).toBe(1);
   });
 
   test("the program itself, with token files", async () => {
