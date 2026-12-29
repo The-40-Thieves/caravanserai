@@ -46,8 +46,8 @@ const isAgent = (v: Value | undefined) => matches(v, /^[A-Za-z0-9._:/+-][A-Za-z0
 const isCard = (v: Value | undefined) => matches(v, /^[A-Za-z0-9._:-]{1,128}$/);
 const isKeyId = (v: Value | undefined) => matches(v, /^ed25519:/) && b64url(v.slice(8), 32) !== undefined;
 const isCount = (v: Value | undefined) => Number.isSafeInteger(v) && (v as number) >= 1;
-/** Whether `v` has exactly these members, given in name order. */
-const has = (v: Obj, ...names: string[]) => Object.keys(v).sort().join() === names.join();
+/** Whether `v` has exactly these members. */
+const has = (v: Obj, ...names: string[]) => Object.keys(v).length === names.length && names.every((name) => Object.hasOwn(v, name));
 
 function isError(v: Value | undefined): boolean {
   if (!isObject(v) || !(has(v, "error", "message") || (has(v, "details", "error", "message") && isObject(v.details)))) return false;

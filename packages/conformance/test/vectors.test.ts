@@ -107,6 +107,18 @@ test("the schema of a home record refuses each wrong home locator", () => {
   expect(wrong.filter((v) => check(JSON.parse(v.record)).valid).map((v) => v.id)).toEqual(["home-board-other"]);
 });
 
+test("the schemas of a locator and of the id of a frame refuse what is no ULID", () => {
+  // The first character holds the top 3 bits of 128, so it is 0 to 7.
+  const none = (ulid: string) => `8${ulid.slice(1)}`;
+  const record = JSON.parse(homes.vectors!.find((v) => v.id === "https").record);
+  const check = validator("home-record");
+  expect(check(record).valid).toBe(true);
+  expect(check({ ...record, home: record.home.replace(record.board, none(record.board)) }).valid).toBe(false);
+  const frame = JSON.parse(frames.vectors!.find((v) => v.id === "forward").frame);
+  expect(validator("federation")(frame).valid).toBe(true);
+  expect(validator("federation")({ ...frame, id: none(frame.id) }).valid).toBe(false);
+});
+
 test("every check has a vector, and every id is used once", () => {
   const checks = (file: Record<string, any[]>) => [...new Set(file.vectors!.flatMap((v) => v.check ?? []))].sort();
   expect(checks(receipts)).toEqual([1, 2, 3, 4, 5, 6, 7]);

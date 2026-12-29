@@ -10,7 +10,7 @@ use caravanserai_core::federation::{
 };
 use caravanserai_core::jcs::{self, Value};
 use caravanserai_core::{
-    Board, Ed25519Signer, HomeChoice, HostSigner, Signer, b64url, choose_home, verify_chain,
+    Ed25519Signer, HomeChoice, HostSigner, Signer, b64url, choose_home, verify_chain,
     verify_home_record, verify_sig,
 };
 use common::{Fixture, TestHost, get, num, parse, text, tx};
@@ -217,18 +217,7 @@ fn frames() {
 fn the_core_makes_the_valid_vectors() {
     let doc = load("receipts.json");
     let chain = vector(&doc, "chain");
-    let mut f = Fixture {
-        host: TestHost::new(),
-        board: Board::new(
-            common::BOARD_ID,
-            Ed25519Signer::from_seed(&seed("caravanserai/1 test key board")),
-        )
-        .unwrap(),
-        receipts: Vec::new(),
-        wake: Vec::new(),
-    };
-    let board = &f.board;
-    tx(&mut f.host, |h| board.init(h, &[7; 16])).unwrap();
+    let mut f = Fixture::with_key(&seed("caravanserai/1 test key board"));
     f.host.allow("alice", "bob", "message");
     f.host.allow("alice", "@board", "card.create");
     f.host.allow("bob", "@board", "card.claim");
