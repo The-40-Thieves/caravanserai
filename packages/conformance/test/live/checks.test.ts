@@ -308,6 +308,32 @@ describe.skipIf(!built)("items 9 to 13", () => {
     expect(await check(home, "11.ready")).toMatchObject({ status: "failed", reason: expect.stringMatching(/^claim by the worker \(with no prerequisite completed\): wanted not_ready, got a receipt/) });
   });
 
+  test("a server that takes a link and does not wait for it fails", async () => {
+    const linked = new Set<string>();
+    const isLink = ({ tool, args }: ToolCall, real: Call) => {
+      if (tool === "link" && !real.error) linked.add(args.card_id);
+    };
+    const early = await start({
+      answer(real, call, answered) {
+        isLink(call, real);
+        if (call.by !== "worker" || call.tool !== "ready" || real.error) return real;
+        // Once the prerequisite is over that the card was made with.
+        const waits = [...linked].filter((id) => real.out.cards.every((card: { id: string }) => card.id !== id && card.id !== id.replace(/d$/, "p1")));
+        return edits(() => true, ({ cards }) => cards.unshift(...waits.map((id) => ({ ...cards[0], id })))).answer!(real, call, answered);
+      },
+    });
+    expect(await check(early, "11.ready")).toMatchObject({ status: "failed", reason: expect.stringMatching(/^the cards that ready lists to the worker with one of two prerequisites completed: wanted \["p2"\], got \["d","p2"\]/) });
+    const quiet = await start({
+      answer(real, call, answered) {
+        isLink(call, real);
+        return edits(({ by, tool }) => by === "lead" && tool === "inbox", (out) => {
+          out.items = out.items.filter(({ envelope }: { envelope: { kind: string; card?: { id: string } } }) => envelope.kind !== "card.cascade" || !linked.has(envelope.card!.id));
+        }).answer!(real, call, answered);
+      },
+    });
+    expect(await check(quiet, "11.cascade-bytes", { limits: { arriveMs: 500 } })).toMatchObject({ status: "failed", reason: expect.stringMatching(/^wanted 1 cascades/) });
+  });
+
   test("a role_denied without a role fails", async () => {
     const home = await start(misnames((_, { out }) => out.error === "role_denied", (out) => delete out.details.role));
     expect(await check(home, "13.claim")).toMatchObject({ status: "failed", reason: expect.stringContaining("role_denied without a role") });
@@ -658,6 +684,16 @@ describe.skipIf(!built)("item 23", () => {
     expect(await check(home, "23.hidden")).toMatchObject({ status: "not_checked", kind: "not_offered" });
   });
 
+  test("a server that shows a card to the agent who has handed it off fails", async () => {
+    const home = await start({
+      async answer(real, { by, tool, args }) {
+        if (by !== "lead" || tool !== "get_card" || !real.error || !args.card_id.endsWith(".given")) return real;
+        return (await home.as("worker")).call("get_card", args);
+      },
+    });
+    expect(await check(home, "23.hidden")).toMatchObject({ status: "failed", reason: expect.stringMatching(/^get_card by the lead \(a card that it has handed off\): wanted unknown_card, got an answer/) });
+  });
+
   test("a passed lease that only its owner or its former holder still sees fails", async () => {
     for (const by of ["lead", "worker"] as const) {
       const home = await start(edits((call) => call.by === by && call.tool === "get_card", (out) => Object.assign(out, { state: "working", holder: IDS.worker })));
@@ -682,6 +718,14 @@ describe.skipIf(!built)("item 26", () => {
     expect(await check(over, "26.same-cards")).toMatchObject({ status: "failed", reason: expect.stringMatching(/^the cards that list_cards shows to the lead by role owner/) });
     const passed = await start(lists((args) => args.role === "ready", ({ id }) => !id.endsWith(".passed")));
     expect(await check(passed, "26.same-cards")).toMatchObject({ status: "failed", reason: expect.stringMatching(/by role ready/) });
+  });
+
+  test("a server that takes the agent who made a card for its owner fails", async () => {
+    // One card was made for the worker, and the worker has handed another to the lead.
+    for (const [by, name] of [["worker", "given"], ["lead", "handed"]] as const) {
+      const home = await start(edits((call) => call.by === by && call.tool === "list_cards" && call.args.role === "owner", (out) => (out.cards = out.cards.filter(({ id }: Card) => !id.endsWith(`.${name}`)))));
+      expect(await check(home, "26.same-cards")).toMatchObject({ status: "failed", reason: expect.stringMatching(new RegExp(`^the cards that list_cards shows to the ${by} by role owner`)) });
+    }
   });
 
   test("a server that ends its pages early is not wrong", async () => {

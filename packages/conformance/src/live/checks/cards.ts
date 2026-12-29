@@ -7,7 +7,7 @@ import { Failed } from "../outcome";
 import { cascade, claim, claimAnd, create, LONG_MS, move, ready, SHORT_MS, waitsOn } from "./steps";
 
 /** Add a prerequisite to this check's card `name`. */
-const link = (c: Ctx, name: string, generation: number, prerequisite: string) => c.call(c.L, "link", { card_id: c.card(name), generation, prerequisite: c.card(prerequisite) });
+const link = (c: Ctx, name: string, generation: number, prerequisite: string, more: { on_failure?: string } = {}) => c.call(c.L, "link", { card_id: c.card(name), generation, prerequisite: c.card(prerequisite), ...more });
 
 /** Whether a delivery is a cascade of one of this check's cards. */
 const isCascade = (c: Ctx) => ({ envelope }: Item) => envelope.kind === "card.cascade" && envelope.card.id.startsWith(c.card(""));
@@ -166,8 +166,10 @@ export const cards = {
       const { L, W } = c;
       await create(c, L, "p1");
       await create(c, L, "p2");
-      const card_id = await create(c, L, "d", { prerequisites: [...waitsOn(c, "block", "p1").prerequisites, ...waitsOn(c, "cancel", "p2").prerequisites] });
-      const early = { message_id: c.mid(), card_id, generation: 1, lease_ms: LONG_MS };
+      const card_id = await create(c, L, "d", waitsOn(c, "cancel", "p1"));
+      // A prerequisite that comes later counts like one that was there from the start.
+      const { card } = c.ok(await link(c, "d", 1, "p2"));
+      const early = { message_id: c.mid(), card_id, generation: card.generation, lease_ms: LONG_MS };
       const waits = async (done: string, listed: string[]) => {
         c.equal(await ready(c, W), listed, `the cards that ready lists to the worker with ${done} completed`);
         c.refused(await c.call(W, "claim", early, { note: `with ${done} completed` }), "not_ready");
@@ -223,7 +225,9 @@ export const cards = {
       for (const name of ["root", "other", "third"]) await create(c, L, name);
       // The first in line, so its cascade would come before all others.
       await create(c, L, "a0", waitsOn(c, "cancel", "root"));
-      for (const [name, on] of [["b1", "root"], ["c1", "b1"], ["d1", "other"], ["e1", "third"]] as const) await create(c, L, name, waitsOn(c, "cancel", on));
+      for (const [name, on] of [["b1", "root"], ["c1", "b1"], ["d1", "other"]] as const) await create(c, L, name, waitsOn(c, "cancel", on));
+      await create(c, L, "e1");
+      c.ok(await link(c, "e1", 1, "third", { on_failure: "cancel" }));
       c.ok(await move(c, L, "a0", { generation: 1 }, "canceled"));
       await claimAnd(c, W, "root", 1, "failed");
       const found = await cascades(c, 2);
@@ -239,7 +243,9 @@ export const cards = {
         const want = await cascade(c.board, c.card(name), c.card(cause));
         c.equal(envelope, want, `the card.cascade of ${name}`);
         const { sender, message_id, card } = receipt;
-        c.equal({ sender, message_id, card }, { sender: "@board", message_id: want.message_id, card: { id: c.card(name), generation: 2, lease_epoch: 0 } }, `the receipt of the card.cascade of ${name}`);
+        // The link has raised the generation of the last one.
+        const generation = name === "e1" ? 3 : 2;
+        c.equal({ sender, message_id, card }, { sender: "@board", message_id: want.message_id, card: { id: c.card(name), generation, lease_epoch: 0 } }, `the receipt of the card.cascade of ${name}`);
       }
     },
   },

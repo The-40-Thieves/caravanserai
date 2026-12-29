@@ -111,6 +111,11 @@ export const reads = {
       c.ok(await move(c, W, "held", card, "completed"));
       await hidden(c, R, "held", "a card of others that is over");
       await hidden(c, W, "held", "a card that it held");
+      // A card is its owner's, and not that of the agent who made it.
+      const handoff = c.envelope("card.handoff", "@board", { to: W.id }, { card: { id: await create(c, L, "given"), generation: 1 } });
+      await claim(c, R, "given", c.ok(await c.send(L, handoff)).card.generation);
+      c.equal(c.ok(await show(c, W, "given")).owner, W.id, "the owner of a card that was handed off");
+      await hidden(c, L, "given", "a card that it has handed off");
     },
   },
   "23.passed-lease": {
@@ -222,9 +227,12 @@ export const reads = {
     spec: "11, list_cards",
     async run(c) {
       const { L, W, R, O } = c;
-      const every = ["canceled", "done", "failed", "held", "input", "open", "passed", "rejected", "review", "reviewed", "waits", "workers"];
-      const payload: Record<string, object> = { held: { reviewer: R.id }, review: { reviewer: R.id }, reviewed: { reviewer: R.id, body: { note: "n" } }, waits: waitsOn(c, "block", "open") };
-      for (const name of every) await create(c, name === "workers" ? W : L, name, payload[name]);
+      const every = ["canceled", "done", "failed", "given", "handed", "held", "input", "open", "passed", "rejected", "review", "reviewed", "waits", "workers"];
+      // The lead makes one card for the worker, and the worker one that it hands to the lead.
+      const ofWorker = ["given", "workers"];
+      const payload: Record<string, object> = { given: { owner: W.id }, held: { reviewer: R.id }, review: { reviewer: R.id }, reviewed: { reviewer: R.id, body: { note: "n" } }, waits: waitsOn(c, "block", "open") };
+      for (const name of every) await create(c, ["handed", "workers"].includes(name) ? W : L, name, payload[name]);
+      c.ok(await c.send(W, c.envelope("card.handoff", "@board", { to: L.id }, { card: { id: c.card("handed"), generation: 1 } })));
       await claim(c, W, "passed", 1, LEAST_MS);
       const over = performance.now() + OVER_MS;
       await claim(c, W, "held", 1);
@@ -240,9 +248,9 @@ export const reads = {
       const own = c.card("");
       // Only the lead sees a card that waits or is over, and the outsider may claim none.
       const table: [agent: Agent, seen: string[], roles: Record<string, string[]>][] = [
-        [L, every, { owner: every.filter((name) => name !== "workers"), reviewer: [], holder: [], ready: ["open", "passed", "reviewed", "workers"] }],
-        [W, ["held", "input", "open", "passed", "reviewed", "workers"], { owner: ["workers"], reviewer: [], holder: ["held", "input"], ready: ["open", "passed", "reviewed", "workers"] }],
-        [R, ["held", "open", "passed", "review", "reviewed", "workers"], { owner: [], reviewer: ["held", "review", "reviewed"], holder: [], ready: ["open", "passed", "workers"] }],
+        [L, every, { owner: every.filter((name) => !ofWorker.includes(name)), reviewer: [], holder: [], ready: ["given", "handed", "open", "passed", "reviewed", "workers"] }],
+        [W, ["given", "handed", "held", "input", "open", "passed", "reviewed", "workers"], { owner: ofWorker, reviewer: [], holder: ["held", "input"], ready: ["given", "handed", "open", "passed", "reviewed", "workers"] }],
+        [R, ["given", "handed", "held", "open", "passed", "review", "reviewed", "workers"], { owner: [], reviewer: ["held", "review", "reviewed"], holder: [], ready: ["given", "handed", "open", "passed", "workers"] }],
         [O, [], { owner: [], reviewer: [], holder: [], ready: [] }],
       ];
       const look = async ([agent, seen, roles]: (typeof table)[number]) => {
