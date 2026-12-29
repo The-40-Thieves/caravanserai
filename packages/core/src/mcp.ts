@@ -7,6 +7,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { MAX_BODY_BYTES, readBody, type TokenResult, tooLarge, type Verified, verified } from "./request";
+import { resourceMetadataUrl } from "./resource-metadata";
 import { callTool, envelopeBoard, onlyBoards, serverInstructions, TOOL_DEFINITIONS, type ToolHost } from "./tools";
 
 export { MAX_BODY_BYTES, type TokenResult, type TokenStanding, type Verified } from "./request";
@@ -26,6 +27,17 @@ export type McpOptions = {
    * error with a fixed message). Default: console.error.
    */
   onError?: (error: unknown, during: "token check" | "call") => void;
+  /**
+   * This endpoint's own public address, `{origin}/boards/{board}/mcp`, when
+   * its metadata is published (`resourceMetadataHandler` in
+   * @caravanserai/core/resource-metadata). A 401 then names the document, so
+   * that a client finds your OAuth issuer. Leave it out for static tokens.
+   * The token check does not read it: give the same address to
+   * `authenticate` of @caravanserai/standalone. Throws a TypeError unless it
+   * is an https URL, or http on a loopback host, in its normal form: lower
+   * case, no default port.
+   */
+  resource?: string;
   /** Server name and version reported in the MCP handshake. */
   name?: string;
   version?: string;
@@ -52,11 +64,10 @@ export type McpOptions = {
 
 const DEFAULT_INFO = { name: "caravanserai", version: "1" } as const;
 
-function unauthenticated(message: string): Response {
-  return Response.json(
-    { error: "unauthenticated", message },
-    { status: 401, headers: { "WWW-Authenticate": 'Bearer realm="caravanserai"' } },
-  );
+/** `metadata` is the URL of the endpoint's resource metadata, if it has any (RFC 9728 section 5.1). */
+function unauthenticated(message: string, metadata?: string): Response {
+  const challenge = 'Bearer realm="caravanserai"' + (metadata === undefined ? "" : `, resource_metadata="${metadata}"`);
+  return Response.json({ error: "unauthenticated", message }, { status: 401, headers: { "WWW-Authenticate": challenge } });
 }
 
 /**
@@ -158,6 +169,7 @@ async function movedBoard(host: ToolHost, body: Body): Promise<[board: string, h
 export function mcpHandler(options: McpOptions): (req: Request) => Promise<Response> {
   const { host, board } = options;
   const info = { name: options.name ?? DEFAULT_INFO.name, version: options.version ?? DEFAULT_INFO.version };
+  const metadata = options.resource === undefined ? undefined : resourceMetadataUrl(options.resource);
   const report = (e: unknown, during: "token check" | "call") => {
     try {
       (options.onError ?? ((err, what) => console.error(`MCP ${what} failed`, err)))(e, during);
@@ -187,7 +199,7 @@ export function mcpHandler(options: McpOptions): (req: Request) => Promise<Respo
     if (moved) {
       return Response.json({ error: "moved", message: `board ${moved[0]} has moved`, details: { home: moved[1] } }, { status: 409 });
     }
-    if (token === undefined) return unauthenticated("a bearer token is required");
+    if (token === undefined) return unauthenticated("a bearer token is required", metadata);
     let who: Verified | undefined;
     try {
       who = verified(await (options.board === undefined ? options.authenticate(token) : options.authenticate(token, options.board)), board);
@@ -199,7 +211,7 @@ export function mcpHandler(options: McpOptions): (req: Request) => Promise<Respo
       // Section 14: the body of this 503 is host-defined.
       return Response.json({ error: "unavailable", message: "token check failed" }, { status: 503 });
     }
-    if (who === undefined) return unauthenticated("token refused");
+    if (who === undefined) return unauthenticated("token refused", metadata);
 
     const boards = board !== undefined ? [board] : who.boards;
     const server = toolServer(boards ? onlyBoards(host, boards) : host, who.agent, info, (e) => report(e, "call"), boards?.length === 1 ? boards[0] : undefined);

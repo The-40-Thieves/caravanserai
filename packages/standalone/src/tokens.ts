@@ -20,8 +20,10 @@ import { type Restriction, RESTRICTIONS } from "./restriction";
 const AGENT_ID = /^[A-Za-z0-9._:/+-][A-Za-z0-9._:@/+-]{0,255}$/;
 /** A board id: a 26-char Crockford ULID, as in the Worker's BOARD_PATH. */
 const BOARD_ID = /^[0-9A-HJKMNP-TV-Z]{26}$/;
-/** The path of a board resource, `https://{host}/boards/{board}`. */
-const RESOURCE_PATH = /^\/boards\/([0-9A-HJKMNP-TV-Z]{26})$/;
+/** The MCP endpoint, under a board's address. */
+const MCP_PATH = "/mcp";
+/** The path of a board resource: `https://{host}/boards/{board}`, or the address of its MCP endpoint, `/mcp` under it. */
+const RESOURCE_PATH = /^\/boards\/([0-9A-HJKMNP-TV-Z]{26})(?:\/mcp)?$/;
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 
 /** True for a string in the agent_id grammar. False for `@board`. */
@@ -145,13 +147,22 @@ function resourceBoard(resource: string): string | undefined {
 }
 
 /**
+ * The audiences that are good at a board resource: its own, and at the MCP
+ * endpoint also the board's. A token for the MCP endpoint is good nowhere else.
+ */
+function audiencesOf(resource: string): string[] {
+  return resource.endsWith(MCP_PATH) ? [resource, resource.slice(0, -MCP_PATH.length)] : [resource];
+}
+
+/**
  * The boards a token without a resource was accepted for: those named by
  * the configured audiences its `aud` holds. Undefined, for no restriction,
  * when one of those audiences is not a board resource.
  */
 function audienceBoards(configured: string | string[], aud: unknown): string[] | undefined {
   const matched = [configured].flat().filter((a) => [aud].flat().includes(a)).map(resourceBoard);
-  return matched.some((board) => board === undefined) ? undefined : (matched as string[]);
+  // Once each: a board's two addresses name one board.
+  return matched.some((board) => board === undefined) ? undefined : ([...new Set(matched)] as string[]);
 }
 
 function hex(bytes: Uint8Array): string {
@@ -632,9 +643,11 @@ export interface JwtTokensOptions {
   jwks: URL | JSONWebKeySet;
   /**
    * Expected `aud` when the host gives no resource. With a resource, the
-   * token's `aud` must include the resource instead (RFC 8707). With
-   * neither, every token is refused. A token accepted for a fallback
-   * audience that is a board resource acts on that board only.
+   * token's `aud` must include the resource instead (RFC 8707). Where the
+   * resource is a board's MCP endpoint, `https://{host}/boards/{board}/mcp`,
+   * the board's own address will do too. With neither, every token is
+   * refused. A token accepted for a fallback audience that is a board
+   * resource, in either form, acts on that board only.
    */
   audience?: string | string[];
   /** Accepted `alg` values. Default: asymmetric algorithms. `none` and HS* are refused. */
@@ -743,7 +756,7 @@ export function jwtTokens(options: JwtTokensOptions): TokenCheck {
     // it binds then names one board, which is what board-restricted means.
     if (resource !== undefined && resourceBoard(resource) === undefined) return undefined;
     // Never skip the audience check.
-    const audience = resource ?? options.audience;
+    const audience = resource === undefined ? options.audience : audiencesOf(resource);
     if (audience === undefined || (Array.isArray(audience) && audience.length === 0)) return undefined;
     const verify = {
       issuer: options.issuer,
@@ -848,7 +861,9 @@ export function resourceValidator(check: TokenCheck): (resource: string, token: 
  * passes on what the check verified: the agent, the token's expiry, and the
  * boards the token was accepted for.
  *
- * Pass `resource`, a board resource, when the endpoint serves one board: the
+ * Pass `resource`, a board resource, when the endpoint serves one board:
+ * `https://{host}/boards/{board}`, or for an MCP endpoint that OAuth clients
+ * find through its metadata that endpoint's own address, `/mcp` under it. The
  * token is checked against it, and the handler then refuses a call that
  * names any other board with `wrong_board`. Told another board (the A2A and
  * wake handlers know theirs), it refuses the token. Without `resource`, a
@@ -859,7 +874,7 @@ export function resourceValidator(check: TokenCheck): (resource: string, token: 
 export function authenticate(check: TokenCheck, resource?: string): (token: string, board?: string) => Promise<Verified | undefined> {
   const pinned = resource === undefined ? undefined : resourceBoard(resource);
   if (resource !== undefined && pinned === undefined) {
-    throw new TypeError("authenticate: resource must be a board resource, https://{host}/boards/{board}");
+    throw new TypeError("authenticate: resource must be a board resource, https://{host}/boards/{board}, or /mcp under it");
   }
   return async (token, board) => {
     if (pinned !== undefined && board !== undefined && board !== pinned) return undefined;

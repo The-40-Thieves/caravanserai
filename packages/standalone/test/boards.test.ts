@@ -10,7 +10,11 @@ import { join } from "node:path";
 import { a2aHandler } from "@caravanserai/core/a2a";
 import { BoardHost } from "@caravanserai/core/host";
 import { mcpHandler } from "@caravanserai/core/mcp";
+import { resourceMetadataHandler } from "@caravanserai/core/resource-metadata";
 import { wakeHandler } from "@caravanserai/core/wake";
+import { type OAuthClientProvider, type OAuthDiscoveryState, UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { authenticate, hashToken, jwtTokens, staticTokens, type TokenCheck } from "../src";
 
@@ -155,6 +159,61 @@ describe.skipIf(!present)("a token accepted for one board", () => {
     expect(await tool(handle, await jwt("https://api.test"), "inbox", { board: b })).toHaveProperty("epoch");
   });
 
+  test("with an OAuth issuer, a client finds it from a 401, and its JWT for the MCP endpoint is good there only", async () => {
+    // As in the Bun guide. The proxy in front serves it at https://a.test.
+    const metadata = resourceMetadataHandler({ origin: "https://a.test", authorizationServers: [ISSUER] });
+    const jwts = jwtTokens({ issuer: ISSUER, jwks: jwks as never });
+    const wake = wakeHandler({ host, authenticate: (t, board) => authenticate(jwts, locator(board))(t) });
+    const a2a = a2aHandler({ host, locator, authenticate: (t, board) => authenticate(jwts, locator(board))(t) });
+    const serve = async (req: Request) => {
+      const m = metadata(req);
+      if (m !== undefined) return m;
+      const board = /^\/boards\/([0-9A-HJKMNP-TV-Z]{26})\/mcp$/.exec(new URL(req.url).pathname)?.[1];
+      if (!board) return new Response("Not Found", { status: 404 });
+      const resource = `${locator(board)}/mcp`;
+      return mcpHandler({ host, board, resource, authenticate: authenticate(jwts, resource) })(req);
+    };
+    const fetchFn = (url: string | URL, init?: RequestInit) => serve(new Request(String(url), init));
+
+    // The SDK's own client, up to where it would send its user to the issuer.
+    let seen: { state?: OAuthDiscoveryState; asked?: URL } = {};
+    const provider = {
+      redirectUrl: "http://localhost/callback",
+      clientMetadata: { redirect_uris: ["http://localhost/callback"] },
+      clientInformation: () => ({ client_id: "app" }),
+      tokens: () => undefined,
+      saveDiscoveryState: (state: OAuthDiscoveryState) => void (seen.state = state),
+      saveCodeVerifier: () => {},
+      codeVerifier: () => "",
+      redirectToAuthorization: (url: URL) => void (seen.asked = url),
+    } as unknown as OAuthClientProvider;
+    const issuer = { issuer: ISSUER, authorization_endpoint: `${ISSUER}/authorize`, token_endpoint: `${ISSUER}/token`, response_types_supported: ["code"], code_challenge_methods_supported: ["S256"] };
+    const transport = new StreamableHTTPClientTransport(new URL(`${locator(a)}/mcp`), {
+      authProvider: provider,
+      fetch: async (url, init) => (new URL(url).origin === ISSUER ? Response.json(issuer) : fetchFn(url, init)),
+    });
+    await expect(new Client({ name: "test", version: "1" }).connect(transport)).rejects.toThrow(UnauthorizedError);
+    expect(seen.state?.resourceMetadataUrl).toBe(`https://a.test/.well-known/oauth-protected-resource/boards/${a}/mcp`);
+    expect(seen.asked?.searchParams.get("resource")).toBe(`${locator(a)}/mcp`);
+
+    // What the issuer would give it.
+    const token = await jwt(seen.asked!.searchParams.get("resource")!);
+    const client = new Client({ name: "test", version: "1" });
+    await client.connect(new StreamableHTTPClientTransport(new URL(`${locator(a)}/mcp`), { fetch: fetchFn, requestInit: { headers: { authorization: `Bearer ${token}` } } }));
+    expect((await client.listTools()).tools).toHaveLength(11);
+    await client.close();
+
+    const headers = { authorization: `Bearer ${token}`, "a2a-version": "1.0" };
+    expect((await fetchFn(`${locator(b)}/mcp`, { method: "POST", headers })).status).toBe(401);
+    const statuses = async (init: RequestInit) => [
+      (await a2a(new Request(`${locator(a)}/a2a`, { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ListTasks" }), ...init })))!.status,
+      (await wake.fetch(new Request(`${locator(a)}/partyline/wake/bob?v=1`, init), {} as never))!.status,
+    ];
+    expect(await statuses({ headers })).toEqual([401, 401]);
+    // 426: asked without an upgrade, but the token is good.
+    expect(await statuses({ headers: { ...headers, authorization: `Bearer ${await jwt(locator(a))}` } })).toEqual([200, 426]);
+  });
+
   test("the board option pins the handler, and tells the token check which board it is", async () => {
     const check = staticTokens([
       { agent: "alice", sha256: await hashToken("any") },
@@ -194,5 +253,7 @@ describe.skipIf(!present)("a token accepted for one board", () => {
 
 test("authenticate refuses a resource that is not a board resource", () => {
   const check = async () => "bob";
-  for (const resource of ["https://a.test", "https://a.test/boards/nope", "not a url"]) expect(() => authenticate(check, resource)).toThrow(TypeError);
+  const board = locator("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+  for (const resource of ["https://a.test", "https://a.test/boards/nope", "not a url", "https://a.test/mcp", `${board}/a2a`, `${board}/mcp/`]) expect(() => authenticate(check, resource)).toThrow(TypeError);
+  for (const resource of [board, `${board}/mcp`]) expect(() => authenticate(check, resource)).not.toThrow();
 });

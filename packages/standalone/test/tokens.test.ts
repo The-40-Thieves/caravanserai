@@ -23,6 +23,8 @@ const BOARD_A = "01JABCDEFGHJKMNPQRSTVWXYZ0";
 const BOARD_B = "01JZZZZZZZZZZZZZZZZZZZZZZZ";
 const RES_A = `https://board.test/boards/${BOARD_A}`;
 const RES_B = `https://board.test/boards/${BOARD_B}`;
+/** The address of board A's MCP endpoint, a resource of its own. */
+const MCP_A = `${RES_A}/mcp`;
 
 describe("isAgentId", () => {
   test("follows the section 2 grammar", () => {
@@ -62,7 +64,10 @@ describe("staticTokens", () => {
     expect(await check("t", RES_B)).toBeUndefined();
     expect(await check("t")).toBeUndefined();
     expect(await check("t", "not a url")).toBeUndefined();
-    expect(await check("t", `${RES_A}/mcp`)).toBeUndefined();
+    expect(await check("t", `${RES_A}/a2a`)).toBeUndefined();
+    // The MCP endpoint's address names the board too.
+    expect(await check("t", MCP_A)).toMatchObject({ agent: "alice" });
+    expect(await check("t", `${RES_B}/mcp`)).toBeUndefined();
   });
 
   test("a malformed list throws at construction", async () => {
@@ -467,8 +472,30 @@ describe("jwtTokens", () => {
     expect(await check(await sign({ aud: "https://elsewhere.test" }), RES_A)).toBeUndefined();
   });
 
+  test("at the MCP endpoint its own address and the board's are good audiences, elsewhere only the board's", async () => {
+    const check = jwtTokens({ issuer: ISSUER, jwks, audience: RES_B });
+    for (const aud of [MCP_A, RES_A, [MCP_A, RES_A], ["https://elsewhere.test", MCP_A]]) {
+      expect([aud, await check(await sign({ aud }), MCP_A)]).toEqual([aud, { agent: "alice", expiresAt: expect.any(Number) }]);
+    }
+    for (const aud of [`${RES_B}/mcp`, RES_B, `${RES_A}/a2a`, `${MCP_A}/`, "https://board.test/mcp", "https://board.test", BOARD_A]) {
+      expect([aud, await check(await sign({ aud }), MCP_A)]).toEqual([aud, undefined]);
+    }
+    expect(await check(await sign({ aud: MCP_A }), RES_A)).toBeUndefined();
+  });
+
+  test("a revocation list decides on a token for the MCP endpoint too", async () => {
+    let asked = 0;
+    const check = jwtTokens({ issuer: ISSUER, jwks, revocations: () => (asked++, [{ agent: "bob", issued_before: 253_402_300_799_999 }]) });
+    expect(await check(await sign({ aud: MCP_A }), MCP_A)).toMatchObject({ agent: "alice" });
+    expect(await check(await sign({ aud: MCP_A, sub: "bob" }), MCP_A)).toBeUndefined();
+    expect(asked).toBe(2);
+  });
+
   test("a resource that is not a board resource is refused", async () => {
     const check = jwtTokens({ issuer: ISSUER, jwks });
+    for (const resource of [`${MCP_A}/`, `${MCP_A}/mcp`, `${RES_A}/a2a`, "https://board.test/mcp"]) {
+      expect([resource, await check(await sign({ aud: [resource, RES_A] }), resource)]).toEqual([resource, undefined]);
+    }
     const elsewhere = "https://board.test/admin";
     expect(await check(await sign({ aud: elsewhere }), elsewhere)).toBeUndefined();
     expect(await check(await sign({ aud: "not a url" }), "not a url")).toBeUndefined();
@@ -958,6 +985,8 @@ describe("adapters", () => {
     expect(await validate(RES_A, "t")).toEqual({ props: {}, audience: RES_A, userId: "alice" });
     expect(await validate(RES_B, "t")).toBeNull();
     expect(await validate(RES_A, "wrong")).toBeNull();
+    expect(await validate(MCP_A, "t")).toEqual({ props: {}, audience: MCP_A, userId: "alice" });
+    expect(await validate(`${RES_B}/mcp`, "t")).toBeNull();
   });
 
   test("resourceValidator passes a JWT's expiry on", async () => {
@@ -1011,5 +1040,14 @@ describe("adapters", () => {
     expect(await open("nope")).toBeUndefined();
     const pinned = authenticate(staticTokens(entries), RES_A);
     expect(await pinned("tb")).toEqual({ agent: "bob", boards: [BOARD_A] });
+    const endpoint = authenticate(staticTokens(entries), MCP_A);
+    expect(await endpoint("tb", BOARD_A)).toEqual({ agent: "bob", boards: [BOARD_A] });
+    expect(await endpoint("ta", BOARD_B)).toBeUndefined();
+  });
+
+  test("a JWT for a fallback audience in either form of a board resource acts on that board", async () => {
+    const check = authenticate(jwtTokens({ issuer: ISSUER, jwks, audience: [MCP_A, RES_A, "caravanserai"] }));
+    for (const aud of [MCP_A, RES_A, [MCP_A, RES_A]]) expect(await check(await sign({ aud }))).toMatchObject({ boards: [BOARD_A] });
+    expect(await check(await sign({ aud: "caravanserai" }))).not.toHaveProperty("boards");
   });
 });

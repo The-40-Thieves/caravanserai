@@ -3,6 +3,7 @@
 // client and over WebSockets as a partyline client. Needs the release wasm
 // build and Node (wrangler will not forward requests when run under Bun).
 
+import { discoverOAuthProtectedResourceMetadata, type OAuthClientProvider, selectResourceURL } from "@modelcontextprotocol/sdk/client/auth.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
@@ -77,17 +78,88 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
     expect(chain).toEqual({ ok: true });
   });
 
-  test("each board is its own protected resource, with RFC 9728 metadata", async () => {
-    const meta = await fetch(new URL(`/.well-known/oauth-protected-resource/boards/${board}`, base));
-    expect(meta.status).toBe(200);
-    expect(await meta.json()).toMatchObject({
-      // The configured origin, whatever hostname the request came to.
-      resource: `https://a.home.test/boards/${board}`,
-      authorization_servers: ["https://issuer.test"],
-    });
-    const challenge = await fetch(mcpUrl(), { method: "POST" });
-    expect(challenge.status).toBe(401);
-    expect(challenge.headers.get("www-authenticate")).toContain(`/.well-known/oauth-protected-resource/boards/${board}`);
+  /** A JWT of the fixture's issuer `iss` for `sub`, by default for the shared board's address. */
+  const jwt = (iss: string, sub: string, aud: string | string[] = `https://a.home.test/boards/${board}`) => {
+    const part = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
+    const iat = Math.floor(Date.now() / 1000);
+    const signed = `${part({ alg: "EdDSA" })}.${part({ iss, sub, aud, iat, exp: iat + 300 })}`;
+    return `${signed}.${sign(null, Buffer.from(signed), createPrivateKey({ key: JWT_KEY, format: "jwk" })).toString("base64url")}`;
+  };
+  /**
+   * What the shared board's MCP endpoint, A2A endpoint and wake route of alice
+   * answer to a token. The wake route is asked without an upgrade: 426 says
+   * that the token is good.
+   */
+  const statuses = async (token: string) => {
+    const authorization = `Bearer ${token}`;
+    const post = (path: string, method: string) =>
+      fetch(new URL(`/boards/${board}/${path}`, base), {
+        method: "POST",
+        headers: { authorization, "content-type": "application/json", accept: "application/json, text/event-stream", "a2a-version": "1.0" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: {} }),
+      });
+    const wake = fetch(new URL(`/boards/${board}/partyline/wake/alice?v=1`, base), { headers: { authorization } });
+    return (await Promise.all([post("mcp", "ping"), post("a2a", "ListTasks"), wake])).map((r) => r.status);
+  };
+
+  test("each board and its MCP endpoint are protected resources, with RFC 9728 metadata", async () => {
+    const WELL_KNOWN = "/.well-known/oauth-protected-resource";
+    const paths = [`/boards/${board}`, `/boards/${board}/mcp`];
+    for (const path of paths) {
+      const meta = await fetch(new URL(WELL_KNOWN + path, base));
+      expect(meta.status).toBe(200);
+      expect(await meta.json()).toEqual({
+        // The configured origin, whatever hostname the request came to.
+        resource: `https://a.home.test${path}`,
+        authorization_servers: ["https://issuer.test"],
+        bearer_methods_supported: ["header"],
+        resource_name: `caravanserai board ${board}`,
+      });
+    }
+    for (const path of ["", `${paths[0]}/a2a`, `${paths[0]}/mcp/`, `${paths[0]}/mcp/mcp`]) {
+      expect([path, (await fetch(new URL(WELL_KNOWN + path, base))).status]).toEqual([path, 404]);
+    }
+    // A 401 names the document whose resource the client asked for.
+    for (const init of [{}, { headers: { authorization: "Bearer nope" } }]) {
+      const challenge = await fetch(mcpUrl(), { method: "POST", ...init });
+      expect(challenge.status).toBe(401);
+      expect(challenge.headers.get("www-authenticate")).toContain(`resource_metadata="https://a.home.test${WELL_KNOWN}${paths[1]}"`);
+    }
+  });
+
+  test("the MCP SDK's client takes the metadata, and asks the issuer for the MCP endpoint's address", async () => {
+    // Over the public address, which the fixture serves here.
+    const fetched: string[] = [];
+    const fetchFn = async (url: string | URL) => {
+      fetched.push(String(url));
+      return fetch(new URL(new URL(url).pathname, base));
+    };
+    const at = `https://a.home.test/boards/${board}/mcp`;
+    const meta = await discoverOAuthProtectedResourceMetadata(at, {}, fetchFn);
+    expect(fetched).toEqual([`https://a.home.test/.well-known/oauth-protected-resource/boards/${board}/mcp`]);
+    expect(String(await selectResourceURL(at, {} as OAuthClientProvider, meta))).toBe(at);
+  });
+
+  test("a token for the MCP endpoint's address is good there only, and one for the board's everywhere", async () => {
+    const at = `https://a.home.test/boards/${board}`;
+    const other = `https://a.home.test/boards/${(await newBoard()).board}`;
+    expect(await statuses("tok-mcp-only")).toEqual([200, 401, 401]);
+    expect(await partyline(wakeUrl("alice", "v=1&token=tok-mcp-only")).closedWith()).toMatchObject({ code: 4401 });
+    for (const [aud, expected] of [
+      [`${at}/mcp`, [200, 401, 401]],
+      [at, [200, 200, 426]],
+      [[`${at}/mcp`, at], [200, 200, 426]],
+      [`${other}/mcp`, [401, 401, 401]],
+      [other, [401, 401, 401]],
+      [`${at}/a2a`, [401, 401, 401]],
+      ["https://a.home.test/mcp", [401, 401, 401]],
+    ] as const) {
+      expect([aud, await statuses(jwt(LISTED, "alice", aud as string | string[]))]).toEqual([aud, [...expected]]);
+    }
+    // The agent and the tools are the same with it.
+    const alice = await client("tok-mcp-only");
+    expect((await alice.call("whoami", { board })).out).toMatchObject({ agent: "alice", board });
+    await alice.close();
   });
 
   test("the MCP route takes a body of 4 MiB, and refuses a larger one with 413", async () => {
@@ -113,12 +185,14 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
   test("a board has one resource and one home address, whatever hostname a request comes to", async () => {
     const b = (await newBoard()).board;
     const at = { "x-test-host": "other.example" };
-    const meta = await fetch(new URL(`/.well-known/oauth-protected-resource/boards/${b}`, base), { headers: at });
-    expect(await meta.json()).toMatchObject({ resource: `https://a.home.test/boards/${b}` });
+    for (const path of [`/boards/${b}`, `/boards/${b}/mcp`]) {
+      const meta = await fetch(new URL(`/.well-known/oauth-protected-resource${path}`, base), { headers: at });
+      expect(await meta.json()).toMatchObject({ resource: `https://a.home.test${path}` });
+    }
     const challenge = await fetch(mcpUrl(b), { method: "POST", headers: at });
     expect(challenge.status).toBe(401);
     expect(challenge.headers.get("www-authenticate")).toContain(
-      `resource_metadata="https://a.home.test/.well-known/oauth-protected-resource/boards/${b}"`,
+      `resource_metadata="https://a.home.test/.well-known/oauth-protected-resource/boards/${b}/mcp"`,
     );
     const listed = await fetch(new URL(`/boards/${b}/a2a`, base), {
       method: "POST",
@@ -139,8 +213,10 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
     for (let waited = 0; !wrangler.log().includes("`origin` option") && waited < 10_000; waited += 50) await Bun.sleep(50);
     expect(wrangler.log()).toContain("`origin` option");
     // A local one gets the resource it asked for.
-    const meta = await fetch(new URL(`/c/.well-known/oauth-protected-resource/boards/${b}`, base));
-    expect(await meta.json()).toMatchObject({ resource: `${base.origin}/boards/${b}` });
+    for (const path of [`/boards/${b}`, `/boards/${b}/mcp`]) {
+      const meta = await fetch(new URL(`/c/.well-known/oauth-protected-resource${path}`, base));
+      expect(await meta.json()).toMatchObject({ resource: `${base.origin}${path}` });
+    }
     const alice = await client("tok-alice", b, "/c");
     expect((await alice.call("inbox", { board: b })).error).toBe(false);
     await alice.close();
@@ -681,25 +757,6 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
   });
 
   test("a JWT is refused by the revocation list, and gets 503 on every route when the list fails or hangs", async () => {
-    const key = createPrivateKey({ key: JWT_KEY, format: "jwk" });
-    const part = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
-    const jwt = (iss: string, sub: string) => {
-      const iat = Math.floor(Date.now() / 1000);
-      const signed = `${part({ alg: "EdDSA" })}.${part({ iss, sub, aud: `https://a.home.test/boards/${board}`, iat, exp: iat + 300 })}`;
-      return `${signed}.${sign(null, Buffer.from(signed), key).toString("base64url")}`;
-    };
-    const statuses = async (token: string) => {
-      const authorization = `Bearer ${token}`;
-      const post = (path: string, method: string) =>
-        fetch(new URL(`/boards/${board}/${path}`, base), {
-          method: "POST",
-          headers: { authorization, "content-type": "application/json", accept: "application/json, text/event-stream", "a2a-version": "1.0" },
-          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: {} }),
-        });
-      const wake = fetch(new URL(`/boards/${board}/partyline/wake/alice?v=1`, base), { headers: { authorization } });
-      return (await Promise.all([post("mcp", "ping"), post("a2a", "ListTasks"), wake])).map((r) => r.status);
-    };
-    // 426: the wake route is asked without an upgrade, but the token is good.
     expect(await statuses(jwt(LISTED, "alice"))).toEqual([200, 200, 426]);
     expect(await statuses(jwt(LISTED, "bob"))).toEqual([401, 401, 401]);
     expect(await Promise.all([statuses(jwt(DOWN, "alice")), statuses(jwt(HANGS, "alice"))])).toEqual([
@@ -736,7 +793,8 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
     const { board: b } = await newBoard();
     const challenge = await fetch(new URL(`/boards/${b}/a2a`, base), { method: "POST", body: "{}" });
     expect(challenge.status).toBe(401);
-    expect(challenge.headers.get("www-authenticate")).toContain(`/.well-known/oauth-protected-resource/boards/${b}`);
+    // The board's own document: a token for the MCP endpoint would not do here.
+    expect(challenge.headers.get("www-authenticate")).toContain(`/.well-known/oauth-protected-resource/boards/${b}"`);
     // A token for another resource is refused there too.
     const elsewhere = await fetch(new URL(`/boards/${b}/a2a`, base), {
       method: "POST",
@@ -838,6 +896,38 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
     expect(await (await home.post(b, "mcp", "tok-alice", "ping")).text()).toBe("");
     await home.tokens("alice", "bob");
     expect(await statuses("tok-alice")).toEqual([200, 200, 101]);
+  });
+
+  test("on the MCP endpoint, a check that throws for the board's address does not hide a good token", async () => {
+    const home = live();
+    await home.tokens("unlisted");
+    const { board: b } = await home.create(P1);
+    const before = (await home.errors()).length;
+    const heard = async () => (await home.errors()).slice(before).filter((e) => e.during === "token check");
+    expect((await home.post(b, "mcp", "tok-unlisted", "ping")).status).toBe(200);
+    // Also when the check is made again, since the body came late.
+    const start = await home.reads();
+    const late = await home.postHalf(b, "mcp", "tok-unlisted", "ping");
+    expect((await late.finish(1_200)).status).toBe(200);
+    expect((await home.reads()) - start).toBe(2);
+    expect(await heard()).toEqual([]);
+    // The A2A endpoint asks about the board's address only.
+    expect((await home.post(b, "a2a", "tok-unlisted", "ListTasks")).status).toBe(503);
+    expect(await heard()).toEqual([{ during: "token check", message: "the resource is not listed" }]);
+    // A token that is good at neither address, with an error for one of them: no decision, reported once.
+    await home.tokens("bob");
+    expect((await home.post(b, "mcp", "tok-unlisted", "ping")).status).toBe(503);
+    expect((await heard()).length).toBe(2);
+    // An error for each: the first one counts.
+    await home.config("tokens", "!throw");
+    expect((await home.post(b, "mcp", "tok-unlisted", "ping")).status).toBe(503);
+    expect((await heard()).slice(2)).toEqual([{ during: "token check", message: "the resource is not listed" }]);
+    // A refusal for one address does not hide that the check failed for the other.
+    expect((await home.post(b, "mcp", "tok-foreign", "ping")).status).toBe(503);
+    expect((await heard()).length).toBe(4);
+    await home.tokens("alice", "bob");
+    expect((await home.post(b, "mcp", "tok-foreign", "ping")).status).toBe(401);
+    expect((await heard()).length).toBe(4);
   });
 
   const envelope = (b: string, message_id: string) => ({ v: 1, board: b, message_id, recipient: "bob", kind: "message", payload: {} });

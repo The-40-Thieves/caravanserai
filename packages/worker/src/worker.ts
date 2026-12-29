@@ -1,7 +1,9 @@
-// The Worker in front of the board objects. Each board is one OAuth
-// protected resource, `https://{host}/boards/{board}`: a token is bound to
-// one board (its audience), checked by workers-oauth-provider's
-// OAuthResourceServer before anything else runs. Under the resource:
+// The Worker in front of the board objects. Each board is an OAuth protected
+// resource, `https://{host}/boards/{board}`, and so is its MCP endpoint: a
+// token is bound to one board (its audience), checked by
+// workers-oauth-provider's OAuthResourceServer before anything else runs. A
+// token for the board's address is good at every endpoint under it, one for
+// the MCP endpoint's address only there. Under the board:
 //
 //   /boards/{board}/mcp                   the eleven tools (MCP, Streamable HTTP)
 //   /boards/{board}/partyline/wake/{agent} the agent's wake events (partyline v1)
@@ -45,7 +47,12 @@ const CHECK_MS = 1_000;
 /** The spec's agent_id grammar (section 2). `@board` and other board names never match. */
 const AGENT_ID = /^[A-Za-z0-9._:/+-][A-Za-z0-9._:@/+-]{0,255}$/;
 const BOARD_PATH = /^\/boards\/([0-9A-HJKMNP-TV-Z]{26})(\/.*)?$/;
-const METADATA_PATH = /^\/\.well-known\/oauth-protected-resource\/boards\/([0-9A-HJKMNP-TV-Z]{26})$/;
+/** The MCP endpoint, under a board's address. A protected resource of its own. */
+const MCP_PATH = "/mcp";
+const METADATA_PATH = /^\/\.well-known\/oauth-protected-resource\/boards\/([0-9A-HJKMNP-TV-Z]{26})(\/mcp)?$/;
+
+/** The board's address, for either resource of the board. A board id never ends in `/mcp`. */
+const boardAddress = (resource: string) => (resource.endsWith(MCP_PATH) ? resource.slice(0, -MCP_PATH.length) : resource);
 
 export interface BoardWorkerOptions<Env, Props> {
   /** The Durable Object namespace of the board objects. */
@@ -53,21 +60,39 @@ export interface BoardWorkerOptions<Env, Props> {
   /**
    * This deployment's public origin, `https://{host}`, or a function that
    * reads it from the environment. Required. `{origin}/boards/{board}` is a
-   * board's home locator (section 12.2) and the audience of its tokens
-   * (RFC 8707), whatever hostname a request comes to. A function that finds
+   * board's home locator (section 12.2) and an audience of its tokens
+   * (RFC 8707), whatever hostname a request comes to. The other audience is
+   * the address of the MCP endpoint, `{origin}/boards/{board}/mcp`, which a
+   * client that signs in with OAuth asks for. A function that finds
    * nothing set leaves only local requests served (localhost, 127.0.0.1 or
    * [::1]), at their own origin and with no home record signed.
    */
   origin: OriginOption<Env>;
-  /** Issuers of tokens for the boards, published in each board's resource metadata. */
+  /**
+   * Issuers of tokens for the boards, published in the metadata of each board
+   * and of its MCP endpoint. They must accept both addresses as resources:
+   * `{origin}/boards/{board}/mcp` for the MCP endpoint, and
+   * `{origin}/boards/{board}` for the A2A endpoint and the wake stream. A
+   * `validateToken` that throws for an address its issuer does not know gives
+   * a bad token on the MCP endpoint 503, not 401, so clients do not renew it.
+   */
   authorizationServers: (env: Env) => string[];
   /**
    * The token check (spec section 14): validates a bearer token for one
    * board's resource. See OAuthResourceServerOptions.validateToken. One
    * that throws lets nobody in: the request gets 503, and `onError` hears of
    * it. An `OAuthError` is a refusal of your own: it keeps its status and
-   * is not reported. It is asked again, before the call, when over a second
-   * has passed by the time the body of an MCP or A2A request has come.
+   * is not reported. Resolve null for a token of another resource, and give
+   * the token's own audience, not the resource you were asked about.
+   *
+   * On the MCP endpoint it is asked about the board's address first, and if
+   * the token is not good there, about `{address}/mcp`. When neither will
+   * do, a check that failed counts first, then an `OAuthError` with another
+   * status than 401 and 403, then one with these: only they refuse the token.
+   * Of two alike, the first counts.
+   *
+   * The whole check is made again, before the call, when over a second has
+   * passed by the time the body of an MCP or A2A request has come.
    */
   validateToken: (env: Env, request: Request) => OAuthResourceTokenValidator<Props>;
   /**
@@ -89,7 +114,8 @@ export interface BoardWorkerOptions<Env, Props> {
   /**
    * Called for failures the Worker handles on its own: a board RPC that
    * failed (the client gets a fixed message), a token check that failed
-   * (`during: "token check"`; the client gets 503 with no body), an
+   * (`during: "token check"`; the client gets 503 with no body; see
+   * `validateToken` for two errors in one check), an
    * `identify` that threw, or a `name` function that threw or returned a bad
    * name (the board gets the default name). Default: console.error.
    */
@@ -122,6 +148,12 @@ function unauthenticated(message: string): Response {
     { error: "unauthenticated", message },
     { status: 401, headers: { "WWW-Authenticate": 'Bearer error="invalid_token"' } },
   );
+}
+
+/** How little an error of `validateToken` says of the token: 0 for a refusal, 1 for an answer such as 429, 2 for a check that failed. */
+function undecided(error: unknown): number {
+  if (!(error instanceof OAuthError)) return 2;
+  return error.statusCode === 401 || error.statusCode === 403 ? 0 : 1;
 }
 
 /** A section 10 error object as an HTTP response. */
@@ -221,7 +253,7 @@ export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown
       if (!board) return new Response("Not Found", { status: 404 });
       let agent: string | undefined;
       try {
-        agent = identify(ctx.auth, ctx.props);
+        agent = identify({ ...ctx.auth, audience: boardAddress(ctx.auth.audience) }, ctx.props);
       } catch (e) {
         // A broken identify is the deployment's fault, not the token's:
         // report it, and answer with a server error rather than a 401 that
@@ -229,6 +261,7 @@ export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown
         report(e, { board, during: "identify" });
         return isUpgrade(request) ? closedSocket(1011, "server error") : new Response("identify failed", { status: 500 });
       }
+      // The resource this request was checked for: the board, or its MCP endpoint.
       const { audience } = ctx.auth;
       if (first !== undefined && agent !== first) {
         // Another agent's token by now: answered as any token that is refused.
@@ -237,7 +270,7 @@ export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown
       if (agent === undefined || !AGENT_ID.test(agent)) {
         return isUpgrade(request) ? closedSocket(CLOSE.unauthorized, "token refused") : unauthenticated("token refused");
       }
-      if (first === undefined && (rest === "/mcp" || rest === A2A_PATH)) {
+      if (first === undefined && (rest === MCP_PATH || rest === A2A_PATH)) {
         // A body comes as slowly as its sender likes, and the token may be
         // removed meanwhile. So it is read to its end before the call, and
         // after one that took long the whole check is made again.
@@ -248,7 +281,7 @@ export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown
       }
       const stub = options.boards(env).getByName(board);
 
-      if (rest === "/mcp") {
+      if (rest === MCP_PATH) {
         const host = boardTools(board, stub, (e) => report(e, { board, during: "board rpc" }));
         const mcp = createMcpHandler((mctx) => {
           const name = serverName(options.name, env, board, (e) => report(e, { board, during: "server name" }));
@@ -265,7 +298,7 @@ export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown
           clientId: ctx.auth.clientId ?? agent,
           scopes: ctx.auth.scope,
           ...(ctx.auth.expiresAt !== undefined && { expiresAt: ctx.auth.expiresAt }),
-          resource: new URL(audience),
+          resource: new URL(boardAddress(audience)),
           extra: { agent, board },
         };
         // The handler serves one exact route; the board is already chosen.
@@ -307,7 +340,7 @@ export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown
     },
   });
 
-  /** The resource server of one board: checks the request's token, then runs `behind`. */
+  /** The resource server of a board, or of its MCP endpoint: checks the request's token, then runs `behind`. */
   function resourceServer(
     resource: string,
     board: string,
@@ -323,15 +356,27 @@ export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown
       },
       ...(options.requiredScopes && { requiredScopes: options.requiredScopes }),
       handler: behind,
-      // The resource server answers 503 for an error out of the check and
-      // tells nobody. Both calls are in the `try`: either may throw.
-      validateToken: (env, request) => async (resource, token) => {
-        try {
-          return await validateToken(env, request)(resource, token);
-        } catch (e) {
-          if (!(e instanceof OAuthError)) report(e, { board, during: "token check" });
-          throw e;
+      // A token for the board's address is good at each of its endpoints, one
+      // for the MCP endpoint's address only there. The resource server knows
+      // one audience, so the one it wants takes the place of the one found.
+      validateToken: (env, request) => async (published, token) => {
+        let failed: { error: unknown } | undefined;
+        for (const address of new Set([boardAddress(published), published])) {
+          // Both calls are in the `try`: either may throw.
+          try {
+            const found = await validateToken(env, request)(address, token);
+            if (found && URL.parse(found.audience)?.href === address) return { ...found, audience: published };
+          } catch (error) {
+            // An issuer may know one of the two addresses only, and throw for
+            // the other: that must not refuse a token the next one takes. A
+            // check that could not decide is no refusal, so it counts first.
+            if (!failed || undecided(error) > undecided(failed.error)) failed = { error };
+          }
         }
+        if (failed === undefined) return null;
+        // The resource server answers 503 for an error and tells nobody.
+        if (!(failed.error instanceof OAuthError)) report(failed.error, { board, during: "token check" });
+        throw failed.error;
       },
     });
   }
@@ -340,7 +385,8 @@ export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown
     async fetch(request, env, ctx) {
       const url = new URL(request.url);
       const path = BOARD_PATH.exec(url.pathname);
-      const board = path?.[1] ?? METADATA_PATH.exec(url.pathname)?.[1];
+      const metadata = METADATA_PATH.exec(url.pathname);
+      const board = path?.[1] ?? metadata?.[1];
       if (!board || !ULID.test(board)) return new Response("Not Found", { status: 404 });
       // Before the board is asked anything: throws with no origin to serve at.
       const at = servedAt(env, url);
@@ -370,7 +416,8 @@ export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown
           url.searchParams.delete("token");
         }
       }
-      const server = resourceServer(`${at.origin}/boards/${board}`, board, env, handler(url, Date.now()));
+      const endpoint = (path ?? metadata)?.[2] === MCP_PATH ? MCP_PATH : "";
+      const server = resourceServer(`${at.origin}/boards/${board}${endpoint}`, board, env, handler(url, Date.now()));
       // The resource server answers only for the resource's own origin, so it
       // is asked at that origin whatever hostname the request came to.
       const incoming = new Request(new Request(`${at.origin}${url.pathname}${url.search}`, request), { headers });
