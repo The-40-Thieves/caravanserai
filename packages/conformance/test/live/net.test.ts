@@ -166,15 +166,26 @@ test("no GET leaves the process", async () => {
   expect(got).toEqual([]);
 });
 
+/** The answer to the request `body`. */
+const answerTo = (body: string) => JSON.stringify({ ...JSON.parse(ANSWER), id: JSON.parse(body).id });
+/** The IDs of the requests in `got`, whose bodies must otherwise all be `body`. */
+const idsOf = (got: string[], body: string): unknown[] =>
+  got.map((line) => {
+    const text = line.slice(line.indexOf("{"));
+    const { id } = JSON.parse(text);
+    expect(text.replace(JSON.stringify(id), JSON.stringify(JSON.parse(body).id))).toBe(body);
+    return id;
+  });
+
 test("a stream that ends before the answer is no failure, and the call is sent once more", async () => {
   let n = 0;
-  const { url, got } = await serve((req, res) => {
-    if (req.url === "/once" && ++n > 1) return void json(res, ANSWER);
+  const { url, got } = await serve((req, res, body) => {
+    if (req.url === "/once" && ++n > 1) return void json(res, answerTo(body));
     stream(res).end("id: 1\nretry: 3600000\ndata:\n\n");
   });
   const net = guard(url);
   expect(await (await net.fetch(new URL("/once", url), { method: "POST", body: ASK })).json()).toEqual(JSON.parse(ANSWER));
-  expect(got.splice(0)).toEqual([`POST /once ${ASK}`, `POST /once ${ASK}`]);
+  expect(idsOf(got.splice(0), ASK)).toEqual([7, expect.any(String)]);
   const e = await error(net.fetch(url, { method: "POST", body: ASK }));
   expect(e).toBeInstanceOf(NotChecked);
   expect(e).toMatchObject({ kind: "not_reached", message: "the event stream ended without the answer to the call, twice" });
@@ -198,11 +209,36 @@ test("the answer to another call fails the call, and so does one that is not JSO
   expect((await net.post(new URL("/unread", url), ASK, {})).text).toBe(NO_ID);
 });
 
-test("a request whose connection is lost is sent once more with the same bytes", async () => {
+test("a request whose connection is lost is sent once more", async () => {
   let n = 0;
-  const { url, got } = await serve((req, res) => (++n === 1 ? void req.socket.destroy() : void json(res, ANSWER)));
-  expect((await guard(url).fetch(url, { method: "POST", body: ASK })).status).toBe(200);
-  expect(got).toEqual([`POST /mcp ${ASK}`, `POST /mcp ${ASK}`]);
+  const { url, got } = await serve((req, res, body) => (++n % 2 === 1 ? void req.socket.destroy() : void json(res, answerTo(body))));
+  const net = guard(url);
+  expect(await (await net.fetch(url, { method: "POST", body: ASK })).json()).toEqual(JSON.parse(ANSWER));
+  // Text that would not come back from a parser as it is.
+  const raw = String.raw`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"arguments":{"n":-0,"m":1.0e2,"t":"\ud800","t":"x"}}}`;
+  expect(JSON.parse((await net.post(url, raw, {})).text)).toEqual(JSON.parse(ANSWER));
+  const ids = [...idsOf(got.slice(0, 2), ASK), ...idsOf(got.slice(2), raw)];
+  expect(ids).toEqual([7, expect.any(String), 7, expect.any(String)]);
+  expect(ids[1]).not.toBe(ids[3]);
+  // A message without an ID stays as it is.
+  const told = '{"jsonrpc":"2.0","method":"notifications/initialized"}';
+  await net.fetch(url, { method: "POST", body: told });
+  expect(got.slice(4)).toEqual([`POST /mcp ${told}`, `POST /mcp ${told}`]);
+});
+
+test("no request ID is used twice, as a server may refuse one that it knows", async () => {
+  const used = new Set<string>();
+  let n = 0;
+  const { url } = await serve((req, res, body) => {
+    const { id } = JSON.parse(body);
+    if (used.has(id)) return void res.writeHead(400).end("request ID already used");
+    used.add(id);
+    // First the stream ends early, and then the connection is lost.
+    if (++n === 1) return void stream(res).end();
+    if (n === 2) return void req.socket.destroy();
+    json(res, answerTo(body));
+  });
+  expect(await (await guard(url).fetch(url, { method: "POST", body: ASK })).json()).toEqual(JSON.parse(ANSWER));
 });
 
 test("three network errors in a row end the run, and an answer in between starts the count again", async () => {

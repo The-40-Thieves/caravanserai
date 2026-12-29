@@ -78,6 +78,19 @@ function messageWith(id: unknown, text: string, unread = false): string | undefi
   return found === undefined ? undefined : JSON.stringify(found);
 }
 
+/** `body` with `id` in place of the ID of its request, and no other byte changed. As it is when it has none. */
+function withId(body: string, id: string): string {
+  const { id: old } = JSON.parse(body) as { id?: unknown };
+  if (old === undefined) return body;
+  const member = `"id":${JSON.stringify(old)}`;
+  // An argument of the call may look the same.
+  for (let at = body.indexOf(member); at >= 0; at = body.indexOf(member, at + 1)) {
+    const text = `${body.slice(0, at)}"id":${JSON.stringify(id)}${body.slice(at + member.length)}`;
+    if ((JSON.parse(text) as { id?: unknown }).id === id) return text;
+  }
+  return body;
+}
+
 /** Splits an event stream into the `data` of its events. */
 class Events {
   #rest = "";
@@ -194,6 +207,7 @@ export class Net {
   #phase = new AbortController();
   #lost = 0;
   #total = 0;
+  #repeats = 0;
 
   /** `origins`: those of the addresses that the operator gave. */
   constructor(origins: Iterable<string>, limits: Partial<NetLimits> = {}) {
@@ -271,9 +285,10 @@ export class Net {
     this.signal.throwIfAborted();
   }
 
-  async #send(url: URL, ask: Ask): Promise<Reply> {
+  async #send(url: URL, given: Ask): Promise<Reply> {
     this.#check(url);
-    const { id, holdMs } = askOf(ask.body);
+    const { id, holdMs } = askOf(given.body);
+    const ask = { ...given };
     const ms = this.limits.callMs + holdMs;
     const own = new AbortController();
     const timer = setTimeout(() => own.abort(new NotChecked("not_reached", `no answer in ${ms / 1000} s`)), ms);
@@ -287,15 +302,22 @@ export class Net {
       for (let again = false; ; again = true) {
         const response = await this.#open(url, ask, own.signal);
         if (response.status >= 300 && response.status < 400) throw new Failed(`the server answered with a redirect (HTTP ${response.status}). The run follows none, as its tokens are for this address only`);
-        const answer = await this.#read(response, own.signal, response.ok ? id : undefined, ask.unread);
+        const sent = response.ok ? askOf(ask.body).id : undefined;
+        const answer = await this.#read(response, own.signal, sent, ask.unread);
         if (answer !== undefined) {
           this.#lost = 0;
+          // The caller knows the call by its first ID.
+          if (sent !== undefined && sent !== id) {
+            const message = JSON.parse(answer.text) as { id: unknown };
+            answer.text = JSON.stringify({ ...message, ...(message.id === sent && { id }) });
+          }
           const session = response.headers.get("mcp-session-id");
           return { status: response.status, ...answer, ...(session !== null && { session }) };
         }
         // MCP lets a server end the stream before the answer. This client opens no second stream to ask for it, so it repeats the call, as after a lost connection.
         this.#count();
         if (again) throw new NotChecked("not_reached", "the event stream ended without the answer to the call, twice");
+        this.#renew(ask);
       }
     } catch (e) {
       if (e === own.signal.reason && e instanceof NotChecked && !this.signal.aborted) this.#count();
@@ -308,11 +330,17 @@ export class Net {
     }
   }
 
+  /** Get `ask` ready to go out once more. MCP does not let a session use the ID of a request twice, so a server may refuse one that it knows. */
+  #renew(ask: Ask): void {
+    if (ask.body !== undefined) ask.body = withId(ask.body, `repeat-${++this.#repeats}`);
+  }
+
   /** The headers of the answer. A request that is lost before them is sent once more: a write with a used `message_id` gives its first receipt. */
-  async #open(url: URL, { method, headers, body }: Ask, signal: AbortSignal): Promise<Response> {
+  async #open(url: URL, ask: Ask, signal: AbortSignal): Promise<Response> {
     // Only Bun knows this one, and needs it: see `noProxyHere`. Its WebSocket goes to no proxy from the environment.
     const direct = isLoopback(url) && { proxy: false };
     for (let again = false; ; again = true) {
+      const { method, headers, body } = ask;
       try {
         return await raced(fetch(url, { method, redirect: "manual", signal, ...direct, ...(headers !== undefined && { headers }), ...(body !== undefined && { body }) }), signal);
       } catch (e) {
@@ -320,6 +348,7 @@ export class Net {
         this.#count();
         const { code, cause } = e as { code?: unknown; cause?: { code?: unknown } };
         if (again) throw new NotChecked("not_reached", `the server cannot be reached (${cause?.code ?? code ?? messageOf(e)})`);
+        this.#renew(ask);
       }
     }
   }
