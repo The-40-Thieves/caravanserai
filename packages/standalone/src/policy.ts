@@ -211,6 +211,7 @@ const COUNT_LIMITS = [
   "leaseMsMax",
   "cascadeBatch",
   "wakeConnections",
+  "heldCalls",
 ] as const;
 
 function positive(value: unknown, path: string, integer: boolean): number {

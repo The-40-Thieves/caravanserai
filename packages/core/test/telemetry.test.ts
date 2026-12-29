@@ -1,7 +1,7 @@
 // Metrics, the scrape endpoint and spans (THE-1935). The registry and the
 // endpoint run without wasm; the host checks need the release wasm build.
 
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,7 +11,7 @@ import { mcpHandler } from "../src/mcp";
 import { ERROR_CODES, Metrics, OTHER, Registry, TOOL_LABELS, writeOutcome } from "../src/metrics";
 import { isLoopback, metricsHandler, serveMetrics } from "../src/metrics-endpoint";
 import { SPAN_ATTR, toolOutcome, traceWrite } from "../src/telemetry";
-import { callTool, TOOL_NAMES } from "../src/tools";
+import { callTool, TOOL_NAMES, type ToolHost } from "../src/tools";
 
 const WASM = new URL("../../../target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm", import.meta.url);
 const present = existsSync(WASM);
@@ -240,6 +240,36 @@ const TOKENS: Record<string, string> = { "tok-alice-secret": "alice", "tok-bob-s
 const EDGES = new Set(
   [["alice", "bob", "message"], ...["card.create", "card.claim"].map((k) => ["alice", "@board", k])].map((e) => e.join("\u0000")),
 );
+
+test("the time a call was held for a delivery is no part of its latency", async () => {
+  let clock = 0;
+  const now = spyOn(performance, "now").mockImplementation(() => clock);
+  try {
+    const metrics = new Metrics();
+    const { tracer, spans } = recordingTracer();
+    const host = {
+      telemetry: { metrics, tracer },
+      async inbox(_board: string, _agent: string, _limit: unknown, wait: { waited?: (ms: number) => void } | undefined) {
+        clock += 20;
+        if (wait) {
+          clock += 40_000;
+          wait.waited!(40_000);
+        }
+        return { ok: { cursor: 0, items: [] } };
+      },
+    } as unknown as ToolHost;
+    const board = "01JABCDEFGHJKMNPQRSTVWXYZ0";
+    await callTool(host, "alice", "inbox", { board, wait_ms: 50_000 });
+    await callTool(host, "alice", "inbox", { board });
+    expect(metrics.metrics()).toContain('caravanserai_mcp_request_duration_seconds_sum{tool="inbox"} 0.04\n');
+    expect(spans.map((s) => [s.attributes[SPAN_ATTR.durationMs], s.attributes[SPAN_ATTR.heldMs]])).toEqual([
+      [20, 40_000],
+      [20, undefined],
+    ]);
+  } finally {
+    now.mockRestore();
+  }
+});
 
 describe.skipIf(!present)("host telemetry", () => {
   let dir: string;

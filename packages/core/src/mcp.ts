@@ -7,9 +7,10 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { type CallerHold, callerHold } from "./hold";
 import { MAX_BODY_BYTES, readBody, type TokenResult, tooLarge, type Verified, verified } from "./request";
 import { resourceMetadataUrl } from "./resource-metadata";
-import { callTool, envelopeBoard, onlyBoards, serverInstructions, TOOL_DEFINITIONS, type ToolHost } from "./tools";
+import { callTool, envelopeBoard, HostFailure, onlyBoards, serverInstructions, TOOL_DEFINITIONS, type ToolHost } from "./tools";
 
 export { MAX_BODY_BYTES, type TokenResult, type TokenStanding, type Verified } from "./request";
 
@@ -24,8 +25,9 @@ export type McpOptions = {
   host: ToolHost;
   /**
    * Called when `authenticate` throws ("token check", the request gets a
-   * 503) or the host fails a tool call ("call", the client gets an internal
-   * error with a fixed message). Default: console.error.
+   * 503, or an `inbox` call that waited an internal error) or the host fails
+   * a tool call ("call", the client gets an internal error with a fixed
+   * message). Default: console.error.
    */
   onError?: (error: unknown, during: "token check" | "call") => void;
   /**
@@ -65,12 +67,18 @@ export type McpOptions = {
        * what the check verified, or undefined to refuse; throw when the
        * check itself fails. A token accepted for some boards only acts on
        * those: a call naming another is refused with `wrong_board`.
+       * An `inbox` call that waited has its token checked once more before
+       * it gets its page, so the check must take the same token twice.
+       * `expiresAt` and `standing` in its answer end such a wait on time.
        * Standalone defaults: `authenticate` in
        * @caravanserai/standalone/tokens.
        */
       authenticate: (token: string) => TokenResult | Promise<TokenResult>;
     }
 );
+
+/** The token check that follows the wait of an `inbox` call failed: a host failure, reported as what it is. */
+class TokenCheckFailed extends HostFailure {}
 
 const DEFAULT_INFO = { name: "caravanserai", version: "1" } as const;
 
@@ -106,6 +114,8 @@ function unauthenticated(message: string, metadata?: string): Response {
  * `onError` gets every host failure; the client gets a fixed message, as the
  * failure's text can carry internals (paths, SQL). `board` is the one board
  * the server is for, if there is only one: its instructions then name it.
+ * `hold` makes what goes with an `inbox` call on the board it is given, if
+ * that call waits.
  */
 export function toolServer(
   host: ToolHost,
@@ -113,13 +123,16 @@ export function toolServer(
   info: { name: string; version: string } = DEFAULT_INFO,
   onError: (error: unknown) => void = (e) => console.error("MCP tool call failed", e),
   board?: string,
+  hold?: (board: string) => CallerHold,
 ): McpServer {
   const mcp = new McpServer(info, { capabilities: { tools: {} }, instructions: serverInstructions(agent, board) });
   const server = mcp.server;
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [...TOOL_DEFINITIONS] }));
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    const { name, arguments: args } = request.params;
+    const caller = name === "inbox" && typeof args?.board === "string" ? hold?.(args.board) : undefined;
     try {
-      const result = await callTool(host, agent, request.params.name, request.params.arguments);
+      const result = await callTool(host, agent, name, args, caller?.hold);
       // structuredContent for clients that read it; the same JSON as text for those that do not.
       return { ...result, content: [{ type: "text" as const, text: JSON.stringify(result.structuredContent) }] };
     } catch (e) {
@@ -127,6 +140,8 @@ export function toolServer(
       // internal error so a client retries rather than treating it as final.
       onError(e);
       throw new Error("the board is unavailable");
+    } finally {
+      caller?.end();
     }
   });
   return mcp;
@@ -233,9 +248,11 @@ export function mcpHandler(options: McpOptions): (req: Request) => Promise<Respo
       return Response.json({ error: "moved", message: `board ${moved[0]} has moved`, details: { home: moved[1] } }, { status: 409 });
     }
     if (token === undefined) return unauthenticated("a bearer token is required", metadata);
+    const check = async (): Promise<Verified | undefined> =>
+      verified(await (options.board === undefined ? options.authenticate(token) : options.authenticate(token, options.board)), board);
     let who: Verified | undefined;
     try {
-      who = verified(await (options.board === undefined ? options.authenticate(token) : options.authenticate(token, options.board)), board);
+      who = await check();
     } catch (e) {
       // A check that failed (an unreachable JWKS, say) says nothing about
       // the token: fail closed with 503, not a 401 that would send the
@@ -247,7 +264,10 @@ export function mcpHandler(options: McpOptions): (req: Request) => Promise<Respo
     if (who === undefined) return unauthenticated("token refused", metadata);
 
     const boards = board !== undefined ? [board] : who.boards;
-    const server = toolServer(boards ? onlyBoards(host, boards) : host, who.agent, info, (e) => report(e, "call"), boards?.length === 1 ? boards[0] : undefined);
+    const again = () => check().catch((e) => Promise.reject(new TokenCheckFailed("token check failed", { cause: e })));
+    const hold = (on: string) => callerHold(who, { board: on, again, left: req.signal });
+    const failed = (e: unknown) => (e instanceof TokenCheckFailed ? report(e.cause, "token check") : report(e, "call"));
+    const server = toolServer(boards ? onlyBoards(host, boards) : host, who.agent, info, failed, boards?.length === 1 ? boards[0] : undefined, hold);
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       // Answer with plain JSON: no call streams progress.

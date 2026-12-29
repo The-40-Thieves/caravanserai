@@ -35,6 +35,7 @@
 //   const wake = wakeHandler({ host, authenticate: check }); // @caravanserai/core/wake
 //   Bun.serve({
 //     maxRequestBodySize: 2 * MAX_BODY_BYTES,              // @caravanserai/core/mcp
+//     idleTimeout: 75,                                     // an `inbox` call may wait for 50 seconds
 //     development: false, // an error page would show source code to whoever caused it
 //     websocket: wake.websocket,
 //     async fetch(req, server) {

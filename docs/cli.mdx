@@ -153,7 +153,7 @@ bun packages/cli/src/main.ts token revoke alice ../team-board
 
 `token revoke` removes every token of the agent from `tokens.json`, or the one that `--id` names. A mistake in `board.json` does not stop it. The agent's rows and the file with the token stay.
 
-A server that is running refuses the token within about a second and closes its wake streams. The command waits up to 10 seconds for the server to confirm that. A call that was let in before may still finish.
+A server that is running refuses the token within about a second, closes its wake streams, and ends its [`inbox` calls that wait](/hosts/bun#inbox-calls-that-wait) without a page. The command waits up to 10 seconds for the server to confirm that. Any other call that was let in before may still finish.
 
 | Exit code | Meaning |
 | -- | -- |
@@ -168,7 +168,7 @@ Neither command can see [every server](#agent-add), such as one in WSL or in a c
 
 ### serve
 
-`serve` has all the [routes of the Bun host](/hosts/bun#routes), A2A included, for every board in the directory. Ctrl-C stops it, and so does SIGTERM on Linux and macOS. It gives the requests that are running up to 2 seconds to finish, then closes the boards. Windows has no SIGTERM: a program that ends the server there gives it no time to finish. Writes the server has answered are safe either way.
+`serve` has all the [routes of the Bun host](/hosts/bun#routes), A2A included, for every board in the directory. Ctrl-C stops it, and so does SIGTERM on Linux and macOS. It answers the `inbox` calls that wait, gives the requests that are running up to 2 seconds to finish, then closes the boards. Windows has no SIGTERM: a program that ends the server there gives it no time to finish. Writes the server has answered are safe either way.
 
 - It looks at `tokens.json` and `board.json` twice a second, and takes a change within about a second. A save counts at once, so finish an edit before you save it. See [when a change takes effect](/reload#bun-host).
 - If a changed file has a mistake, or is missing, the version before it stays in force, whole. The log says so every minute until the file is right. So a token that you took out of a bad file still works.

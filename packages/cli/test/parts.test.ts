@@ -3,7 +3,7 @@
 // changes is taken and confirmed, a set-up that fails half way, and a missing
 // board core.
 
-import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { afterEach, describe, expect, setDefaultTimeout, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { chmodSync, closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
@@ -1072,6 +1072,52 @@ describe.skipIf(!built)("a set-up", () => {
     await Promise.all([over, stopped]);
     expect(answer).toStartWith("HTTP/1.1 200");
     expect(answer).toContain('"seq":1');
+  });
+
+  test("holds an `inbox` call that waits until a delivery, and answers it at once when the server stops", async () => {
+    const dir = scratch();
+    await createSetup(dir, "https://a.example", readWasm());
+    const [alice, bob] = ["made-up-token-of-alice", "made-up-token-of-bob"];
+    writeFileSync(join(dir, "tokens.json"), JSON.stringify([{ agent: "alice", sha256: await hashToken(alice) }, { agent: "bob", sha256: await hashToken(bob) }]));
+    const listens = spyOn(Bun, "serve");
+    const server = await startServer({ ...loadSetup(dir), wasm: readWasm(), hostname: "127.0.0.1", port: 0, log: () => {} });
+    // Bun's own limit on a connection where nothing is sent is shorter than a wait may be.
+    const idle = listens.mock.calls.map(([o]) => (o as { idleTimeout?: number }).idleTimeout);
+    listens.mockRestore();
+    expect(idle).toEqual([75]);
+    const board = server.boards[0]!;
+    const call = async (token: string, name: string, args: object) => {
+      const response = await fetch(`${server.origin}/boards/${board}/mcp`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+      });
+      return { status: response.status, page: ((await response.json()) as { result: { structuredContent: { items: object[] } } }).result.structuredContent };
+    };
+
+    // The host has each call before the test goes on, however slow the machine is.
+    const asks = spyOn(BoardHost.prototype, "inbox");
+    const waiting = async (calls: number) => {
+      while (asks.mock.calls.length < calls) await Bun.sleep(5);
+      await Bun.sleep(200);
+    };
+    const first = call(bob, "inbox", { board, wait_ms: 50_000 });
+    await waiting(1);
+    const envelope = { v: 1, board, message_id: "m1", recipient: "bob", kind: "assign", payload: { task: "Count the pages." } };
+    await call(alice, "send", { envelope });
+    expect((await first).page.items).toHaveLength(1);
+
+    let answered = false;
+    const second = call(bob, "inbox", { board, wait_ms: 50_000, seen: 1 }).finally(() => (answered = true));
+    await waiting(2);
+    asks.mockRestore();
+    expect(answered).toBe(false);
+    const asked = performance.now();
+    const stopped = server.stop();
+    expect(await second).toMatchObject({ status: 200, page: { items: [{ envelope: { message_id: "m1" } }] } });
+    // Before the two seconds after which the server gives up on a request.
+    expect(performance.now() - asked).toBeLessThan(1_900);
+    await stopped;
   });
 
   test("answers a request whose Host header makes no URL with a fixed 400", async () => {

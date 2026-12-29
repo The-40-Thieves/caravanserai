@@ -12,6 +12,7 @@ The TypeScript side of the board core: the wasm loader, the board shell, the Bun
 | `@caravanserai/core/resource-metadata` | `resourceMetadataHandler`, the OAuth protected resource metadata (RFC 9728) of the boards' MCP endpoints on the Bun host, for tokens from an OAuth issuer. |
 | `@caravanserai/core/wake` | The partyline wake stream for the Bun host. |
 | `@caravanserai/core/hub` | The partyline v1 hub, shared by the Bun and Durable Object hosts. |
+| `@caravanserai/core/hold` | What a host needs to hold an `inbox` call that waits for a delivery. Workers-safe. |
 | `@caravanserai/core/metrics` | The metrics recorder and its Prometheus text exposition. Workers-safe. |
 | `@caravanserai/core/metrics-endpoint` | `serveMetrics`, the optional `/metrics` scrape endpoint for the Bun host. |
 | `@caravanserai/core/export-size` | The size of a board's export, for the check both hosts make before a move. |
@@ -48,6 +49,7 @@ const a2a = a2aHandler({ host, authenticate, locator });
 const mcp = mcpHandler({ host, authenticate });
 Bun.serve({
   maxRequestBodySize: 2 * MAX_BODY_BYTES, // from @caravanserai/core/mcp; Bun's default is 128 MiB
+  idleTimeout: 75, // an `inbox` call may wait for 50 seconds; Bun's default is 10
   development: false, // an error page would show source code to whoever caused it
   websocket: wake.websocket,
   async fetch(req, server) {
@@ -58,7 +60,7 @@ Bun.serve({
 });
 ```
 
-`wakeHandler`'s and `a2aHandler`'s `authenticate` are also given the board, so a deployment can check a token against that board's resource; so is `mcpHandler`'s when it has the `board` option, which makes it serve that board only. The check returns the agent id, or `{ agent, expiresAt?, boards?, standing? }`: a token with `boards` is refused on any other board, and an MCP call that names one gets `wrong_board`. With an OAuth issuer, give `mcpHandler` its own public address as `resource`: a 401 then names the document that `resourceMetadataHandler` serves for it ([Tokens from an OAuth issuer](../../docs/hosts/bun.mdx)). Pass `a2aHandler` the same `locator` as the `BoardHost`, so each Agent Card names the board's public endpoint.
+`wakeHandler`'s and `a2aHandler`'s `authenticate` are also given the board, so a deployment can check a token against that board's resource; so is `mcpHandler`'s when it has the `board` option, which makes it serve that board only. The check returns the agent id, or `{ agent, expiresAt?, boards?, standing? }`: a token with `boards` is refused on any other board, and an MCP call that names one gets `wrong_board`. `mcpHandler` asks its check once more for an `inbox` call that waited, before it gives the page, so the check must accept the same token twice. With an OAuth issuer, give `mcpHandler` its own public address as `resource`: a 401 then names the document that `resourceMetadataHandler` serves for it ([Tokens from an OAuth issuer](../../docs/hosts/bun.mdx)). Pass `a2aHandler` the same `locator` as the `BoardHost`, so each Agent Card names the board's public endpoint.
 
 `mcpHandler` answers 403 to a request whose `Origin` is not on `localhost`, `127.0.0.1` or `[::1]`, before it looks at anything else. A request without an `Origin` passes, and most agents send none. `allowedOriginHostnames` replaces these hostnames with a list of yours. An `Origin` of `null` or `file://` is always refused. The other handlers do not look at `Origin`.
 
@@ -137,7 +139,7 @@ The conventions follow Reliquary-TC's observability strip.
 | `caravanserai_wake_events_delivered_total` | counter | none |
 | `caravanserai_wake_sockets` | gauge | none |
 | `caravanserai_mcp_requests_total` | counter | `tool` (the eleven tools), `status` (ok, denied, error) |
-| `caravanserai_mcp_request_duration_seconds` | histogram | `tool`; Prometheus default buckets |
+| `caravanserai_mcp_request_duration_seconds` | histogram | `tool`; Prometheus default buckets. Without the time an `inbox` call was held for a delivery |
 
 `denied` is a refusal in the 401, 403 or 429 class; `error` is any other refusal or a host failure. A request refused before any tool runs (no token, a bad token, a moved board) is not a tool call.
 
@@ -154,7 +156,7 @@ serveMetrics({ metrics: host.metrics, bind: "127.0.0.1", port: 9464 });
 
 | Span | Kind | Attributes |
 | --- | --- | --- |
-| `caravanserai.<tool>` | SERVER | `caravanserai.tool`, `caravanserai.board`, `caravanserai.status`, `caravanserai.error_code`, `caravanserai.duration_ms` |
+| `caravanserai.<tool>` | SERVER | `caravanserai.tool`, `caravanserai.board`, `caravanserai.status`, `caravanserai.error_code`, `caravanserai.duration_ms`, and `caravanserai.held_ms` for an `inbox` call that was held, which `duration_ms` leaves out |
 | `caravanserai.board.<op>` | INTERNAL | `caravanserai.op`, `caravanserai.board`, `caravanserai.status` (the write outcome), `caravanserai.error_code`, `caravanserai.seq` |
 
 A failure sets the span status to ERROR with the error code as its only message: no exception event, no message text, no stack. `caravanserai.board` is set only for a well-formed board id. Tracing and counting never fail the call they observe.

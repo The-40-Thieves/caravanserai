@@ -35,7 +35,7 @@ export function isAgentId(value: unknown): value is string {
 export interface Verified {
   /** The agent id the token speaks for. */
   agent: string;
-  /** Absolute expiry, seconds since the Unix epoch. A wake stream closes then. */
+  /** Absolute expiry, seconds since the Unix epoch. A wake stream closes then, and on the Bun host an `inbox` call that waits ends without a page. */
   expiresAt?: number;
   /** The only boards the token was accepted for. Absent: every board. */
   boards?: readonly string[];
@@ -45,8 +45,8 @@ export interface Verified {
 
 /**
  * What a check says of a token after it accepted it, so that the Bun host
- * can close a wake stream whose token was revoked. It holds the token's
- * hash, never the token.
+ * can close a wake stream, and end the wait of an `inbox` call, whose token
+ * was revoked. It holds the token's hash, never the token.
  */
 export interface TokenStanding {
   /** What the check verifies for the token now, or undefined once it would refuse it or name another agent. */
@@ -372,7 +372,8 @@ function accept(row: Row, resource: string | undefined): Verified | undefined {
  * throws, takes more than 5 seconds, or gives anything but a well-formed
  * list, the check rejects, so the host answers 503 and lets nobody in. An
  * empty list is a good one, and refuses everyone. A wake stream of the Bun
- * host then lasts until the token's `expires_at`: for a list that changes
+ * host then lasts until the token's `expires_at`, and an `inbox` call that
+ * waits is refused only at the end of its wait: for a list that changes
  * while that host runs, see liveTokens.
  */
 export function staticTokens(entries: StaticToken[] | (() => StaticToken[] | Promise<StaticToken[]>)): TokenCheck {
@@ -409,8 +410,9 @@ export interface LiveTokens {
    * list throws, as in staticTokens, and changes nothing. Otherwise the new
    * list decides on every token from here on, and then, before this returns,
    * each open wake stream of the Bun host whose token it does not accept is
-   * closed with 4401. An empty list refuses everyone. A call whose token was
-   * accepted before may still finish.
+   * closed with 4401, and the wait of each `inbox` call with such a token
+   * ends: it gets no page. An empty list refuses everyone. Any other call
+   * whose token was accepted before may still finish.
    */
   replace(entries: StaticToken[]): void;
 }
@@ -589,9 +591,10 @@ export interface LiveRevocations {
    * Put another list in force, in place of the whole one before. A list with
    * a mistake throws and changes nothing. Otherwise the new list decides on
    * every JWT from here on, and then, before this returns, each open wake
-   * stream of the Bun host whose JWT it refuses is closed with 4401. A rule
-   * that is left out lets its tokens in again, if they have not expired. A
-   * call whose token was accepted before may still finish.
+   * stream of the Bun host whose JWT it refuses is closed with 4401, and the
+   * wait of each `inbox` call with such a JWT ends: it gets no page. A rule
+   * that is left out lets its tokens in again, if they have not expired. Any
+   * other call whose token was accepted before may still finish.
    */
   replace(entries: Revocation[]): void;
 }
@@ -668,8 +671,9 @@ export interface JwtTokensOptions {
    * at every check of a JWT that is otherwise good. If it throws, takes more
    * than 5 seconds, or gives anything but a well-formed list, the check
    * rejects, so the host answers 503 and lets nobody in. Only with
-   * liveRevocations are open wake streams closed; with a function they last
-   * until the token's `exp`. Leave the member out for no list: one that is
+   * liveRevocations are open wake streams closed, and waits of `inbox` calls
+   * ended, at once; with a function a stream lasts until the token's `exp`,
+   * and a wait is refused at its end. Leave the member out for no list: one that is
    * there but undefined throws, as it is likely a slip.
    */
   revocations?: Revocation[] | RevocationList | (() => Revocation[] | Promise<Revocation[]>);

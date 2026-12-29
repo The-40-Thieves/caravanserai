@@ -45,6 +45,8 @@ export interface InboxWait {
    * resolves to the refusal to give in place of the page, or to undefined.
    */
   check?: () => Promise<Json | undefined>;
+  /** Told for how long the host held the call: that is no time the host took to answer it. */
+  waited?: (ms: number) => void;
 }
 
 /** What the tools need from a host. BoardHost implements it. */
@@ -320,10 +322,10 @@ function pick(args: Json, names: string[]): Json {
  * transport knows of a caller that waits: the host gets it with each wait.
  */
 export function callTool(host: ToolHost, agent: string, name: string, rawArgs: unknown, hold?: Pick<InboxWait, "signal" | "check">): Promise<ToolResult> {
-  return traceTool(host.telemetry, name, rawArgs, () => runTool(host, agent, name, rawArgs, hold));
+  return traceTool(host.telemetry, name, rawArgs, (waited) => runTool(host, agent, name, rawArgs, waited, hold));
 }
 
-async function runTool(host: ToolHost, agent: string, name: string, rawArgs: unknown, hold?: Pick<InboxWait, "signal" | "check">): Promise<ToolResult> {
+async function runTool(host: ToolHost, agent: string, name: string, rawArgs: unknown, waited: (ms: number) => void, hold?: Pick<InboxWait, "signal" | "check">): Promise<ToolResult> {
   if (!(TOOL_NAMES as readonly string[]).includes(name)) return badRequest("name", `unknown tool ${name}`);
   const tool = name as ToolName;
   const args = (rawArgs ?? {}) as Json;
@@ -366,7 +368,7 @@ async function runTool(host: ToolHost, agent: string, name: string, rawArgs: unk
         return badRequest("wait_ms", `wait_ms must be an integer from 0 to ${MAX_WAIT_MS}`);
       }
       if (seen !== undefined && !(isInt(seen) && seen >= 0)) return badRequest("seen", "seen must be a non-negative integer");
-      const wait: InboxWait | undefined = ms ? { ...hold, ms, ...(seen !== undefined && { seen }) } : undefined;
+      const wait: InboxWait | undefined = ms ? { ...hold, ms, ...(seen !== undefined && { seen }), waited } : undefined;
       return plain(await host.inbox(board, agent, args.limit as number | undefined, wait));
     }
     case "ready":

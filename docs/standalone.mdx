@@ -140,7 +140,8 @@ The optional `limits` member overrides the defaults of the [threat model, sectio
     "cascades": { "perSecond": 100, "burst": 100 },
     "cascadeBatch": 10,
     "readsPerAgent": { "perSecond": 20, "burst": 50 },
-    "wakeConnections": 4
+    "wakeConnections": 4,
+    "heldCalls": 3
   }
 }
 ```
@@ -155,6 +156,7 @@ The optional `limits` member overrides the defaults of the [threat model, sectio
 - `leaseMsMax` caps `lease_ms` on claims and heartbeats. `null` keeps the spec's one hour.
 - Cascades drain `cascadeBatch` at a time at the `cascades` rate, so client writes interleave between batches. A write that queues cascades runs the first batch itself, and the board runs no second one before other clients get a turn.
 - `readsPerAgent` limits `inbox`, `ready`, `get_card`, `list_cards`, `whoami`, `ack` and the A2A card reads together, per agent. A `list_cards` call may pass over every card of the board, so lower this limit on a board with very many cards. `wakeConnections` limits open wake streams per agent; a stream over the limit closes with 1013.
+- `heldCalls` limits the [`inbox` calls that wait](/reference/tools#inbox) at once, per agent, on a host that holds them. It refuses nothing: one more ends the oldest early, with an ordinary page. These calls do not count as wake streams. A call that waited reads the inbox twice, and both count for `readsPerAgent`.
 
 A refusal is `rate_limited` with `retry_after_ms` and `limit`, the name of the limit that refused.
 
@@ -199,7 +201,7 @@ live.replace(loadConfig(readFileSync("board.json", "utf8")));
 
 - When a rate or a burst changes, an agent keeps what it has left, cut to the new burst, and gains more at the new rate. The same goes for `createsPerHour`.
 - While a rate limit is `null`, nothing is counted. Turned on again, the limit goes on with what each agent had left when it was turned off.
-- The other limits hold for each new call as it comes. A lease that is longer than a new `leaseMsMax` runs to its end, and a lower `wakeConnections` closes no open stream.
+- The other limits hold for each new call as it comes. A lease that is longer than a new `leaseMsMax` runs to its end, and a lower `wakeConnections` closes no open stream. A lower `heldCalls` counts from the agent's next `inbox` call that waits.
 - Cascades that wait for their turn follow a new `cascades` rate from the next call to the board, or when their old wait is over.
 
 **Options.** They are those of [`standalonePolicy`](#validation), without `admission` and `admit`: a new config could not change limits that are not in the config. Given one of these two, `livePolicy` throws a `ConfigError`. `warn` hears of subject `*` rows in the first config, and again when a new config brings one that the config before it did not have.
@@ -224,7 +226,7 @@ For solo use. The list holds SHA-256 hashes only, so the file is not a secret.
 | `agent` | The `agent_id` the token speaks for. |
 | `sha256` | SHA-256 of the token as 64 lowercase hex digits. |
 | `boards` | Optional. The only board IDs the token is valid for. |
-| `expires_at` | Optional. When the token stops being valid, in whole milliseconds since the Unix epoch, as `lease_expires_at` and the other times on the board. Not seconds, as a JWT's `exp`. From then on the token gets 401, and its wake streams close with 4401. |
+| `expires_at` | Optional. When the token stops being valid, in whole milliseconds since the Unix epoch, as `lease_expires_at` and the other times on the board. Not seconds, as a JWT's `exp`. From then on the token gets 401, and its wake streams close with 4401. On the Bun host, its [`inbox` calls that wait](/hosts/bun#inbox-calls-that-wait) end then too, without a page. |
 
 Compute a hash with `hashToken(token)` from the package, or on the command line:
 
@@ -257,7 +259,7 @@ Read the file with `loadTokens(text)` and pass the result to `staticTokens`, as 
 
 `staticTokens` compares a presented token's hash with every entry in constant time.
 
-In place of the list, `staticTokens` takes a function that gives it, for a list in a store. It is asked at every check, so keep it fast. The next request follows a new list. If the function throws, takes more than 5 seconds, or gives anything but a well-formed list, **every** token gets 503 until it works again. An empty list is a good one, and refuses everyone. The function form is for the [Durable Object host](/hosts/durable-object#change-tokens-and-the-policy-without-a-deploy). On the Bun host it works too, but a wake stream then lasts until its token's `expires_at`, so use `liveTokens` there.
+In place of the list, `staticTokens` takes a function that gives it, for a list in a store. It is asked at every check, so keep it fast. The next request follows a new list. If the function throws, takes more than 5 seconds, or gives anything but a well-formed list, **every** token gets 503 until it works again. An empty list is a good one, and refuses everyone. The function form is for the [Durable Object host](/hosts/durable-object#change-tokens-and-the-policy-without-a-deploy). On the Bun host it works too, but a wake stream then lasts until its token's `expires_at`, and an `inbox` call that waits is refused only at the end of its wait. So use `liveTokens` there.
 
 A token with `boards` is refused when the host cannot say which board a request is for. A [Bun host](/hosts/bun#tokens) MCP endpoint that serves every board is such a case; one that serves a single board, the Bun host's wake stream and the Durable Object host are not. A tool call that names a board the token is not valid for is refused with `wrong_board`.
 
@@ -359,7 +361,7 @@ const check = jwtTokens({ issuer, jwks, revocations: revoked.list });
 revoked.replace(readRevoked());
 ```
 
-`replace` takes a whole list. A list with a mistake throws, and the one before stays in force. Otherwise the new list is in force when `replace` returns, and every open wake stream whose JWT it refuses has been closed with 4401. The file must exist: start with `[]`.
+`replace` takes a whole list. A list with a mistake throws, and the one before stays in force. Otherwise the new list is in force when `replace` returns, and every open wake stream whose JWT it refuses has been closed with 4401. An [`inbox` call that waits](/hosts/bun#inbox-calls-that-wait) with such a JWT ends without a page. The file must exist: start with `[]`.
 
 `revocations` can also be a function that gives the list. It is asked at every check of a JWT that is otherwise good, so keep it fast. The next call follows a new list. An open wake stream lasts until its token's `exp` on the Bun host, and at most [`wakeStreamMs`](/hosts/durable-object#options), 10 minutes by default, on the Durable Object host. If the function throws, takes more than 5 seconds, or gives anything but a well-formed list, **every** JWT gets 503 until it works again. See [the Durable Object host](/hosts/durable-object#tokens) for an example.
 
@@ -395,7 +397,7 @@ const either: TokenCheck = async (token, resource) => (await statics(token, reso
 
 Pass `resource` on, or the inner checks cannot tell which board the token is for. `either` goes wherever a check goes: `authenticate(either, resourceUrl(board))`, or `resourceValidator(either)`.
 
-`standing` is how the Bun host learns that a token was revoked. `liveTokens` sets it, and so does `jwtTokens` with a [revocation list](#revoke-a-jwt), unless that list is a function. `standing.current()` gives what the check says of the token now, or `undefined`, and `standing.onChange(listener)` tells of each change. It knows the token by its hash, so the host keeps no token to check an open stream again. A check of your own can set it too, to have its wake streams closed with 4401. Give it the same `expiresAt` as the answer it goes with, if there is one. A check that wraps `liveTokens` can answer with an earlier `expiresAt` of its own: the stream then ends at that time, whatever a new list says. A check that does not set it works as before.
+`standing` is how the Bun host learns that a token was revoked. `liveTokens` sets it, and so does `jwtTokens` with a [revocation list](#revoke-a-jwt), unless that list is a function. `standing.current()` gives what the check says of the token now, or `undefined`, and `standing.onChange(listener)` tells of each change. It knows the token by its hash, so the host keeps no token to check an open stream again. A check of your own can set it too, to have its wake streams closed with 4401 and its [`inbox` calls that wait](/hosts/bun#inbox-calls-that-wait) ended at once, without a page. Give it the same `expiresAt` as the answer it goes with, if there is one. A check that wraps `liveTokens` can answer with an earlier `expiresAt` of its own: the stream or the wait then ends at that time, whatever a new list says. A check that does not set it works as before.
 
 A check may also answer with the agent ID alone, as a string. The host then takes the token to have no expiry, no board restriction and no standing. On the Bun host its wake streams stay open after the token expires or is revoked. On the Durable Object host they end within [`wakeStreamMs`](/hosts/durable-object#options), 10 minutes by default. An endpoint that serves every board accepts the token for all of them. The standalone policy cannot tell whether a check it did not build is board-restricted, so it warns about subject `*` rows.
 

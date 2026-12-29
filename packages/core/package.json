@@ -13,6 +13,7 @@
     "./bun": "./src/bun.ts",
     "./export-size": "./src/export-size.ts",
     "./federation-endpoint": "./src/federation-endpoint.ts",
+    "./hold": "./src/hold.ts",
     "./home": "./src/home.ts",
     "./host": "./src/host.ts",
     "./hub": "./src/hub.ts",

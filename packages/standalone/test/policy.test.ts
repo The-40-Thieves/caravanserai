@@ -402,8 +402,8 @@ describe("standalonePolicy", () => {
 
   test("applies the threat model's limits, hosted ones for a hosted board, and the config's on top", () => {
     expect(standalonePolicy({ edges: [] }, { hosted: true }).admission?.limits.leaseMsMax).toBe(1_800_000);
-    const p = standalonePolicy({ edges: [], limits: { leaseMsMax: 60_000, wakeConnections: null } }, { hosted: true, now: () => 0 });
-    expect(p.admission?.limits).toEqual({ ...DEFAULT_LIMITS, leaseMsMax: 60_000, wakeConnections: null });
+    const p = standalonePolicy({ edges: [], limits: { leaseMsMax: 60_000, wakeConnections: null, heldCalls: 1 } }, { hosted: true, now: () => 0 });
+    expect(p.admission?.limits).toEqual({ ...DEFAULT_LIMITS, leaseMsMax: 60_000, wakeConnections: null, heldCalls: 1 });
     expect(p.admit(request({ kind: "card.claim", card: "T1", lease_ms: 60_001 }))).toEqual({ retry_after_ms: 60_000, limit: "lease_ms" });
     expect(p.admit(request({ kind: "card.claim", card: "T1", lease_ms: 60_000 }))).toBeUndefined();
     expect(standalonePolicy({ edges: [] }, { admission: false }).admission).toBeUndefined();

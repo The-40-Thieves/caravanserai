@@ -187,6 +187,8 @@ export async function startServer(options: ServerOptions): Promise<Running> {
         hostname,
         port: options.port,
         maxRequestBodySize: 2 * MAX_BODY_BYTES,
+        // An `inbox` call that waits sends nothing for up to 50 seconds. Bun's default is 10.
+        idleTimeout: 75,
         // An error page would show source code to whoever caused it.
         development: false,
         websocket: wake.websocket,
@@ -261,6 +263,8 @@ export async function startServer(options: ServerOptions): Promise<Running> {
         // that is closed refuses them. Closing it then closes the wake
         // streams, and the last answers get out.
         const drained = server.stop();
+        // An `inbox` call that waits is answered now.
+        host.endHolds();
         const late = Bun.sleep(DRAIN_MS);
         let over = false;
         void late.then(() => (over = true));

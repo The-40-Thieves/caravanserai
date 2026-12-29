@@ -231,6 +231,20 @@ describe.skipIf(!built)("the bridge to a real board", () => {
     expect(inbox.structuredContent).toMatchObject({ items: [{ envelope: { sender: "alice", payload: { task: "Zähle die Seiten. 数える" } } }] });
   });
 
+  test("answers a call that waits with the delivery, and the calls after it meanwhile", async () => {
+    const { url, board, assign } = await realBoard();
+    const [bob, { client }] = [start(url, { env: { BOARD_TOKEN: BOB } }), await connect(url, TOKEN)];
+    await bob.send(initialize(0));
+    expect(await bob.next()).toMatchObject({ id: 0 });
+    await bob.send(request(1, "tools/call", { name: "inbox", arguments: { board, wait_ms: 50_000 } }));
+    // Half a second is enough for an answer that does not wait.
+    await Bun.sleep(500);
+    await bob.send(request(2));
+    expect(await bob.next()).toMatchObject({ id: 2 });
+    await client.callTool({ name: "send", arguments: assign("m1", "bob", "Count the pages.") });
+    expect(await bob.next()).toMatchObject({ id: 1, result: { structuredContent: { items: [{ envelope: { message_id: "m1" } }] } } });
+  });
+
   test("says what to do when the board stops taking its token, and goes on when the token file has a new one", async () => {
     const { url, rotate } = await realBoard();
     const file = tokenFile(TOKEN);
