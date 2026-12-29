@@ -7,9 +7,9 @@
 //! * [`check_frame`] runs checks 1, 3, 4 and 5, the first half of 7
 //!   (`board` equals the forwarded envelope's board) and 9. They need only
 //!   the frame bytes, the receiver's own key and its clock.
-//! * The transport runs check 2 (`from` is the connection's endpoint ID),
-//!   check 6 with a [`Seen`] table, and check 8 with [`verify_reply`] once it
-//!   has matched `re` to a request it is waiting on.
+//! * [`check_received`] runs those and check 2 (`from` is the connection's
+//!   endpoint ID). The transport then runs check 6 with a [`Seen`] table, and
+//!   check 8 on a reply with [`check_reply`].
 //! * The second half of check 7 (the receiver is or was the board's home)
 //!   is the host's: it knows which boards it holds.
 //!
@@ -536,6 +536,23 @@ pub fn check_time(id: &str, now: i64) -> std::result::Result<(), Dropped> {
     Ok(())
 }
 
+/// [`check_frame`], then check 2: `connection`, the endpoint ID of the
+/// connection the frame came over, is the machine that signed it. The
+/// receiver still has to run check 6 ([`Seen`]) and, on a reply, check 8
+/// ([`check_reply`]).
+pub fn check_received(
+    bytes: &[u8],
+    me: &str,
+    connection: &str,
+    now: i64,
+) -> std::result::Result<Frame, Dropped> {
+    let frame = check_frame(bytes, me, now)?;
+    if frame.from != connection {
+        return Err(Dropped::new(2, "from is not the connection's endpoint"));
+    }
+    Ok(frame)
+}
+
 /// The most ids [`Seen`] keeps for one peer (threat model section 6): 200
 /// frames per second for all of [`SEEN_MS`], a burst of 200, and 200 frames
 /// that were still being read when the window began. A peer within its frame
@@ -872,8 +889,42 @@ fn has_card_members(v: &Value, required: &[&str], optional: &[&str]) -> bool {
         })
 }
 
-/// The rest of check 8, for a `result` or `answer` the transport has already
-/// matched to a request it sent to `frame.from`. `asked` is the query's
+/// A `forward` or `query` that this machine sent, and whose reply it still
+/// waits for (check 8).
+#[derive(Debug, Clone, Copy)]
+pub struct Request<'a> {
+    pub kind: FrameType,
+    /// The machine it was sent to.
+    pub to: &'a str,
+    pub board: &'a str,
+    pub id: &'a str,
+    /// The tool a query is for, if this version has it.
+    pub tool: Option<QueryTool>,
+}
+
+/// Check 8: `frame` is the reply to `request`, and what it holds passes
+/// [`verify_reply`].
+pub fn check_reply(
+    frame: &Frame,
+    request: &Request<'_>,
+    board_key: &str,
+) -> std::result::Result<(), Dropped> {
+    let answers = matches!(
+        (request.kind, frame.kind),
+        (FrameType::Forward, FrameType::Result) | (FrameType::Query, FrameType::Answer)
+    );
+    if !answers
+        || frame.from != request.to
+        || frame.re() != Some(request.id)
+        || frame.board != request.board
+    {
+        return Err(Dropped::new(8, "not the reply to this request"));
+    }
+    verify_reply(frame, board_key, request.tool)
+}
+
+/// The rest of check 8, for a `result` or `answer` that [`check_reply`] has
+/// matched to a request this machine sent to `frame.from`. `asked` is the query's
 /// tool, `None` for a forward. A receipt must verify against the board key,
 /// and so must a home record answered to a `home` query. Any other answer
 /// must be what the tool asked returns. An error reply needs no signature.
