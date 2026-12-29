@@ -4,7 +4,7 @@
 // may be older than the run.
 
 import { canonicalize, type Value } from "@caravanserai/jcs";
-import { H, RECEIPT_DOMAIN, usableKey, verifySig } from "../verify";
+import { H, RECEIPT_DOMAIN, verifierOf } from "../verify";
 
 /** A receipt, and the hash of its envelope as the run knows that: what was sent for it, or what came with it. */
 export interface Row {
@@ -33,7 +33,8 @@ const ZERO = `sha256:${"0".repeat(64)}`;
  */
 export async function verifySegment(rows: readonly Row[], key: string, board: string, signal?: AbortSignal): Promise<Segment> {
   const fail = (check: number, message: string): Segment => ({ ok: false, check, message });
-  if (!usableKey(key)) return fail(1, "the trusted key is not a usable key_id");
+  const verify = await verifierOf(key);
+  if (!verify) return fail(1, "the trusted key is not a usable key_id");
 
   const receipts = rows.map((row) => row.receipt as Record<string, Value>);
   for (const r of receipts) if (r.key !== key) return fail(1, `seq ${r.seq}: key is not the board key`);
@@ -66,7 +67,7 @@ export async function verifySegment(rows: readonly Row[], key: string, board: st
   }
   for (const seq of seqs) {
     signal?.throwIfAborted();
-    if (!(await verifySig(key, RECEIPT_DOMAIN + canonicalize(bodies.get(seq)!), bySeq.get(seq)!.sig))) return fail(6, `seq ${seq}: sig`);
+    if (!(await verify(RECEIPT_DOMAIN + canonicalize(bodies.get(seq)!), bySeq.get(seq)!.sig))) return fail(6, `seq ${seq}: sig`);
   }
   for (const { receipt, envelope } of rows) {
     const { seq, envelope: hash } = receipt as Record<string, Value>;

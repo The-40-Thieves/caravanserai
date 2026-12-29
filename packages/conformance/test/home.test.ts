@@ -3,7 +3,7 @@
 // No host needed: a fork cannot be made through a host, since a moved board
 // refuses a second move.
 
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { canonicalize } from "@caravanserai/jcs";
 import { chooseHome, verifyHomeRecord } from "../src/verify";
 
@@ -69,4 +69,16 @@ test("two valid records with the same since and different homes are a fork: neit
   expect(await chooseHome([await record(k, A, 1), b, a], k.key)).toEqual({ ok: false, reason: "fork" });
   // A newer record past the fork settles it.
   expect(await chooseHome([a, b, await record(k, A, 50)], k.key)).toMatchObject({ ok: true, home: A, since: 50 });
+});
+
+test("choosing among many records prepares the key once", async () => {
+  const k = await keypair();
+  const records = await Promise.all([1, 2, 3].map((since) => record(k, A, since)));
+  const prepared = spyOn(crypto.subtle, "importKey");
+  try {
+    expect(await chooseHome(records, k.key)).toMatchObject({ ok: true, since: 3 });
+    expect(prepared).toHaveBeenCalledTimes(1);
+  } finally {
+    prepared.mockRestore();
+  }
 });

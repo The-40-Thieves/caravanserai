@@ -179,6 +179,11 @@ export type HomeVerdict = { ok: true } | { ok: false; message: string };
  * against the board id when one is given: its members, then `sig` (strict).
  */
 export async function verifyHomeRecord(record: string, key: string, board?: string): Promise<HomeVerdict> {
+  return checkHomeRecord(record, key, await verifierOf(key), board);
+}
+
+/** `verifyHomeRecord` with the verifier of `key`, undefined for a key that is not usable. */
+async function checkHomeRecord(record: string, key: string, verify: Verifier | undefined, board?: string): Promise<HomeVerdict> {
   const fail = (message: string): HomeVerdict => ({ ok: false, message });
   let r: Record<string, Value>;
   try {
@@ -194,7 +199,6 @@ export async function verifyHomeRecord(record: string, key: string, board?: stri
   if (!isHomeOf(r.home, r.board)) return fail("home");
   if (!Number.isSafeInteger(r.since) || (r.since as number) < 1) return fail("since");
   if (!Number.isSafeInteger(r.issued_at) || (r.issued_at as number) < 0) return fail("issued_at");
-  const verify = await verifierOf(key);
   if (!verify) return fail("trusted key");
   const { sig, ...body } = r;
   if (!(await verify(HOME_DOMAIN + canonicalize(body), sig))) return fail("sig");
@@ -209,10 +213,11 @@ export type HomeChoice = { ok: true; record: string; home: string; since: number
  * different homes are a fork, and neither is chosen.
  */
 export async function chooseHome(records: string[], key: string, board?: string): Promise<HomeChoice> {
+  const verify = await verifierOf(key);
   let best: { record: string; home: string; since: number } | undefined;
   let fork = false;
   for (const record of records) {
-    if (!(await verifyHomeRecord(record, key, board)).ok) continue;
+    if (!(await checkHomeRecord(record, key, verify, board)).ok) continue;
     const r = parsePlain(record) as { home: string; since: number };
     if (!best || r.since > best.since) {
       best = { record, home: r.home, since: r.since };
