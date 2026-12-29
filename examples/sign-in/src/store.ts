@@ -22,17 +22,21 @@ export const storeOf = (kv: KVNamespace): KVNamespace =>
 /** KV takes one write per second for each key. How long to wait before each new try, in milliseconds. */
 const PAUSES = [1000, 2000];
 
+/** The code was used, or the sign-in ended, while a token was made from it. The same request again can only be refused. */
+export class SignInOver extends Error {}
+
 /**
  * The store for one request for a token. The library marks the app's code as
  * used in the grant, and only then writes the token. Were KV to fail in
  * between, the code would be gone and the app would have nothing. So the grant
  * waits here until the token is written: after a failure the app can try again
- * with what it has. A token whose grant then fails was never told to anyone.
+ * with what it has. The token is taken out again, as nobody was told of it.
  *
  * An app that is quick to use its code has its grant written twice in a second,
  * so KV may refuse the second write, and it is tried again after a pause. Before
  * each try the grant must still be as this request read it. Otherwise the code
- * was used or the sign-in ended meanwhile, and writing would undo that.
+ * was used or the sign-in ended meanwhile, and writing would undo that. Only an
+ * app that renews may try again then: its older refresh token still counts.
  */
 export function tokenStoreOf(kv: KVNamespace): { store: KVNamespace; finish: () => Promise<void> } {
   /** Each grant as it is in the store, as far as this request knows. */
@@ -42,7 +46,12 @@ export function tokenStoreOf(kv: KVNamespace): { store: KVNamespace; finish: () 
 
   async function write(key: string, value: string, options?: KVNamespacePutOptions): Promise<void> {
     for (let tries = 0; ; tries++) {
-      if ((await read(key)) !== known.get(key)) throw new Error("the grant changed while a token was made from it");
+      const before = known.get(key);
+      const now = await read(key);
+      if (now !== before) {
+        const withCode = before !== undefined && (JSON.parse(before) as { authCodeWrappedKey?: string } | null)?.authCodeWrappedKey !== undefined;
+        throw new (now === "null" || withCode ? SignInOver : Error)("the grant changed while a token was made from it");
+      }
       try {
         await kv.put(key, value, options);
         return void known.set(key, value);
@@ -72,7 +81,14 @@ export function tokenStoreOf(kv: KVNamespace): { store: KVNamespace; finish: () 
         return async (key: string, value: string, options?: KVNamespacePutOptions) => {
           if (key.startsWith("grant:")) return void waiting.set(key, { value, ...(options && { options }) });
           await target.put(key, value, options);
-          if (key.startsWith("token:")) await finish();
+          if (!key.startsWith("token:")) return;
+          try {
+            await finish();
+          } catch (error) {
+            // If this fails too, the token ends within the hour by itself.
+            await target.delete(key).catch(() => {});
+            throw error;
+          }
         };
       }
       const member = Reflect.get(target, name) as unknown;

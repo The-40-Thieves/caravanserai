@@ -18,7 +18,7 @@ import { counts, parseBoards, parseEdges, parseOrigin, parsePeople, type SignIn 
 import { accountNumber, authorizeUrl, type GitHubApp, newVerifier } from "./github";
 import { fits, networkOf } from "./limits";
 import { agentPage, consentPage, notListedPage, problemPage, refusedPage } from "./pages";
-import { storeOf, tokenStoreOf } from "./store";
+import { SignInOver, storeOf, tokenStoreOf } from "./store";
 
 export interface Env {
   BOARD: DurableObjectNamespace<BoardRpc & Rpc.DurableObjectBranded>;
@@ -208,6 +208,8 @@ export default {
         if (answer.ok) await finish();
         return answer;
       } catch (error) {
+        // An app that tried again with a code that was used would end the sign-in made with it.
+        if (error instanceof SignInOver) return Response.json({ error: "invalid_grant" }, { status: 400, headers: { "cache-control": "no-store" } });
         // The store failed, say. That is no refusal: the app keeps its sign-in and tries again.
         console.error("authorization server failed", error);
         return Response.json({ error: "temporarily_unavailable" }, { status: 503, headers: { "retry-after": "60", "cache-control": "no-store" } });

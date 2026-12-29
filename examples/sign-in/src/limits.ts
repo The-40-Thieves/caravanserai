@@ -14,7 +14,9 @@ export const fits = (metadata: unknown) => new TextEncoder().encode(JSON.stringi
  */
 export function networkOf(address: string): string {
   if (!address.includes(":")) return address;
-  const hex = address.replace(/(\d+)\.(\d+)\.(\d+)\.(\d+)$/, (_, a, b, c, d) => `${(a * 256 + +b).toString(16)}:${(c * 256 + +d).toString(16)}`);
+  const end = address.lastIndexOf(":") + 1;
+  const [a = 0, b = 0, c = 0, d] = address.slice(end).split(".").map(Number);
+  const hex = d === undefined ? address : `${address.slice(0, end)}${(a * 256 + b).toString(16)}:${(c * 256 + d).toString(16)}`;
   const [head = "", tail] = hex.split("::");
   const groups = head.split(":").filter(Boolean);
   if (tail !== undefined) {

@@ -53,14 +53,32 @@ const store = (kv: KVNamespace, write: (method: "put" | "delete", key: string, g
 /** When each key was written last. */
 const written = new Map<string, number>();
 
+/** Requests that wait before they write their token, by the name the test gave them, and the names that may go on. */
+const waiting = new Map<string, number>();
+const released = new Set<string>();
+
 export { Board };
 export default {
   async fetch(request, env, ctx) {
+    // How many requests wait under a name, and, with a POST, let them go on.
+    const name = /^\/x-test-waiting\/(.+)$/.exec(new URL(request.url).pathname)?.[1];
+    if (name !== undefined) {
+      if (request.method === "POST") released.add(name);
+      return Response.json(waiting.get(name) ?? 0);
+    }
     // The account's writes for the day are used up: all of them, or from the kind of key on that the header names.
     const from = request.headers.get("x-test-store-full");
     if (from !== null) {
-      const full = store(env.OAUTH_KV, (method, key, go) => (method === "put" && key.startsWith(from) ? Promise.reject(new Error("KV put() limit exceeded for the day.")) : go()));
-      return example.fetch(request, { ...env, OAUTH_KV: full }, ctx);
+      const tokens = new Set<string>();
+      const full = store(env.OAUTH_KV, (method, key, go) => {
+        if (method === "put" && key.startsWith(from)) return Promise.reject(new Error("KV put() limit exceeded for the day."));
+        if (key.startsWith("token:")) tokens[method === "put" ? "add" : "delete"](key);
+        return go();
+      });
+      const answer = await example.fetch(request, { ...env, OAUTH_KV: full }, ctx);
+      const said = new Response(answer.body, answer);
+      said.headers.set("x-test-tokens-left", String(tokens.size));
+      return said;
     }
     // Say what the request changed in the store.
     if (request.headers.has("x-test-store-changes")) {
@@ -71,10 +89,13 @@ export default {
       return answer;
     }
     // KV takes one write per second for each key. The local one does not mind.
-    const slow = request.headers.has("x-test-slow-token");
+    const wait = request.headers.get("x-test-wait");
     const busy = store(env.OAUTH_KV, async (method, key, go) => {
-      // Time for something else to happen between the reading of a grant and its writing.
-      if (slow && method === "put" && key.startsWith("token:")) await new Promise((resolve) => setTimeout(resolve, 600));
+      // Something else happens between the reading of a grant and its writing. One request cannot wake another in workerd, so it looks.
+      if (wait && method === "put" && key.startsWith("token:")) {
+        waiting.set(wait, (waiting.get(wait) ?? 0) + 1);
+        for (const end = Date.now() + 20_000; !released.has(wait) && Date.now() < end; ) await new Promise((resolve) => setTimeout(resolve, 10));
+      }
       if (method === "put") {
         if (Date.now() - (written.get(key) ?? 0) < 1000) throw new Error("KV PUT failed: 429 Too Many Requests");
         written.set(key, Date.now());

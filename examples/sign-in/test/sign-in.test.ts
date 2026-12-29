@@ -452,6 +452,8 @@ describe.skipIf(!present)("the sign-in example in workerd", () => {
     for (const from of ["", "token:", "grant:"]) {
       const answer = await refresh(signedIn, { "x-test-store-full": from });
       expect([answer.status, answer.headers.get("retry-after"), await answer.json()]).toEqual([503, "60", { error: "temporarily_unavailable" }]);
+      // Nor does it leave a token that nobody was told of.
+      expect(answer.headers.get("x-test-tokens-left")).toBe("0");
     }
     expect(await whoami(signedIn.access_token)).toEqual([200, "alice"]);
     expect((await refresh(signedIn)).status).toBe(200);
@@ -473,32 +475,47 @@ describe.skipIf(!present)("the sign-in example in workerd", () => {
     expect(await whoami(access_token)).toEqual([401]);
   });
 
+  /** Send requests for a token that all have read the grant and wait before they write, do `meanwhile`, and let them go on. */
+  async function together(name: string, requests: ((headers: Record<string, string>) => Promise<Response>)[], meanwhile?: () => Promise<void>): Promise<Response[]> {
+    const answers = Promise.all(requests.map((request) => request({ "x-test-wait": name })));
+    const at = `${origin}/x-test-waiting/${name}`;
+    for (const end = Date.now() + 15_000; (await (await fetch(at)).json()) !== requests.length; await Bun.sleep(10)) {
+      if (Date.now() > end) throw new Error("the requests never came to their first write");
+    }
+    await meanwhile?.();
+    await fetch(at, { method: "POST" });
+    return answers;
+  }
+  const inOrder = (answers: Response[]) => answers.sort((a, b) => a.status - b.status);
+
   test("of two requests at once with one code or one refresh token, one gets a token", async () => {
-    const slow = { "x-test-slow-token": "1" };
     const { action, browser, app, back, verifier } = await toAgents({ account: 1001, resource: tools(TEAM) });
     const chosen = await browser.post(action!, { agent: "alice", decision: "approve" });
     const code = new URL(chosen.headers.get("location")!).searchParams.get("code")!;
-    const use = () => token({ grant_type: "authorization_code", client_id: app, code, redirect_uri: back, code_verifier: verifier }, slow);
-    const one = async (answers: Response[]) => {
-      expect(answers.map((a) => a.status).sort()).toEqual([200, 503]);
-      return { app, ...((await answers.find((a) => a.ok)!.json()) as { access_token: string; refresh_token: string }) };
-    };
-    const signedIn = await one(await Promise.all([use(), use()]));
-    const renewed = await one(await Promise.all([refresh(signedIn, slow), refresh(signedIn, slow)]));
-    // What the one that got an answer was told is good.
-    expect(await whoami(renewed.access_token)).toEqual([200, "alice"]);
-    expect((await refresh(renewed)).status).toBe(200);
+    const use = (headers: Record<string, string>) => token({ grant_type: "authorization_code", client_id: app, code, redirect_uri: back, code_verifier: verifier }, headers);
+    type Tokens = { access_token: string; refresh_token: string };
+    // The other one must not try again: a code that was used ends the sign-in.
+    const [won, lost] = inOrder(await together("code", [use, use]));
+    expect([won!.status, lost!.status, lost!.headers.has("retry-after"), await lost!.json()]).toEqual([200, 400, false, { error: "invalid_grant" }]);
+    const signedIn = { app, ...((await won!.json()) as Tokens) };
+    // An app that renews may, and gets a token then.
+    const renew = (headers: Record<string, string>) => refresh(signedIn, headers);
+    const [first, second] = inOrder(await together("refresh", [renew, renew]));
+    expect([first!.status, second!.status, second!.headers.get("retry-after")]).toEqual([200, 503, "60"]);
+    expect(await whoami(((await first!.json()) as Tokens).access_token)).toEqual([200, "alice"]);
+    const again = await refresh(signedIn);
+    expect(again.status).toBe(200);
+    expect(await whoami(((await again.json()) as Tokens).access_token)).toEqual([200, "alice"]);
   });
 
   test("a sign-in that ends while its token is renewed stays ended", async () => {
     const signedIn = await signIn({ account: 1001, agent: "alice", resource: tools(TEAM) });
-    // KV takes the next write of this grant at its first try.
-    await Bun.sleep(1_000);
-    const renewal = refresh(signedIn, { "x-test-slow-token": "1" });
-    await Bun.sleep(200);
-    expect((await token({ client_id: signedIn.app, token: signedIn.refresh_token, token_type_hint: "refresh_token" })).status).toBe(200);
-    const answer = await renewal;
-    expect(answer.status).not.toBe(200);
+    const [answer] = await together("ended", [(headers) => refresh(signedIn, headers)], async () => {
+      expect((await token({ client_id: signedIn.app, token: signedIn.refresh_token, token_type_hint: "refresh_token" })).status).toBe(200);
+      // KV takes the next write of this grant at its first try.
+      await Bun.sleep(1_000);
+    });
+    expect([answer!.status, await answer!.json()]).toEqual([400, { error: "invalid_grant" }]);
     expect((await refresh(signedIn)).status).toBe(400);
   });
 
