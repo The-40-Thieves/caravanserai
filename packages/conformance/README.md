@@ -215,7 +215,7 @@ Item 5 asks for the same receipt byte for byte. The command compares receipts in
 - It takes about 20 seconds with a server on the same machine. It sends some 1,500 requests, most of them one after another, so the network counts: with 300 ms for each request a run takes 5 to 6 minutes. After 10 minutes it ends itself, which is too soon for a whole run when a request takes 600 ms or more.
 - Checks run one after another, and a second run on the same board makes the first one stop. At the end, and also after Ctrl+C, it cancels its open cards and empties the four inboxes.
 - You can run it again on the same board. The part `14.segment` of item 14 is then not checked, because the run does not see the first receipt of the board.
-- It sends requests only to the host of `--url` and that of `--home-url`. It follows no redirect and no address that the server names, and it sends a token only to the host of `--url`.
+- It sends requests only to the host of `--url` and that of `--home-url`. It follows no redirect and no address that the server names, and it sends a token only to the host of `--url`. For an address on your own machine it uses no proxy, also when the environment names one.
 
 ## For a host in TypeScript
 

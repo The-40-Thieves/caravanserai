@@ -84,10 +84,20 @@ const manifest = JSON.parse(readFileSync(join(installed, "package.json"), "utf8"
 const main = join(installed, manifest.bin[NAME]);
 
 async function run(...cmd) {
-  const child = Bun.spawn(cmd, { stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 180_000 });
+  const child = Bun.spawn(cmd, { stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 180_000, env: { ...process.env, ...proxied } });
   const [code, out, err] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
   return { code, out, err };
 }
+
+// A proxy that the environment names must not get a request to this machine, which has a token in it. Node 22.19 takes none from there, and later ones do.
+let proxyCalls = 0;
+const proxy = createServer((client) => {
+  proxyCalls++;
+  client.destroy();
+});
+await new Promise((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+const at = \`http://127.0.0.1:\${proxy.address().port}\`;
+const proxied = { NODE_USE_ENV_PROXY: "1", HTTP_PROXY: at, http_proxy: at, NO_PROXY: "", no_proxy: "" };
 
 const node = (await run("node", "-p", "process.versions.node")).out.trim();
 if (!Bun.semver.satisfies(node, manifest.engines.node)) throw new Error(\`the package asks for Node \${manifest.engines.node}, and this is \${node}\`);
@@ -149,10 +159,12 @@ try {
     const { counts, items, run: { ms }, written } = JSON.parse(out);
     // A wake stream that this runtime cannot open would only be "not offered".
     const absent = items.some((item) => item.checks.some((check) => check.kind === "not_offered"));
+    if (proxyCalls > 0) throw new Error(\`the conformance command on \${runtime} went to the proxy of the environment\`);
     if (counts.passed !== 12 || counts.failed !== 0 || absent) throw new Error(\`the conformance command on \${runtime}: \${out}\`);
     console.log(\`ok: conformance command on \${runtime}, \${counts.passed} passed, \${written.receipts} receipts, \${Math.round(ms / 1000)} s\`);
   }
 } finally {
+  proxy.close();
   deaf.close();
   server.stop(true);
   await host.close();

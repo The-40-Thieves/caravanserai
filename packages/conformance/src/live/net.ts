@@ -3,7 +3,7 @@
 // the operator did not give, no redirect is followed, and every answer has a
 // limit of time and size.
 
-import { isLoopback } from "./args";
+import { isLoopback, LOOPBACK } from "./args";
 import { Failed, messageOf, NotChecked } from "./outcome";
 
 export interface NetLimits {
@@ -170,6 +170,22 @@ export class Stream {
   }
 }
 
+/**
+ * Tell the runtime that this machine needs no proxy. The environment can name
+ * one, and a request over http would go there in plain text, with its token.
+ * Node looks at NO_PROXY before each request and each WebSocket, and has no
+ * option for a single one. Bun reads it only when it starts: see `#open`.
+ */
+function noProxyHere(): void {
+  // Of the two names the first wins.
+  const given = process.env.no_proxy ?? process.env.NO_PROXY ?? "";
+  // One for every host has to stand alone.
+  if (given.trim() === "*") return;
+  const hosts = given.split(/[,\s]+/).filter((host) => host !== "");
+  const more = LOOPBACK.filter((host) => !hosts.includes(host));
+  if (more.length > 0) process.env.no_proxy = process.env.NO_PROXY = [...(hosts.length > 0 ? [given] : []), ...more].join();
+}
+
 export class Net {
   readonly limits: Readonly<NetLimits>;
   /** Why no more requests go out, once that is so. */
@@ -183,6 +199,7 @@ export class Net {
   constructor(origins: Iterable<string>, limits: Partial<NetLimits> = {}) {
     this.#origins = new Set(origins);
     this.limits = { ...LIMITS, ...limits };
+    if ([...this.#origins].some((origin) => isLoopback(new URL(origin)))) noProxyHere();
   }
 
   /** Fires when the run ends. */
@@ -293,7 +310,7 @@ export class Net {
 
   /** The headers of the answer. A request that is lost before them is sent once more: a write with a used `message_id` gives its first receipt. */
   async #open(url: URL, { method, headers, body }: Ask, signal: AbortSignal): Promise<Response> {
-    // Bun gives these to the proxy that the environment names too, in plain text and with the token.
+    // Only Bun knows this one, and needs it: see `noProxyHere`. Its WebSocket goes to no proxy from the environment.
     const direct = isLoopback(url) && { proxy: false };
     for (let again = false; ; again = true) {
       try {

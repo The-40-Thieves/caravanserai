@@ -68,7 +68,7 @@ const usage = (message: string) => new UsageError(`${message}. For what it takes
 const ID = "[0-7][0-9A-HJKMNP-TV-Z]{25}";
 const BOARD_ID = new RegExp(`^${ID}$`);
 /** The hosts of this machine, as a URL parser writes them. */
-const LOOPBACK = ["127.0.0.1", "[::1]", "localhost"];
+export const LOOPBACK: readonly string[] = ["127.0.0.1", "[::1]", "localhost"];
 export const isLoopback = (url: URL): boolean => LOOPBACK.includes(url.hostname);
 
 /** The URL that `--name` gives, if a token may go to it. */

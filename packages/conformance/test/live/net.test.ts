@@ -3,7 +3,10 @@
 
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
 import { createServer, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from "node:http";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { Net, type NetLimits } from "../../src/live/net";
 import { Failed, NotChecked } from "../../src/live/outcome";
@@ -228,19 +231,69 @@ test("timeouts count as network errors", async () => {
   expect(net.stopped).toContain("three times in a row");
 });
 
-test("a request to this machine does not go to the proxy that the environment names", async () => {
+/** Whether the Node of this machine can take a proxy from the environment: 22.21 and 24.0 can. */
+const nodeTakesProxy = Bun.which("node") !== null && Bun.semver.satisfies(Bun.spawnSync(["node", "-p", "process.versions.node"]).stdout.toString().trim(), "^22.21.0 || >=24.0.0");
+
+for (const runtime of ["bun", "node"]) test.skipIf(runtime === "node" && !nodeTakesProxy)(`a request to this machine does not go to the proxy that the environment names: ${runtime}`, async () => {
+  // The proxy gets each request with its token, if there is one.
   const proxy = await serve((_req, res) => json(res, ANSWER));
-  const { url, got } = await serve((_req, res) => json(res, ANSWER));
-  // Bun looks at the environment when it starts.
-  const script = `const { Net } = await import(${JSON.stringify(new URL("../../src/live/net.ts", import.meta.url).href)});
-    const url = new URL(${JSON.stringify(url.href)});
-    const { status } = await new Net([url.origin]).post(url, ${JSON.stringify(ASK)}, { authorization: "Bearer t" });
-    process.exit(status === 200 ? 0 : 1);`;
-  const at = proxy.url.origin;
-  const child = Bun.spawn([process.execPath, "-e", script], { env: { ...process.env, HTTP_PROXY: at, http_proxy: at, NO_PROXY: "", no_proxy: "" }, stderr: "inherit" });
-  expect(await child.exited).toBe(0);
-  expect(proxy.got).toEqual([]);
-  expect(got).toEqual([`POST /mcp ${ASK}`]);
+  proxy.server.on("connect", (req, socket) => {
+    proxy.got.push(`CONNECT ${req.url}`);
+    socket.destroy();
+  });
+  const { url, got, server } = await serve((_req, res) => json(res, ANSWER));
+  server.on("upgrade", (req, socket) => {
+    got.push(`WebSocket ${req.url}`);
+    socket.destroy();
+  });
+  const dir = mkdtempSync(join(tmpdir(), "caravanserai-net-"));
+  try {
+    const { outputs } = await Bun.build({ entrypoints: [join(import.meta.dir, "../../src/live/net.ts")], target: "node" });
+    writeFileSync(join(dir, "net.mjs"), await outputs[0]!.text());
+    writeFileSync(join(dir, "ask.mjs"), `import { Net } from "./net.mjs";
+      const url = new URL(${JSON.stringify(url.href)});
+      const net = new Net([url.origin]);
+      const { status } = await net.post(url, ${JSON.stringify(ASK)}, { authorization: "Bearer t" });
+      const stream = net.stream(url, { authorization: "Bearer t" });
+      await stream.next(5_000);
+      process.exit(status === 200 && process.env.NO_PROXY.startsWith("other.example") ? 0 : 1);`);
+    const at = proxy.url.origin;
+    // A runtime may look at the environment when it starts.
+    const child = Bun.spawn([runtime === "bun" ? process.execPath : "node", join(dir, "ask.mjs")], { env: { ...process.env, NODE_USE_ENV_PROXY: "1", HTTP_PROXY: at, http_proxy: at, NO_PROXY: "other.example", no_proxy: "other.example" }, stderr: "inherit" });
+    const code = await child.exited;
+    expect(proxy.got).toEqual([]);
+    expect(code).toBe(0);
+    expect(got).toEqual([`POST /mcp ${ASK}`, "WebSocket /mcp"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("only an address on this machine changes the hosts that need no proxy", () => {
+  const names = ["NO_PROXY", "no_proxy"] as const;
+  const before = names.map((name) => process.env[name]);
+  const set = (value: string | undefined) => {
+    for (const name of names) if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  };
+  const after = (value: string | undefined, origin: string) => {
+    set(value);
+    new Net([origin]);
+    return process.env.no_proxy;
+  };
+  try {
+    expect(after("a.example", "https://board.example")).toBe("a.example");
+    expect(after(undefined, "https://board.example")).toBeUndefined();
+    const own = "127.0.0.1,[::1],localhost";
+    expect(after(undefined, "http://127.0.0.1:8787")).toBe(own);
+    expect(after("a.example b.example", "http://[::1]:8787")).toBe(`a.example b.example,${own}`);
+    expect(process.env.NO_PROXY).toBe(process.env.no_proxy);
+    // Twice changes nothing, and neither does one for every host.
+    for (const all of [own, "*"]) expect(after(all, "http://localhost:8787")).toBe(all);
+  } finally {
+    for (const [i, name] of names.entries()) if (before[i] === undefined) delete process.env[name];
+    else process.env[name] = before[i];
+  }
 });
 
 test("an address that the operator did not give gets no request", async () => {
