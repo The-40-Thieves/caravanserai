@@ -3,7 +3,7 @@
 // typed in the wrong place.
 
 import { parseArgs } from "node:util";
-import { b64url } from "../verify";
+import { b64url, usableKey } from "../verify";
 
 export const PROGRAM = "caravanserai-conformance";
 
@@ -88,7 +88,6 @@ function boardId(name: string, text: string): string {
   return text;
 }
 
-const isKey = (text: string): boolean => text.startsWith("ed25519:") && b64url(text.slice(8), 32) !== undefined;
 
 /** A ticket (section 12.2), or undefined for a text that is none. A parameter it does not know is ignored. */
 function readTicket(text: string): { board: string; key: string; home: string } | undefined {
@@ -98,8 +97,9 @@ function readTicket(text: string): { board: string; key: string; home: string } 
   const query = new URLSearchParams(m[2]);
   const [key, ...keys] = query.getAll("key");
   const [home, ...homes] = query.getAll("home");
-  if (key === undefined || home === undefined || keys.length > 0 || homes.length > 0 || !isKey(key)) return undefined;
-  const good = home.startsWith("iroh:") ? isKey(home.slice(5)) : /^https:\/\/[^\s/?#@]+\/boards\/([^/]+)$/.exec(home)?.[1] === board;
+  if (key === undefined || home === undefined || keys.length > 0 || homes.length > 0 || !usableKey(key)) return undefined;
+  // Of the key of a home only the form counts here: nothing is verified with it.
+  const good = home.startsWith("iroh:ed25519:") ? b64url(home.slice(13), 32) !== undefined : /^https:\/\/[^\s/?#@]+\/boards\/([^/]+)$/.exec(home)?.[1] === board;
   return good ? { board, key, home } : undefined;
 }
 
@@ -159,7 +159,7 @@ export function readArgs(argv: string[]): Args | "help" {
   const board = boardId("test-board", boardText);
   const ticket = ticketText === undefined ? undefined : readTicket(ticketText);
   if (ticketText !== undefined && ticket === undefined) throw usage("--ticket is not a board ticket");
-  if (keyText !== undefined && !isKey(keyText)) throw usage("--key is not a board key");
+  if (keyText !== undefined && !usableKey(keyText)) throw usage("--key is not a board key");
   if (ticket && ticket.board !== board) throw usage("--ticket is for another board than --test-board");
   if ((MCP_PATH.exec(url.pathname)?.[2] ?? board) !== board) throw usage("--url is for another board than --test-board");
   const otherBoard = otherText === undefined ? undefined : boardId("other-board", otherText);

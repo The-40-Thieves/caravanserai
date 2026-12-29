@@ -31,11 +31,15 @@ export interface CtxCallOptions extends CallOptions {
   note?: string;
 }
 
-/** The start of every message and card ID of this command, in any run. */
+/** The start of every message and card ID of this command, in any run. The ten characters of the run follow. */
 export const PREFIX = "cvlive.";
+const OWN = /^cvlive\.[a-z2-7]{10}\./;
 
-/** Whether this command made the delivery, in this run or an earlier one. The board's own envelopes have an ID of its making, so there the card decides. */
-export const isOwn = ({ envelope }: Item): boolean => String(envelope.card?.id ?? envelope.message_id).startsWith(PREFIX);
+/** Whether an ID is one of this command, of this run or another one. */
+export const isOwnId = (id: unknown): boolean => typeof id === "string" && OWN.test(id);
+
+/** Whether this command made the delivery. The board's own envelopes have a message ID of its making, so there the card decides. */
+export const isOwn = ({ envelope }: Item): boolean => isOwnId(envelope.sender === "@board" ? envelope.card?.id : envelope.message_id);
 
 /** The most pages read of a list or an inbox, each of PAGE. */
 export const MOST_PAGES = 50;

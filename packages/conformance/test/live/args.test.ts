@@ -5,7 +5,8 @@ import { type Args, HELP, homeUrlOf, OPTIONS, otherUrlOf, readArgs, UsageError, 
 
 const BOARD = "01JF3Q2Z8X5V7W9Y0A1B2C3D4E";
 const OTHER = "01JF3Q2Z8X5V7W9Y0A1B2C3D4F";
-const KEY = `ed25519:${"A".repeat(42)}E`;
+/** The base point of the curve. */
+const KEY = `ed25519:WGZm${"ZmZm".repeat(9)}ZmY`;
 const HOME = `https://board.example/boards/${BOARD}`;
 const URL_ = `${HOME}/mcp`;
 const TICKET = `caravanserai:1/${BOARD}?key=${encodeURIComponent(KEY)}&home=${encodeURIComponent(HOME)}`;
@@ -118,7 +119,7 @@ test("a ticket is read as section 12.2 says", () => {
   expect(read(put(good, "--ticket", `caravanserai:1/${BOARD}?home=${HOME}&key=${KEY}`))).toMatchObject({ key: KEY, home: HOME });
   const iroh = `iroh:${KEY}`;
   expect(read(put(good, "--ticket", `caravanserai:1/${BOARD}?key=${KEY}&home=${iroh}`)).home).toBe(iroh);
-  for (const bad of [TICKET.replace("caravanserai:1/", "caravanserai:2/"), `${TICKET}&key=${KEY}`, `caravanserai:1/${BOARD}?key=${KEY}`, `caravanserai:1/${BOARD}?key=${KEY}&home=https://board.example/boards/${OTHER}`, `caravanserai:1/${BOARD}?key=${KEY.slice(0, -1)}F&home=${HOME}`]) {
+  for (const bad of [TICKET.replace("caravanserai:1/", "caravanserai:2/"), `${TICKET}&key=${KEY}`, `caravanserai:1/${BOARD}?key=${KEY}`, `caravanserai:1/${BOARD}?key=${KEY}&home=https://board.example/boards/${OTHER}`, `caravanserai:1/${BOARD}?key=${KEY.slice(0, -1)}Z&home=${HOME}`]) {
     expect(refusal(put(good, "--ticket", bad))).toContain("--ticket is not a board ticket");
   }
 });

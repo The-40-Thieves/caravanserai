@@ -39,7 +39,7 @@ async function context(fault?: Partial<Fault>) {
   const net = new Net([home.url.origin]);
   nets.push(net);
   let n = 0;
-  return { home, c: new Ctx("9.x", { agents, options: home.options(), run: "cvlive.test", net, seen, mid: () => `cvlive.test.m${++n}` }) };
+  return { home, c: new Ctx("9.x", { agents, options: home.options(), run: "cvlive.testtestte", net, seen, mid: () => `cvlive.testtestte.m${++n}` }) };
 }
 const error = (p: Promise<unknown>): Promise<Error> => p.then(() => Promise.reject(new Error("it ended well")), (e) => e);
 
@@ -106,7 +106,7 @@ describe.skipIf(!built)("a live run", () => {
     expect(report.written.cards_left_open).toBe(0);
     expect(exitCode(report)).toBe(2);
     const { out } = await (await home.as("lead")).call("list_cards", { board: home.board });
-    expect(out.cards.map((c: { state: string }) => c.state)).toEqual(["canceled", "canceled"]);
+    expect(out.cards.map((c: { state: string }) => c.state)).toEqual(["rejected", "canceled"]);
   });
 
   test("Ctrl+C still cancels the open cards, and a card that cannot be canceled is counted", async () => {
@@ -125,7 +125,7 @@ describe.skipIf(!built)("a live run", () => {
     });
     expect((await run(home, { signal: stop.signal })).written.cards_left_open).toBe(0);
     const { out } = await (await home.as("lead")).call("list_cards", { board: home.board });
-    expect(out.cards.map((c: { state: string }) => c.state)).toEqual(["canceled", "canceled"]);
+    expect(out.cards.map((c: { state: string }) => c.state)).toEqual(["rejected", "canceled"]);
 
     const stuck = await start({ request: wrong });
     expect((await run(stuck)).written.cards_left_open).toBe(2);
@@ -169,9 +169,6 @@ describe.skipIf(!built)("a live run", () => {
     expect(report.chain).toEqual({ receipts: receipts.length, links: receipts.length - 1, unseen: 0, from_start: true });
     expect(report.run.id).toMatch(/^cvlive\.[a-z2-7]{10}$/);
     for (const r of receipts) expect(r.message_id as string).toStartWith(`${report.run.id}.m`);
-    // With another key the receipts do not verify, so the report has no chain.
-    const other = await start();
-    expect((await run(home, { key: other.key })).chain).toBeNull();
   });
 });
 

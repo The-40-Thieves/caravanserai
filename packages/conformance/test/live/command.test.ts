@@ -50,7 +50,7 @@ test("help goes to stdout, and an error of the command line to stderr", async ()
 
 test("a token that is missing ends it before any request", async () => {
   const board = "01JF3Q2Z8X5V7W9Y0A1B2C3D4E";
-  const argv = ["--url", "https://board.invalid/mcp", "--test-board", board, "--key", `ed25519:${"A".repeat(43)}`];
+  const argv = ["--url", "https://board.invalid/mcp", "--test-board", board, "--key", `ed25519:WGZm${"ZmZm".repeat(9)}ZmY`];
   const result = await command(argv, { ...ENV, CARAVANSERAI_WORKER_TOKEN: undefined });
   expect(result).toMatchObject({ code: 2, out: "" });
   expect(result.err).toStartWith("caravanserai-conformance: CARAVANSERAI_WORKER_TOKEN is not set.");

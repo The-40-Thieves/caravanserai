@@ -5,7 +5,7 @@
 import { Agent, HttpRefusal, HttpTrouble, type Role, Seen } from "./agent";
 import { otherUrlOf } from "./args";
 import { verifySegment } from "./chain";
-import { Ctx, drain, isOwn, type Item, MOST_PAGES, PAGE, PREFIX, read, type Shared, together } from "./context";
+import { Ctx, drain, isOwn, isOwnId, type Item, MOST_PAGES, PAGE, PREFIX, read, type Shared, together } from "./context";
 import { CHECKS, type CheckId, GAPS, ITEMS, RECEIPTS, SECONDS } from "./items";
 import { Net, type NetLimits } from "./net";
 import { Failed, messageOf, NotApplicable, NotChecked, Stop } from "./outcome";
@@ -47,6 +47,9 @@ const ROLES: readonly Role[] = ["lead", "worker", "reviewer", "outsider"];
 const LAST = [24, 14];
 const TERMINAL = ["completed", "failed", "canceled", "rejected"];
 
+/** The end of the ID of a run's first card. It is `rejected` on a board that was found good, and only then. */
+const MARKER = "0.marker";
+
 /** Ten random characters. A message ID is used up for good, so each run needs its own. */
 function randomName(): string {
   const letters = "abcdefghijklmnopqrstuvwxyz234567";
@@ -73,8 +76,10 @@ class Run {
   readonly shared: Shared;
   /** The results so far. */
   readonly parts = new Map<string, Part>();
-  /** Whether an earlier run has written to this board. */
+  /** Whether an earlier run has found this board good. */
   earlier = false;
+  /** The first card of this run, once the board is found good. */
+  #marker: string | undefined;
   #messages = 0;
 
   constructor(readonly o: RunOptions) {
@@ -136,9 +141,9 @@ class Run {
     for (const agent of this.all) {
       const { items } = (await read(agent, "inbox", { board, limit: PAGE })) as { items: Item[] };
       foreign += items.filter((item) => !isOwn(item)).length;
-      for await (const { id } of cards(agent, board, {})) {
-        if (!id.startsWith(PREFIX)) known.add(id);
-        else if (agent === this.agents.lead) this.earlier = true;
+      for await (const { id, state } of cards(agent, board, {})) {
+        if (!isOwnId(id)) known.add(id);
+        else if (id.endsWith(`.${MARKER}`) && state === "rejected") this.earlier = true;
       }
     }
     foreign += known.size;
@@ -155,19 +160,20 @@ class Run {
     for (const agent of this.all) {
       for await (const card of cards(agent, board, { role: "owner", after: prefix })) {
         if (!card.id.startsWith(prefix)) break;
-        if (!TERMINAL.includes(card.state) && !(await this.#cancelOne(agent, card))) left++;
+        if (isOwnId(card.id) && !TERMINAL.includes(card.state) && !(await this.#cancelOne(agent, card))) left++;
       }
     }
     return left;
   }
 
-  /** Cancel one card. Its lease can pass between the reading and the write, so there is a second try. */
+  /** End one card. Its lease can pass between the reading and the write, so there is a second try. */
   async #cancelOne(agent: Agent, { id, generation, holder }: { id: string; generation: number; holder?: string }): Promise<boolean> {
+    const to = id === this.#marker ? "rejected" : "canceled";
     const { board } = this.o;
     for (let again = false; ; again = true) {
       // Its own holder has to name the lease too.
       const lease_epoch = holder === agent.id ? (await read(agent, "get_card", { board, card_id: id })).lease_epoch : undefined;
-      const { error, out } = await agent.call("transition", { board, message_id: this.shared.mid(), card_id: id, generation, to: "canceled", ...(lease_epoch !== undefined && { lease_epoch }) });
+      const { error, out } = await agent.call("transition", { board, message_id: this.shared.mid(), card_id: id, generation, to, ...(lease_epoch !== undefined && { lease_epoch }) });
       // A cascade was faster.
       if (!error || (out.error === "illegal_transition" && TERMINAL.includes(out.details?.from))) return true;
       if (again || out.error !== "stale_generation" || typeof out.details?.current !== "number") return false;
@@ -182,15 +188,22 @@ class Run {
     for (const agent of this.all) await drain(agent, this.o.board);
   }
 
-  /** The first write: one card, gone again at once. On a board with other receipts it is the last write too. */
+  /**
+   * The first write: one card, over again at once. On a board with other
+   * receipts, or with another key, it is the last write too. How it ends tells
+   * a later run whether the board was good: a board that was refused once is
+   * refused again.
+   */
   async marker(): Promise<void> {
     const { lead } = this.agents;
-    const card_id = `${this.id}.0.marker`;
+    const card_id = `${this.id}.${MARKER}`;
     const envelope = { v: 1, board: this.o.board, message_id: this.shared.mid(), recipient: "@board", kind: "card.create", card: { id: card_id }, payload: { title: "Conformance run" } };
     const { error, out } = await lead.call("send", { envelope });
     if (error) throw new Stop(`the first card was refused: ${out.error}`);
+    if (this.earlier || out.seq === 1) this.#marker = card_id;
     await this.#cancelOne(lead, { id: card_id, generation: 1 });
-    if (!this.earlier && out.seq !== 1) throw new Stop("this board has other receipts, so it is not a test board");
+    if (this.#marker === undefined) throw new Stop("this board has other receipts, so it is not a test board");
+    if (out.key !== this.o.key) throw new Stop("the key of the board is another one than --key or --ticket gives");
   }
 
   async checks(): Promise<void> {

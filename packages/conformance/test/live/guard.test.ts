@@ -28,8 +28,10 @@ async function run(home: LiveHome, more?: Partial<RunOptions>): Promise<{ report
   return { report, said };
 }
 
+/** The ID of an earlier run. */
+const OLD = "cvlive.earlierrun";
 const message = (home: LiveHome, message_id: string, recipient: string, more: object = {}) => ({ v: 1, board: home.board, message_id, recipient, kind: "message", payload: {}, ...more });
-const create = (home: LiveHome, id: string, payload: object = {}) => ({ v: 1, board: home.board, message_id: `create-${id}`.replace("create-cvlive.", "cvlive.create-"), recipient: "@board", kind: "card.create", card: { id }, payload: { title: id, ...payload } });
+const create = (home: LiveHome, id: string, payload: object = {}) => ({ v: 1, board: home.board, message_id: id.startsWith(OLD) ? `${id}.create` : `create-${id}`, recipient: "@board", kind: "card.create", card: { id }, payload: { title: id, ...payload } });
 /** Call a tool, which must accept it. */
 async function good(agent: Agent, tool: string, args: Record<string, unknown>) {
   const { error, out } = await agent.call(tool, args);
@@ -84,17 +86,19 @@ describe.skipIf(!built)("the guard", () => {
     const { board } = home;
     const lead = await home.as("lead");
     const worker = await home.as("worker");
-    await send(lead, create(home, "cvlive.old.open"));
+    await send(lead, create(home, `${OLD}.0.marker`));
+    await good(lead, "transition", { board, message_id: `${OLD}.good`, card_id: `${OLD}.0.marker`, generation: 1, to: "rejected" });
+    await send(lead, create(home, `${OLD}.open`));
     // One whose lease passes: the board tells the lead and the worker.
-    await send(lead, create(home, "cvlive.old.lease"));
-    await good(worker, "claim", { board, message_id: "cvlive.old.claim", card_id: "cvlive.old.lease", generation: 1, lease_ms: 1000 });
+    await send(lead, create(home, `${OLD}.lease`));
+    await good(worker, "claim", { board, message_id: `${OLD}.claim`, card_id: `${OLD}.lease`, generation: 1, lease_ms: 1000 });
     // One that a cascade cancels.
-    await send(lead, create(home, "cvlive.old.root"));
-    await send(lead, create(home, "cvlive.old.dependent", { prerequisites: [{ card: "cvlive.old.root", on_failure: "cancel" }] }));
-    await good(lead, "transition", { board, message_id: "cvlive.old.cancel", card_id: "cvlive.old.root", generation: 1, to: "canceled" });
+    await send(lead, create(home, `${OLD}.root`));
+    await send(lead, create(home, `${OLD}.dependent`, { prerequisites: [{ card: `${OLD}.root`, on_failure: "cancel" }] }));
+    await good(lead, "transition", { board, message_id: `${OLD}.cancel`, card_id: `${OLD}.root`, generation: 1, to: "canceled" });
     // One that the worker holds and owns, with a lease that outlives the test.
-    await send(worker, create(home, "cvlive.old.held"));
-    await good(worker, "claim", { board, message_id: "cvlive.old.claim2", card_id: "cvlive.old.held", generation: 1 });
+    await send(worker, create(home, `${OLD}.held`));
+    await good(worker, "claim", { board, message_id: `${OLD}.claim2`, card_id: `${OLD}.held`, generation: 1 });
     await Bun.sleep(1_300);
     const kinds = (await good(lead, "inbox", { board })).items.map((i: { envelope: { kind: string } }) => i.envelope.kind);
     expect(kinds).toContain("card.expire");
@@ -106,7 +110,7 @@ describe.skipIf(!built)("the guard", () => {
     for (const agent of [lead, worker]) {
       expect((await good(agent, "inbox", { board })).items).toEqual([]);
       const { cards } = await good(agent, "list_cards", { board });
-      expect(cards.filter((c: { state: string }) => c.state !== "canceled")).toEqual([]);
+      expect(cards.filter((c: { state: string }) => c.state !== "canceled" && c.state !== "rejected")).toEqual([]);
     }
   });
 
@@ -165,13 +169,35 @@ describe.skipIf(!built)("the guard", () => {
     expect(report.written).toEqual({ receipts: 2, cards: 1, cards_left_open: 0 });
     const { cards } = await good(await home.as("lead"), "list_cards", { board: home.board });
     expect(cards).toMatchObject([{ id: `${report.run.id}.0.marker`, state: "canceled" }]);
+    // The card of the first run does not make it a test board.
+    await stops(home, /^this board has other receipts/, { written: 2 });
+  });
+
+  test("so does a board with another key than the one that was given", async () => {
+    const home = await start();
+    const { key } = await start();
+    await stops(home, /^the key of the board is another one than --key or --ticket gives$/, { written: 2, key });
+    // That was a wrong argument, and the board is good.
+    expect((await run(home)).report.run.ended).toBeNull();
+  });
+
+  test("a message or a card whose ID only looks like one of this command", async () => {
+    const home = await start();
+    const lead = await home.as("lead");
+    await send(lead, message(home, "cvlive.mine", IDS.worker));
+    await send(lead, create(home, "cvlive.mine.2", { reviewer: IDS.reviewer }));
+    // A foreign message about a card of this command.
+    await send(lead, create(home, `${OLD}.a`));
+    await send(lead, message(home, "theirs", IDS.worker, { card: { id: `${OLD}.a` } }));
+    // The two messages, the card, and what tells its reviewer of the card.
+    await stops(home, /has 4 messages or cards/);
   });
 
   test("a foreign message on the second page of an inbox is not acknowledged", async () => {
     // Pages of one delivery: a server may stop a page early.
     const home = await start({ request: (call) => (call.tool === "inbox" ? { ...call, args: { ...call.args, limit: 1 } } : call) });
     const lead = await home.as("lead");
-    await send(lead, message(home, "cvlive.old.m1", IDS.worker));
+    await send(lead, message(home, `${OLD}.m1`, IDS.worker));
     await send(lead, message(home, "foreign", IDS.worker));
     await stops(home, /the inbox of the worker has mail that is not from this command/);
     const page = await good(await home.as("worker"), "inbox", { board: home.board });
