@@ -39,7 +39,8 @@ export function liveEdges({ lead, worker, reviewer }: Ids): Edge[] {
 
 const compare = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 /** The order of `whoami`: by action, then by resource. Both are ASCII, so this is the order of their bytes. */
-const sorted = (edges: OwnEdge[]) => edges.sort((a, b) => compare(a.action, b.action) || compare(a.resource, b.resource));
+export const compareEdges = (a: OwnEdge, b: OwnEdge): number => compare(a.action, b.action) || compare(a.resource, b.resource);
+const sorted = (edges: OwnEdge[]) => edges.sort(compareEdges);
 
 /**
  * The lists of edges that `whoami` may give to `agent`, sorted as it sorts

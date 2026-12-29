@@ -136,12 +136,22 @@ describe.skipIf(!built)("the guard", () => {
     expect(report.items[1]!.checks[0]!.status).toBe("failed");
   });
 
-  test("--policy-is-set goes on and item 25 fails", async () => {
+  test("--policy-is-set goes on, and does not blame the server for the rows", async () => {
     const home = await start({ edges: (rows) => [...rows, { subject: IDS.reviewer, action: "send:message", resource: IDS.lead }] });
     const { report } = await run(home, { only: ["25.own-rows"], policyIsSet: true });
     expect(report.run.ended).toBeNull();
-    expect(report.items[24]).toMatchObject({ status: "failed", checks: [{ id: "25.own-rows", reason: expect.stringMatching(/^the edges of the reviewer: whoami has send:message cv-lead, which is not in the policy/) }, {}, {}] });
-    expect(exitCode(report)).toBe(1);
+    expect(report.items[24]).toMatchObject({ status: "not_checked", checks: [{ id: "25.own-rows", status: "not_checked", kind: "needs_setup", reason: expect.stringMatching(/^the edges of the reviewer: whoami has send:message cv-lead, which is not in the policy/) }, {}, {}] });
+
+    // A policy that has no * is as good, but shows less.
+    const named = await start({ edges: (rows) => rows.flatMap((r) => (r.resource === "*" ? [IDS.lead, IDS.reviewer].map((resource) => ({ ...r, resource })) : [r])) });
+    expect((await run(named, { only: ["25.own-rows"] })).report.items[24]!.checks[0]).toMatchObject({ status: "not_checked", kind: "needs_setup", reason: expect.stringContaining("in place of the *") });
+  });
+
+  test("a whoami that changes its rows after the guard has read them fails", async () => {
+    let asked = 0;
+    const home = await start({ answer: (real, { by, tool }) => (by === "worker" && tool === "whoami" && ++asked > 1 ? { ...real, out: { ...real.out, edges: real.out.edges.slice(1) } } : real) });
+    const { report } = await run(home, { only: ["25.own-rows"] });
+    expect(report.items[24]!.checks[0]).toMatchObject({ status: "failed", reason: expect.stringMatching(/^the edges of the worker: whoami lacks/) });
   });
 
   test("a row that makes no difference to a check does not fail it with --policy-is-set", async () => {

@@ -142,7 +142,7 @@ The caravanserai command line cannot set these up: it makes one board for each s
 | `--other-board <board ID>` | The second board, for the restricted token. The command only reads it and sends it three writes that no board can accept. |
 | `--home-url <URL>` | Where the home record is. The default is `/boards/<board ID>/home` beside `--url`. |
 | `--wake-url <URL>` | The wake stream without the agent ID, as an `https` URL. The default is `/boards/<board ID>/partyline/wake` beside `--url`. It must have the host and port of `--url`. |
-| `--policy-is-set` | Run although `whoami` does not list the edges above. Item 25 then fails. |
+| `--policy-is-set` | Run although `whoami` does not list the edges above. Item 25 is then not checked, as only you know the policy. |
 | `--json` | Print the report as JSON. |
 | `-h`, `--help` | Print the help. |
 

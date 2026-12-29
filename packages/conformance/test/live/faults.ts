@@ -385,11 +385,8 @@ export const FAULTS: Record<CheckId, Fault> = {
     ...misnames((_, { out }) => out.error === "no_edge", (out) => (out.details.retry = "same")),
   },
   "25.own-rows": {
-    says: /the edges of the worker: whoami has send:message cv-someone, which is not in the policy/,
-    // It makes a list of the `*`, and with it tells who else is there.
-    ...edits(({ by, tool }) => by === "worker" && tool === "whoami", (out) => {
-      out.edges = out.edges.flatMap((e: { action: string; resource: string }) => (e.resource === "*" ? [IDS.lead, IDS.reviewer, "cv-someone"].map((resource) => ({ ...e, resource })) : [e]));
-    }),
+    says: /the edges of the worker: whoami has them out of order, or one twice: /,
+    ...edits(({ by, tool }) => by === "worker" && tool === "whoami", (out) => out.edges.push(out.edges.at(-1))),
   },
   "25.no-one-else": {
     says: /whoami by the outsider \(for the lead\): wanted bad_request, got an answer/,

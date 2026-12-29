@@ -3,8 +3,8 @@
 
 import { type Agent, type Out, retryClass } from "../agent";
 import { type CheckDef, type Ctx, together } from "../context";
-import { Failed } from "../outcome";
-import { edgeDiff, ownEdges } from "../setup";
+import { Failed, NotChecked } from "../outcome";
+import { compareEdges, edgeDiff, type OwnEdge } from "../setup";
 import { claim, claimAnd, create, LEAST_MS, LONG_MS, move, OVER_MS, ready, waitsOn } from "./steps";
 
 /** What `get_card` gives for this check's card `name`. */
@@ -136,18 +136,23 @@ export const reads = {
     async run(c) {
       const { L, W, R } = c;
       const ids = { lead: L.id, worker: W.id, reviewer: R.id };
+      const row = ({ action, resource }: OwnEdge) => `${action} ${resource}`;
+      const other: string[] = [];
       for (const agent of c.agents) {
-        const out = c.ok(await c.call(agent, "whoami")) as { agent: string; board: string; edges: { action: string; resource: string }[]; complete: boolean };
+        const out = c.ok(await c.call(agent, "whoami")) as { agent: string; board: string; edges: OwnEdge[]; complete: boolean };
         c.equal({ agent: out.agent, board: out.board }, { agent: agent.id, board: c.board }, `whoami of the ${agent.role}`);
+        // This holds for any policy.
+        if (out.edges.some((edge, i) => i > 0 && compareEdges(out.edges[i - 1]!, edge) >= 0)) throw new Failed(`the edges of the ${agent.role}: whoami has them out of order, or one twice: ${out.edges.map(row).join(", ")}`);
         const { missing, extra } = edgeDiff(ids, agent.id, out);
-        const rows = [...missing.map((e) => `lacks ${e.action} ${e.resource}`), ...extra.map((e) => `has ${e.action} ${e.resource}, which is not in the policy of the test`)];
-        if (rows.length > 0) throw new Failed(`the edges of the ${agent.role}: whoami ${rows.join(", ")}`);
-        // The rows are the right ones, so all that can be wrong is their order.
-        const rowsOf = (edges: { action: string; resource: string }[]) => edges.map((e) => `${e.action} ${e.resource}`);
-        const got = rowsOf(out.edges);
-        const sorted = ownEdges(ids, agent.id).map((want) => rowsOf(want).filter((row) => got.includes(row)).join());
-        if (!sorted.includes(got.join())) throw new Failed(`the edges of the ${agent.role}: whoami has them out of order, or one twice`);
+        const rows = [...missing.map((e) => `lacks ${row(e)}`), ...extra.map((e) => `has ${row(e)}, which is not in the policy of the test`)];
+        if (rows.length > 0) other.push(`the edges of the ${agent.role}: whoami ${rows.join(", ")}`);
+        else if (!out.complete) other.push(`whoami of the ${agent.role} says that its list is not complete`);
+        else if (agent === W && !out.edges.some(({ resource }) => resource === "*")) other.push("the policy has a row for each agent in place of the *, so nothing shows how whoami returns one");
       }
+      if (other.length === 0) return;
+      // The guard has seen the right rows. Without them only the operator knows what the policy is.
+      const isWrong = !c.options.policyIsSet && other.some((text) => text.startsWith("the edges"));
+      throw isWrong ? new Failed(other.join(". ")) : new NotChecked("needs_setup", other.join(". "));
     },
   },
   "25.no-one-else": {
