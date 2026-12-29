@@ -1,0 +1,233 @@
+// One signed-in agent of the live run. It calls the board's tools through the
+// SDK's client, waits when the server says so, and keeps what it saw.
+
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import type { Value } from "@caravanserai/jcs";
+import retries from "../../../../spec/error-retry.json";
+import type { Call, Out } from "../driver";
+import { checkShape } from "../schemas";
+import { SUITE_VERSION } from "../version";
+import type { Row } from "./chain";
+import type { Net } from "./net";
+import { Failed, messageOf, NotChecked } from "./outcome";
+
+export type { Call, Out } from "../driver";
+
+export type Role = "lead" | "worker" | "reviewer" | "outsider";
+
+const TERMINAL: readonly unknown[] = ["completed", "failed", "canceled", "rejected"];
+/** The most tools read of a tool list. The spec has eleven. */
+const MOST_TOOLS = 200;
+/** The least wait before a call that a limit refused is repeated, whatever the server says. */
+const LEAST_PAUSE_MS = 20;
+/** HTTP answers that say nothing about the rules: the token has run out, or a proxy has trouble. */
+const TROUBLE = [401, 408, 409, 429, 502, 503, 504];
+
+/** What a refusal tells the agent to do next (section 10), as the table of the spec has it. Undefined for a code that is not in it. */
+export function retryClass(out: Out): string | undefined {
+  const { codes, unless } = retries as { codes: Record<string, string>; unless: Record<string, Record<string, Record<string, string>>> };
+  if (!Object.hasOwn(codes, out.error)) return undefined;
+  for (const [member, values] of Object.entries(unless[out.error] ?? {})) {
+    const value = out.details?.[member];
+    if (typeof value === "string" && Object.hasOwn(values, value)) return values[value];
+  }
+  return codes[out.error];
+}
+
+/** What the agents of a run have seen. */
+export class Seen {
+  /** Every receipt, and every envelope that came with one. */
+  readonly rows: Row[] = [];
+  /** Every refusal by a tool. */
+  readonly refusals: { tool: string; out: Out }[] = [];
+  /** The highest `seq` of any receipt. */
+  last = 0;
+  /** The cards made and not known to be over. */
+  readonly open = new Set<string>();
+
+  /** Keep what `tool` answered to `args`. */
+  take(tool: string, args: Record<string, unknown> | undefined, { error, out }: Call): void {
+    if (error) {
+      this.refusals.push({ tool, out });
+      return;
+    }
+    if (tool === "inbox") for (const { envelope, receipt } of out.items as Row[]) this.#row({ receipt, envelope });
+    if (!["send", "claim", "heartbeat", "transition", "link"].includes(tool)) return;
+    this.#row({ receipt: out as Value });
+    const { kind, card, payload } = (tool === "transition" ? { kind: "card.transition", card: { id: args?.card_id }, payload: args } : (args?.envelope ?? {})) as Out;
+    if (kind === "card.create") this.open.add(card?.id);
+    if (kind === "card.transition" && TERMINAL.includes(payload?.to)) this.open.delete(card?.id);
+  }
+
+  #row(row: Row): void {
+    this.rows.push(row);
+    this.last = Math.max(this.last, (row.receipt as { seq: number }).seq);
+  }
+
+  /** Forget everything: what comes before the run is not a part of it. */
+  clear(): void {
+    this.rows.length = 0;
+    this.refusals.length = 0;
+    this.last = 0;
+    this.open.clear();
+  }
+}
+
+/** The server refused the connection itself, with an HTTP status. */
+export class HttpRefusal extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+/** What is read of a tool result. */
+interface Result {
+  isError?: unknown;
+  structuredContent?: unknown;
+}
+
+export interface CallOptions {
+  /** `false`: a refusal by a limit is an answer like any other. */
+  waits?: false;
+}
+
+export class Agent {
+  /** The agent ID that `whoami` gives. Set by the run. */
+  id = "";
+  /** How long the check that runs may still wait for limits, in ms. The run gives each check its own. */
+  pace: { left: number };
+  readonly #client: Client;
+  readonly #transport: StreamableHTTPClientTransport;
+  #tools: Map<string, object> | undefined;
+  #raws = 0;
+
+  constructor(
+    readonly role: Role,
+    readonly net: Net,
+    readonly url: URL,
+    readonly token: string,
+    readonly seen: Seen,
+  ) {
+    this.pace = { left: net.limits.limitMs };
+    // A schema that the server sends is never compiled: its pattern could block this process.
+    this.#client = new Client(
+      { name: "caravanserai-conformance", version: SUITE_VERSION },
+      { jsonSchemaValidator: { getValidator: () => (input) => ({ valid: true, data: input as never, errorMessage: undefined }) } },
+    );
+    this.#transport = new StreamableHTTPClientTransport(url, {
+      fetch: net.fetch,
+      requestInit: { headers: { Authorization: `Bearer ${token}` } },
+      reconnectionOptions: { initialReconnectionDelay: 1_000, maxReconnectionDelay: 1_000, reconnectionDelayGrowFactor: 1, maxRetries: 0 },
+    });
+  }
+
+  /** The SDK's own limit, a little above the one of the network guard, which says more. */
+  #timeout(holdMs = 0): { timeout: number } {
+    return { timeout: 2 * this.net.limits.callMs + holdMs + 5_000 };
+  }
+
+  /** Begin the MCP session. Throws HttpRefusal when the server refuses it. */
+  async connect(): Promise<void> {
+    try {
+      await this.#client.connect(this.#transport, this.#timeout());
+    } catch (e) {
+      if (e instanceof StreamableHTTPError && (e.code ?? 0) > 0) throw new HttpRefusal(e.code!, `HTTP ${e.code}: ${e.message}`);
+      throw e;
+    }
+  }
+
+  /** Whether the server's tool list has the argument (section 15.2). */
+  async takes(tool: string, argument: string): Promise<boolean> {
+    if (this.#tools === undefined) {
+      const list = await this.#client.listTools(undefined, this.#timeout()).catch((e) => this.#trouble("the tool list", e));
+      if (list.tools.length > MOST_TOOLS) throw new Failed(`the tool list has ${list.tools.length} tools, and section 11 has eleven`);
+      if (list.nextCursor !== undefined) throw new Failed("the tool list has more than one page, and section 11 has eleven tools");
+      this.#tools = new Map(list.tools.map((t) => [t.name, t.inputSchema.properties ?? {}]));
+    }
+    return Object.hasOwn(this.#tools.get(tool) ?? {}, argument);
+  }
+
+  /** Call a tool. Throws Failed for an answer that does not fit the spec. */
+  call(tool: string, args: Record<string, unknown>, options?: CallOptions): Promise<Call> {
+    const hold = typeof args.wait_ms === "number" ? Math.max(0, args.wait_ms) : 0;
+    return this.#patiently(options, async () => {
+      const result = await this.#client.callTool({ name: tool, arguments: args }, undefined, this.#timeout(hold)).catch((e) => this.#trouble(tool, e));
+      return this.#answer(tool, args, result as Result);
+    });
+  }
+
+  /**
+   * Call a tool with arguments that are JSON text, which goes out as it is.
+   * An error of HTTP or of JSON-RPC comes back as a `message`.
+   */
+  async raw(tool: string, args: string, options?: CallOptions): Promise<{ status: number; call?: Call; message?: string }> {
+    let last: { status: number; message?: string } | undefined;
+    const call = await this.#patiently(options, async () => {
+      const id = `raw-${++this.#raws}`;
+      const { status, text } = await this.net.post(this.url, `{"jsonrpc":"2.0","id":"${id}","method":"tools/call","params":{"name":${JSON.stringify(tool)},"arguments":${args}}}`, this.#headers());
+      last = { status };
+      if (status !== 200) last.message = text;
+      const { result, error } = status === 200 ? (JSON.parse(text) as { result?: Result; error?: { message?: unknown } }) : {};
+      if (error !== undefined) last.message = String(error?.message);
+      return result === undefined ? undefined : this.#answer(tool, undefined, result);
+    });
+    return { ...last!, ...(call && { call }) };
+  }
+
+  /** What the transport puts on each request. */
+  #headers(): Record<string, string> {
+    const { sessionId, protocolVersion } = this.#transport;
+    return {
+      authorization: `Bearer ${this.token}`,
+      ...(sessionId !== undefined && { "mcp-session-id": sessionId }),
+      ...(protocolVersion !== undefined && { "mcp-protocol-version": protocolVersion }),
+    };
+  }
+
+  /** Repeat a call for as long as a limit refuses it and waiting helps. */
+  async #patiently<T extends Call | undefined>({ waits }: CallOptions = {}, ask: () => Promise<T>): Promise<T> {
+    const { pauseMs } = this.net.limits;
+    for (;;) {
+      const call = await ask();
+      if (waits === false || !call?.error || call.out.error !== "rate_limited" || retryClass(call.out) !== "same") return call;
+      const asked = Number(call.out.details?.retry_after_ms);
+      const wait = Math.min(pauseMs, Math.max(LEAST_PAUSE_MS, Number.isFinite(asked) ? asked : 1_000));
+      if (wait > this.pace.left) throw new NotChecked("not_reached", "the server kept answering rate_limited");
+      this.pace.left -= wait;
+      await this.net.sleep(wait);
+    }
+  }
+
+  /** A tool result, once it is known to fit the spec. */
+  #answer(tool: string, args: Record<string, unknown> | undefined, result: Result): Call {
+    const error = result.isError === true;
+    try {
+      checkShape(tool, error, result.structuredContent);
+    } catch (e) {
+      throw new Failed(messageOf(e));
+    }
+    const call: Call = { error, out: result.structuredContent as Out };
+    this.seen.take(tool, args, call);
+    return call;
+  }
+
+  /** An error of the client in the words of a check. */
+  #trouble(what: string, e: unknown): never {
+    if (e instanceof Failed || e instanceof NotChecked) throw e;
+    if (e instanceof StreamableHTTPError && (e.code ?? 0) > 0) {
+      const message = `${what}: the server answered with HTTP ${e.code}: ${e.message}`;
+      throw TROUBLE.includes(e.code!) ? new NotChecked("not_reached", message) : new Failed(message);
+    }
+    throw new Failed(`${what}: the answer is no result: ${messageOf(e)}`);
+  }
+
+  /** End the session, if the server has them, and the client. */
+  async close(): Promise<void> {
+    await this.#transport.terminateSession().catch(() => {});
+    await this.#client.close().catch(() => {});
+  }
+}

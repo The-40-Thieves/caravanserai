@@ -1,0 +1,255 @@
+// All traffic of the live run goes through here. The server is not trusted:
+// it may be slow, endless or hostile. So nothing is sent to an address that
+// the operator did not give, no redirect is followed, and every answer has a
+// limit of time and size.
+
+import { Failed, messageOf, NotChecked } from "./outcome";
+
+export interface NetLimits {
+  /** How long a call may take, headers and body together. A call that asks to be held gets that time on top. */
+  callMs: number;
+  /** The most bytes read of an answer, after decompression. */
+  bodyBytes: number;
+  /** The longest wait before a call that a limit refused is repeated. */
+  pauseMs: number;
+  /** How long one check may wait for limits in all. */
+  limitMs: number;
+  /** How long the run may take, without the cleanup. */
+  runMs: number;
+  /** How long the cleanup may take. */
+  cleanupMs: number;
+}
+
+export const LIMITS: Readonly<NetLimits> = Object.freeze({ callMs: 30_000, bodyBytes: 4 * 1024 * 1024, pauseMs: 10_000, limitMs: 60_000, runMs: 600_000, cleanupMs: 20_000 });
+
+/** So many network errors in a row end the run. */
+const LOST = 3;
+/** The longest hold that a call may ask for (section 11), and some more for the calls that ask for too much. */
+const HOLD_MS = 60_000;
+
+/** An answer that has been read to its end, or up to the message that was asked for. */
+export interface Reply {
+  status: number;
+  /** The media type of `text`, in lower case and without parameters. */
+  type: string;
+  /** The value of `mcp-session-id`, if the server gave one. */
+  session?: string;
+  text: string;
+}
+
+interface Ask {
+  method: string;
+  headers?: Headers | Record<string, string>;
+  body?: string;
+  signal?: AbortSignal | null;
+}
+
+/** `promise`, or the reason of `signal` once that fires. A stream that never ends does not always notice its signal. */
+function raced<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const end = () => reject(signal.reason);
+    if (signal.aborted) end();
+    else signal.addEventListener("abort", end, { once: true });
+    void promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", end));
+  });
+}
+
+/** The JSON-RPC message with `id` in `text`, as JSON again, or undefined. An older server may answer with a list. */
+function messageWith(id: unknown, text: string): string | undefined {
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    throw new Failed("the answer is not JSON");
+  }
+  const found = (Array.isArray(value) ? value : [value]).find((m) => m !== null && typeof m === "object" && (m as { id?: unknown }).id === id && !("method" in m));
+  return found === undefined ? undefined : JSON.stringify(found);
+}
+
+/** Splits an event stream into the `data` of its events. */
+class Events {
+  #rest = "";
+  #data: string[] = [];
+  #cr = false;
+
+  /** The events that `chunk` completes. */
+  *take(chunk: string): Generator<string> {
+    // A CR may be the first half of a line end, and is a whole one too.
+    this.#rest += this.#cr && chunk.startsWith("\n") ? chunk.slice(1) : chunk;
+    if (chunk !== "") this.#cr = chunk.endsWith("\r");
+    const lines = this.#rest.split(/\r\n|\n|\r/);
+    this.#rest = lines.pop()!;
+    for (const line of lines) {
+      if (line.startsWith("data:")) this.#data.push(line.slice(line[5] === " " ? 6 : 5));
+      if (line !== "" || this.#data.length === 0) continue;
+      const data = this.#data.join("\n");
+      this.#data = [];
+      if (data !== "") yield data;
+    }
+  }
+}
+
+/** What a request of the SDK asks: the `id` of its call, and how long that may be held. */
+function askOf(body: string | undefined): { id?: unknown; holdMs: number } {
+  if (body === undefined) return { holdMs: 0 };
+  const { id, method, params } = JSON.parse(body) as { id?: unknown; method?: string; params?: { arguments?: { wait_ms?: unknown } } };
+  const wait = method === "tools/call" ? params?.arguments?.wait_ms : undefined;
+  return { ...(id !== undefined && { id }), holdMs: typeof wait === "number" && wait > 0 ? Math.min(wait, HOLD_MS) : 0 };
+}
+
+export class Net {
+  readonly limits: Readonly<NetLimits>;
+  /** Why no more requests go out, once that is so. */
+  stopped: string | undefined;
+  readonly #origins: ReadonlySet<string>;
+  #phase = new AbortController();
+  #lost = 0;
+
+  /** `origins`: those of the addresses that the operator gave. */
+  constructor(origins: Iterable<string>, limits: Partial<NetLimits> = {}) {
+    this.#origins = new Set(origins);
+    this.limits = { ...LIMITS, ...limits };
+  }
+
+  /** Fires when the run ends. */
+  get signal(): AbortSignal {
+    return this.#phase.signal;
+  }
+
+  /** End every request that is open, and refuse every new one with `reason`. */
+  stop(reason: string): void {
+    if (this.stopped !== undefined) return;
+    this.stopped = reason;
+    this.#phase.abort(new NotChecked("not_reached", reason));
+  }
+
+  /** Let requests out again, for the cleanup. */
+  restart(): void {
+    this.stopped = undefined;
+    this.#lost = 0;
+    this.#phase = new AbortController();
+  }
+
+  /** End everything. A stream that a server keeps open would keep this process alive. */
+  close(): void {
+    this.stop("the run is over");
+  }
+
+  sleep(ms: number): Promise<void> {
+    let timer: ReturnType<typeof setTimeout>;
+    return raced(new Promise<void>((resolve) => (timer = setTimeout(resolve, ms))), this.signal).finally(() => clearTimeout(timer));
+  }
+
+  /**
+   * The `fetch` of the SDK's transport. A request with an `id` gets the answer
+   * to that call as plain JSON, however the server sends it, so the SDK has no
+   * stream to reconnect. The stream it asks for with GET is never opened.
+   */
+  readonly fetch = async (input: string | URL, init: RequestInit = {}): Promise<Response> => {
+    const method = init.method ?? "GET";
+    if (method === "GET") return new Response(null, { status: 405 });
+    const { status, type, session, text } = await this.#send(new URL(input), { method, headers: new Headers(init.headers), signal: init.signal, ...(init.body != null && { body: String(init.body) }) });
+    const headers = { "content-type": type, ...(session !== undefined && { "mcp-session-id": session }) };
+    return new Response(status === 204 || status === 205 ? null : text, { status, headers });
+  };
+
+  /** POST `body` as it is: for bytes that the SDK would not send. */
+  post(url: URL, body: string, headers: Record<string, string>): Promise<Reply> {
+    return this.#send(url, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...headers }, body });
+  }
+
+  /** GET `url`, without a token. */
+  get(url: URL): Promise<Reply> {
+    return this.#send(url, { method: "GET" });
+  }
+
+  async #send(url: URL, ask: Ask): Promise<Reply> {
+    // The address that a server names is never one of these.
+    if (!this.#origins.has(url.origin)) throw new Error("a request to an address that was not given");
+    this.signal.throwIfAborted();
+    const { id, holdMs } = askOf(ask.body);
+    const ms = this.limits.callMs + holdMs;
+    const own = new AbortController();
+    const timer = setTimeout(() => own.abort(new NotChecked("not_reached", `no answer in ${ms / 1000} s`)), ms);
+    const outer = [this.signal, ...(ask.signal ? [ask.signal] : [])];
+    const ends = outer.map((signal) => {
+      const end = () => own.abort(signal.reason);
+      signal.addEventListener("abort", end, { once: true });
+      return () => signal.removeEventListener("abort", end);
+    });
+    try {
+      const response = await this.#open(url, ask, own.signal);
+      if (response.status >= 300 && response.status < 400) throw new Failed(`the server answered with a redirect (HTTP ${response.status}). The run follows none, as its tokens are for this address only`);
+      const answer = await this.#read(response, own.signal, response.ok ? id : undefined);
+      this.#lost = 0;
+      const session = response.headers.get("mcp-session-id");
+      return { status: response.status, ...answer, ...(session !== null && { session }) };
+    } catch (e) {
+      if (e === own.signal.reason && e instanceof NotChecked && !this.signal.aborted) this.#count();
+      throw e;
+    } finally {
+      clearTimeout(timer);
+      for (const end of ends) end();
+      // Lets go of what is left of the answer.
+      own.abort();
+    }
+  }
+
+  /** The headers of the answer. A request that is lost before them is sent once more: a write with a used `message_id` gives its first receipt. */
+  async #open(url: URL, { method, headers, body }: Ask, signal: AbortSignal): Promise<Response> {
+    for (let again = false; ; again = true) {
+      try {
+        return await raced(fetch(url, { method, redirect: "manual", signal, ...(headers !== undefined && { headers }), ...(body !== undefined && { body }) }), signal);
+      } catch (e) {
+        if (signal.aborted) throw signal.reason;
+        this.#count();
+        const { code, cause } = e as { code?: unknown; cause?: { code?: unknown } };
+        if (again) throw new NotChecked("not_reached", `the server cannot be reached (${cause?.code ?? code ?? messageOf(e)})`);
+      }
+    }
+  }
+
+  /** The body, or with an `id` the message that answers it. */
+  async #read(response: Response, signal: AbortSignal, id: unknown): Promise<{ type: string; text: string }> {
+    const type = (response.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
+    const events = id !== undefined && type === "text/event-stream" ? new Events() : undefined;
+    const reader = response.body?.getReader();
+    const decoder = new TextDecoder();
+    let size = 0;
+    let text = "";
+    try {
+      while (reader) {
+        const { done, value } = await raced(reader.read(), signal).catch((e) => {
+          if (signal.aborted) throw signal.reason;
+          this.#count();
+          throw new NotChecked("not_reached", `the connection was lost during the answer (${messageOf(e)})`);
+        });
+        if (done) break;
+        size += value.byteLength;
+        if (size > this.limits.bodyBytes) throw new Failed(`the answer is over ${this.limits.bodyBytes} bytes`);
+        const chunk = decoder.decode(value, { stream: true });
+        if (!events) {
+          text += chunk;
+          continue;
+        }
+        for (const data of events.take(chunk)) {
+          const message = messageWith(id, data);
+          if (message !== undefined) return { type: "application/json", text: message };
+        }
+      }
+    } finally {
+      // Not waited for: a server decides how long that takes.
+      void reader?.cancel().catch(() => {});
+    }
+    if (events) throw new Failed("the event stream ended without the answer to the call");
+    if (id === undefined || type !== "application/json") return { type, text };
+    const message = messageWith(id, text);
+    if (message === undefined) throw new Failed("the answer is not the answer to the call");
+    return { type, text: message };
+  }
+
+  /** One more network error in a row. */
+  #count(): void {
+    if (++this.#lost >= LOST) this.stop("the server could not be reached three times in a row");
+  }
+}
