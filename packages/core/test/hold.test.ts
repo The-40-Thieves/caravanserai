@@ -313,7 +313,7 @@ describe.skipIf(!present)("the Bun host", () => {
     expect(await settled(call)).toBe(true);
   });
 
-  test("a caller that leaves ends its wait, and the check is asked only after one", async () => {
+  test("a signal ends the wait, and the check is asked after one and when the signal came first", async () => {
     const { host, board, held, reads } = await start();
     const left = new AbortController();
     let asked = 0;
@@ -323,14 +323,19 @@ describe.skipIf(!present)("the Bun host", () => {
     left.abort();
     expect(await call).toHaveProperty("ok");
     expect([asked, reads()]).toEqual([1, 2]);
-    // Not held: the signal has fired already.
-    await host.inbox(board, "bob", undefined, { ms: 101, signal: left.signal, check });
-    expect([asked, reads()]).toEqual([1, 1]);
+    // Not held: the signal has fired already. The token may be what ended.
+    expect(await host.inbox(board, "bob", undefined, { ms: 101, signal: left.signal, check })).toHaveProperty("ok");
+    expect([asked, reads()]).toEqual([2, 1]);
     refusal = { error: "unauthenticated" };
+    expect(await host.inbox(board, "bob", undefined, { ms: 101, signal: left.signal, check })).toEqual(refusal);
+    expect([asked, reads()]).toEqual([3, 1]);
     const refused = await held(102, { check });
     host.endHolds();
     expect(await refused.call).toEqual({ error: "unauthenticated" });
-    expect([asked, reads()]).toEqual([2, 1]);
+    expect([asked, reads()]).toEqual([4, 1]);
+    // Not held for another reason: an ordinary answer.
+    expect(await host.inbox(board, "bob", undefined, { ms: 103, check })).toHaveProperty("ok");
+    expect([asked, reads()]).toEqual([4, 1]);
   });
 });
 
@@ -468,6 +473,70 @@ describe.skipIf(!present)("the MCP endpoint of a Bun host", () => {
     await send();
     expect(await call).toEqual([expect.objectContaining({ items: [expect.objectContaining({ envelope: expect.objectContaining({ message_id: "m1" }) })] }), REFUSED]);
     expect(listeners.size).toBe(0);
+  });
+
+  test("a token that is revoked just after it was accepted gets no page, though the call was never held", async () => {
+    const page = { list: true };
+    const standing = { current: () => (page.list ? { agent: "bob" } : undefined), onChange: () => () => {} };
+    const { post, send, time } = await serve(undefined, {
+      authenticate: () => {
+        if (!page.list) return undefined;
+        page.list = false; // from the next look on
+        return { agent: "bob", standing };
+      },
+    });
+    await send("bob", { text: "for bob only" });
+    const got = await post({ wait_ms: 1_000, seen: 1 });
+    expect(got.text).not.toContain("for bob only");
+    expect(result(got)).toMatchObject({ isError: true, structuredContent: REFUSED });
+    expect(time.set()).toEqual([]);
+  });
+
+  test("a token that expires while it is being checked gets no page past its end", async () => {
+    // It is still good when the check begins, so nothing says that the check tolerates its expiry.
+    const { post, send } = await serve(undefined, {
+      authenticate: async () => {
+        const expiresAt = Date.now() / 1_000 + 0.02;
+        await Bun.sleep(40);
+        return { agent: "bob", expiresAt };
+      },
+    });
+    await send("bob", { text: "for bob only" });
+    expect(result(await post({ wait_ms: 1_000, seen: 1 }))).toMatchObject({ isError: true, structuredContent: REFUSED });
+  });
+
+  test("for a client that has left nothing is checked and nothing is read", async () => {
+    let asked = 0;
+    const late = Promise.withResolvers<Verified>();
+    const { host, waiting, send, reads, time } = await serve(undefined, { authenticate: () => (++asked === 1 || asked === 2 ? { agent: "bob" } : late.promise) });
+    // It leaves during the wait.
+    const first = new AbortController();
+    const one = await waiting(1_000, first.signal);
+    const gone = one.call.catch((e: Error) => e.name);
+    reads();
+    first.abort();
+    expect(await gone).toBe("AbortError");
+    for (const end = Date.now() + 5_000; time.set().length > 0 && Date.now() < end; ) await Bun.sleep(5);
+    await Bun.sleep(50);
+    expect([asked, reads()]).toEqual([1, 0]);
+    // It leaves while a check that never ends is asked after the wait.
+    const second = new AbortController();
+    const two = await waiting(1_000, second.signal);
+    const left = two.call.catch((e: Error) => e.name);
+    reads();
+    await send();
+    for (const end = Date.now() + 5_000; asked < 3 && Date.now() < end; ) await Bun.sleep(5);
+    expect(asked).toBe(3);
+    second.abort();
+    expect(await left).toBe("AbortError");
+    await Bun.sleep(50);
+    // Nobody waits for that check: its answer comes too late to be used.
+    late.resolve({ agent: "bob" });
+    await Bun.sleep(50);
+    expect(reads()).toBe(0);
+    // No token was refused.
+    const counted = host.metrics.registry.metrics().split("\n").filter((line) => line.startsWith("caravanserai_mcp_requests_total") && line.includes('"inbox"'));
+    expect(counted).toEqual(['caravanserai_mcp_requests_total{tool="inbox",status="ok"} 2']);
   });
 
   test("a client that leaves frees its place", async () => {

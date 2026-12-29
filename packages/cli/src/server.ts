@@ -170,7 +170,17 @@ export async function startServer(options: ServerOptions): Promise<Running> {
       const answer = (await home(req)) ?? (await a2a(req));
       if (answer !== undefined) return answer;
       const board = MCP_PATH.exec(new URL(req.url).pathname)?.[1];
-      if (board !== undefined) return mcpHandler({ host, board, authenticate: check, onError: failed("MCP") })(req);
+      if (board !== undefined) {
+        const authenticate = async (token: string, on: string) => {
+          const who = await check(token, on);
+          // An `inbox` call that waits sends nothing for up to 50 seconds, and
+          // Bun's documented limit is 10. More only for a caller whose whole
+          // request is in and whose token is good.
+          if (who) server.timeout(req, 75);
+          return who;
+        };
+        return mcpHandler({ host, board, authenticate, onError: failed("MCP") })(req);
+      }
       return new Response("Not Found", { status: 404 });
     };
     /** The requests that have no answer yet. */
@@ -187,8 +197,6 @@ export async function startServer(options: ServerOptions): Promise<Running> {
         hostname,
         port: options.port,
         maxRequestBodySize: 2 * MAX_BODY_BYTES,
-        // An `inbox` call that waits sends nothing for up to 50 seconds. Bun's default is 10.
-        idleTimeout: 75,
         // An error page would show source code to whoever caused it.
         development: false,
         websocket: wake.websocket,

@@ -108,6 +108,8 @@ export class Holds {
  * there makes a client renew its token, which this answer does not.
  */
 const REFUSED = { error: "unauthenticated", message: "token refused after the wait: send the same call again", details: { retry: "same" }, status: 401 };
+/** What it answers for a client that has left. Nobody gets this, and in the metrics it is no refusal. */
+const NOBODY = { ok: { epoch: "", cursor: 0, items: [] } };
 
 /** What a transport gives `callTool` for a call that may wait, and how to let go of it after the call. */
 export interface CallerHold {
@@ -123,15 +125,16 @@ export interface CallerHold {
  * says that it is no longer good. A check that can only be asked says so at
  * the end of the wait: `again` runs it once more, as the request's first
  * check ran. The caller gets the page only as the same agent, for as long as
- * the token lasts, and only if it is good for `board`. If the first check
- * took the token after its expiry (`clockTolerance`), that expiry says
- * nothing more: the check at the end of the wait decides.
+ * the token lasts, and only if it is good for `board`. If the first check,
+ * asked at `asked`, took the token after its expiry (`clockTolerance`), that
+ * expiry says nothing more: the check at the end of the wait decides. For a
+ * client that has left nothing is checked and nothing is read.
  */
-export function callerHold(who: Verified, options: { board: string; again: () => Promise<Verified | undefined>; left?: AbortSignal }): CallerHold {
-  const { board, again, left } = options;
+export function callerHold(who: Verified, options: { board: string; asked: number; again: () => Promise<Verified | undefined>; left?: AbortSignal }): CallerHold {
+  const { board, asked, again, left } = options;
   const { standing } = who;
-  const expired = (v: Verified) => v.expiresAt !== undefined && expiryMs(v.expiresAt) <= Date.now();
-  const tolerated = expired(who);
+  const expired = (v: Verified, at = Date.now()) => v.expiresAt !== undefined && expiryMs(v.expiresAt) <= at;
+  const tolerated = expired(who, asked);
   const good = (now: Verified | undefined): now is Verified =>
     now !== undefined &&
     now.agent === who.agent &&
@@ -180,7 +183,11 @@ export function callerHold(who: Verified, options: { board: string; again: () =>
         look();
         return over.signal;
       },
-      check: async () => (good(await again()) ? undefined : REFUSED),
+      async check() {
+        if (left?.aborted) return NOBODY;
+        const now = await again();
+        return left?.aborted ? NOBODY : good(now) ? undefined : REFUSED;
+      },
     },
     end() {
       clearTimeout(timer);

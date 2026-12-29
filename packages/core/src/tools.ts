@@ -41,8 +41,9 @@ export interface InboxWait {
   signal?: AbortSignal;
   /**
    * Whether the caller may still have the page (spec section 14). A host
-   * calls it after it has held the call and before it reads the page. It
-   * resolves to the refusal to give in place of the page, or to undefined.
+   * calls it after it has held the call and before it reads the page, and
+   * when the signal has fired before it could hold the call. It resolves to
+   * the answer to give in place of the page (a refusal, say), or to undefined.
    */
   check?: () => Promise<Json | undefined>;
   /** Told for how long the host held the call: that is no time the host took to answer it. */

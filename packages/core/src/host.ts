@@ -1011,17 +1011,24 @@ export class BoardHost {
    * time is over, its signal fires, the board moves, a later call takes its
    * place (`heldCalls`) or the host stops. It is then answered by a second
    * read, which counts against the read limit like the first, once `check`
-   * has said that the caller may have the page.
+   * has said that the caller may have the page. `check` is also asked when the
+   * signal had fired before the call could be held: the token may have ended
+   * since it was accepted.
    */
   async inbox(board: string, agent: string, limit?: number, wait?: InboxWait): Promise<Json> {
     const read = (o: Open) => this.#limitRead(o, agent) ?? o.board.read(limit === undefined ? { op: "inbox", agent } : { op: "inbox", agent, limit });
     if (!wait) return this.#with(board, read);
     let over = undefined as Promise<void> | undefined;
+    let ended = false;
     const page = await this.#with(board, (o) => {
       const page = read(o);
-      if (nothingNew(o.store, agent, page, wait.seen)) over = this.#holds.hold(board, agent, wait, o.admission?.hold && ((held) => o.admission!.hold!(held)));
+      if (nothingNew(o.store, agent, page, wait.seen)) {
+        over = this.#holds.hold(board, agent, wait, o.admission?.hold && ((held) => o.admission!.hold!(held)));
+        ended = !over && wait.signal?.aborted === true;
+      }
       return page;
     });
+    if (ended) return (await wait.check?.()) ?? page;
     if (!over) return page;
     const began = performance.now();
     await over;

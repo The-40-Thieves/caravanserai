@@ -251,6 +251,7 @@ export function mcpHandler(options: McpOptions): (req: Request) => Promise<Respo
     const check = async (): Promise<Verified | undefined> =>
       verified(await (options.board === undefined ? options.authenticate(token) : options.authenticate(token, options.board)), board);
     let who: Verified | undefined;
+    const asked = Date.now();
     try {
       who = await check();
     } catch (e) {
@@ -265,7 +266,7 @@ export function mcpHandler(options: McpOptions): (req: Request) => Promise<Respo
 
     const boards = board !== undefined ? [board] : who.boards;
     const again = () => check().catch((e) => Promise.reject(new TokenCheckFailed("token check failed", { cause: e })));
-    const hold = (on: string) => callerHold(who, { board: on, again, left: req.signal });
+    const hold = (on: string) => callerHold(who, { board: on, asked, again, left: req.signal });
     const failed = (e: unknown) => (e instanceof TokenCheckFailed ? report(e.cause, "token check") : report(e, "call"));
     const server = toolServer(boards ? onlyBoards(host, boards) : host, who.agent, info, failed, boards?.length === 1 ? boards[0] : undefined, hold);
     const transport = new WebStandardStreamableHTTPServerTransport({
