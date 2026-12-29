@@ -598,15 +598,52 @@ describe.skipIf(!built)("item 23", () => {
     }
     for (const by of ["worker", "reviewer"] as const) {
       let n = 0;
-      const over = await start(says((call) => call.by === by && call.args.card_id.endsWith(".held") && ++n === (by === "worker" ? 1 : 2), (out) => (out.message = "this card is over")));
+      const over = await start(says((call) => call.by === by && call.args.card_id.endsWith(".held") && ++n >= (by === "worker" ? 1 : 2), (out) => (out.message = "this card is over")));
       expect(await check(over, "23.hidden")).toMatchObject({ status: "failed", reason: expect.stringMatching(new RegExp(`^the refusal to the ${by} for a card that is hidden \\(a card (that it held|of others that is over)\\)`)) });
     }
   });
 
-  test("a refusal that names its request is not wrong", async () => {
+  test("a refusal that names its request or the time is not wrong", async () => {
+    let n = 7;
+    const texts: (() => string)[] = [
+      () => `[request ${++n}]  no\ncard`,
+      () => `${crypto.randomUUID()}: no card`,
+      // Short ones are now and then all digits.
+      () => `no card (${Math.floor(Math.random() * 65536).toString(16)})`,
+      // It changes between any two calls, or only now and then.
+      () => `${new Date().toISOString()} no card`,
+      () => `${new Date(Math.floor(++n / 2) * 1000).toISOString().slice(0, 19)}Z no card`,
+    ];
+    for (const [i, text] of texts.entries()) {
+      const home = await start(says(() => true, (out) => {
+        out.message = text();
+        out.details.request = text();
+      }));
+      for (const id of ["23.parties", "23.hidden"] as const) expect([i, id, await check(home, id)]).toMatchObject([i, id, { status: "passed" }]);
+    }
+  });
+
+  test("one that names its request and says that the card is there fails", async () => {
+    let n = 7;
+    const isHeld = ({ args }: ToolCall) => args.card_id.endsWith(".held");
+    const texts: [there: () => string, none: () => string][] = [
+      [() => `[request ${++n}] this card is not for you`, () => `[request ${++n}] there is no such card`],
+      [() => `${crypto.randomUUID()} not for you`, () => `${crypto.randomUUID()} not there`],
+      // As one word, and with a member that only one of them has.
+      [() => `E${++n}:hidden`, () => `E${++n}:none`],
+    ];
+    for (const [i, [there, none]] of texts.entries()) {
+      const home = await start(misnames(({ tool }, { out }) => tool === "get_card" && out.error === "unknown_card", (out, call) => (out.message = (isHeld(call) ? there : none)())));
+      expect([i, await check(home, "23.hidden")]).toMatchObject([i, { status: "failed", reason: expect.stringMatching(/^the refusal to the reviewer for a card that is hidden .*, member message: wanted/) }]);
+    }
+    const member = await start(says((call) => !isHeld(call), (out) => (out.details.request = ++n)));
+    expect(await check(member, "23.hidden")).toMatchObject({ status: "failed", reason: expect.stringMatching(/member details, member request: wanted \d+, got nothing/) });
+  });
+
+  test("refusals that have nothing in common show nothing", async () => {
     let n = 0;
-    const home = await start(says(() => true, (out) => (out.message = `request ${++n}: no card`)));
-    for (const id of ["23.parties", "23.hidden"] as const) expect([id, await check(home, id)]).toMatchObject([id, { status: "passed" }]);
+    const home = await start(says(() => true, (out) => (out.message = "no ".repeat(++n))));
+    expect(await check(home, "23.hidden")).toMatchObject({ status: "not_checked", kind: "not_offered" });
   });
 
   test("a passed lease that only its owner or its former holder still sees fails", async () => {
