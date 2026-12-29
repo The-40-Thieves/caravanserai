@@ -1,7 +1,8 @@
 // The MCP endpoint for the Bun host: Streamable HTTP, stateless (a server and
 // transport per request), the eleven tools from tools.ts and nothing else.
 // Authentication is the token check of spec section 14, and its agent id is
-// the sender of every call. Only the `moved` refusal comes before it.
+// the sender of every call. The Origin check and the `moved` refusal come
+// before it.
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
@@ -29,6 +30,15 @@ export type McpOptions = {
   /** Server name and version reported in the MCP handshake. */
   name?: string;
   version?: string;
+  /**
+   * Hostnames of the browser Origins this endpoint accepts, on any port. A
+   * request without an Origin always passes. A list replaces the default:
+   * localhost, 127.0.0.1 and [::1]. List your public hostname if a page there
+   * calls the board. `{scheme}://*`, such as `moz-extension://*`, stands for
+   * every origin of that scheme; it does not work for http and https. An
+   * Origin without a hostname, such as `null` or `file://`, is always refused.
+   */
+  allowedOriginHostnames?: readonly string[];
 } & (
   | {
       /** The one board this handler serves: a call naming another is refused with `wrong_board`. */
@@ -51,6 +61,26 @@ export type McpOptions = {
 );
 
 const DEFAULT_INFO = { name: "caravanserai", version: "1" } as const;
+
+const LOCAL_ORIGINS: readonly string[] = ["localhost", "127.0.0.1", "[::1]"];
+
+/**
+ * The 403 for a request from a page whose Origin is not in `allowed`, with the
+ * body that the Durable Object host gives. A page that got a name of its own to
+ * point here (DNS rebinding) sends that name as its Origin, so it is refused too.
+ */
+function refusedOrigin(req: Request, allowed: readonly string[]): Response | undefined {
+  const origin = req.headers.get("origin");
+  if (!origin) return undefined;
+  const url = URL.parse(origin);
+  let message = `Invalid Origin header: ${origin}`;
+  if (url && url.hostname !== "") {
+    if (allowed.includes(url.hostname)) return undefined;
+    if (!/^https?:$/.test(url.protocol) && allowed.includes(`${url.protocol}//*`)) return undefined;
+    message = `Invalid Origin: ${url.hostname}`;
+  }
+  return Response.json({ jsonrpc: "2.0", error: { code: -32000, message }, id: null }, { status: 403 });
+}
 
 function unauthenticated(message: string): Response {
   return Response.json(
@@ -158,6 +188,7 @@ async function movedBoard(host: ToolHost, body: Body): Promise<[board: string, h
 export function mcpHandler(options: McpOptions): (req: Request) => Promise<Response> {
   const { host, board } = options;
   const info = { name: options.name ?? DEFAULT_INFO.name, version: options.version ?? DEFAULT_INFO.version };
+  const origins = [...(options.allowedOriginHostnames ?? LOCAL_ORIGINS)];
   const report = (e: unknown, during: "token check" | "call") => {
     try {
       (options.onError ?? ((err, what) => console.error(`MCP ${what} failed`, err)))(e, during);
@@ -166,6 +197,8 @@ export function mcpHandler(options: McpOptions): (req: Request) => Promise<Respo
     }
   };
   return async (req) => {
+    const refused = refusedOrigin(req, origins);
+    if (refused) return refused;
     const token = /^Bearer[ \t]+(\S+)[ \t]*$/i.exec(req.headers.get("authorization") ?? "")?.[1];
     let body: Body | undefined;
     if (req.method === "POST") {

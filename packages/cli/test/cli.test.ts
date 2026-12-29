@@ -538,6 +538,23 @@ describe.skipIf(!built)("serve", () => {
     await expect(call(server.origin, board, other, "inbox", { board })).rejects.toMatchObject({ code: 401 });
   });
 
+  test("refuses a page of another site on the MCP endpoint, and takes one of this machine", async () => {
+    const dir = scratch();
+    const { board } = ticket((await run(["init", dir, "--url", URL_GIVEN])).out);
+    await listTokens(dir);
+    const server = await serve(dir);
+    const list = (origin: string) =>
+      fetch(`${server.origin}/boards/${board}/mcp`, {
+        method: "POST",
+        headers: { Origin: origin, Authorization: `Bearer ${ALICE}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      });
+    const refused = await list("https://app.example");
+    expect(refused.status).toBe(403);
+    expect(await refused.json()).toMatchObject({ error: { message: "Invalid Origin: app.example" } });
+    expect((await list("http://localhost:3000")).status).toBe(200);
+  });
+
   test("answers a body that is too large, and does not take in one far over that", async () => {
     const dir = scratch();
     const { board } = ticket((await run(["init", dir, "--url", URL_GIVEN])).out);

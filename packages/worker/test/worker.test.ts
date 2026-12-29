@@ -15,6 +15,8 @@ import { verifyChain } from "@caravanserai/conformance/verify";
 import { createSealKey, openSeed, sealSeed, withMaxExport } from "@caravanserai/core/seal";
 import { ulid } from "@caravanserai/core/ulid";
 import { verifyAgentCard } from "@caravanserai/core/a2a";
+import { mcpHandler } from "@caravanserai/core/mcp";
+import type { ToolHost } from "@caravanserai/core/tools";
 import { DOWN, HANGS, JWT_KEY, LISTED } from "./fixture/jwt";
 import { configHome, doc, edge, P1, P2, tokenList, upgradeStatus } from "./config-home";
 import { freePort, partyline, rawPartyline, startWrangler, WASM } from "./wrangler";
@@ -108,6 +110,35 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
     socket.write(`POST ${mcpUrl().pathname} HTTP/1.1\r\n${Object.entries(head).map(([k, v]) => `${k}: ${v}\r\n`).join("")}\r\n`);
     expect(await answer).toStartWith("HTTP/1.1 413 ");
     socket.destroy();
+  });
+
+  test("the MCP route refuses a page of another site with the status and body of the Bun host", async () => {
+    const bun = mcpHandler({ host: {} as ToolHost, authenticate: () => "alice" });
+    const list = (origin: string, token?: string): [string, RequestInit] => [
+      mcpUrl().href,
+      {
+        method: "POST",
+        headers: { origin, ...(token && { authorization: `Bearer ${token}` }), "content-type": "application/json", accept: "application/json, text/event-stream" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      },
+    ];
+    for (const [origin, status] of [["https://evil.example", 403], ["null", 403], ["http://localhost:3000", 200]] as const) {
+      const here = await fetch(...list(origin, "tok-alice"));
+      const there = await bun(new Request(...list(origin, "tok-alice")));
+      expect([origin, here.status, there.status]).toEqual([origin, status, status]);
+      if (status === 403) expect(await here.json()).toEqual(await there.json());
+      else expect(await here.text()).toContain('"tools":[');
+    }
+    // At a workers.dev address a page of the Worker's own hostname passes too.
+    const own = "boards.me.workers.dev";
+    for (const [origin, status] of [[`https://${own}`, 200], ["https://other.me.workers.dev", 403]] as const) {
+      const [url, init] = list(origin, "tok-alice");
+      const res = await fetch(url, { ...init, headers: { ...init.headers, host: own, "x-test-host": own } });
+      expect([origin, res.status, await res.text()]).toEqual([origin, status, expect.stringContaining(status === 200 ? '"tools":[' : "Invalid Origin")]);
+    }
+    // Only the order differs: this host looks at the token first.
+    expect((await fetch(...list("https://evil.example"))).status).toBe(401);
+    expect((await bun(new Request(...list("https://evil.example")))).status).toBe(403);
   });
 
   test("a board has one resource and one home address, whatever hostname a request comes to", async () => {
