@@ -198,7 +198,7 @@ class Run {
     const { only, say } = this.o;
     const order = (Object.keys(CHECKS) as CheckId[]).map((id) => ({ id, def: CHECKS[id] }));
     const rank = (item: number) => LAST.indexOf(item);
-    order.sort((a, b) => rank(a.def.item) - rank(b.def.item));
+    order.sort((a, b) => rank(a.def.item) - rank(b.def.item) || a.def.item - b.def.item);
     let item = 0;
     for (const { id, def } of order) {
       if (only && !only.includes(id)) continue;

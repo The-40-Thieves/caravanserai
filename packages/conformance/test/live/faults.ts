@@ -2,6 +2,7 @@
 // check is for, and only that. A check without one is a type error, so there
 // is none that cannot fail.
 
+import { cascade } from "../../src/live/checks/steps";
 import type { CheckId } from "../../src/live/items";
 import { type Answer, type Fault, IDS, TOKENS, type ToolCall } from "./home";
 
@@ -185,5 +186,80 @@ export const FAULTS: Record<CheckId, Fault> = {
     // It looks for the ID without its sender.
     answer: (real, call, { receipts }) =>
       sends("lead", "cancel")(call) && real.error && receipts.some((r) => r.sender === IDS.reviewer && r.message_id === call.args.envelope.payload.target) ? { error: false, out: receipts.at(-1)! } : real,
+  },
+
+  "9.cycle": {
+    says: /link by the lead: cycle whose details\.path lacks \S+\.q /,
+    ...misnames((_, { out }) => out.error === "cycle", (out) => (out.details.path = out.details.path.filter((id: string) => !id.endsWith(".q")))),
+  },
+  "9.undeclared": {
+    says: /card\.create by the lead: wanted undeclared_prerequisite, got a receipt/,
+    ...accepts(sends("lead", "card.create")),
+  },
+  "9.failed": {
+    says: /card\.create by the lead \(on a rejected card\): wanted prerequisite_failed, got a receipt/,
+    ...accepts(({ args }) => args.envelope?.card?.id.endsWith(".on-rejected")),
+  },
+  "9.duplicate": {
+    says: /link by the lead: wanted duplicate_prerequisite, got a receipt/,
+    ...accepts(({ tool }) => tool === "link"),
+  },
+
+  "10.generation": {
+    says: /claim by the worker: stale_generation with details\.current: wanted 1, got 2/,
+    ...misnames((_, { out }) => out.error === "stale_generation", (out) => out.details.current++),
+  },
+  "10.epoch": {
+    says: /heartbeat by the worker: wanted stale_lease, got a receipt/,
+    ...accepts(({ tool }) => tool === "heartbeat"),
+  },
+  "10.reclaim": {
+    says: /transition by the worker \(to completed\): wanted stale_lease, got a receipt/,
+    ...accepts(({ by, tool }) => by === "worker" && tool === "transition"),
+  },
+
+  "11.ready": {
+    says: /the cards that ready lists to the worker with no prerequisite completed: wanted \["p1","p2"\], got \["d","p1","p2"\]/,
+    ...edits(({ tool }) => tool === "ready", ({ cards }) => {
+      const p1 = cards.find((card: { id: string }) => card.id.endsWith(".11.ready.p1"));
+      if (p1) cards.unshift({ ...p1, id: p1.id.replace(/p1$/, "d") });
+    }),
+  },
+  "11.block": {
+    says: /card\.cascade for \S+\.11\.block\.d, which waits with on_failure block/,
+    async answer(real, { by, tool }) {
+      if (by !== "lead" || tool !== "inbox" || real.error) return real;
+      const failed = real.out.items.find(({ envelope }: { envelope: Answer["out"] }) => envelope.kind === "card.transition" && envelope.card.id.endsWith(".11.block.p"));
+      if (!failed) return real;
+      const { board, card } = failed.envelope;
+      const made = { ...failed, envelope: await cascade(board, card.id.replace(/p$/, "d"), card.id) };
+      return { error: false, out: { ...real.out, items: [made, ...real.out.items] } };
+    },
+  },
+  "11.cascade-order": {
+    says: /the order of the cascades: wanted/,
+    ...edits(({ by, tool }) => by === "lead" && tool === "inbox", ({ items }) => {
+      for (const { envelope } of items) if (envelope.kind === "card.cascade") envelope.card.id = envelope.card.id.replace(/c[12]$/, (name: string) => (name === "c1" ? "c2" : "c1"));
+    }),
+  },
+  "11.cascade-bytes": {
+    says: /the card\.cascade of c1, member payload, member cause: wanted "\S+\.b1", got "\S+\.root"/,
+    ...edits(({ by, tool }) => by === "lead" && tool === "inbox", ({ items }) => {
+      // The first card that failed, in place of the one that this card waits on.
+      for (const { envelope } of items) if (envelope.kind === "card.cascade") envelope.payload.cause = envelope.payload.cause.replace(/b1$/, "root");
+    }),
+  },
+
+  "13.claim": {
+    says: /claim by the reviewer: wanted role_denied, got a receipt/,
+    ...accepts(({ by, tool }) => by === "reviewer" && tool === "claim"),
+  },
+  "13.complete": {
+    says: /transition by the worker \(to completed\): wanted illegal_transition, got a receipt/,
+    ...accepts(({ by, tool, args }) => by === "worker" && tool === "transition" && args.to === "completed"),
+  },
+  "13.no-reviewer": {
+    says: /transition by the worker \(to review\): wanted illegal_transition, got a receipt/,
+    ...accepts(({ by, tool }) => by === "worker" && tool === "transition"),
   },
 };

@@ -14,13 +14,15 @@ export interface NetLimits {
   pauseMs: number;
   /** How long one check may wait for limits in all. */
   limitMs: number;
+  /** How long a check waits for a delivery that must come. */
+  arriveMs: number;
   /** How long the run may take, without the cleanup. */
   runMs: number;
   /** How long the cleanup may take. */
   cleanupMs: number;
 }
 
-export const LIMITS: Readonly<NetLimits> = Object.freeze({ callMs: 30_000, bodyBytes: 4 * 1024 * 1024, pauseMs: 10_000, limitMs: 60_000, runMs: 600_000, cleanupMs: 20_000 });
+export const LIMITS: Readonly<NetLimits> = Object.freeze({ callMs: 30_000, bodyBytes: 4 * 1024 * 1024, pauseMs: 10_000, limitMs: 60_000, arriveMs: 30_000, runMs: 600_000, cleanupMs: 20_000 });
 
 /** So many network errors in a row end the run. */
 const LOST = 3;

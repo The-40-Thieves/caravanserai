@@ -5,7 +5,7 @@ import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { CHECKS, type CheckId, ITEMS } from "../../src/live/items";
 import type { Report } from "../../src/live/report";
 import { type RunOptions, runLive } from "../../src/live/run";
-import { accepts, letsIn, refuses } from "./faults";
+import { accepts, edits, letsIn, misnames, refuses } from "./faults";
 import { built, type Fault, type LiveHome, liveHome, TOKENS } from "./home";
 
 // The usual 5 s are too few on a busy machine.
@@ -136,5 +136,28 @@ describe.skipIf(!built)("item 8", () => {
       },
     });
     expect(await check(home, "8.missing")).toMatchObject({ status: "failed", reason: expect.stringMatching(/^result by the worker to the lead \(after the refusals\): wanted it to be accepted, got invalid_reply/) });
+  });
+});
+
+describe.skipIf(!built)("items 9 to 13", () => {
+  /** The lead's inbox without the cascades of the cards that `match` fits. */
+  const hides = (match: RegExp) =>
+    edits(({ by, tool }) => by === "lead" && tool === "inbox", (out) => {
+      out.items = out.items.filter(({ envelope }: { envelope: { kind: string; card?: { id: string } } }) => envelope.kind !== "card.cascade" || !match.test(envelope.card!.id));
+    });
+
+  test("a cascade that does not come fails, and the failure says how many did", async () => {
+    const home = await start(hides(/\.a1$/));
+    expect(await check(home, "11.cascade-order", { limits: { arriveMs: 500 } })).toMatchObject({ status: "failed", reason: "wanted 4 cascades in the inbox of the lead, got 3 in 0.5 s (section 6.6)" });
+  });
+
+  test("a server that takes a card for ready does not get by with a list that is right", async () => {
+    const home = await start(accepts(({ tool }, { out }) => tool === "claim" && out.error === "not_ready"));
+    expect(await check(home, "11.ready")).toMatchObject({ status: "failed", reason: expect.stringMatching(/^claim by the worker \(with no prerequisite completed\): wanted not_ready, got a receipt/) });
+  });
+
+  test("a role_denied without a role fails", async () => {
+    const home = await start(misnames((_, { out }) => out.error === "role_denied", (out) => delete out.details.role));
+    expect(await check(home, "13.claim")).toMatchObject({ status: "failed", reason: expect.stringContaining("role_denied without a role") });
   });
 });

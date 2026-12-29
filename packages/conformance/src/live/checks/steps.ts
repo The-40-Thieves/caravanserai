@@ -1,6 +1,7 @@
 // Steps that several checks take, and the envelopes that only the board
 // makes (section 6.6).
 
+import { canonicalize } from "@caravanserai/jcs";
 import type { Agent, Call, Out } from "../agent";
 import type { Ctx, Envelope } from "../context";
 
@@ -47,4 +48,9 @@ async function sha(text: string): Promise<string> {
 /** The `card.expire` for the lease `lease_epoch` of a card. */
 export async function expiry(board: string, card: string, lease_epoch: number): Promise<Envelope> {
   return { v: 1, board, sender: "@board", recipient: "@board", message_id: `board.expire.${await sha(card)}.${lease_epoch}`, kind: "card.expire", card: { id: card }, payload: { lease_epoch } };
+}
+
+/** The `card.cascade` of `card`, which waits on `cause`. */
+export async function cascade(board: string, card: string, cause: string): Promise<Envelope> {
+  return { v: 1, board, sender: "@board", recipient: "@board", message_id: `board.cascade.${await sha(canonicalize([card, cause]))}`, kind: "card.cascade", card: { id: card }, payload: { cause, reason: "prerequisite_failed" } };
 }

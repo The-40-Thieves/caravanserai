@@ -13,4 +13,8 @@ export const EXPECTED: Readonly<Record<number, { status: Status; open?: Record<s
   6: { status: "not_checked", open: { "6.revoked": "needs_setup" } },
   7: { status: "not_checked", open: { "7.reentrant": "needs_hook" } },
   8: { status: "passed" },
+  9: { status: "passed" },
+  10: { status: "passed" },
+  11: { status: "passed" },
+  13: { status: "passed" },
 };

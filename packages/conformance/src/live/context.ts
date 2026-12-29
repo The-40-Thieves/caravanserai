@@ -245,7 +245,7 @@ export class Ctx {
   }
 
   /** What comes to `agent` and fits `match`: until `count` are there, or for `ms` at most. */
-  async arrivals(agent: Agent, count: number, match: (item: Item) => boolean, ms = 30_000): Promise<Item[]> {
+  async arrivals(agent: Agent, count: number, match: (item: Item) => boolean, ms = this.net.limits.arriveMs): Promise<Item[]> {
     const end = performance.now() + ms;
     const found: Item[] = [];
     for (;;) {
