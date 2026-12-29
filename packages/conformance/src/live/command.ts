@@ -2,6 +2,7 @@
 // code out.
 
 import { HELP, PROGRAM, readArgs, UsageError } from "./args";
+import type { CheckId } from "./items";
 import { messageOf } from "./outcome";
 import { cleaner, exitCode, reportText } from "./report";
 import { runLive } from "./run";
@@ -12,6 +13,8 @@ export interface Io {
   err(text: string): void;
   /** Ends the run early. It still tidies up. */
   signal?: AbortSignal;
+  /** For tests: only these checks. */
+  only?: readonly CheckId[];
 }
 
 /** Run the command. Returns its exit code: see HELP. */
@@ -27,7 +30,7 @@ export async function main(argv: string[], env: Record<string, string | undefine
     const { json, tokens: dir, ...target } = args;
     const tokens = readTokens(dir, env);
     tidy = cleaner(tokens);
-    const report = await runLive({ ...target, tokens, say, signal: io.signal });
+    const report = await runLive({ ...target, tokens, say, signal: io.signal, only: io.only });
     // Without a single check there is nothing to read in the text.
     const begun = report.items.some((i) => i.checks.some((c) => c.ms !== undefined));
     if (json) io.out(`${JSON.stringify(report, null, 2)}\n`);

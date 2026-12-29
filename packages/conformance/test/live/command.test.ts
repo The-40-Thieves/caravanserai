@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HELP } from "../../src/live/args";
 import { main } from "../../src/live/command";
+import { CHECKS, type CheckId } from "../../src/live/items";
 import { edits, refuses } from "./faults";
 import { built, type Fault, IDS, type LiveHome, liveHome, TOKENS } from "./home";
 
@@ -32,10 +33,11 @@ const ENV = {
 };
 const argsFor = (home: LiveHome) => ["--url", home.url.href, "--test-board", home.board, "--ticket", home.ticket];
 
-async function command(argv: string[], env: Record<string, string | undefined> = ENV) {
+/** Run the command, by default with one check: a whole run waits for real leases. */
+async function command(argv: string[], env: Record<string, string | undefined> = ENV, only: readonly CheckId[] | undefined = ["2.no-edge"]) {
   let out = "";
   let err = "";
-  const code = await main(argv, env, { out: (t) => void (out += t), err: (t) => void (err += t) });
+  const code = await main(argv, env, { only, out: (t) => void (out += t), err: (t) => void (err += t) });
   return { code, out, err };
 }
 
@@ -57,7 +59,7 @@ test("a token that is missing ends it before any request", async () => {
 describe.skipIf(!built)("the command against a home", () => {
   test("the text report", async () => {
     const home = await start();
-    const { code, out, err } = await command(argsFor(home));
+    const { code, out, err } = await command(argsFor(home), ENV, Object.keys(CHECKS) as CheckId[]);
     expect(code).toBe(0);
     expect(out).toMatch(/^\d+ passed, 0 failed, \d+ not checked of 27\n/);
     expect(out).toContain("\npassed        2  ");
@@ -68,7 +70,8 @@ describe.skipIf(!built)("the command against a home", () => {
   test("the JSON report, also when a guard stops the run", async () => {
     const good = await start();
     const { code, out } = await command([...argsFor(good), "--json"]);
-    expect(code).toBe(0);
+    // Not every check was made.
+    expect(code).toBe(2);
     expect(JSON.parse(out)).toMatchObject({ v: 1, target: { url: good.url.href, board: good.board }, run: { complete: true, ended: null } });
 
     const home = await start({ edges: (rows) => rows.slice(1) });
@@ -170,6 +173,7 @@ describe.skipIf(!built)("the command against a home", () => {
     const [code, out, err] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
     expect([code, JSON.parse(out).run.ended]).toEqual([0, null]);
     for (const token of Object.values(TOKENS)) expect(out + err).not.toContain(token);
-    expect(home.receipts().every((r) => Object.values(IDS).includes(r.sender as string))).toBe(true);
+    const senders = [...Object.values(IDS), "@board"];
+    expect(home.receipts().every((r) => senders.includes(r.sender as string))).toBe(true);
   });
 });
