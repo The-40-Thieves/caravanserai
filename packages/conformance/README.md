@@ -121,7 +121,7 @@ Then:
    bun packages/conformance/src/main.ts --url http://127.0.0.1:8787/boards/<board ID>/mcp --test-board <board ID> --ticket "<ticket>" --tokens ../cv-tokens
    ```
 
-It takes about 15 seconds and ends with 12 items passed, none failed and 15 not checked.
+It takes about 20 seconds and ends with 12 items passed, none failed and 15 not checked.
 
 ### More tokens
 
@@ -212,7 +212,7 @@ Item 5 asks for the same receipt byte for byte. The command compares receipts in
 
 - It asks `whoami`, reads the inboxes and lists the cards first. It stops before the first write if the edges are not those above, or if it finds a message or a card that is not its own.
 - It then writes one card, and stops if the receipt shows that the board has been used before by something else. On a board with an earlier run it cannot see what others did since, if that was read or is hidden. So this is a safety net, not proof that the board is a test board.
-- It takes about 15 seconds with a server on the same machine. It sends some 1,500 requests, most of them one after another, so the network counts: with 300 ms for each request a run takes 5 to 6 minutes. After 10 minutes it ends itself, which is too soon for a whole run when a request takes 600 ms or more.
+- It takes about 20 seconds with a server on the same machine. It sends some 1,500 requests, most of them one after another, so the network counts: with 300 ms for each request a run takes 5 to 6 minutes. After 10 minutes it ends itself, which is too soon for a whole run when a request takes 600 ms or more.
 - Checks run one after another, and a second run on the same board makes the first one stop. At the end, and also after Ctrl+C, it cancels its open cards and empties the four inboxes.
 - You can run it again on the same board. The part `14.segment` of item 14 is then not checked, because the run does not see the first receipt of the board.
 - It sends requests only to the host of `--url` and that of `--home-url`. It follows no redirect and no address that the server names, and it sends a token only to the host of `--url`.

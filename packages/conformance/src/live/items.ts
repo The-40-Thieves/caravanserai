@@ -42,7 +42,7 @@ export const ITEMS: Readonly<Record<number, string>> = {
 /** How many receipts all checks write together, about. */
 export const RECEIPTS = 340;
 /** How long all checks take together, about, with a server on the same machine. Most of it is waiting for real leases. */
-export const SECONDS = 15;
+export const SECONDS = 20;
 
 /** A part of an item that no check covers. */
 export interface Gap {
