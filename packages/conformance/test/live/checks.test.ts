@@ -524,6 +524,28 @@ describe.skipIf(!built)("item 27", () => {
     expect(await check(home, "27.arrives")).toMatchObject({ status: "failed", reason: expect.stringMatching(/^an inbox call that waited was held for \d+ ms/) });
   });
 
+  test("a page that a call read before its wait does not pass, and one early answer does no harm", async () => {
+    // It wakes at once when the delivery comes, and gives the page as it was when the call came.
+    const old = (times: number): Partial<Fault> => {
+      const came = new WeakMap<ToolCall, number>();
+      let n = 0;
+      return {
+        request(call) {
+          came.set(call, Date.now());
+          return call;
+        },
+        answer: (real, call) =>
+          call.args.wait_ms === 20_000 && real.out.items[0]?.receipt.committed_at >= came.get(call)! && ++n <= times ? { error: false, out: { ...real.out, items: [] } } : real,
+      };
+    };
+    // A server may answer early for any reason, so this is no failure.
+    expect(await check(await start(old(Infinity)), "27.arrives")).toMatchObject({ status: "not_checked", kind: "not_offered", reason: expect.stringMatching(/^each call that waited when the delivery came gave a page without it, 3 times/) });
+    expect(await check(await start(old(1)), "27.arrives")).toMatchObject({ status: "passed" });
+    // One that holds no call for longer than it takes the delivery to come.
+    const short = await start({ request: (call) => (call.args.wait_ms === 20_000 ? { ...call, args: { ...call.args, wait_ms: 310 } } : call) });
+    expect(await check(short, "27.arrives")).toMatchObject({ status: "passed" });
+  });
+
   test("a call that begins after the delivery and does not have it fails", async () => {
     let first = 0;
     const home = await start({

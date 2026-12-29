@@ -91,6 +91,10 @@ async function holding(c: Ctx): Promise<() => Promise<Out>> {
 const WAIT_MS = 20_000;
 /** An answer that takes so much longer than one without a wait was held, when that happens twice in a row. */
 const HELD_MS = 1_500;
+/** An answer that takes so much longer than one without a wait may have been held. */
+const WAITED_MS = 200;
+/** So often in a row a call that waited may come back early, just when the delivery comes and without it. */
+const EARLY = 3;
 
 /** A page of the worker's inbox. */
 const page = async (c: Ctx, args: object = {}): Promise<Out> => c.ok(await c.call(c.W, "inbox", { ...args }, { note: JSON.stringify(args) }));
@@ -174,14 +178,16 @@ export const inbox = {
       await needsWait(c);
       const { W } = c;
       const { arriveMs } = c.net.limits;
-      for (let again = false; ; again = true) {
+      let late = 0;
+      for (let n = 1; ; n++) {
         await page(c);
         const plain = W.took;
         const send = async () => {
-          // The call that waits is with the server by then.
-          await c.sleep(plain + 300);
+          // The call that waits is with the server by then. Not always after the same time: a server may hold no call for longer than that.
+          await c.sleep(plain + 300 * n);
+          const from = performance.now();
           const { message_id } = await post(c);
-          return { message_id, at: performance.now() };
+          return { message_id, from, at: performance.now() };
         };
         const wait = async () => {
           const answers: { out: Out; asked: number; at: number }[] = [];
@@ -201,8 +207,12 @@ export const inbox = {
         c.equal(out, await page(c), "the page of the inbox call that waited, beside one without a wait");
         // How long each call was held with the delivery there. An empty page that comes late was held too.
         const ms = Math.max(...answers.map(({ asked, at }) => at - Math.max(asked, sent.at)));
-        if (ms < plain + HELD_MS) return;
-        if (again) throw new Failed(`an inbox call that waited was held for ${Math.round(ms)} ms after the delivery was there, and one without a wait took ${Math.round(plain)} ms`);
+        late = ms < plain + HELD_MS ? 0 : late + 1;
+        // Its page may be older than the delivery that ended its wait. Or the server has answered early, which it may do for any reason.
+        const isOld = answers.some(({ out, asked, at }) => out.items.length === 0 && asked < sent.from && at > sent.from && at - asked > plain + WAITED_MS);
+        if (late === 0 && !isOld) return;
+        if (late === 2) throw new Failed(`an inbox call that waited was held for ${Math.round(ms)} ms after the delivery was there, and one without a wait took ${Math.round(plain)} ms`);
+        if (n === EARLY) throw new NotChecked("not_offered", `each call that waited when the delivery came gave a page without it, ${EARLY} times in a row. A server may answer early, but a page that it read before the wait is wrong, and the two look the same`);
         await c.drain(W);
       }
     },
