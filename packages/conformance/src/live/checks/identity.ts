@@ -6,7 +6,7 @@ import { otherUrlOf } from "../args";
 import type { CheckDef, Ctx } from "../context";
 import type { Reply } from "../net";
 import { Failed, NotChecked } from "../outcome";
-import { claim, create, expiry, SHORT_MS, TROUBLE } from "./steps";
+import { claim, create, expiry, move, TROUBLE } from "./steps";
 
 /**
  * What the server answers to `whoami` with `token`, over HTTP. A request that
@@ -76,19 +76,23 @@ export const identity = {
     title: "The kinds that only the board writes are refused",
     spec: "4 and 7 step 2",
     async run(c) {
-      const { L } = c;
+      const { L, O } = c;
       await create(c, L, "a");
-      const inTime = c.lease(SHORT_MS);
-      const { card } = await claim(c, L, "a", 1, SHORT_MS);
+      const { card } = await claim(c, L, "a", 1);
       const mark = await c.mark([L, c.card("a")]);
       const { sender: _, ...expire } = await expiry(c.board, c.card("a"), card.lease_epoch);
       const cascade = () => c.envelope("card.cascade", "@board", { cause: c.card("none"), reason: "prerequisite_failed" }, { card: { id: c.card("a") } });
       const own = [{ ...expire, message_id: c.mid() }, cascade(), { ...cascade(), sender: "@board" }];
       // The shape comes before the sender, so @board makes no difference.
       for (const envelope of [...own, expire, { ...expire, sender: "@board" }]) c.refused(await c.send(L, envelope as typeof expire), "bad_envelope");
-      // The other two have an ID that no agent may use.
-      await mark.nothingStored(own.map(({ message_id }) => ({ by: L, message_id })));
-      c.ok(inTime(await c.call(L, "heartbeat", { card_id: c.card("a"), lease_epoch: card.lease_epoch })));
+      // This one has nothing wrong but its kind, or a refusal would not show that the kind is refused. A server that
+      // took it would move the board away, so it comes from the agent without an edge, and with a seq that is used.
+      const away = { ...c.envelope("board.move", "@board", { home: `https://board.invalid/boards/${c.board}` }), message_id: "board.move.1" };
+      for (const envelope of [away, { ...away, sender: "@board" }]) c.refused(await c.send(O, envelope), "bad_envelope");
+      // The others have an ID that no agent may use.
+      await mark.nothingStored([...own.map(({ message_id }) => ({ by: L, message_id })), { by: O, message_id: away.message_id }]);
+      // The holder's write shows that the lease is still there. A heartbeat would not do: a host may refuse one that comes soon.
+      c.ok(await move(c, L, "a", card, "submitted"));
     },
   },
   "1.no-token": {

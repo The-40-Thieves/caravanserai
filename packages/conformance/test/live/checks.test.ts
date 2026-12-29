@@ -67,6 +67,22 @@ describe.skipIf(!built)("item 1", () => {
     expect(await check(home, "1.restricted")).toMatchObject({ status: "failed", reason: expect.stringMatching(/^whoami on --other-board .* got an answer/) });
   });
 
+  test("a slow server does not lose the lease of the card that the board's kinds name", async () => {
+    // Its lease of 5 s would pass among the answers.
+    const home = await start({
+      async answer(real, { by, tool }) {
+        if (by === "lead" && tool === "send") await Bun.sleep(700);
+        return real;
+      },
+    });
+    expect(await check(home, "1.board-kinds")).toMatchObject({ status: "passed" });
+  });
+
+  test.each(["card.expire", "card.cascade", "board.move"])("a server that takes %s fails", async (kind) => {
+    const home = await start(accepts(({ args }) => args.envelope?.kind === kind));
+    expect(await check(home, "1.board-kinds")).toMatchObject({ status: "failed", reason: expect.stringMatching(new RegExp(`^${kind} by the \\w+: wanted bad_envelope, got a receipt`)) });
+  });
+
   test("a token may be refused only when a tool is called, but not by the tool", async () => {
     const none = letsIn((token) => token === undefined, "lead");
     let begun = 0;
