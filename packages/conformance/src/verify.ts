@@ -2,7 +2,7 @@
 // from the spec rather than from the core, so the suite does not trust the
 // code it checks. Returns the number of the first check that fails.
 
-import { canonicalize, parse, type Value } from "@caravanserai/jcs";
+import { canonicalize, parsePlain, type Value } from "@caravanserai/jcs";
 
 export type Verdict = { ok: true } | { ok: false; check: number; message: string };
 
@@ -45,29 +45,57 @@ const NEGATIVE_ZERO_X = new Set([
   "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
 ]);
 const P = 2n ** 255n - 19n;
+/** The d of the curve, -x^2 + y^2 = 1 + d x^2 y^2 (RFC 8032 section 5.1). */
+const D = 37095705934669439343138083508754565189542113879843219016388785533085940283555n;
+
+/** The y of an encoded point: 32 little-endian bytes, without the sign bit of x. */
+function yOf(bytes: Uint8Array): bigint {
+  return BigInt(`0x${Buffer.from(bytes).reverse().toString("hex")}`) & (2n ** 255n - 1n);
+}
 
 /**
- * The checks strict verification adds to WebCrypto's (section 8.5, as
- * `verify_strict`): a point encoding (the key, or a signature's R) must be
- * canonical and not of small order. WebCrypto refuses S at or above the
- * group order and points not on the curve itself.
+ * The checks strict verification adds to WebCrypto's (section 8.5): a point
+ * encoding (the key, or a signature's R) must be canonical and not of small
+ * order. WebCrypto refuses S at or above the group order and points not on
+ * the curve itself, but only when it verifies: see `onCurve`.
  */
 export function strictPoint(bytes: Uint8Array): boolean {
   const h = Buffer.from(bytes).toString("hex");
   if (SMALL_ORDER.has(h) || NEGATIVE_ZERO_X.has(h)) return false;
-  let y = 0n;
-  for (let i = 31; i >= 0; i--) y = (y << 8n) | BigInt(i === 31 ? bytes[i]! & 0x7f : bytes[i]!);
-  return y < P;
+  return yOf(bytes) < P;
 }
 
 /**
- * Whether `sig` is the signature of `message`, its domain included, by the
- * key_id `key` (strict, section 8.5).
+ * Whether a point of the curve has the y of `bytes`, so that a key can be
+ * refused before anything is verified with it. x^2 is u/v for
+ * u = y^2 - 1 and v = d y^2 + 1. That is a square exactly when u v is zero or
+ * a square, which its power (p - 1) / 2 tells (Euler's criterion).
+ */
+function onCurve(bytes: Uint8Array): boolean {
+  const y = yOf(bytes);
+  let square = ((y * y - 1n) * (D * y * y + 1n)) % P;
+  let power = 1n;
+  for (let e = (P - 1n) / 2n; e > 0n; e >>= 1n) {
+    if (e & 1n) power = (power * square) % P;
+    square = (square * square) % P;
+  }
+  return power !== P - 1n;
+}
+
+/** The bytes of a `key_id` that section 8.5 lets a verifier use, or undefined. */
+export function usableKey(key: string): Uint8Array<ArrayBuffer> | undefined {
+  const raw = key.startsWith("ed25519:") ? b64url(key.slice(8), 32) : undefined;
+  return raw && strictPoint(raw) && onCurve(raw) ? raw : undefined;
+}
+
+/**
+ * Whether `sig` is a strict Ed25519 signature (section 8.5) over `message` by
+ * the key that `key` names. `message` starts with its domain prefix.
  */
 export async function verifySig(key: string, message: string, sig: Value | undefined): Promise<boolean> {
-  const raw = key.startsWith("ed25519:") ? b64url(key.slice(8), 32) : undefined;
+  const raw = usableKey(key);
   const bytes = typeof sig === "string" ? b64url(sig, 64) : undefined;
-  if (!raw || !strictPoint(raw) || !bytes || !strictPoint(bytes.subarray(0, 32))) return false;
+  if (!raw || !bytes || !strictPoint(bytes.subarray(0, 32))) return false;
   const pub = await crypto.subtle.importKey("raw", raw, { name: "Ed25519" }, false, ["verify"]);
   return crypto.subtle.verify({ name: "Ed25519" }, pub, bytes, new TextEncoder().encode(message));
 }
@@ -76,17 +104,17 @@ type Receipt = Record<string, Value>;
 
 /**
  * Verify receipts 1..n against the trusted board key. With `envelopes`
- * (canonical stored envelopes, same order), check 7 runs too.
+ * (canonical stored envelopes, same order), check 7 runs too. A text that is
+ * not plain JSON (section 3.1) throws and gives no verdict: it comes before
+ * check 1.
  */
 export async function verifyChain(receipts: string[], key: string, envelopes?: string[]): Promise<Verdict> {
   const fail = (check: number, message: string): Verdict => ({ ok: false, check, message });
-  const parsed = receipts.map((r) => parse(r) as Receipt);
-  const raw = key.startsWith("ed25519:") ? b64url(key.slice(8), 32) : undefined;
-  if (!raw) return fail(1, "trusted key is not a key_id");
-  if (!strictPoint(raw)) return fail(1, "trusted key is a non-canonical or small-order point");
+  const parsed = receipts.map((r) => parsePlain(r) as Receipt);
+  if (!usableKey(key)) return fail(1, "the trusted key is not a usable key_id");
 
   for (const [i, r] of parsed.entries()) {
-    if (r.key !== key) return fail(1, `receipt ${i + 1}: key is not the trusted board key`);
+    if (r?.key !== key) return fail(1, `receipt ${i + 1}: key is not the trusted board key`);
   }
   const board = parsed[0]?.board;
   for (const [i, r] of parsed.entries()) {
@@ -106,16 +134,29 @@ export async function verifyChain(receipts: string[], key: string, envelopes?: s
   if (envelopes) {
     if (envelopes.length !== parsed.length) return fail(7, "envelope count");
     for (const [i, r] of parsed.entries()) {
-      if (r.envelope !== (await H(parse(envelopes[i]!)))) return fail(7, `receipt ${i + 1}: envelope hash`);
+      if (r.envelope !== (await H(parsePlain(envelopes[i]!)))) return fail(7, `receipt ${i + 1}: envelope hash`);
     }
   }
   return { ok: true };
 }
 
-const HOME_DOMAIN = new TextEncoder().encode("caravanserai/1 home\n");
+const HOME_DOMAIN = "caravanserai/1 home\n";
 const RECORD_MEMBERS = ["board", "home", "issued_at", "key", "sig", "since", "v"];
-/** common.schema.json `home_locator` (section 12.2). */
-const HOME_LOCATOR = /^(https:\/\/[^\s/?#@]+\/boards\/[0-9A-HJKMNP-TV-Z]{26}|iroh:ed25519:[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048])$/;
+
+/**
+ * Whether `home` is a home locator (section 12.2) that can be a home of
+ * `board`: an https one names the board, an iroh one only a machine.
+ */
+function isHomeOf(home: Value | undefined, board: Value | undefined): boolean {
+  if (typeof home !== "string") return false;
+  if (home.startsWith("iroh:ed25519:")) return b64url(home.slice(13), 32) !== undefined;
+  // The host is an IPv6 address in brackets, or printable ASCII without
+  // /?#@:[]. With a colon allowed there, a wrong port would pass as host.
+  const m = /^https:\/\/(?:\[[0-9A-Fa-f:.]+\]|[^\0-\x20\x7f-\uffff/?#@:[\]]+)(?::([0-9]{1,5}))?\/boards\/([0-7][0-9A-HJKMNP-TV-Z]{25})$/.exec(home);
+  if (!m) return false;
+  const port = m[1] === undefined ? 1 : Number(m[1]);
+  return port >= 1 && port <= 65535 && m[2] === board;
+}
 
 export type HomeVerdict = { ok: true } | { ok: false; message: string };
 
@@ -127,29 +168,21 @@ export async function verifyHomeRecord(record: string, key: string, board?: stri
   const fail = (message: string): HomeVerdict => ({ ok: false, message });
   let r: Record<string, Value>;
   try {
-    r = parse(record) as Record<string, Value>;
+    r = parsePlain(record) as Record<string, Value>;
   } catch {
-    return fail("not JSON");
+    return fail("not plain JSON");
   }
   if (r === null || typeof r !== "object" || Array.isArray(r)) return fail("not an object");
   if (Object.keys(r).sort((a, b) => a.localeCompare(b)).join() !== RECORD_MEMBERS.join()) return fail("members");
   if (r.v !== 1) return fail("v");
   if (r.key !== key) return fail("key is not the trusted board key");
   if (board !== undefined && r.board !== board) return fail("board");
-  if (typeof r.home !== "string" || !HOME_LOCATOR.test(r.home)) return fail("home");
+  if (!isHomeOf(r.home, r.board)) return fail("home");
   if (!Number.isSafeInteger(r.since) || (r.since as number) < 1) return fail("since");
   if (!Number.isSafeInteger(r.issued_at) || (r.issued_at as number) < 0) return fail("issued_at");
-  const raw = key.startsWith("ed25519:") ? b64url(key.slice(8), 32) : undefined;
-  if (!raw || !strictPoint(raw)) return fail("trusted key");
-  const sig = typeof r.sig === "string" ? b64url(r.sig, 64) : undefined;
-  if (!sig || !strictPoint(sig.subarray(0, 32))) return fail("sig");
-  const { sig: _, ...body } = r;
-  const bytes = new TextEncoder().encode(canonicalize(body));
-  const message = new Uint8Array(HOME_DOMAIN.length + bytes.length);
-  message.set(HOME_DOMAIN);
-  message.set(bytes, HOME_DOMAIN.length);
-  const pub = await crypto.subtle.importKey("raw", raw, { name: "Ed25519" }, false, ["verify"]);
-  if (!(await crypto.subtle.verify({ name: "Ed25519" }, pub, sig, message))) return fail("sig");
+  if (!usableKey(key)) return fail("trusted key");
+  const { sig, ...body } = r;
+  if (!(await verifySig(key, HOME_DOMAIN + canonicalize(body), sig))) return fail("sig");
   return { ok: true };
 }
 
@@ -165,7 +198,7 @@ export async function chooseHome(records: string[], key: string, board?: string)
   let fork = false;
   for (const record of records) {
     if (!(await verifyHomeRecord(record, key, board)).ok) continue;
-    const r = parse(record) as { home: string; since: number };
+    const r = parsePlain(record) as { home: string; since: number };
     if (!best || r.since > best.since) {
       best = { record, home: r.home, since: r.since };
       fork = false;

@@ -17,8 +17,8 @@ async function keypair() {
   return { priv: pair.privateKey, key: `ed25519:${b64(await crypto.subtle.exportKey("raw", pair.publicKey))}` };
 }
 
-async function record(k: { priv: CryptoKey; key: string }, home: string, since: number, domain = "caravanserai/1 home\n"): Promise<string> {
-  const body = { v: 1, board: BOARD, key: k.key, home, since, issued_at: 1_797_035_468_174 };
+async function record(k: { priv: CryptoKey; key: string }, home: string, since: number, domain = "caravanserai/1 home\n", board = BOARD): Promise<string> {
+  const body = { v: 1, board, key: k.key, home, since, issued_at: 1_797_035_468_174 };
   const sig = await crypto.subtle.sign("Ed25519", k.priv, new TextEncoder().encode(domain + canonicalize(body)));
   return canonicalize({ ...body, sig: b64(sig) });
 }
@@ -39,6 +39,11 @@ test("a record signed by the board key verifies; another key, board, domain or m
   // A signed record whose home is not a locator (section 12.2) is not routed to.
   for (const bad of ["http://a.example/boards/" + BOARD, "https://a.example/x/" + BOARD, "https://a@b/boards/" + BOARD, "iroh:abc"]) {
     expect((await verifyHomeRecord(await record(k, bad, 1), k.key)).ok).toBe(false);
+  }
+  // A ULID ends at 7ZZZ..., so a first character over 7 is no board ID.
+  for (const [board, ok] of [[`7${BOARD.slice(1)}`, true], [`8${BOARD.slice(1)}`, false]] as const) {
+    const named = await record(k, `https://a.example/boards/${board}`, 1, undefined, board);
+    expect([board, (await verifyHomeRecord(named, k.key, board)).ok]).toEqual([board, ok]);
   }
 });
 

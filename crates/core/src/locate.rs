@@ -8,9 +8,8 @@
 use crate::envelope::{is_board_id, is_home_locator, is_key_id, locator_names_board};
 use crate::home::HOME_DOMAIN;
 use crate::json::{as_int, canonical, get, get_str};
-use crate::receipt::b64url_decode;
+use crate::receipt::{usable_key, verify_with};
 use caravanserai_jcs::{self as jcs, Value};
-use ed25519_dalek::{Signature, VerifyingKey};
 
 /// The prefix of a version 1 board ticket.
 pub const TICKET_PREFIX: &str = "caravanserai:1/";
@@ -162,19 +161,7 @@ pub fn verify_home_record(text: &str, key: &str, board: &str) -> Result<HomeReco
         .and_then(as_int)
         .filter(|t| *t >= 0)
         .ok_or("issued_at")?;
-    let vk: [u8; 32] = key
-        .strip_prefix("ed25519:")
-        .and_then(b64url_decode)
-        .and_then(|b| b.try_into().ok())
-        .ok_or("trusted key")?;
-    let vk = VerifyingKey::from_bytes(&vk).map_err(|_| "trusted key")?;
-    if vk.is_weak() {
-        return Err("trusted key".into());
-    }
-    let sig: [u8; 64] = get_str(&r, "sig")
-        .and_then(b64url_decode)
-        .and_then(|b| b.try_into().ok())
-        .ok_or("sig")?;
+    let trusted = usable_key(key).ok_or("trusted key")?;
     let body = Value::Object(
         members
             .iter()
@@ -184,8 +171,9 @@ pub fn verify_home_record(text: &str, key: &str, board: &str) -> Result<HomeReco
     );
     let mut message = HOME_DOMAIN.to_vec();
     message.extend_from_slice(canonical(&body).as_bytes());
-    vk.verify_strict(&message, &Signature::from_bytes(&sig))
-        .map_err(|_| "sig")?;
+    get_str(&r, "sig")
+        .filter(|sig| verify_with(&trusted, &message, sig))
+        .ok_or("sig")?;
     Ok(HomeRecord {
         board: board.to_owned(),
         home: home.to_owned(),

@@ -129,6 +129,19 @@ describe("verifyChain", () => {
     ).toEqual({ ok: true });
   });
 
+  test("text that is not plain JSON throws, a signed integer over 2^53 - 1 too", async () => {
+    const { priv, key, receipts, envelopes } = await chain(1);
+    const { sig: _, ...body } = parse(receipts[0]!) as Obj;
+    const signed = async (committed_at: number) => {
+      const late = { ...body, committed_at };
+      return canonicalize({ ...late, sig: await sign(priv, late) });
+    };
+    expect(await verifyChain([await signed(2 ** 53 - 1)], key)).toEqual({ ok: true });
+    await expect(verifyChain([await signed(2 ** 53)], key)).rejects.toThrow("integer_out_of_range");
+    const envelope = envelopes[0]!.replace('"n":1', '"n":9007199254740992');
+    await expect(verifyChain(receipts, key, [envelope])).rejects.toThrow("integer_out_of_range");
+  });
+
   test("1: a receipt key other than the trusted key, a wrong trusted key, or a trusted key that is not a key_id", async () => {
     const { key, receipts, envelopes } = await chain(4);
     const other = (await keypair()).key;

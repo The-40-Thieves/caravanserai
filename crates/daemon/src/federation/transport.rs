@@ -7,22 +7,22 @@
 //! reads that as no answer, the same as an unreachable home. An `event`
 //! travels on a unidirectional stream.
 //!
-//! Every frame received passes [`check_frame`] (checks 1, 3, 4, 5, the
-//! board half of 7, and 9), then check 2 (`from` is the connection's iroh
+//! Every frame received passes [`check_received`] (checks 1, 3, 4, 5, the
+//! board half of 7, and 9, then check 2: `from` is the connection's iroh
 //! endpoint) and check 6 (`(from, id)` not seen in the last 600 seconds).
 //! Before any of these, [`super::admit`] decides whether the connection and
 //! the frame are taken at all; a frame over a limit is dropped unread. A
 //! frame counts as open until its reply was delivered or given up.
-//! A reply also passes check 8 against the request it answers: from the
-//! machine asked, `re` naming the request, and a receipt or home record
-//! that verifies against the board key.
+//! A reply also passes check 8 ([`check_reply`]) against the request it
+//! answers: from the machine asked, for the same board, `re` naming the
+//! request, and a receipt or home record that verifies against the board key.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use caravanserai_core::federation::{
-    Frame, FrameType, MAX_FRAME_BYTES, QueryTool, Seen, check_frame, frame, verify_reply,
+    Frame, FrameType, MAX_FRAME_BYTES, QueryTool, Request, Seen, check_received, check_reply, frame,
 };
 use caravanserai_core::jcs;
 use iroh::endpoint::{Connection, Incoming, RecvStream, SendStream, presets};
@@ -36,7 +36,7 @@ use super::rate::FrameRate;
 use super::{ALPN, Machine, endpoint_of, key_id_of};
 use crate::BoxFut;
 
-/// The most bytes read from one stream: [`check_frame`] refuses anything
+/// The most bytes read from one stream: [`check_received`] refuses anything
 /// over twice the federation limit before parsing it.
 const READ_LIMIT: usize = 2 * MAX_FRAME_BYTES;
 
@@ -419,11 +419,7 @@ impl Federation {
         insert: fn(&mut Seen, &str, &str, i64) -> bool,
     ) -> Result<Frame, String> {
         let now = crate::now_ms();
-        let frame = check_frame(bytes, self.key_id(), now).map_err(|d| d.to_string())?;
-        // 2. `from` is the connection's endpoint.
-        if frame.from != remote {
-            return Err("check 2: from is not the connection's endpoint".into());
-        }
+        let frame = check_received(bytes, self.key_id(), remote, now).map_err(|d| d.to_string())?;
         // 6. not seen. Run last, so a frame failing another check never
         // takes an id.
         let mut seen = self.seen.lock().expect("seen lock");
@@ -575,16 +571,12 @@ impl Federation {
             FrameType::Query => body_str(&body, "tool").and_then(QueryTool::parse),
             _ => None,
         };
-        let expected = match kind {
-            FrameType::Forward => FrameType::Result,
-            FrameType::Query => FrameType::Answer,
-            other => {
-                return Err(RequestError::Unreachable(format!(
-                    "{} is not a request",
-                    other.as_str()
-                )));
-            }
-        };
+        if !matches!(kind, FrameType::Forward | FrameType::Query) {
+            return Err(RequestError::Unreachable(format!(
+                "{} is not a request",
+                kind.as_str()
+            )));
+        }
         let mut last = String::new();
         for attempt in 0..2 {
             let id = ulid::Ulid::new().to_string();
@@ -621,12 +613,14 @@ impl Federation {
                 .check_reply(&bytes, to)
                 .map_err(RequestError::Dropped)?;
             // 8. a reply to this request, verified against the board key.
-            if reply.kind != expected || reply.re() != Some(id.as_str()) || reply.board != board {
-                return Err(RequestError::Dropped(
-                    "check 8: not the reply to this request".into(),
-                ));
-            }
-            verify_reply(&reply, board_key, asked)
+            let sent = Request {
+                kind,
+                to,
+                board,
+                id: &id,
+                tool: asked,
+            };
+            check_reply(&reply, &sent, board_key)
                 .map_err(|d| RequestError::Dropped(d.to_string()))?;
             // This machine calls it, so its events are wanted: they must not
             // have to share an allowance with machines nobody here knows.

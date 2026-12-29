@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use caravanserai_core::federation::{
-    Frame, FrameType, MAX_SEEN_PER_PEER, MAX_SEEN_UNKNOWN, QueryTool, Seen, home_query_body,
-    query_body,
+    Frame, FrameType, MAX_SEEN_PER_PEER, MAX_SEEN_UNKNOWN, QueryTool, Seen, forward_body,
+    home_query_body, query_body,
 };
 use caravanserai_core::jcs;
 use caravanserai_daemon::BoxFut;
@@ -1972,6 +1972,56 @@ async fn a_receipt_for_another_envelope_is_not_this_writes_receipt() {
         assert_eq!(receipt["message_id"], "m-1", "{sent}");
         envelope.as_object_mut().unwrap().remove("sender");
     }
+}
+
+/// Answers a forward with a receipt that the board really signed. For agent
+/// "stray" the `re` is that of another forward.
+struct StrayReply;
+
+impl Handler for StrayReply {
+    fn request(&self, frame: Frame) -> BoxFut<'_, Option<jcs::Value>> {
+        Box::pin(async move {
+            let re = match frame.agent() {
+                Some("stray") => ulid::Ulid::new().to_string(),
+                _ => frame.id,
+            };
+            let receipt = common::item(1, "message", None).receipt;
+            from_json(&json!({"re": re, "receipt": receipt}))
+        })
+    }
+    fn event(&self, _: Frame) -> BoxFut<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// The vectors of spec/vectors/frames.json test check 8 itself. This tests
+/// that a request acts on its verdict.
+#[tokio::test]
+async fn a_request_drops_a_reply_that_fails_check_8() {
+    let (a, b) = pair().await;
+    let _serve = b.serve(Arc::new(StrayReply));
+    let forward = async |agent: &str, board_key: &str| {
+        let envelope = from_json(&common::envelope("message", None, "m-1")).unwrap();
+        let body = forward_body(agent, envelope);
+        let kind = FrameType::Forward;
+        match a.request(b.key_id(), BOARD, kind, body, board_key).await {
+            Ok(_) => "taken".to_owned(),
+            Err(RequestError::Dropped(why)) => why,
+            Err(other) => panic!("{other:?}"),
+        }
+    };
+    let key = common::test_key();
+    assert_eq!(forward("bob", &key).await, "taken");
+    // The receipt is signed by another key than the one this machine trusts.
+    let other = Machine::from_seed([9; 32]);
+    assert_eq!(
+        forward("bob", other.key_id()).await,
+        "check 8: key is not the board key"
+    );
+    assert_eq!(
+        forward("stray", &key).await,
+        "check 8: not the reply to this request"
+    );
 }
 
 /// A home of a later version: what it does with a call depends on the agent.

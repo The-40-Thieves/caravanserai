@@ -222,6 +222,9 @@ fn malformed_key_ids_are_refused() {
     assert!(HostSigner::from_key_id(&good).is_some());
     let mut identity = [0u8; 32];
     identity[0] = 1; // the identity point: a weak key
+    let mut high_y = [0xff; 32]; // y = 3 written as p + 3
+    high_y[0] = 0xf0;
+    high_y[31] = 0x7f;
     for bad in [
         String::new(),
         good.trim_start_matches("ed25519:").to_owned(),
@@ -231,6 +234,7 @@ fn malformed_key_ids_are_refused() {
         format!("ed25519:{}", b64url(&[7; 33])),
         format!("ed25519:{}=", &good["ed25519:".len()..]),
         format!("ed25519:{}", b64url(&identity)),
+        format!("ed25519:{}", b64url(&high_y)),
     ] {
         assert!(HostSigner::from_key_id(&bad).is_none(), "{bad:?}");
     }

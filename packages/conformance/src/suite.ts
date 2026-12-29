@@ -17,7 +17,9 @@
 //   14-16 cases/receipts.ts       chain verification, approval, heartbeats and
 //         wake. Chains are checked with this package's verify.ts; the core's
 //         own verifier: crates/core/tests/write_path.rs
-//   17    shared vectors: packages/jcs/test/vectors.test.ts, crates/jcs/tests/vectors.rs
+//   14, 17, 18 and 21 have shared vectors (spec/vectors). Canonical bytes:
+//         packages/jcs/test/vectors.test.ts, crates/jcs/tests/vectors.rs. The
+//         rest: test/vectors.test.ts here, crates/core/tests/vectors.rs
 //   18-19 frame checks and peer policy: crates/core/tests/federation.rs, and at
 //         the Bun host packages/core/test/federation.test.ts. End to end over
 //         iroh, through the daemon's home service to a real Bun host:

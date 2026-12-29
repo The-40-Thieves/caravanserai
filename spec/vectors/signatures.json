@@ -1,0 +1,258 @@
+{
+ "description": "Strict Ed25519 (spec/v1.md section 8.5). `keys`: whether a key_id may be used as a key at all. `vectors`: whether `sig` is a signature of `message` (UTF-8) by `key`. Where `signer` is given, signing `message` with that test key MUST give exactly `sig`. The seed of a test key is SHA-256 of its `label`: they are public, never use one.",
+ "signers": [
+  {
+   "name": "board",
+   "label": "caravanserai/1 test key board",
+   "key": "ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo"
+  },
+  {
+   "name": "other board",
+   "label": "caravanserai/1 test key other board",
+   "key": "ed25519:lKTikJF6anT5UvZ-6w11gLPMhVnhl-BENkqJ0PXibNU"
+  },
+  {
+   "name": "home machine",
+   "label": "caravanserai/1 test key home machine",
+   "key": "ed25519:QFQTc4uBXcQl2SOVjAViMqRPHmqoNSCwHgEHsnCwIZU"
+  },
+  {
+   "name": "peer machine",
+   "label": "caravanserai/1 test key peer machine",
+   "key": "ed25519:Ap0Za8f9ongJAf7-XHdMfg_J0YluYeANMLBsN4zsG3A"
+  },
+  {
+   "name": "third machine",
+   "label": "caravanserai/1 test key third machine",
+   "key": "ed25519:j6nHvNHla20gZzAj_1Of4ki7qjr-64tRf5aRMQvhEac"
+  }
+ ],
+ "keys": [
+  {
+   "id": "ordinary",
+   "note": "the board key",
+   "key": "ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo",
+   "valid": true
+  },
+  {
+   "id": "mixed-order",
+   "note": "an ordinary point plus a point of order 8: not small order, so not refused",
+   "key": "ed25519:nU-fVeRd2_BFZ5kFyDbUfXuX1pLXB57xyBiD0RfkERM",
+   "valid": true
+  },
+  {
+   "id": "identity",
+   "note": "small order: with this key one signature fits every message",
+   "key": "ed25519:AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+   "valid": false
+  },
+  {
+   "id": "order-8",
+   "note": "small order",
+   "key": "ed25519:xxdqcD1N2E-6PAt2DRBnDyogU_osOczGTsf9d5KsA3o",
+   "valid": false
+  },
+  {
+   "id": "non-canonical-y",
+   "note": "y is written as p + 3, not 3. Not small order",
+   "key": "ed25519:8P_______________________________________38",
+   "valid": false
+  },
+  {
+   "id": "non-canonical-y-sign",
+   "note": "the same, with the sign bit of x set",
+   "key": "ed25519:8P________________________________________8",
+   "valid": false
+  },
+  {
+   "id": "y-below-p",
+   "note": "y is p - 3, close below the limit",
+   "key": "ed25519:6v_______________________________________38",
+   "valid": true
+  },
+  {
+   "id": "y-high-bytes",
+   "note": "the first and the last byte are those of p, but the second is lower, so y is below p",
+   "key": "ed25519:7f7______________________________________38",
+   "valid": true
+  },
+  {
+   "id": "negative-zero-x",
+   "note": "x is 0 and its sign bit is set. Also small order, as both points with x = 0 are",
+   "key": "ed25519:AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIA",
+   "valid": false
+  },
+  {
+   "id": "not-on-curve",
+   "note": "no point has y = 2",
+   "key": "ed25519:AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+   "valid": false
+  },
+  {
+   "id": "unused-bits",
+   "note": "the last character has an unused bit set",
+   "key": "ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdp",
+   "valid": false
+  },
+  {
+   "id": "padding",
+   "note": "`=` at the end",
+   "key": "ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo=",
+   "valid": false
+  },
+  {
+   "id": "upper-case-prefix",
+   "note": "`ED25519:`",
+   "key": "ED25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo",
+   "valid": false
+  },
+  {
+   "id": "31-bytes",
+   "note": "one byte short",
+   "key": "ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXQ",
+   "valid": false
+  }
+ ],
+ "vectors": [
+  {
+   "id": "receipt",
+   "note": "section 8.3: receipt 1 of receipts.json `chain`",
+   "signer": "board",
+   "key": "ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo",
+   "message": "caravanserai/1 receipt\n{\"board\":\"01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"committed_at\":1797035468174,\"envelope\":\"sha256:10ba9bc1c72cc57f512095929568d1c5fd23f5d80cf181f5f322a4d2cc97ac34\",\"key\":\"ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo\",\"message_id\":\"m1\",\"prev\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"sender\":\"alice\",\"seq\":1,\"v\":1}",
+   "sig": "6OuTwfD_iD24flBI0dLvE45zKDj5XPaCxcz0q6B6J5yJaqljAqXcU0kNyZc4Yfxf4PO6msJI51ixNZoh4SklAw",
+   "valid": true
+  },
+  {
+   "id": "home-record",
+   "note": "section 12.3: homes.json `https`",
+   "signer": "board",
+   "key": "ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo",
+   "message": "caravanserai/1 home\n{\"board\":\"01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"home\":\"https://a.example/boards/01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"issued_at\":1797035468174,\"key\":\"ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo\",\"since\":1,\"v\":1}",
+   "sig": "bE8VrqEpz-Bh9EG54zw5OmDeo9f-LEsI_x3_iimv5VXTa5LWNsfbxSKwVRdy2wLGuC8sdNcAkrbdaV1mstfeCw",
+   "valid": true
+  },
+  {
+   "id": "export",
+   "note": "section 12.4: a move export's statement; `tables` here is H({})",
+   "signer": "board",
+   "key": "ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo",
+   "message": "caravanserai/1 export\n{\"board\":\"01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"epoch\":\"01JF3Q2Z8X0000000000000001\",\"home\":\"https://b.example/boards/01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"tables\":\"sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\"v\":1}",
+   "sig": "U6FEISUYiCEa-VSo8e2n3NAGGAmM8ow3fKUGJUEnSnvtIa1P09Z3UETFpqHznBc9fkcXzv1GdxFCcZcQ_i_tAg",
+   "valid": true
+  },
+  {
+   "id": "frame",
+   "note": "section 12.5: frames.json `forward`",
+   "signer": "peer machine",
+   "key": "ed25519:Ap0Za8f9ongJAf7-XHdMfg_J0YluYeANMLBsN4zsG3A",
+   "message": "caravanserai/1 federation\n{\"board\":\"01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"body\":{\"agent\":\"alice\",\"envelope\":{\"board\":\"01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"kind\":\"message\",\"message_id\":\"m1\",\"payload\":{\"text\":\"hi\"},\"recipient\":\"bob\",\"sender\":\"alice\",\"v\":1}},\"from\":\"ed25519:Ap0Za8f9ongJAf7-XHdMfg_J0YluYeANMLBsN4zsG3A\",\"id\":\"01M9KTJ9CE0000000000000001\",\"to\":\"ed25519:QFQTc4uBXcQl2SOVjAViMqRPHmqoNSCwHgEHsnCwIZU\",\"type\":\"forward\",\"v\":1}",
+   "sig": "RdWOenir2DJgI_jiCmeWRuaxZPWAKWZWHLN47BCxMLZWq4O4dzvrTKVf8ey75jGlUHZnO-gFBhS-12utoYxWDw",
+   "valid": true
+  },
+  {
+   "id": "key-mixed-order",
+   "note": "the equation holds without the cofactor, and the key is not small order",
+   "key": "ed25519:nU-fVeRd2_BFZ5kFyDbUfXuX1pLXB57xyBiD0RfkERM",
+   "message": "caravanserai/1 receipt\n{\"board\":\"01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"committed_at\":1797035468174,\"envelope\":\"sha256:10ba9bc1c72cc57f512095929568d1c5fd23f5d80cf181f5f322a4d2cc97ac34\",\"key\":\"ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo\",\"message_id\":\"m1\",\"prev\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"sender\":\"alice\",\"seq\":1,\"v\":1}",
+   "sig": "ry_-2ZnDAkWcO0OeLQAZ0oMXgPsDUIcpX-Po9pP-aH4OXzHCxR1KtMGg0Li-JyBNb6l39e53sCt-QvP6l8qCCQ",
+   "valid": true
+  },
+  {
+   "id": "key-mixed-order-cofactor-only",
+   "note": "the equation holds only when multiplied by the cofactor",
+   "key": "ed25519:nU-fVeRd2_BFZ5kFyDbUfXuX1pLXB57xyBiD0RfkERM",
+   "message": "caravanserai/1 receipt\n{\"board\":\"01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"committed_at\":1797035468174,\"envelope\":\"sha256:10ba9bc1c72cc57f512095929568d1c5fd23f5d80cf181f5f322a4d2cc97ac34\",\"key\":\"ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo\",\"message_id\":\"m1\",\"prev\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"sender\":\"alice\",\"seq\":1,\"v\":1}",
+   "sig": "T2KCSK3BpUKODbi6vbYMw8WYHBwHG-rVyyF33r_FXNcJ7tU7i-L-P3Da8lYWjKvPZbeL1rnUWatQz3wIs_3oDg",
+   "valid": false
+  },
+  {
+   "id": "r-mixed-order-cofactor-only",
+   "note": "the same, from R",
+   "key": "ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo",
+   "message": "caravanserai/1 receipt\n{\"board\":\"01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"committed_at\":1797035468174,\"envelope\":\"sha256:10ba9bc1c72cc57f512095929568d1c5fd23f5d80cf181f5f322a4d2cc97ac34\",\"key\":\"ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo\",\"message_id\":\"m1\",\"prev\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"sender\":\"alice\",\"seq\":1,\"v\":1}",
+   "sig": "QB309FXwAE5WSb_v2srz5VgBQwbithXehf7b-msTePa1y5Bj7wM1FPzwOnQoAJldXy9K_i9fnAKbzndT2gZyBQ",
+   "valid": false
+  },
+  {
+   "id": "r-small-order",
+   "note": "R is the identity, and the equation holds",
+   "key": "ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo",
+   "message": "caravanserai/1 receipt\n{\"board\":\"01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"committed_at\":1797035468174,\"envelope\":\"sha256:10ba9bc1c72cc57f512095929568d1c5fd23f5d80cf181f5f322a4d2cc97ac34\",\"key\":\"ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo\",\"message_id\":\"m1\",\"prev\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"sender\":\"alice\",\"seq\":1,\"v\":1}",
+   "sig": "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACvz6SkMZdj1gyK-4pOijtEiF-JtsmWFUxWVTnX1emfBw",
+   "valid": false
+  },
+  {
+   "id": "r-non-canonical",
+   "note": "R is the identity written as p + 1",
+   "key": "ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo",
+   "message": "caravanserai/1 receipt\n{\"board\":\"01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"committed_at\":1797035468174,\"envelope\":\"sha256:10ba9bc1c72cc57f512095929568d1c5fd23f5d80cf181f5f322a4d2cc97ac34\",\"key\":\"ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo\",\"message_id\":\"m1\",\"prev\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"sender\":\"alice\",\"seq\":1,\"v\":1}",
+   "sig": "7v_______________________________________39jpIpedvTNlzLxybTyQW04M-cB2Wjy3SSm08o5biDXDQ",
+   "valid": false
+  },
+  {
+   "id": "key-small-order",
+   "note": "the key is the identity, and the equation holds for every message",
+   "key": "ed25519:AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+   "message": "caravanserai/1 receipt\n{\"board\":\"01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"committed_at\":1797035468174,\"envelope\":\"sha256:10ba9bc1c72cc57f512095929568d1c5fd23f5d80cf181f5f322a4d2cc97ac34\",\"key\":\"ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo\",\"message_id\":\"m1\",\"prev\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"sender\":\"alice\",\"seq\":1,\"v\":1}",
+   "sig": "6OuTwfD_iD24flBI0dLvE45zKDj5XPaCxcz0q6B6J5wKv9imz3Mc-8Hn7JfNgzABhnzrUewK_q2rlOL9Z8KmAg",
+   "valid": false
+  },
+  {
+   "id": "s-not-reduced",
+   "note": "S + L in place of S: the equation still holds",
+   "key": "ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo",
+   "message": "caravanserai/1 receipt\n{\"board\":\"01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"committed_at\":1797035468174,\"envelope\":\"sha256:10ba9bc1c72cc57f512095929568d1c5fd23f5d80cf181f5f322a4d2cc97ac34\",\"key\":\"ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo\",\"message_id\":\"m1\",\"prev\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"sender\":\"alice\",\"seq\":1,\"v\":1}",
+   "sig": "6OuTwfD_iD24flBI0dLvE45zKDj5XPaCxcz0q6B6J5x2Pp_AHAjvqx-qwDoXW9t04PO6msJI51ixNZoh4SklEw",
+   "valid": false
+  },
+  {
+   "id": "message-changed",
+   "note": "one byte more",
+   "key": "ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo",
+   "message": "caravanserai/1 receipt\n{\"board\":\"01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"committed_at\":1797035468174,\"envelope\":\"sha256:10ba9bc1c72cc57f512095929568d1c5fd23f5d80cf181f5f322a4d2cc97ac34\",\"key\":\"ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo\",\"message_id\":\"m1\",\"prev\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"sender\":\"alice\",\"seq\":1,\"v\":1} ",
+   "sig": "6OuTwfD_iD24flBI0dLvE45zKDj5XPaCxcz0q6B6J5yJaqljAqXcU0kNyZc4Yfxf4PO6msJI51ixNZoh4SklAw",
+   "valid": false
+  },
+  {
+   "id": "another-key",
+   "note": "signed by the other board key",
+   "key": "ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo",
+   "message": "caravanserai/1 receipt\n{\"board\":\"01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"committed_at\":1797035468174,\"envelope\":\"sha256:10ba9bc1c72cc57f512095929568d1c5fd23f5d80cf181f5f322a4d2cc97ac34\",\"key\":\"ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo\",\"message_id\":\"m1\",\"prev\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"sender\":\"alice\",\"seq\":1,\"v\":1}",
+   "sig": "8oabn6s5PSKIqImgvtjwRtTW1Rgf0C02W342aIlmrByUF-WBn57X07pGf1-idvr35_4VYLwmEg5SeXNCZtpHAA",
+   "valid": false
+  },
+  {
+   "id": "unused-bits",
+   "note": "the last character has an unused bit set",
+   "key": "ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo",
+   "message": "caravanserai/1 receipt\n{\"board\":\"01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"committed_at\":1797035468174,\"envelope\":\"sha256:10ba9bc1c72cc57f512095929568d1c5fd23f5d80cf181f5f322a4d2cc97ac34\",\"key\":\"ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo\",\"message_id\":\"m1\",\"prev\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"sender\":\"alice\",\"seq\":1,\"v\":1}",
+   "sig": "6OuTwfD_iD24flBI0dLvE45zKDj5XPaCxcz0q6B6J5yJaqljAqXcU0kNyZc4Yfxf4PO6msJI51ixNZoh4SklAx",
+   "valid": false
+  },
+  {
+   "id": "padding",
+   "note": "`==` at the end",
+   "key": "ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo",
+   "message": "caravanserai/1 receipt\n{\"board\":\"01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"committed_at\":1797035468174,\"envelope\":\"sha256:10ba9bc1c72cc57f512095929568d1c5fd23f5d80cf181f5f322a4d2cc97ac34\",\"key\":\"ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo\",\"message_id\":\"m1\",\"prev\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"sender\":\"alice\",\"seq\":1,\"v\":1}",
+   "sig": "6OuTwfD_iD24flBI0dLvE45zKDj5XPaCxcz0q6B6J5yJaqljAqXcU0kNyZc4Yfxf4PO6msJI51ixNZoh4SklAw==",
+   "valid": false
+  },
+  {
+   "id": "standard-base64",
+   "note": "`+` and `/` in place of `-` and `_`",
+   "key": "ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo",
+   "message": "caravanserai/1 receipt\n{\"n\":1}",
+   "sig": "sWYpUzf4zt+wCM/tvbf6qyRT7RerX6+2w7JGh+dean6pdgz0QLdIIifiqSytFtqYzYqa04hZUZaqPC8PhA/+Cg",
+   "valid": false
+  },
+  {
+   "id": "63-bytes",
+   "note": "one byte short",
+   "key": "ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo",
+   "message": "caravanserai/1 receipt\n{\"board\":\"01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"committed_at\":1797035468174,\"envelope\":\"sha256:10ba9bc1c72cc57f512095929568d1c5fd23f5d80cf181f5f322a4d2cc97ac34\",\"key\":\"ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo\",\"message_id\":\"m1\",\"prev\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"sender\":\"alice\",\"seq\":1,\"v\":1}",
+   "sig": "6OuTwfD_iD24flBI0dLvE45zKDj5XPaCxcz0q6B6J5yJaqljAqXcU0kNyZc4Yfxf4PO6msJI51ixNZoh4Skl",
+   "valid": false
+  }
+ ]
+}

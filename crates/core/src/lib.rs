@@ -52,6 +52,7 @@ pub use read::{
 };
 pub use receipt::{
     Ed25519Signer, HostSigner, RECEIPT_DOMAIN, Signer, b64url, b64url_decode, verify_chain,
+    verify_sig,
 };
 pub use schema::{MIGRATIONS, Migration, SCHEMA_VERSION, VERSION_KEY, check_statement};
 pub use write::{Cascade, Committed, Sent, WakeEvent};
