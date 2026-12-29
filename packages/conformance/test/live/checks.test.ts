@@ -123,3 +123,18 @@ describe.skipIf(!built)("items 4 to 6", () => {
     expect(await check(home, "5.send")).toMatchObject({ status: "failed", reason: expect.stringMatching(/^the messages in the inbox of the worker: wanted/) });
   });
 });
+
+describe.skipIf(!built)("item 8", () => {
+  test("a refused reply that closes the assign fails", async () => {
+    let refused = false;
+    const home = await start({
+      answer(real, { by, args }) {
+        if (by !== "worker" || args.envelope?.kind !== "result") return real;
+        if (real.error) refused = true;
+        else if (refused) return { error: true, out: { error: "invalid_reply", message: "closed", details: { reason: "closed", retry: "no" } } };
+        return real;
+      },
+    });
+    expect(await check(home, "8.missing")).toMatchObject({ status: "failed", reason: expect.stringMatching(/^result by the worker to the lead \(after the refusals\): wanted it to be accepted, got invalid_reply/) });
+  });
+});

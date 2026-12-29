@@ -158,4 +158,32 @@ export const FAULTS: Record<CheckId, Fault> = {
     says: /the heartbeat again at the limit: wanted its first receipt, got rate_limited/,
     answer: (real, { tool }, { receipts }) => (tool === "heartbeat" && isRepeated(real, receipts) ? { error: true, out: { error: "rate_limited", message: "a fault", details: { retry_after_ms: 1_000 } } } : real),
   },
+
+  "8.missing": {
+    says: /result by the worker to the lead \(without reply_to\): invalid_reply with details\.reason: wanted "missing", got "not_found"/,
+    ...misnames((_, { out }) => out.details?.reason === "missing", (out) => (out.details.reason = "not_found")),
+  },
+  "8.not-found": {
+    says: /result by the worker to the lead \(to a message of its own\): wanted invalid_reply, got a receipt/,
+    // It looks for the ID without its sender.
+    answer: (real, call, { receipts }) => (sends("worker", "result")(call) && real.error && receipts.some((r) => r.message_id === call.args.envelope.reply_to) ? { error: false, out: receipts.at(-1)! } : real),
+  },
+  "8.not-addressed": {
+    says: /result by the worker .*: invalid_reply with details\.reason: wanted "not_addressed", got "not_found"/,
+    ...misnames((_, { out }) => out.details?.reason === "not_addressed", (out) => (out.details.reason = "not_found")),
+  },
+  "8.kind-mismatch": {
+    says: /progress by the worker to the lead \(to a message\): wanted invalid_reply, got a receipt/,
+    ...accepts(sends("worker", "progress")),
+  },
+  "8.closed": {
+    says: /result by the worker to the lead \(after the result\): wanted invalid_reply, got a receipt/,
+    ...accepts(sends("worker", "result")),
+  },
+  "8.cancel-target": {
+    says: /cancel by the lead to the worker \(of an assign from the reviewer\): wanted invalid_reply, got a receipt/,
+    // It looks for the ID without its sender.
+    answer: (real, call, { receipts }) =>
+      sends("lead", "cancel")(call) && real.error && receipts.some((r) => r.sender === IDS.reviewer && r.message_id === call.args.envelope.payload.target) ? { error: false, out: receipts.at(-1)! } : real,
+  },
 };
