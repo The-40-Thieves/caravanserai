@@ -19,7 +19,7 @@ import { verifyAgentCard } from "@caravanserai/core/a2a";
 import { mcpHandler } from "@caravanserai/core/mcp";
 import type { ToolHost } from "@caravanserai/core/tools";
 import { DOWN, HANGS, JWT_KEY, LISTED } from "./fixture/jwt";
-import { configHome, doc, edge, P1, P2, tokenList, upgradeStatus } from "./config-home";
+import { configHome, doc, edge, inboxCall, P1, P2, tokenList, untilHeld, upgradeStatus, VERSIONS } from "./config-home";
 import { freePort, partyline, rawPartyline, startWrangler, WASM } from "./wrangler";
 
 const present = existsSync(WASM);
@@ -962,6 +962,12 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
     // Nor does it hide that the issuer asks to wait, which says nothing of the token.
     const limited = await home.post(b, "mcp", "tok-limited", "ping");
     expect([limited.status, limited.headers.get("retry-after")]).toEqual([429, "7"]);
+    // A check that asks to come later decides nothing, so its error counts before a refusal for the other address.
+    await home.tokens("foreign");
+    expect((await home.post(b, "mcp", "tok-foreign", "ping")).status).toBe(200);
+    await home.config("tokens", "!busy");
+    const later = await home.post(b, "mcp", "tok-foreign", "ping");
+    expect([later.status, later.headers.get("retry-after")]).toEqual([429, "5"]);
     expect((await heard()).length).toBe(4);
   });
 
@@ -1468,5 +1474,280 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
     const heard = (await home.errors()).slice(since);
     expect(heard.length).toBeGreaterThan(0);
     expect(new Set(heard.map((e) => `${e.during}: ${e.message}`))).toEqual(new Set(["server name: no names today"]));
+  });
+
+  // ---------- inbox calls that wait (section 11) ----------
+
+  /** A board of home A, whose limits a test can set: tokens `tok-{agent}`, and `tok-{agent}~{seconds}` for one that expires. */
+  const heldBoard = async (limits?: object) => {
+    const { board: b } = await newBoard();
+    if (limits) expect((await hook(b, "limits", limits)).status).toBe(204);
+    expect((await hook(b, "knobs", { allow: [["alice", "carol", "message"]] })).status).toBe(204);
+    const alice = await client("tok-alice", b);
+    return {
+      b,
+      inbox: (args: object, version?: (typeof VERSIONS)[number], token = "tok-bob") => inboxCall(mcpUrl(b), b, token, args, version),
+      untilHeld: (count?: number) => untilHeld(new URL(`/test/boards/${b}/sockets`, base), count),
+      send: async (id: string, recipient = "bob") => {
+        expect((await alice.call("send", { envelope: { v: 1, board: b, message_id: id, recipient, kind: "message", payload: {} } })).error).toBe(false);
+      },
+      close: () => alice.close(),
+    };
+  };
+  const ids = (out: Structured | undefined) => out?.items.map((i: Structured) => i.envelope.message_id);
+
+  for (const version of VERSIONS) {
+    test(`an inbox call that waits ends with a delivery, or with its time (${version})`, async () => {
+      const { b, inbox, untilHeld, send, close } = await heldBoard();
+      const call = inbox({ wait_ms: 25_000 }, version);
+      await untilHeld();
+      // Another agent's delivery is not news for this one.
+      await send("m0", "carol");
+      await Bun.sleep(100);
+      expect(call.done()).toBe(false);
+      await send("m1");
+      const { status, type, out, ms } = await call.answer;
+      expect([status, ids(out)]).toEqual([200, ["m1"]]);
+      expect(type).toContain(version === "2026-07-28" ? "application/json" : "text/event-stream");
+      expect(ms).toBeLessThan(15_000);
+      await untilHeld(0);
+      // What is there already ends no wait, if the caller has seen it; and answers at once, if not.
+      const seen = out!.items[0].dseq as number;
+      const later = inbox({ wait_ms: 25_000, seen }, version);
+      await untilHeld();
+      await send("m2");
+      expect(ids((await later.answer).out)).toEqual(["m1", "m2"]);
+      const now = await inbox({ wait_ms: 25_000, seen }, version).answer;
+      expect([ids(now.out), now.ms < 15_000]).toEqual([["m1", "m2"], true]);
+      // The page has no room for the second delivery, and says nothing of it: still no wait.
+      const cut = await inbox({ wait_ms: 25_000, seen, limit: 1 }, version).answer;
+      expect([ids(cut.out), cut.ms < 15_000]).toEqual([["m1"], true]);
+      // Nothing comes: an ordinary page, and no socket is left.
+      const over = await inbox({ wait_ms: 300, seen: seen + 1 }, version).answer;
+      expect(ids(over.out)).toEqual(["m1", "m2"]);
+      expect(over.ms).toBeWithin(300, 15_000);
+      await untilHeld(0);
+      expect(b).toBe(over.out!.items[0].envelope.board);
+      await close();
+    });
+
+    test(`a held call gives no page to a token that is no longer its agent's (${version})`, async () => {
+      const home = live();
+      await home.tokens("alice", "bob");
+      const { board: b } = await home.create(P1);
+      const REFUSED = { error: "unauthenticated", message: "token refused after the wait: send the same call again", details: { retry: "same" } };
+      /** Change the token list while a call waits, then send: the call ends then. */
+      const during = async (message: string, change: () => Promise<void>) => {
+        const call = home.inbox(b, "tok-bob", { wait_ms: 25_000, seen: 1_000 }, version);
+        await home.untilHeld(b);
+        await change();
+        await home.send(b, message);
+        const answer = await call.answer;
+        expect(answer.status).toBe(200);
+        expect(answer.ms).toBeLessThan(15_000);
+        expect(answer.text).not.toContain(message);
+        return answer;
+      };
+      expect((await during("removed", () => home.tokens("alice"))).out).toMatchObject(REFUSED);
+      expect((await home.post(b, "mcp", "tok-bob", "ping")).status).toBe(401);
+
+      await home.tokens("alice", "bob");
+      const [alice, bob] = await tokenList("alice", "bob");
+      expect((await during("carols", () => home.config("tokens", JSON.stringify([alice, { ...bob, agent: "carol" }])))).out).toMatchObject(REFUSED);
+
+      // A check that cannot decide: the call fails, and is not refused. A
+      // failure is reported once, and an OAuthError of the check's own is not.
+      for (const [value, reported] of [["!throw", [{ during: "token check", message: "the store is down" }]], ["!busy", []]] as const) {
+        await home.tokens("alice", "bob");
+        const call = home.inbox(b, "tok-bob", { wait_ms: 25_000, seen: 1_000 }, version);
+        await home.untilHeld(b);
+        const before = (await home.errors()).length;
+        await home.config("tokens", value);
+        await home.reset(b);
+        const failed = await call.answer;
+        expect(failed.out).toBeUndefined();
+        expect(failed.ms).toBeLessThan(15_000);
+        expect(failed.text).toContain("the board is unavailable");
+        expect(failed.text).not.toMatch(/removed|carols|store is down|slow_down|later/);
+        expect((await home.errors()).slice(before)).toEqual([...reported]);
+      }
+      expect((await home.post(b, "mcp", "tok-bob", "ping")).status).toBe(429);
+    });
+
+    test(`a token that expires ends its held call on time, with no page (${version})`, async () => {
+      const { inbox, untilHeld, send, close } = await heldBoard();
+      await send("m1");
+      // Time enough for a slow machine to let the call in. That the answer
+      // comes no sooner than the expiry shows that the call was held.
+      const expiry = Math.ceil(Date.now() / 1_000) + 4;
+      const call = inbox({ wait_ms: 25_000, seen: 1_000 }, version, `tok-bob~${expiry}`);
+      const { status, text, out } = await call.answer;
+      expect(Date.now()).toBeWithin(expiry * 1_000, expiry * 1_000 + 10_000);
+      expect([status, out]).toMatchObject([200, { error: "unauthenticated" }]);
+      expect(text).not.toContain("m1");
+      await untilHeld(0);
+      await close();
+    });
+  }
+
+  test("a held call of a token for the MCP endpoint only has it checked for that address again", async () => {
+    // Each throws for the board's address, `tok-foreign` with a refusal of its own.
+    for (const [token, gone] of [["unlisted", undefined], ["foreign", { error: "unauthenticated" }]] as const) {
+      const home = live();
+      const [alice, mine] = await tokenList("alice", token);
+      const good = JSON.stringify([alice, { ...mine, agent: "bob" }]);
+      await home.config("tokens", good);
+      const { board: b } = await home.create(P1);
+      const held = async (message: string, list: string) => {
+        const call = home.inbox(b, `tok-${token}`, { wait_ms: 25_000, seen: 1_000 });
+        await home.untilHeld(b);
+        await home.config("tokens", list);
+        await home.send(b, message);
+        const answer = await call.answer;
+        expect(answer.ms).toBeLessThan(15_000);
+        return answer;
+      };
+      expect(ids((await held("m1", good)).out)).toEqual(["m1"]);
+      const { text, out } = await held("m2", JSON.stringify([alice]));
+      expect(text).not.toContain("m2");
+      // An error for one address leaves it open whether the token is bad: the call fails, and is not refused.
+      if (gone) expect(out).toMatchObject(gone);
+      else expect([out, text]).toEqual([undefined, expect.stringContaining("the board is unavailable")]);
+      // Nor does a check that asks to come later refuse the token.
+      await home.config("tokens", good);
+      const call = home.inbox(b, `tok-${token}`, { wait_ms: 25_000, seen: 1_000 });
+      await home.untilHeld(b);
+      await home.config("tokens", "!busy");
+      await home.reset(b);
+      const failed = await call.answer;
+      expect([failed.out, failed.text]).toEqual([undefined, expect.stringContaining("the board is unavailable")]);
+    }
+  });
+
+  test("a held call has its token checked twice, and one that is answered at once a single time", async () => {
+    const home = live();
+    await home.tokens("alice", "bob");
+    const { board: b } = await home.create(P1);
+    const reads = async (args: object) => {
+      const before = await home.reads();
+      expect((await home.inbox(b, "tok-bob", args).answer).out).toMatchObject({ items: expect.any(Array) });
+      return (await home.reads()) - before;
+    };
+    expect([await reads({}), await reads({ seen: 3 }), await reads({ wait_ms: 0 }), await reads({ wait_ms: 100 })]).toEqual([1, 1, 1, 2]);
+    await home.send(b, "m1");
+    expect(await reads({ wait_ms: 25_000 })).toBe(1);
+  });
+
+  test("the token check after a wait gets the same request as the first one, but for the body", async () => {
+    const home = live();
+    await home.tokens("bob");
+    const { board: b } = await home.create(P1);
+    for (const version of VERSIONS) {
+      expect((await home.inbox(b, "tok-bob", { wait_ms: 100 }, version).answer).out).toMatchObject({ items: [] });
+      const [first, second] = await home.checks();
+      expect(first).toMatchObject({ method: "POST", headers: { authorization: "Bearer tok-bob", "mcp-protocol-version": version } });
+      expect(Object.keys(first!.cf ?? {})).not.toEqual([]);
+      expect(second).toEqual(first!);
+    }
+  });
+
+  test("a call that waits reads the inbox twice, and both count", async () => {
+    const { inbox, close } = await heldBoard({ readsPerAgent: { perSecond: 0.001, burst: 3 } });
+    expect((await inbox({ wait_ms: 100 }).answer).out).toMatchObject({ items: [] });
+    expect((await inbox({ wait_ms: 100 }).answer).out).toMatchObject({ error: "rate_limited", details: { limit: "reads_per_agent" } });
+    // The first read is refused: no wait.
+    const refused = await inbox({ wait_ms: 25_000 }).answer;
+    expect(refused.out).toMatchObject({ error: "rate_limited" });
+    expect(refused.ms).toBeLessThan(15_000);
+    await close();
+  });
+
+  test("past the limit an agent's oldest held call ends with an ordinary page", async () => {
+    const { inbox, untilHeld, send, close } = await heldBoard({ heldCalls: 2 });
+    const other = inbox({ wait_ms: 25_000 }, undefined, "tok-carol");
+    await untilHeld(1);
+    // The oldest is the one that would have ended last.
+    const first = inbox({ wait_ms: 50_000 });
+    await untilHeld(2);
+    const second = inbox({ wait_ms: 25_000 });
+    await untilHeld(3);
+    const third = inbox({ wait_ms: 25_000 });
+    expect((await first.answer).out).toMatchObject({ items: [], cursor: 0 });
+    await untilHeld(3);
+    expect([other, second, third].map((c) => c.done())).toEqual([false, false, false]);
+    const fourth = inbox({ wait_ms: 25_000 });
+    expect((await second.answer).out).toMatchObject({ items: [] });
+    await untilHeld(3);
+    await send("m1");
+    expect((await Promise.all([third.answer, fourth.answer])).map((a) => ids(a.out))).toEqual([["m1"], ["m1"]]);
+    expect(other.done()).toBe(false);
+    await send("m2", "carol");
+    expect(ids((await other.answer).out)).toEqual(["m2"]);
+    await close();
+  });
+
+  test("held calls and wake streams have limits of their own, and neither ends the other", async () => {
+    const { b, inbox, untilHeld, send, close } = await heldBoard({ heldCalls: 3, wakeConnections: 1 });
+    const calls = [1, 2, 3].map(() => inbox({ wait_ms: 25_000 }));
+    await untilHeld(3);
+    const url = `ws://${base.host}/boards/${b}/partyline/wake/bob?v=1&token=tok-bob`;
+    const stream = partyline(url);
+    await stream.until(() => stream.frames.length > 0, "hello");
+    expect(await partyline(url).closedWith()).toMatchObject({ code: 1013 });
+    // One more call ends a call, and not the stream.
+    calls.push(inbox({ wait_ms: 25_000 }));
+    expect((await Promise.race(calls.map((c) => c.answer))).out).toMatchObject({ items: [] });
+    await untilHeld(3);
+    await send("m1");
+    expect((await Promise.all(calls.map((c) => c.answer))).map((a) => ids(a.out).length).sort()).toEqual([0, 1, 1, 1]);
+    await stream.until(() => stream.frames.length > 1, "the event");
+    await send("m2");
+    await stream.until(() => stream.frames.length > 2, "the next event");
+    expect(stream.closed()).toBeUndefined();
+    stream.close();
+    await close();
+  });
+
+  test("a client cannot ask the board object for a held call itself", async () => {
+    const { b, close } = await heldBoard();
+    const forged = JSON.stringify({ agent: "alice", ms: 25_000 });
+    const ws = new WebSocket(`ws://${base.host}/boards/${b}/partyline/wake/bob?v=1&token=tok-bob`, { headers: { "x-caravanserai-hold": forged } } as unknown as string[]);
+    const hello = await new Promise<string>((resolve) => (ws.onmessage = (e) => resolve(String(e.data))));
+    expect(JSON.parse(hello)).toMatchObject({ t: "hello" });
+    const sockets = await (await fetch(new URL(`/test/boards/${b}/sockets`, base))).json();
+    expect(sockets).toEqual([{ until: expect.any(Number) }]);
+    ws.close(1000);
+    await close();
+  });
+
+  test("a lease that ends by itself ends the wait of the card's owner", async () => {
+    const { b, inbox, untilHeld, close } = await heldBoard();
+    const [alice, bob] = [await client("tok-alice", b), await client("tok-bob", b)];
+    await alice.call("send", { envelope: { v: 1, board: b, message_id: "c", recipient: "@board", kind: "card.create", card: { id: "L" }, payload: { title: "L" } } });
+    expect((await bob.call("claim", { board: b, message_id: "claim", card_id: "L", generation: 1, lease_ms: 5_000 })).error).toBe(false);
+    const owner = inbox({ wait_ms: 25_000, seen: (await alice.call("inbox", { board: b })).out.items.at(-1)?.dseq ?? 0 }, undefined, "tok-alice");
+    await untilHeld();
+    const { out, ms } = await owner.answer;
+    expect(out!.items.at(-1).envelope).toMatchObject({ kind: "card.expire", card: { id: "L" } });
+    expect(ms).toBeLessThan(20_000);
+    await Promise.all([alice.close(), bob.close(), close()]);
+  });
+
+  test("a held call ends when its board moves, and when its object is reset", async () => {
+    const { b, inbox, untilHeld, close } = await heldBoard();
+    const reset = VERSIONS.map((version) => inbox({ wait_ms: 25_000 }, version));
+    await untilHeld(2);
+    expect((await hook(b, "reset")).status).toBe(204);
+    for (const { out, ms } of await Promise.all(reset.map((c) => c.answer))) {
+      expect(out).toMatchObject({ items: [], cursor: 0 });
+      expect(ms).toBeLessThan(15_000);
+    }
+    const moved = inbox({ wait_ms: 25_000 });
+    await untilHeld();
+    expect((await hook(b, "move", { locator: homeB(b), to: await prepare(b) })).status).toBe(200);
+    const { out, ms } = await moved.answer;
+    expect(out).toMatchObject({ error: "moved", details: { home: homeB(b) } });
+    expect(ms).toBeLessThan(15_000);
+    await close();
   });
 });

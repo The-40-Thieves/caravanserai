@@ -17,6 +17,7 @@ export { MAX_EXPORT_BYTES } from "./export-size";
 export type { ServerNameOption } from "./name";
 export type { OriginOption } from "./origin";
 export { AGENT_HEADER, EXPIRES_HEADER, boardObject, closedSocket, movedRefusal, parseRefusal, type BoardObjectClass, type BoardObjectOptions, type BoardRpc, type PolicySource } from "./object";
+export type { HoldStub } from "./held";
 export { boardTasks, boardTools } from "./tools";
 export { boardWorker, toolServer, type BoardWorkerOptions } from "./worker";
 

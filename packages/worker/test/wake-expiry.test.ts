@@ -1,7 +1,7 @@
 // Wake sockets against their tokens' expiry and their longest life, on fake sockets.
 
 import { describe, expect, test } from "bun:test";
-import { attach, checkWakeStream, expiryMs, live, nextExpiry, type ExpiringSocket } from "../src/wake-expiry";
+import { attach, attachHeld, checkWakeStream, expiryMs, live, nextExpiry, waiting, type ExpiringSocket } from "../src/wake-expiry";
 
 class Fake implements ExpiringSocket {
   readyState = 1;
@@ -54,6 +54,41 @@ describe("live", () => {
   test("without one, the time a socket was given is ignored", () => {
     const [none, past] = [new Fake(), new Fake({ until: 1 })];
     expect(live([none, past], 2_000, false)).toEqual([none, past]);
+  });
+});
+
+describe("the sockets of inbox calls that wait", () => {
+  /** A socket of a call that came at `now`, after `others`. */
+  const call = (now: number, ms: number, ...others: Fake[]) => {
+    const socket = new Fake();
+    attachHeld(socket, others, now, ms);
+    return socket;
+  };
+
+  test("are no wake streams, and set no alarm", () => {
+    const stream = new Fake({ expiresAt: 90_000, until: 80_000 });
+    const held = call(0, 10);
+    for (const limited of [true, false]) expect(live([held, stream], 60_000, limited)).toEqual([stream]);
+    expect(nextExpiry([held, stream], true)).toBe(80_000);
+    expect(nextExpiry([held], true)).toBeNull();
+    expect(held.closed).toBeUndefined();
+    expect(waiting([stream], 60_000)).toEqual([]);
+    expect(stream.closed).toBeUndefined();
+  });
+
+  test("come back in the order of their calls, whatever each was to wait and also within one millisecond", () => {
+    const first = call(5, 50_000);
+    const second = call(5, 10, first);
+    // The clock was set back.
+    const third = call(1, 10, first, second);
+    expect(waiting([third, first, second], 5)).toEqual([first, second, third]);
+  });
+
+  test("one that is closing no longer counts, and one its Worker left behind is closed", () => {
+    const [gone, late, good] = [call(0, 1_000), call(0, 1_000), call(0, 1_001)];
+    gone.readyState = 2;
+    expect(waiting([gone, late, good], 6_000)).toEqual([good]);
+    expect([gone.closed, late.closed]).toEqual([undefined, [1000, "over"]]);
   });
 });
 

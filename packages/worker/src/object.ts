@@ -4,12 +4,14 @@
 // Lifecycle job queue, and serves the board's wake events over partyline.
 //
 // The Worker (worker.ts) authenticates every caller and passes the agent id
-// in as an RPC argument; nothing here reads identity from a request.
+// in as an RPC argument, or in a header of a request that it makes itself (a
+// wake stream, an `inbox` call that waits). No header of a client gets here.
 
 import { Board, checkKey, type Committed, movedTo, type Policy, type PolicySource, type Store, storedHomeRecord } from "@caravanserai/core/board";
 import { Core, type Signer, type SqlValue } from "@caravanserai/core";
 import { type HostLimits, rateLimited } from "@caravanserai/core/admission";
 import { exportSize } from "@caravanserai/core/export-size";
+import { nothingNew } from "@caravanserai/core/hold";
 import type { CardListQuery } from "@caravanserai/core/tools";
 import { ULID } from "@caravanserai/core/ulid";
 import { createSealKey, isSealKey, maxExportOf, openSeed, SealError, sealKeyOf, sealSeed, withMaxExport } from "@caravanserai/core/seal";
@@ -17,11 +19,12 @@ import { Lifecycle, type LifecycleJobContext, type LifecycleJobOutcome } from "a
 import { DurableObject } from "cloudflare:workers";
 import { CLOSE, Hub, parseCursor } from "@caravanserai/core/hub";
 import { checkMaxExport } from "./export-size";
+import { HOLD_HEADER, type HeldAsk } from "./held";
 import { limited } from "./limits";
 import type { BoardRpc } from "./rpc";
 import { RETRY_MS, type Settled, settle } from "./settle";
 import { checkMaxAge, PolicyKeeper } from "./stored-policy";
-import { attach, checkWakeStream, expiryMs, live, nextExpiry } from "./wake-expiry";
+import { attach, attachHeld, checkWakeStream, expiryMs, live, nextExpiry, waiting } from "./wake-expiry";
 
 export type { PolicySource } from "@caravanserai/core/board";
 export type { BoardRpc } from "./rpc";
@@ -31,7 +34,7 @@ type Json = Record<string, unknown>;
 interface Open {
   board: Board;
   now: () => number;
-  /** The board's admission limits, for reads and wake streams. */
+  /** The board's admission limits, for reads, wake streams and `inbox` calls that wait. */
   admission?: HostLimits;
   hub: Hub;
 }
@@ -288,7 +291,38 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
     }
 
     async inbox(agent: string, limit?: number): Promise<Json> {
-      return this.#with((o) => this.#limitRead(o, agent) ?? o.board.read(limit === undefined ? { op: "inbox", agent } : { op: "inbox", agent, limit }));
+      return this.#with((o) => this.#readInbox(o, agent, limit));
+    }
+
+    #readInbox(o: Open, agent: string, limit?: number): Json {
+      return this.#limitRead(o, agent) ?? o.board.read(limit === undefined ? { op: "inbox", agent } : { op: "inbox", agent, limit });
+    }
+
+    /**
+     * An `inbox` call that waits (held.ts): the page as JSON if it has to be
+     * answered now, or else a socket that stays open for as long as the call
+     * is to be held. The read and the socket are one synchronous task, so a
+     * delivery is in the page or closes the socket.
+     */
+    async #holdInbox({ agent, limit, ms, seen }: HeldAsk): Promise<Response> {
+      let client: WebSocket | undefined;
+      const page = await this.#with((o) => {
+        const page = this.#readInbox(o, agent, limit);
+        if (!nothingNew(this.#store, agent, page, seen)) return page;
+        const calls = this.#waiting(agent);
+        // At the limit the oldest ends, as on the Bun host: its client may have given up on it.
+        while (o.admission?.hold && !o.admission.hold(calls.length)) {
+          const oldest = calls.shift();
+          if (!oldest) return page;
+          oldest.close(1000, "a later call");
+        }
+        const pair = new WebSocketPair();
+        this.ctx.acceptWebSocket(pair[1], [agent]);
+        attachHeld(pair[1], calls, Date.now(), ms);
+        client = pair[0];
+        return page;
+      });
+      return client ? new Response(null, { status: 101, webSocket: client }) : Response.json(page);
     }
 
     async ack(agent: string, epoch: string, through: number): Promise<Json> {
@@ -413,7 +447,8 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
      * commit `board.move` as this home's last write, then export the board
      * for the new home. `from` is this home's own locator: a move to it is
      * refused. From here on this object refuses every call with `moved`,
-     * keeps no lease timer and closes its wake sockets. `to` is the new
+     * keeps no lease timer, closes its wake sockets and ends the `inbox`
+     * calls that wait. `to` is the new
      * home's key from its prepareImport(): the board's seed is returned as
      * `sealedSeed`, sealed to it, never in plaintext (F-11). A board that
      * keeps a seed refuses to move without `to`, before anything commits;
@@ -626,8 +661,11 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
     /**
      * The partyline endpoint: `GET .../partyline/wake/{agent}?v=1&cursor=...`.
      * The Worker has already checked the token and that it names this agent.
+     * And the Worker's own upgrade for an `inbox` call that waits.
      */
     async fetch(request: Request): Promise<Response> {
+      const ask = request.headers.get(HOLD_HEADER);
+      if (ask !== null) return this.#holdInbox(JSON.parse(ask) as HeldAsk);
       // A stream's life counts from here, right after the token check, and not from the end of the waits below.
       const until = wakeStreamMs === null ? undefined : Date.now() + wakeStreamMs;
       const reads = this.#keeper?.reads;
@@ -878,13 +916,22 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
      * the board's transaction and the hub's, so Durable Objects' write
      * coalescing commits both together: an object that stops in between
      * keeps neither. A publish that throws is reported and loses only the
-     * hint (spec 9.3); the agent still reads the write from its inbox.
+     * hint (spec 9.3); the agent still reads the write from its inbox. The
+     * recipients' `inbox` calls that wait end first, whatever a publish does.
      */
     #wake(hub: Hub, committed: Committed): void {
-      for (const event of committed.wake) {
-        const recipient = (event as { recipient?: unknown }).recipient;
-        if (typeof recipient === "string") hub.publish(recipient, event);
+      const events = committed.wake as { recipient?: unknown }[];
+      for (const { recipient } of events) {
+        if (typeof recipient === "string") for (const ws of this.#waiting(recipient)) ws.close(1000, "a delivery");
       }
+      for (const event of events) {
+        if (typeof event.recipient === "string") hub.publish(event.recipient, event);
+      }
+    }
+
+    /** The sockets of the `inbox` calls of `agent` that wait, the oldest first. They are no wake sockets: `#live` leaves them out. */
+    #waiting(agent: string): WebSocket[] {
+      return waiting(this.ctx.getWebSockets(agent), Date.now());
     }
 
     /**
@@ -896,7 +943,7 @@ export function boardObject<Env extends object = Cloudflare.Env>(options: BoardO
       return live(this.ctx.getWebSockets(agent), Date.now(), wakeStreamMs !== null);
     }
 
-    /** When the wake job should next run, or null when no open socket has an end. */
+    /** When the wake job should next run, or null when no open wake socket has an end. */
     #nextWake(): number | null {
       const next = nextExpiry(this.ctx.getWebSockets(), wakeStreamMs !== null);
       return next === null ? null : Math.min(next, Date.now() + WAKE_JOB_MAX_MS);

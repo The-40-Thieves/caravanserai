@@ -9,6 +9,8 @@ import { expiryMs } from "./hub";
 import type { Verified } from "./request";
 import type { InboxWait } from "./tools";
 
+export type { Verified } from "./request";
+
 type Json = Record<string, unknown>;
 
 /** Timer functions, injectable so tests can drive them. */
@@ -149,7 +151,7 @@ export function callerHold(who: Verified, options: { board: string; asked: numbe
   let unwatch: (() => void) | undefined;
   let watched = false;
   const look = () => {
-    clearTimeout(timer);
+    if (timer !== undefined) clearTimeout(timer);
     if (over.signal.aborted) return;
     let now: Verified | undefined;
     try {
@@ -190,7 +192,7 @@ export function callerHold(who: Verified, options: { board: string; asked: numbe
       },
     },
     end() {
-      clearTimeout(timer);
+      if (timer !== undefined) clearTimeout(timer);
       unwatch?.();
       left?.removeEventListener("abort", leave);
     },
