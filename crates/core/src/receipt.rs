@@ -54,19 +54,12 @@ pub struct HostSigner {
 
 impl HostSigner {
     /// From a board key id (`ed25519:` + canonical base64url of 32 bytes, as
-    /// [`Signer::key_id`] returns). `None` if it is malformed, not a point on
-    /// the curve, or a weak (small-order) key.
+    /// [`Signer::key_id`] returns). `None` if it is malformed or a key that
+    /// section 8.5 refuses: not a point on the curve, not canonically
+    /// encoded, or weak (of small order).
     pub fn from_key_id(key_id: &str) -> Option<Self> {
-        let bytes: [u8; 32] = key_id
-            .strip_prefix("ed25519:")
-            .and_then(b64url_decode)
-            .and_then(|b| b.try_into().ok())?;
-        let key = VerifyingKey::from_bytes(&bytes).ok()?;
-        if key.is_weak() {
-            return None;
-        }
         Some(HostSigner {
-            key,
+            key: usable_key(key_id)?,
             key_id: key_id.to_owned(),
         })
     }
@@ -196,17 +189,37 @@ fn without_sig(r: &Value) -> Value {
     }
 }
 
-/// Whether `sig` (canonical base64url) is a strict Ed25519 signature over
-/// `message` by the key `key_id` names.
-pub(crate) fn verify_sig(key_id: &str, message: &[u8], sig: &str) -> bool {
-    let sig: Option<[u8; 64]> = b64url_decode(sig).and_then(|b| b.try_into().ok());
-    match (HostSigner::from_key_id(key_id), sig) {
-        (Some(signer), Some(sig)) => signer
-            .key
-            .verify_strict(message, &Signature::from_bytes(&sig))
-            .is_ok(),
-        _ => false,
-    }
+/// The key that `key_id` names, if section 8.5 lets a verifier use it: a
+/// point on the curve, canonically encoded, not of small order.
+pub(crate) fn usable_key(key_id: &str) -> Option<VerifyingKey> {
+    let bytes: [u8; 32] = key_id
+        .strip_prefix("ed25519:")
+        .and_then(b64url_decode)
+        .and_then(|b| b.try_into().ok())?;
+    // y must be below p = 2^255 - 19, which is ed ff .. ff 7f in these bytes.
+    // Neither `from_bytes` nor `verify_strict` looks at that. An x of 0 with
+    // its sign bit set needs no test here: both such points are weak.
+    let y_below_p =
+        bytes[31] & 0x7f != 0x7f || bytes[1..31].iter().any(|b| *b != 0xff) || bytes[0] < 0xed;
+    let key = VerifyingKey::from_bytes(&bytes).ok()?;
+    (y_below_p && !key.is_weak()).then_some(key)
+}
+
+/// Whether `sig` (canonical base64url) is a strict Ed25519 signature
+/// (section 8.5) over `message` by the key `key_id` names. `message` starts
+/// with its domain prefix.
+pub fn verify_sig(key_id: &str, message: &[u8], sig: &str) -> bool {
+    usable_key(key_id).is_some_and(|key| verify_with(&key, message, sig))
+}
+
+/// [`verify_sig`], with a key that [`usable_key`] gave.
+pub(crate) fn verify_with(key: &VerifyingKey, message: &[u8], sig: &str) -> bool {
+    b64url_decode(sig)
+        .and_then(|b| b.try_into().ok())
+        .is_some_and(|sig| {
+            key.verify_strict(message, &Signature::from_bytes(&sig))
+                .is_ok()
+        })
 }
 
 /// The checks of section 8.5 over receipts `1..n`, fed one at a time, so a
@@ -226,14 +239,10 @@ pub(crate) struct ChainVerifier<'a> {
 
 impl<'a> ChainVerifier<'a> {
     pub fn new(board_key: &'a str) -> Result<Self, (u8, String)> {
-        let key_bytes: [u8; 32] = board_key
-            .strip_prefix("ed25519:")
-            .and_then(b64url_decode)
-            .and_then(|b| b.try_into().ok())
-            .ok_or((1, "board key is not a canonical ed25519 key_id".to_owned()))?;
         Ok(ChainVerifier {
             board_key,
-            key: VerifyingKey::from_bytes(&key_bytes).map_err(|e| (1, e.to_string()))?,
+            key: usable_key(board_key)
+                .ok_or((1, "the board key is not a usable key_id".to_owned()))?,
             count: 0,
             board: None,
             head: format!("sha256:{}", "0".repeat(64)),
@@ -281,15 +290,11 @@ impl<'a> ChainVerifier<'a> {
         } else if !linked {
             return Err((5, format!("receipt {n}: prev does not match")));
         }
-        let sig: [u8; 64] = get_str(r, "sig")
-            .and_then(b64url_decode)
-            .and_then(|b| b.try_into().ok())
-            .ok_or((6, format!("receipt {n}: sig is not canonical")))?;
         let mut msg = RECEIPT_DOMAIN.to_vec();
         msg.extend_from_slice(body.as_bytes());
-        self.key
-            .verify_strict(&msg, &Signature::from_bytes(&sig))
-            .map_err(|_| (6, format!("receipt {n}: bad signature")))?;
+        if !get_str(r, "sig").is_some_and(|sig| verify_with(&self.key, &msg, sig)) {
+            return Err((6, format!("receipt {n}: bad signature")));
+        }
         if envelope.is_some() && get_str(r, "envelope") != envelope {
             return Err((7, format!("receipt {n}: envelope hash does not match")));
         }
@@ -303,7 +308,7 @@ impl<'a> ChainVerifier<'a> {
 }
 
 /// Verify receipts `1..n` against a trusted board key (section 8.5, checks 1
-/// to 6; check 7 when `envelopes` is given, aligned with `receipts`).
+/// to 6; check 7 when `envelopes` is given: one for each receipt, in order).
 /// Returns the failing check number and a reason: the first check, in
 /// section 8.5 order, that any receipt fails.
 pub fn verify_chain(
@@ -317,7 +322,12 @@ pub fn verify_chain(
         let envelope = envelopes.map(|e| e.get(i).map(hash).unwrap_or_default());
         chain.push(r, envelope.as_deref());
     }
-    chain.finish()
+    chain.finish()?;
+    // Last, so a receipt that fails a lower check is reported first.
+    if envelopes.is_some_and(|e| e.len() != receipts.len()) {
+        return Err((7, "there are more envelopes than receipts".to_owned()));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

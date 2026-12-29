@@ -23,11 +23,11 @@ use crate::envelope::{is_agent_id, is_board_id, is_card_state, is_id, is_key_id}
 use crate::error::CODES;
 use crate::json::{as_int, canonical, get, get_str, obj, s};
 use crate::read::int_arg;
-use crate::receipt::{RECEIPT_DOMAIN, b64url, b64url_decode};
+use crate::receipt::{RECEIPT_DOMAIN, b64url, b64url_decode, verify_sig};
 use crate::write::WakeEvent;
 use crate::{Board, Host, Refusal, Result, Signer, read};
 use caravanserai_jcs::{self as jcs, Value};
-use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
+use ed25519_dalek::{Signer as _, SigningKey};
 
 /// Domain prefix for frame signatures (section 12.5).
 pub const FEDERATION_DOMAIN: &[u8] = b"caravanserai/1 federation\n";
@@ -481,9 +481,8 @@ pub fn check_frame(bytes: &[u8], me: &str, now: i64) -> std::result::Result<Fram
     let id = field("id", is_board_id)?;
     let body = get(&v, "body").cloned().unwrap_or(Value::Null);
     check_body(kind, &body)?;
-    let sig: [u8; 64] = get_str(&v, "sig")
-        .and_then(b64url_decode)
-        .and_then(|b| b.try_into().ok())
+    let sig = get_str(&v, "sig")
+        .filter(|s| b64url_decode(s).is_some_and(|b| b.len() == 64))
         .ok_or_else(|| shape("sig"))?;
 
     // 3. addressed to me.
@@ -496,9 +495,9 @@ pub fn check_frame(bytes: &[u8], me: &str, now: i64) -> std::result::Result<Fram
         Value::Object(m) => Value::Object(m.iter().filter(|(k, _)| k != "sig").cloned().collect()),
         _ => unreachable!("checked above"),
     };
-    let vk = verifying_key(&from).ok_or_else(|| Dropped::new(4, "from is not a usable key"))?;
-    vk.verify_strict(&signed_message(&unsigned), &Signature::from_bytes(&sig))
-        .map_err(|_| Dropped::new(4, "sig does not verify against from"))?;
+    if !verify_sig(&from, &signed_message(&unsigned), sig) {
+        return Err(Dropped::new(4, "sig does not verify against from"));
+    }
 
     // 5. fresh.
     check_time(&id, now)?;
@@ -535,15 +534,6 @@ pub fn check_time(id: &str, now: i64) -> std::result::Result<(), Dropped> {
         ));
     }
     Ok(())
-}
-
-fn verifying_key(key_id: &str) -> Option<VerifyingKey> {
-    let bytes: [u8; 32] = key_id
-        .strip_prefix("ed25519:")
-        .and_then(b64url_decode)
-        .and_then(|b| b.try_into().ok())?;
-    let vk = VerifyingKey::from_bytes(&bytes).ok()?;
-    (!vk.is_weak()).then_some(vk)
 }
 
 /// The most ids [`Seen`] keeps for one peer (threat model section 6): 200
@@ -724,19 +714,17 @@ pub fn verify_receipt(
     if get_str(receipt, "board") != Some(board) {
         return Err("board".into());
     }
-    let vk = verifying_key(board_key).ok_or("board key is not a usable key")?;
     let Value::Object(m) = receipt else {
         return Err("not an object".into());
     };
-    let sig: [u8; 64] = get_str(receipt, "sig")
-        .and_then(b64url_decode)
-        .and_then(|b| b.try_into().ok())
-        .ok_or("sig is not canonical")?;
     let body = Value::Object(m.iter().filter(|(k, _)| k != "sig").cloned().collect());
     let mut message = RECEIPT_DOMAIN.to_vec();
     message.extend_from_slice(canonical(&body).as_bytes());
-    vk.verify_strict(&message, &Signature::from_bytes(&sig))
-        .map_err(|_| "bad signature".to_owned())
+    let sig = get_str(receipt, "sig").ok_or("no sig")?;
+    if !verify_sig(board_key, &message, sig) {
+        return Err("bad signature".into());
+    }
+    Ok(())
 }
 
 /// Exactly these members, in name order.
