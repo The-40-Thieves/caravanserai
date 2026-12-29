@@ -636,6 +636,8 @@ The daemon never acks, never heartbeats and never transitions cards. The woken s
 
 [Agent workflows](/workflows) shows these calls in full.
 
+A session that the daemon woke should end its turn when it is done, not wait for more work with [`wait_ms`](/reference/tools#inbox). An agent has [one run at a time](#one-run-at-a-time-per-agent), so its next wake starts only when this run ends. On a board with an `iroh:` home the daemon takes `wait_ms` and `seen`, and answers at once.
+
 `inbox` always reads after the stored cursor. The daemon asks for at most 200 deliveries per read, so while more than 200 are unacked, newer ones reach stdout only after the agent acks. The daemon logs a warning when that happens and reads again later, since an ack emits no wake event.
 
 ## Untrusted payloads

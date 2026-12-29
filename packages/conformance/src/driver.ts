@@ -18,6 +18,8 @@ export interface Call {
 }
 
 export interface Agent {
+  /** Whether the server's tool list has the argument: a home may lack one that was added later (spec section 15.2). */
+  takes(tool: string, argument: string): boolean;
   call(tool: string, args: Record<string, unknown>): Promise<Call>;
   close(): Promise<void>;
 }
@@ -131,16 +133,19 @@ export interface HostDriver {
  */
 export async function mcpAgent(url: URL, token: string): Promise<Agent> {
   const c = new Client({ name: "conformance", version: "1" });
+  let tools: Awaited<ReturnType<typeof c.listTools>>["tools"];
   let checkInput: ReturnType<typeof inputCheck>;
   try {
     await c.connect(new StreamableHTTPClientTransport(url, { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
     // Listing first makes the client check every result against its outputSchema.
-    checkInput = inputCheck((await c.listTools()).tools);
+    tools = (await c.listTools()).tools;
+    checkInput = inputCheck(tools);
   } catch (e) {
     await c.close().catch(() => {});
     throw e;
   }
   return {
+    takes: (tool, argument) => Object.hasOwn(tools.find((t) => t.name === tool)?.inputSchema.properties ?? {}, argument),
     async call(tool, args) {
       const r = await c.callTool({ name: tool, arguments: args });
       checkResult(tool, r.isError === true, r.structuredContent);

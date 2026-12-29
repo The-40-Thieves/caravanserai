@@ -505,11 +505,11 @@ async fn an_inbox_call_with_an_argument_the_daemon_does_not_know_is_not_sent() {
         let text = m["result"]["content"][0]["text"].as_str().unwrap();
         assert_eq!(&serde_json::from_str::<Value>(text).unwrap(), body);
     };
-    let wait = with(1, "inbox", json!({ "limit": 5, "wait_ms": 1000 }));
+    let later = with(1, "inbox", json!({ "limit": 5, "added_later": 1000 }));
 
-    let (status, text) = s.post(&wait).await;
+    let (status, text) = s.post(&later).await;
     assert_eq!(status, 200);
-    refused(&serde_json::from_str(&text).unwrap(), 1, "wait_ms");
+    refused(&serde_json::from_str(&text).unwrap(), 1, "added_later");
 
     // Nothing of a batch with such a call goes out: its answers come together.
     let mut claim = tool(2, "claim");
@@ -526,7 +526,7 @@ async fn an_inbox_call_with_an_argument_the_daemon_does_not_know_is_not_sent() {
     refused(&got[1], 3, "since");
 
     // One that asks for no answer gets none.
-    let mut silent = wait.clone();
+    let mut silent = later.clone();
     silent.as_object_mut().unwrap().remove("id");
     assert_eq!(s.post(&silent).await, (202, String::new()));
     assert_eq!(sent.load(Ordering::SeqCst), 0);
@@ -536,6 +536,9 @@ async fn an_inbox_call_with_an_argument_the_daemon_does_not_know_is_not_sent() {
     bare["params"]["arguments"] = json!(["wait_ms"]);
     for (i, call) in [
         with(1, "inbox", json!({ "limit": 5 })),
+        with(1, "inbox", json!({ "wait_ms": 1000, "seen": 4 })),
+        // A value out of range too: a later home may allow it.
+        with(1, "inbox", json!({ "wait_ms": -1 })),
         bare,
         with(1, "ready", json!({ "wait_ms": 1000 })),
         with(1, "whoami", json!({ "verbose": true })),

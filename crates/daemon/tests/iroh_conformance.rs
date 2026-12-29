@@ -1,4 +1,4 @@
-//! Conformance cases 18, 19 and 22 (spec/v1.md section 16) end to end over
+//! Conformance cases 18, 19, 22 and 27 (spec/v1.md section 16) end to end over
 //! iroh (THE-2020): real iroh endpoints, this crate's home service, and a
 //! real Bun host behind it (BoardHost and its loopback federation endpoint,
 //! started from `fixture/iroh-home.ts`).
@@ -697,6 +697,33 @@ async fn conformance_22_the_reads_through_the_daemon_are_the_homes_own_answers()
     assert_eq!(list, json!({"cards": []}));
 }
 
+/// The daemon keeps `wait_ms` and `seen` to itself (section 12.5): the home
+/// gets a frame without them, and the session its page at once.
+#[tokio::test]
+async fn conformance_27_a_wait_through_the_daemon_gives_the_homes_page_at_once() {
+    use caravanserai_daemon::federation::mcp::IrohMcp;
+    if !ready() {
+        return;
+    }
+    let n = net().await;
+    let bob = IrohMcp::new(n.api(&n.client, "bob"));
+    let ask = async |args: Value| {
+        let mut all = json!({ "board": n.host.board, "limit": 1 });
+        let given = args.as_object().unwrap().clone();
+        all.as_object_mut().unwrap().extend(given);
+        let (page, refused) = bob.call("inbox", Some(&all)).await.unwrap();
+        assert!(!refused, "{page}");
+        page
+    };
+    let page = ask(json!({})).await;
+    assert_eq!(page["items"].as_array().map(Vec::len), Some(1));
+    // Nothing is above `seen`, so a host that holds calls would hold this one.
+    let began = std::time::Instant::now();
+    let waited = ask(json!({ "wait_ms": 50_000, "seen": 1_000_000 })).await;
+    assert_eq!(waited, page);
+    assert!(began.elapsed() < Duration::from_secs(10));
+}
+
 /// A home without a read tool says so, to a machine peer policy allows only
 /// (sections 12.5 and 15.2): anyone else gets what it gets for any tool.
 #[tokio::test]
@@ -844,10 +871,30 @@ async fn a_session_reads_a_real_hosts_inbox_through_the_proxy_unchanged() {
         assert!(call(&reg.url, &reg.authorization(), &inbox).await == direct);
     }
 
-    // A refusal, and a claim after which the page is read again.
-    let refused = tool(2, "inbox", json!({ "board": host.board, "limit": 0 }));
-    let got = call(&reg.url, &reg.authorization(), &refused).await;
-    assert_eq!(got, call(&host.mcp, "Bearer bob-token", &refused).await);
+    // A wait goes to the home as it is, and its page comes back as any other.
+    let wait = tool(
+        1,
+        "inbox",
+        json!({ "board": host.board, "wait_ms": 300, "seen": 1_000_000 }),
+    );
+    assert!(call(&reg.url, &reg.authorization(), &wait).await == direct);
+
+    // Refusals, and a claim after which the page is read again.
+    for (path, args) in [
+        ("limit", json!({ "board": host.board, "limit": 0 })),
+        ("wait_ms", json!({ "board": host.board, "wait_ms": 50_001 })),
+        (
+            "seen",
+            json!({ "board": host.board, "wait_ms": 1, "seen": -1 }),
+        ),
+    ] {
+        let refused = tool(2, "inbox", args);
+        let got = call(&reg.url, &reg.authorization(), &refused).await;
+        assert_eq!(got, call(&host.mcp, "Bearer bob-token", &refused).await);
+        let answer: Value = serde_json::from_str(&got.1).unwrap();
+        let body = &answer["result"]["structuredContent"];
+        assert_eq!(body["details"]["path"], path, "{answer}");
+    }
     let claim =
         json!({ "board": host.board, "message_id": "c-1", "card_id": "T1", "generation": 1 });
     let claimed = call(&reg.url, &reg.authorization(), &tool(3, "claim", claim)).await;
