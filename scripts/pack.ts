@@ -7,7 +7,8 @@
 // per source file, a package.json with the published name, and for core the
 // release wasm build. Nothing under `packages/` changes: the workspace names
 // `@caravanserai/*` become `@the-40-thieves/caravanserai-*` here.
-// `--version` refuses to build unless every package is at that version, and
+// `--version` is for a release: it refuses to build unless every package is at
+// that version and no README says that its package is not on npm yet.
 // `--tarballs` also packs each package into `dir`, as npm publishes it.
 //
 // Needs the release wasm build first:
@@ -261,6 +262,14 @@ export function checkVersion(version: string): void {
   }
 }
 
+/** Throw if the README of a package still says that it is not on npm: that page is published with it. */
+export function checkReadmes(root = ROOT): void {
+  for (const pkg of PACKAGES) {
+    const readme = join(root, "packages", pkg, "README.md");
+    if (existsSync(readme) && /not on npm yet/.test(readFileSync(readme, "utf8").replace(/\s+/g, " "))) throw new Error(`${pkg}: README.md says that the package is not on npm yet`);
+  }
+}
+
 if (import.meta.main) {
   const args = process.argv.slice(2);
   const at = args.indexOf("--version");
@@ -268,6 +277,7 @@ if (import.meta.main) {
     const version = args[at + 1];
     if (version === undefined || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)) throw new Error("--version needs a semver version");
     checkVersion(version);
+    checkReadmes();
     args.splice(at, 2);
   }
   const t = args.indexOf("--tarballs");
