@@ -44,6 +44,7 @@ function guard(url: URL, limits: Partial<NetLimits> = {}): Net {
 }
 
 const ASK = JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "whoami", arguments: {} } });
+const NO_ID = JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
 const ANSWER = JSON.stringify({ jsonrpc: "2.0", id: 7, result: { ok: true } });
 const json = (res: ServerResponse, text: string) => res.writeHead(200, { "content-type": "application/json" }).end(text);
 const stream = (res: ServerResponse) => res.writeHead(200, { "content-type": "text/event-stream" });
@@ -151,19 +152,36 @@ test("no GET leaves the process", async () => {
   expect(got).toEqual([]);
 });
 
-test("a stream that ends early fails the call, and so does the answer to another call", async () => {
+test("a stream that ends before the answer is no failure, and the call is sent once more", async () => {
+  let n = 0;
   const { url, got } = await serve((req, res) => {
-    if (req.url === "/early") return void stream(res).end("id: 1\nretry: 3600000\ndata:\n\n");
+    if (req.url === "/once" && ++n > 1) return void json(res, ANSWER);
+    stream(res).end("id: 1\nretry: 3600000\ndata:\n\n");
+  });
+  const net = guard(url);
+  expect(await (await net.fetch(new URL("/once", url), { method: "POST", body: ASK })).json()).toEqual(JSON.parse(ANSWER));
+  expect(got.splice(0)).toEqual([`POST /once ${ASK}`, `POST /once ${ASK}`]);
+  const e = await error(net.fetch(url, { method: "POST", body: ASK }));
+  expect(e).toBeInstanceOf(NotChecked);
+  expect(e).toMatchObject({ kind: "not_reached", message: "the event stream ended without the answer to the call, twice" });
+  expect(got).toHaveLength(2);
+});
+
+test("the answer to another call fails the call, and so does one that is not JSON", async () => {
+  const { url, got } = await serve((req, res) => {
+    if (req.url === "/unread") return void json(res, NO_ID);
     if (req.url === "/other") return void json(res, ANSWER.replace("7", "8"));
     json(res, "{");
   });
   const net = guard(url);
-  for (const [path, why] of [["/early", "ended without the answer"], ["/other", "is not the answer to the call"], ["/broken", "is not JSON"]] as const) {
+  for (const [path, why] of [["/other", "is not the answer to the call"], ["/unread", "is not the answer to the call"], ["/broken", "is not JSON"]] as const) {
     const e = await error(net.fetch(new URL(path, url), { method: "POST", body: ASK }));
     expect(e).toBeInstanceOf(Failed);
     expect(String(e)).toContain(why);
   }
   expect(got).toHaveLength(3);
+  // For bytes that the server may not be able to read, an error without an ID is an answer.
+  expect((await net.post(new URL("/unread", url), ASK, {})).text).toBe(NO_ID);
 });
 
 test("a request whose connection is lost is sent once more with the same bytes", async () => {

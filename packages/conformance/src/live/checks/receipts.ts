@@ -3,10 +3,10 @@
 
 import { parse, type Value } from "@caravanserai/jcs";
 import { H, verifyHomeRecord } from "../../verify";
+import { NO_ANSWER, TROUBLE } from "../agent";
 import { verifySegment } from "../chain";
 import type { CheckDef, Ctx, Envelope } from "../context";
 import { Failed, NotChecked } from "../outcome";
-import { TROUBLE } from "./steps";
 
 /** `envelope` as JSON text, with `payload` as it is: JSON.stringify would not write these bytes. */
 const textOf = (envelope: Envelope, payload: string): string => JSON.stringify({ ...envelope, payload: 0 }).replace('"payload":0', () => `"payload":${payload}`);
@@ -14,8 +14,8 @@ const textOf = (envelope: Envelope, payload: string): string => JSON.stringify({
 /** The arguments of `send` for an envelope that is text. */
 const argsOf = (envelope: string): string => `{"envelope":${envelope}}`;
 
-/** Fails, or could not tell when the server is in trouble. `got` names the answer. */
-const otherStatus = (status: number, text: string): Error => (TROUBLE.includes(status) ? new NotChecked("not_reached", text) : new Failed(text));
+/** Fails, or could not tell when the server is in trouble. */
+const otherStatus = (status: number, text: string, trouble = NO_ANSWER): Error => (trouble.includes(status) ? new NotChecked("not_reached", text) : new Failed(text));
 
 export const receipts = {
   "14.segment": {
@@ -75,8 +75,8 @@ export const receipts = {
       };
       const surrogate = await send(String.raw`{"text":"\ud800"}`, "with a lone surrogate");
       if (surrogate.call) c.refused(surrogate.call, "not_plain_json");
-      // It may also be the parser before the tool that refuses it.
-      else if (surrogate.status !== 400 && surrogate.status !== 200) throw otherStatus(surrogate.status, `send by the lead (with a lone surrogate): wanted a refusal, got HTTP ${surrogate.status}`);
+      // It may also be the parser before the tool that refuses it, with HTTP or with JSON-RPC.
+      else if (surrogate.status !== 200 && (surrogate.status < 400 || surrogate.status >= 500 || NO_ANSWER.includes(surrogate.status))) throw otherStatus(surrogate.status, `send by the lead (with a lone surrogate): wanted a refusal, got HTTP ${surrogate.status}`);
       const large = await send('{"n":1e21}', "with 1e21");
       if (!large.call) throw otherStatus(large.status, `send by the lead (with 1e21): wanted not_plain_json, got HTTP ${large.status} without a tool result`);
       c.refused(large.call, "not_plain_json");
@@ -92,7 +92,7 @@ export const receipts = {
       const send = (envelope: string, note: string) => c.raw(L, "send", argsOf(JSON.stringify(envelope)), note);
       // Without this a server that takes no text at all would pass.
       const control = await send(textOf(c.envelope("message", W), '{"a":1}'), "an envelope as text");
-      if (!control.call && TROUBLE.includes(control.status)) throw new NotChecked("not_reached", `send by the lead (an envelope as text): HTTP ${control.status}`);
+      if (!control.call && NO_ANSWER.includes(control.status)) throw new NotChecked("not_reached", `send by the lead (an envelope as text): HTTP ${control.status}`);
       if (!control.call || control.call.error) throw new NotChecked("not_offered", "this server takes no envelope as text");
       const mark = await c.mark();
       const envelope = c.envelope("message", W);
@@ -111,7 +111,7 @@ export const receipts = {
       const { homeUrl, home, key } = c.options;
       const { status, text } = await c.net.get(homeUrl);
       if (status === 404) throw new NotChecked("not_offered", `there is no home record at ${homeUrl.pathname}: give --home-url`);
-      if (status !== 200) throw otherStatus(status, `the home record without a token: wanted HTTP 200, got HTTP ${status}`);
+      if (status !== 200) throw otherStatus(status, `the home record without a token: wanted HTTP 200, got HTTP ${status}`, TROUBLE);
       const verdict = await verifyHomeRecord(text, key, c.board);
       if (!verdict.ok) throw new Failed(`the home record does not verify: ${verdict.message}`);
       if (home === undefined) throw new NotChecked("needs_setup", "the record verifies, but only a ticket names the address that it must have: give --ticket in place of --key");

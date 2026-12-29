@@ -50,6 +50,8 @@ interface Ask {
   headers?: Headers | Record<string, string>;
   body?: string;
   signal?: AbortSignal | null;
+  /** The body may be one that the server cannot read. Then its error has no ID (JSON-RPC 2.0, section 5). */
+  unread?: boolean;
 }
 
 /** `promise`, or the reason of `signal` once that fires. A stream that never ends does not always notice its signal. */
@@ -62,15 +64,15 @@ function raced<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
-/** The JSON-RPC message with `id` in `text`, as JSON again, or undefined. An older server may answer with a list. */
-function messageWith(id: unknown, text: string): string | undefined {
+/** The JSON-RPC message with `id` in `text`, as JSON again, or undefined. An older server may answer with a list. `unread`: an error without an ID will do too. */
+function messageWith(id: unknown, text: string, unread = false): string | undefined {
   let value: unknown;
   try {
     value = JSON.parse(text);
   } catch {
     throw new Failed("the answer is not JSON");
   }
-  const found = (Array.isArray(value) ? value : [value]).find((m) => m !== null && typeof m === "object" && (m as { id?: unknown }).id === id && !("method" in m));
+  const found = (Array.isArray(value) ? value : [value]).find((m) => m !== null && typeof m === "object" && ((m as { id?: unknown }).id === id || (unread && m.id === null && "error" in m)) && !("method" in m));
   return found === undefined ? undefined : JSON.stringify(found);
 }
 
@@ -105,7 +107,11 @@ function askOf(body: string | undefined): { id?: unknown; holdMs: number } {
   return { ...(id !== undefined && { id }), holdMs: typeof wait === "number" && wait > 0 ? Math.min(wait, HOLD_MS) : 0 };
 }
 
-/** The text messages of a WebSocket, in the order they came. */
+/**
+ * The text messages of a WebSocket, in the order they came. Its limits count a
+ * message once it is whole. How long one may be before that, only the runtime
+ * says.
+ */
 export class Stream {
   /** Why no more of them come, once that is so. */
   ended: string | undefined;
@@ -220,7 +226,7 @@ export class Net {
 
   /** POST `body` as it is: for bytes that the SDK would not send. */
   post(url: URL, body: string, headers: Record<string, string>): Promise<Reply> {
-    return this.#send(url, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...headers }, body });
+    return this.#send(url, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...headers }, body, unread: true });
   }
 
   /** GET `url`, without a token. */
@@ -257,12 +263,19 @@ export class Net {
       return () => signal.removeEventListener("abort", end);
     });
     try {
-      const response = await this.#open(url, ask, own.signal);
-      if (response.status >= 300 && response.status < 400) throw new Failed(`the server answered with a redirect (HTTP ${response.status}). The run follows none, as its tokens are for this address only`);
-      const answer = await this.#read(response, own.signal, response.ok ? id : undefined);
-      this.#lost = 0;
-      const session = response.headers.get("mcp-session-id");
-      return { status: response.status, ...answer, ...(session !== null && { session }) };
+      for (let again = false; ; again = true) {
+        const response = await this.#open(url, ask, own.signal);
+        if (response.status >= 300 && response.status < 400) throw new Failed(`the server answered with a redirect (HTTP ${response.status}). The run follows none, as its tokens are for this address only`);
+        const answer = await this.#read(response, own.signal, response.ok ? id : undefined, ask.unread);
+        if (answer !== undefined) {
+          this.#lost = 0;
+          const session = response.headers.get("mcp-session-id");
+          return { status: response.status, ...answer, ...(session !== null && { session }) };
+        }
+        // MCP lets a server end the stream before the answer. This client opens no second stream to ask for it, so it repeats the call, as after a lost connection.
+        this.#count();
+        if (again) throw new NotChecked("not_reached", "the event stream ended without the answer to the call, twice");
+      }
     } catch (e) {
       if (e === own.signal.reason && e instanceof NotChecked && !this.signal.aborted) this.#count();
       throw e;
@@ -290,8 +303,8 @@ export class Net {
     }
   }
 
-  /** The body, or with an `id` the message that answers it. */
-  async #read(response: Response, signal: AbortSignal, id: unknown): Promise<{ type: string; text: string }> {
+  /** The body, or with an `id` the message that answers it. Undefined for an event stream that ended without it. */
+  async #read(response: Response, signal: AbortSignal, id: unknown, unread?: boolean): Promise<{ type: string; text: string } | undefined> {
     const type = (response.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
     const events = id !== undefined && type === "text/event-stream" ? new Events() : undefined;
     const reader = response.body?.getReader();
@@ -314,7 +327,7 @@ export class Net {
           continue;
         }
         for (const data of events.take(chunk)) {
-          const message = messageWith(id, data);
+          const message = messageWith(id, data, unread);
           if (message !== undefined) return { type: "application/json", text: message };
         }
       }
@@ -322,9 +335,9 @@ export class Net {
       // Not waited for: a server decides how long that takes.
       void reader?.cancel().catch(() => {});
     }
-    if (events) throw new Failed("the event stream ended without the answer to the call");
+    if (events) return undefined;
     if (id === undefined || type !== "application/json") return { type, text };
-    const message = messageWith(id, text);
+    const message = messageWith(id, text, unread);
     if (message === undefined) throw new Failed("the answer is not the answer to the call");
     return { type, text: message };
   }

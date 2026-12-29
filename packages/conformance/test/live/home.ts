@@ -65,6 +65,8 @@ export interface Fault {
   answer?(real: Answer, call: ToolCall, answered: Answered): Answer | Promise<Answer>;
   /** The server answers the request itself, or takes it for another one. */
   http?(req: Request): Response | Request | undefined;
+  /** The server answers a POST by its bytes. */
+  body?(text: string): Response | undefined;
   /** Another tool list. */
   list?(tools: { name: string; inputSchema: object }[]): object[];
   /** Another home record. */
@@ -150,6 +152,8 @@ export async function liveHome(fault: Partial<Fault> = {}): Promise<LiveHome> {
   async function mcp(endpoint: (req: Request) => Promise<Response>, req: Request): Promise<Response> {
     if (req.method !== "POST") return endpoint(req);
     let body = await req.text();
+    const own = fault.body?.(body);
+    if (own) return own;
     const forward = () => endpoint(new Request(req.url, { method: "POST", headers: req.headers, body, signal: req.signal }));
     let rpc: { method?: string; params?: { name: string; arguments?: ToolCall["args"] } };
     try {

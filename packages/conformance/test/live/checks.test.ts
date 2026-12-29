@@ -368,6 +368,14 @@ describe.skipIf(!built)("items 17 and 21", () => {
     expect(await check(home, "17.duplicate")).toMatchObject({ status: "not_checked", kind: "not_offered", reason: "this server takes no envelope as text" });
   });
 
+  test("a parser before the tool may refuse a lone surrogate, with HTTP or with JSON-RPC", async () => {
+    const answers = async (response: () => Response) => check(await start({ body: (text) => (text.includes('{"text":"\\ud800"}') ? response() : undefined) }), "17.refused");
+    expect(await answers(() => new Response("no", { status: 422 }))).toMatchObject({ status: "passed" });
+    expect(await answers(() => Response.json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }))).toMatchObject({ status: "passed" });
+    expect(await answers(() => new Response("no", { status: 401 }))).toMatchObject({ status: "not_checked", kind: "not_reached" });
+    expect(await answers(() => new Response("no", { status: 500 }))).toMatchObject({ status: "failed", reason: expect.stringContaining("got HTTP 500") });
+  });
+
   test("a right hash of an envelope that arrives changed fails", async () => {
     const home = await start(
       edits(({ by, tool }) => by === "worker" && tool === "inbox", ({ items }) => {

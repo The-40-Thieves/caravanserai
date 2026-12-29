@@ -16,13 +16,16 @@ export type { Call, Out } from "../driver";
 
 export type Role = "lead" | "worker" | "reviewer" | "outsider";
 
-const TERMINAL: readonly unknown[] = ["completed", "failed", "canceled", "rejected"];
+/** The states that end a card. */
+export const TERMINAL: readonly unknown[] = ["completed", "failed", "canceled", "rejected"];
 /** The most tools read of a tool list. The spec has eleven. */
 const MOST_TOOLS = 200;
 /** The least wait before a call that a limit refused is repeated, whatever the server says. */
 const LEAST_PAUSE_MS = 20;
-/** HTTP answers that say nothing about the rules: the token has run out, the board has moved, or a proxy has trouble. */
-const TROUBLE = [401, 408, 409, 429, 502, 503, 504];
+/** HTTP answers of a host or a proxy in trouble. They say nothing about the rules. */
+export const TROUBLE = [429, 502, 503, 504];
+/** The same for a call with a good token: that has run out, or the board has moved. */
+export const NO_ANSWER = [401, 408, 409, ...TROUBLE];
 
 /** What a refusal tells the agent to do next (section 10), as the table of the spec has it. Undefined for a code that is not in it. */
 export function retryClass(out: Out): string | undefined {
@@ -232,7 +235,7 @@ export class Agent {
     if (e instanceof Failed || e instanceof NotChecked) throw e;
     if (e instanceof StreamableHTTPError && (e.code ?? 0) > 0) {
       const message = `${what}: the server answered with HTTP ${e.code}: ${e.message}`;
-      throw TROUBLE.includes(e.code!) ? new HttpTrouble(e.code!, message) : new Failed(message);
+      throw NO_ANSWER.includes(e.code!) ? new HttpTrouble(e.code!, message) : new Failed(message);
     }
     throw new Failed(`${what}: the answer is no result: ${messageOf(e)}`);
   }

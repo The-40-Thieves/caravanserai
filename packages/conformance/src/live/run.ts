@@ -2,7 +2,7 @@
 // checks one after another, tidy up, and report. Nothing here throws: what
 // went wrong is in the report.
 
-import { Agent, HttpRefusal, HttpTrouble, type Role, Seen } from "./agent";
+import { Agent, HttpRefusal, HttpTrouble, type Role, Seen, TERMINAL } from "./agent";
 import { otherUrlOf } from "./args";
 import { verifySegment } from "./chain";
 import { Ctx, drain, isOwn, isOwnId, type Item, MOST_PAGES, PAGE, PREFIX, read, type Shared, together } from "./context";
@@ -45,7 +45,6 @@ export interface RunOptions {
 const ROLES: readonly Role[] = ["lead", "worker", "reviewer", "outsider"];
 /** The items whose checks look at all that the run has seen, so they come last. */
 const LAST = [24, 14];
-const TERMINAL = ["completed", "failed", "canceled", "rejected"];
 
 /** The end of the ID of a run's first card. It is `rejected` on a board that was found good, and only then. */
 const MARKER = "0.marker";

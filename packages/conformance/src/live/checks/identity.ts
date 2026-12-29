@@ -1,12 +1,12 @@
 // Items 1 to 3 of section 16: who the sender is, and which edges let it write.
 
 import { LATEST_PROTOCOL_VERSION } from "@modelcontextprotocol/sdk/types.js";
-import { Agent, HttpRefusal, HttpTrouble, Seen } from "../agent";
+import { Agent, HttpRefusal, HttpTrouble, Seen, TROUBLE } from "../agent";
 import { otherUrlOf } from "../args";
 import { type CheckDef, type Ctx, WRITES } from "../context";
 import type { Reply } from "../net";
 import { Failed, NotChecked } from "../outcome";
-import { claim, create, expiry, move, TROUBLE } from "./steps";
+import { claim, create, expiry, move } from "./steps";
 
 /**
  * What the server answers to `whoami` with `token`, over HTTP. A request that
