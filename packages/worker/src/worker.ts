@@ -303,7 +303,7 @@ export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown
           clientId: ctx.auth.clientId ?? agent,
           scopes: ctx.auth.scope,
           ...(ctx.auth.expiresAt !== undefined && { expiresAt: ctx.auth.expiresAt }),
-          resource: new URL(boardAddress(audience)),
+          resource: new URL(audience),
           extra: { agent, board },
         };
         // The handler serves one exact route; the board is already chosen.
