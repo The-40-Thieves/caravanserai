@@ -7,7 +7,8 @@ import { canonicalize, parse, type Value } from "@caravanserai/jcs";
 export type Verdict = { ok: true } | { ok: false; check: number; message: string };
 
 const ZERO = `sha256:${"0".repeat(64)}`;
-const DOMAIN = new TextEncoder().encode("caravanserai/1 receipt\n");
+/** What a receipt's signature covers before the canonical bytes of its body (section 8.3). */
+export const RECEIPT_DOMAIN = "caravanserai/1 receipt\n";
 
 function hex(bytes: ArrayBuffer): string {
   return Buffer.from(bytes).toString("hex");
@@ -59,6 +60,18 @@ export function strictPoint(bytes: Uint8Array): boolean {
   return y < P;
 }
 
+/**
+ * Whether `sig` is the signature of `message`, its domain included, by the
+ * key_id `key` (strict, section 8.5).
+ */
+export async function verifySig(key: string, message: string, sig: Value | undefined): Promise<boolean> {
+  const raw = key.startsWith("ed25519:") ? b64url(key.slice(8), 32) : undefined;
+  const bytes = typeof sig === "string" ? b64url(sig, 64) : undefined;
+  if (!raw || !strictPoint(raw) || !bytes || !strictPoint(bytes.subarray(0, 32))) return false;
+  const pub = await crypto.subtle.importKey("raw", raw, { name: "Ed25519" }, false, ["verify"]);
+  return crypto.subtle.verify({ name: "Ed25519" }, pub, bytes, new TextEncoder().encode(message));
+}
+
 type Receipt = Record<string, Value>;
 
 /**
@@ -71,7 +84,6 @@ export async function verifyChain(receipts: string[], key: string, envelopes?: s
   const raw = key.startsWith("ed25519:") ? b64url(key.slice(8), 32) : undefined;
   if (!raw) return fail(1, "trusted key is not a key_id");
   if (!strictPoint(raw)) return fail(1, "trusted key is a non-canonical or small-order point");
-  const pub = await crypto.subtle.importKey("raw", raw, { name: "Ed25519" }, false, ["verify"]);
 
   for (const [i, r] of parsed.entries()) {
     if (r.key !== key) return fail(1, `receipt ${i + 1}: key is not the trusted board key`);
@@ -89,14 +101,7 @@ export async function verifyChain(receipts: string[], key: string, envelopes?: s
     if (parsed[i]!.prev !== (await H(bodies[i - 1]!))) return fail(5, `receipt ${i + 1}: prev`);
   }
   for (const [i, r] of parsed.entries()) {
-    const sig = typeof r.sig === "string" ? b64url(r.sig, 64) : undefined;
-    const body = new TextEncoder().encode(canonicalize(bodies[i]!));
-    const message = new Uint8Array(DOMAIN.length + body.length);
-    message.set(DOMAIN);
-    message.set(body, DOMAIN.length);
-    if (!sig || !strictPoint(sig.subarray(0, 32)) || !(await crypto.subtle.verify({ name: "Ed25519" }, pub, sig, message))) {
-      return fail(6, `receipt ${i + 1}: sig`);
-    }
+    if (!(await verifySig(key, RECEIPT_DOMAIN + canonicalize(bodies[i]!), r.sig))) return fail(6, `receipt ${i + 1}: sig`);
   }
   if (envelopes) {
     if (envelopes.length !== parsed.length) return fail(7, "envelope count");
