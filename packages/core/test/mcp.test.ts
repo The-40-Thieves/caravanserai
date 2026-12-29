@@ -348,6 +348,91 @@ describe("MCP handler", () => {
   });
 });
 
+// Needs no wasm either: `tools/list` asks the host for nothing.
+describe("the Origin check", () => {
+  const LIST = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+  /** A `tools/list` with a good token, unless `headers` says otherwise. */
+  const from = (origin: string | undefined, headers: Record<string, string> = { authorization: "Bearer t" }) =>
+    new Request("http://localhost/mcp", {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...headers, ...(origin !== undefined && { origin }) },
+      body: LIST,
+    });
+  const handler = (allowedOriginHostnames?: readonly string[]) =>
+    mcpHandler({ host: {} as ToolHost, authenticate: () => "alice", ...(allowedOriginHostnames && { allowedOriginHostnames }) });
+  const refusal = (message: string) => ({ jsonrpc: "2.0", error: { code: -32000, message }, id: null });
+
+  test("by default only a page of this machine passes, on any port, and so does a request without an Origin", async () => {
+    const handle = handler();
+    for (const origin of [undefined, "", "http://localhost", "http://localhost:3000", "https://127.0.0.1:1", "http://[::1]:9", "HTTP://LOCALHOST:3000"]) {
+      const res = await handle(from(origin));
+      expect([origin, res.status]).toEqual([origin, 200]);
+      expect(await res.json()).toMatchObject({ id: 1, result: { tools: expect.any(Array) } });
+    }
+    for (const [origin, message] of [
+      ["https://app.example", "Invalid Origin: app.example"],
+      ["https://app.example:8443", "Invalid Origin: app.example"],
+      ["https://localhost.evil.example", "Invalid Origin: localhost.evil.example"],
+      ["http://evil.example#localhost", "Invalid Origin: evil.example"],
+      ["moz-extension://4e1c0f5a", "Invalid Origin: 4e1c0f5a"],
+      ["null", "Invalid Origin header: null"],
+      ["file://", "Invalid Origin header: file://"],
+      ["localhost", "Invalid Origin header: localhost"],
+    ] as const) {
+      const res = await handle(from(origin));
+      expect([origin, res.status]).toEqual([origin, 403]);
+      expect(await res.json()).toEqual(refusal(message));
+    }
+  });
+
+  test("a list replaces the default, and an empty one refuses every Origin", async () => {
+    const status = async (list: readonly string[], origin: string | undefined) => (await handler(list)(from(origin))).status;
+    expect(await status(["boards.example.com"], "https://boards.example.com")).toBe(200);
+    expect(await status(["boards.example.com"], "https://boards.example.com:8443")).toBe(200);
+    expect(await status(["boards.example.com"], "http://localhost:3000")).toBe(403);
+    expect(await status(["boards.example.com"], undefined)).toBe(200);
+    expect(await status([], "http://localhost:3000")).toBe(403);
+    expect(await status([], undefined)).toBe(200);
+    // Every extension of a browser, whose IDs differ on every install; never every website.
+    expect(await status(["moz-extension://*"], "moz-extension://4e1c0f5a")).toBe(200);
+    expect(await status(["moz-extension://*"], "chrome-extension://4e1c0f5a")).toBe(403);
+    expect(await status(["https://*"], "https://app.example")).toBe(403);
+    // No list lets in an Origin without a hostname.
+    for (const origin of ["null", "file://"]) {
+      for (const entry of ["null", "null://*", "file://", "file://*", "*", ""]) expect([origin, entry, await status([entry], origin)]).toEqual([origin, entry, 403]);
+    }
+  });
+
+  test("the check lets a page of this machine through, but the handler answers no preflight", async () => {
+    const headers = { origin: "http://localhost:3000", "access-control-request-method": "POST" };
+    const preflight = await handler()(new Request("http://localhost:8787/mcp", { method: "OPTIONS", headers }));
+    expect(preflight.status).toBe(401);
+    const call = await handler()(from("http://localhost:3000"));
+    expect(call.status).toBe(200);
+    for (const res of [preflight, call]) expect(res.headers.get("access-control-allow-origin")).toBeNull();
+  });
+
+  test("a refused request goes no further: no body, no token check, no board", async () => {
+    const asked: string[] = [];
+    const handle = mcpHandler({
+      host: { moved: () => (asked.push("moved"), "https://new.example/boards/x") } as unknown as ToolHost,
+      board: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+      authenticate: () => (asked.push("authenticate"), "alice"),
+    });
+    for (const headers of [{ authorization: "Bearer t" }, {}] as Record<string, string>[]) {
+      const req = from("https://app.example", headers);
+      const res = await handle(req);
+      expect(res.status).toBe(403);
+      expect(res.headers.get("access-control-allow-origin")).toBeNull();
+      expect(req.bodyUsed).toBe(false);
+    }
+    expect(asked).toEqual([]);
+    // The same board says that it moved to a request that passes.
+    expect((await handle(from(undefined))).status).toBe(409);
+    expect(asked).toEqual(["moved"]);
+  });
+});
+
 describe("tool layer", () => {
   function recorder() {
     const sent: unknown[] = [];

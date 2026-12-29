@@ -55,6 +55,7 @@ The new [`get_card`](/reference/tools#get_card) tool shows a card's `body` to it
 - `BoardHost.move()` on a host with a `signer` needs `to`, the new home's import key, or `maxExportBytes`, a number or `null`.
 - `a2aHandler` needs a `locator` when it has a `cardSigner`.
 - The MCP and A2A handlers read at most 4 MiB of a request body, and the MCP handler at most 512 KiB of one sent without a token. Set `Bun.serve`'s `maxRequestBodySize` to `2 * MAX_BODY_BYTES`, so that a client gets the `too_large` answer.
+- `mcpHandler` now answers 403 to a request whose `Origin` is not on `localhost`, `127.0.0.1` or `[::1]`. Most agents send none, and the daemon adds none. If a page on your own hostname calls the board, or your proxy adds CORS headers for a page, set [`allowedOriginHostnames`](/hosts/bun#routes). Do the same for a program that sets an `Origin` itself. One that sends `null` or `file://` must stop, as no list lets it in. A program behind the daemon counts too: the daemon passes on the `Origin` that an [ACP](/daemon#acp) session's MCP client sends.
 - Set `development: false` in `Bun.serve` too, as the [guide's server](/hosts/bun#a-minimal-server) does. Bun's default error page shows source code.
 - Give each `KeyStore` one host only.
 - Run the host on Bun 1.4.4 or later. Its tests fail on older versions.
@@ -74,6 +75,7 @@ See [the Bun host](/hosts/bun).
 - `caravanserai serve` now takes a change to `tokens.json` or `board.json` while it runs, within about a second. Before, it took both at the next start. So finish an edit before you save it: a row or a token counts as soon as the file is saved. If you have changed either file since your server last started, look at it before the upgrade.
 - If the file has a mistake, the version before it stays in force, and the log says so every minute. A token that you took out of a bad file still works until the file is right.
 - `token revoke` and `token rotate` wait up to 10 seconds for a running server to confirm the change. They exit with 0 when it has, where they exited with 1 beside any server before. Beside a server of an older build they still exit with 1: restart it.
+- `caravanserai serve` checks the `Origin` of browser requests to the MCP endpoint, as [`mcpHandler`](#bun-host) does, and has no option for it.
 - `boards` has a new file, `in-force.json`, while the server runs. It holds no secret.
 - Keep no token file of yours in `boards`. The commands now refuse a `--token-file` there, and the server writes over `in-force.json` and removes `in-force.json.new`. If you have a token in `boards`, move its file before you start the new server, and give the new path to each program that reads it.
 - `agent add` now also reads `server.json`, and refuses to run when that file is missing, has a mistake, or does not have the address that the board is signed for. A board that is not signed for a `url` yet gets no token before `serve` has started with it. It prints where the agent's client connects, and with `--client` the setup to paste. That goes to stderr. Stdout is still the path of the token file alone.

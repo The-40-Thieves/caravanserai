@@ -80,8 +80,11 @@ export interface BoardWorkerOptions<Env, Props> {
    */
   identify?: (auth: OAuthResourceAuth, props: Props) => string | undefined;
   /**
-   * Browser Origins the MCP endpoint accepts. Requests without an Origin
-   * are always accepted. Default: localhost-class Origins only.
+   * Hostnames of the browser Origins the MCP endpoint accepts, on any port.
+   * `{scheme}://*` stands for every origin of a scheme other than http and
+   * https. Requests without an Origin are always accepted. A list replaces the
+   * default: localhost-class Origins, and at a `*.workers.dev` address the
+   * Worker's own hostname.
    */
   allowedOriginHostnames?: string[];
   /** Scopes a client asks for first (published, not enforced). */
@@ -256,8 +259,8 @@ export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown
         }, {
           route: "/mcp",
           responseMode: "json",
-          // Requests without an Origin (agents, daemons) always pass; browser
-          // Origins are checked against this list (default: localhost-class).
+          // Requests without an Origin (most agents) always pass; browser
+          // Origins are checked against this list, or the SDK's default.
           ...(options.allowedOriginHostnames && { allowedOriginHostnames: options.allowedOriginHostnames }),
         });
         const authInfo: AuthInfo = {

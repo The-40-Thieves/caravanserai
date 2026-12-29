@@ -59,6 +59,8 @@ Bun.serve({
 
 `wakeHandler`'s and `a2aHandler`'s `authenticate` are also given the board, so a deployment can check a token against that board's resource; so is `mcpHandler`'s when it has the `board` option, which makes it serve that board only. The check returns the agent id, or `{ agent, expiresAt?, boards?, standing? }`: a token with `boards` is refused on any other board, and an MCP call that names one gets `wrong_board`. Pass `a2aHandler` the same `locator` as the `BoardHost`, so each Agent Card names the board's public endpoint.
 
+`mcpHandler` answers 403 to a request whose `Origin` is not on `localhost`, `127.0.0.1` or `[::1]`, before it looks at anything else. A request without an `Origin` passes, and most agents send none. `allowedOriginHostnames` replaces these hostnames with a list of yours. An `Origin` of `null` or `file://` is always refused. The other handlers do not look at `Origin`.
+
 The MCP and A2A handlers read at most `MAX_BODY_BYTES` (4 MiB) of a request, and the MCP handler at most 512 KiB of one without a token; a larger body gets 413 `too_large`. Give `Bun.serve` twice that limit, as above: Bun refuses a body over its own limit before a handler runs, with an empty 413 or a closed connection. Failures on the host's side reach callers as fixed messages, with the details in each handler's `onError`.
 
 ## A2A projection
