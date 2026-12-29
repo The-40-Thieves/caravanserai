@@ -326,6 +326,8 @@ test("only an address on this machine changes the hosts that need no proxy", () 
     expect(process.env.NO_PROXY).toBe(process.env.no_proxy);
     // Twice changes nothing, and neither does one for every host.
     for (const all of [own, "*"]) expect(after(all, "http://localhost:8787")).toBe(all);
+    // Not every Node takes that one with a space beside it, as `set NO_PROXY=* && ...` of cmd.exe gives it.
+    for (const all of ["* ", " *"]) expect(after(all, "http://localhost:8787")).toBe("*");
   } finally {
     for (const [i, name] of names.entries()) if (before[i] === undefined) delete process.env[name];
     else process.env[name] = before[i];

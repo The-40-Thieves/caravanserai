@@ -192,8 +192,8 @@ export class Stream {
 function noProxyHere(): void {
   // Of the two names the first wins.
   const given = process.env.no_proxy ?? process.env.NO_PROXY ?? "";
-  // One for every host has to stand alone.
-  if (given.trim() === "*") return;
+  // One for every host has to stand alone. Some versions of Node take it only without a space beside it.
+  if (given.trim() === "*") return void (process.env.no_proxy = process.env.NO_PROXY = "*");
   const hosts = given.split(/[,\s]+/).filter((host) => host !== "");
   const more = LOOPBACK.filter((host) => !hosts.includes(host));
   if (more.length > 0) process.env.no_proxy = process.env.NO_PROXY = [...(hosts.length > 0 ? [given] : []), ...more].join();
