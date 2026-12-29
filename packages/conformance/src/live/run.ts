@@ -5,7 +5,7 @@
 import { Agent, HttpRefusal, HttpTrouble, type Role, Seen, TERMINAL } from "./agent";
 import { otherUrlOf } from "./args";
 import { verifySegment } from "./chain";
-import { Ctx, drain, isOwn, isOwnId, type Item, MOST_PAGES, PAGE, PREFIX, read, type Shared, together } from "./context";
+import { COMPANY, Ctx, drain, isOfOther, isOwn, isOwnId, type Item, MOST_PAGES, PAGE, PREFIX, read, type Shared, together } from "./context";
 import { CHECKS, type CheckId, GAPS, ITEMS, RECEIPTS, SECONDS } from "./items";
 import { Net, type NetLimits } from "./net";
 import { Failed, messageOf, NotApplicable, NotChecked, Stop } from "./outcome";
@@ -43,6 +43,8 @@ export interface RunOptions {
 }
 
 const ROLES: readonly Role[] = ["lead", "worker", "reviewer", "outsider"];
+/** How long the guard watches a board that has open cards of another run. */
+const WATCH_MS = 2_000;
 /** The items whose checks look at all that the run has seen, so they come last. */
 const LAST = [24, 14];
 
@@ -77,6 +79,8 @@ class Run {
   readonly parts = new Map<string, Part>();
   /** Whether an earlier run has found this board good. */
   earlier = false;
+  /** The cards of other runs that the guard has seen. */
+  readonly #others = new Set<string>();
   /** The first card of this run, once the board is found good. */
   #marker: string | undefined;
   #messages = 0;
@@ -136,19 +140,38 @@ class Run {
     if (lines.length > 0 && !policyIsSet) throw new Stop("whoami does not list the edges that the test board needs (see README.md). If the policy is right all the same, give --policy-is-set", lines);
 
     let foreign = 0;
+    let isOpen = false;
     const known = new Set<string>();
     for (const agent of this.all) {
       const { items } = (await read(agent, "inbox", { board, limit: PAGE })) as { items: Item[] };
       foreign += items.filter((item) => !isOwn(item)).length;
       for await (const { id, state } of cards(agent, board, {})) {
         if (!isOwnId(id)) known.add(id);
-        else if (id.endsWith(`.${MARKER}`) && state === "rejected") this.earlier = true;
+        else {
+          this.#others.add(id);
+          isOpen ||= !TERMINAL.includes(state);
+          if (id.endsWith(`.${MARKER}`) && state === "rejected") this.earlier = true;
+        }
       }
     }
     foreign += known.size;
     // What they are is nobody's business here.
     if (foreign > 0) throw new Stop(`this board has ${foreign} messages or cards that are not from this command, so it is not a test board`);
     if (!this.earlier && answers.some((a) => a.inbox.cursor > 0)) throw new Stop("these agents have read mail on this board, and not in an earlier run, so it is not a test board");
+    // They are left from a run that broke off, or of one that goes on now.
+    if (!isOpen) return;
+    await this.net.sleep(WATCH_MS);
+    for await (const { id } of cards(this.agents.lead, board, {})) if (!this.#others.has(id)) throw new Stop(COMPANY);
+  }
+
+  /** Whether another run has made a card since the guard looked, or has sent a message that is not read yet. */
+  async #hasCompany(): Promise<boolean> {
+    for (const agent of this.all) {
+      const { items } = (await read(agent, "inbox", { board: this.o.board, limit: PAGE })) as { items: Item[] };
+      if (items.some((item) => isOfOther(this.id, item))) return true;
+    }
+    for await (const { id } of cards(this.agents.lead, this.o.board, {})) if (isOwnId(id) && !id.startsWith(`${this.id}.`) && !this.#others.has(id)) return true;
+    return false;
   }
 
   /** Cancel the open cards whose ID begins with `prefix`. Returns how many stay open. */
@@ -230,11 +253,13 @@ class Run {
     let stop: Stop | undefined;
     const part = await (async (): Promise<Omit<Part, "id" | "item">> => {
       try {
-        await together(this.all.map((agent) => drain(agent, this.o.board)));
+        await together(this.all.map((agent) => c.drain(agent)));
         await run(c);
         return { status: "passed" };
       } catch (e) {
         if (e instanceof Stop) stop = e;
+        // The writes of another run are not the server's fault.
+        if (e instanceof Failed && (await this.#hasCompany().catch(() => false))) e = stop = new Stop(COMPANY);
         if (e instanceof Failed) return { status: "failed", reason: `${e.message} (section ${spec})` };
         if (e instanceof NotApplicable) return { status: "not_applicable", reason: e.message };
         if (e instanceof NotChecked) return { status: "not_checked", kind: e.kind, reason: e.message };
@@ -258,7 +283,7 @@ class Run {
     let left: number | null = null;
     try {
       left = await this.cancel(`${this.id}.`);
-      for (const agent of this.all) await drain(agent, this.o.board);
+      for (const agent of this.all) await drain(agent, this.o.board, this.id);
     } catch {
       // What it has not done is in the report, and the run has said why it ended.
     } finally {

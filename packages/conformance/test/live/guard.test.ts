@@ -6,7 +6,7 @@ import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import type { Agent } from "../../src/live/agent";
 import { exitCode, type Report } from "../../src/live/report";
 import { type RunOptions, runLive } from "../../src/live/run";
-import { built, type Fault, IDS, type LiveHome, liveHome, TOKENS } from "./home";
+import { built, type Fault, IDS, type LiveHome, liveHome, TOKENS, type ToolCall } from "./home";
 
 // The usual 5 s are too few on a busy machine.
 setDefaultTimeout(60_000);
@@ -112,6 +112,43 @@ describe.skipIf(!built)("the guard", () => {
       const { cards } = await good(agent, "list_cards", { board });
       expect(cards.filter((c: { state: string }) => c.state !== "canceled" && c.state !== "rejected")).toEqual([]);
     }
+  });
+
+  test("another run on the same board stops this one, and is not taken for a fault of the server", async () => {
+    const OTHER = "cvlive.anotherrun";
+    // It begins when the guard has looked, or in the middle of a check: with a card, or with a message.
+    const writes = async (when: (call: ToolCall) => boolean, write: (home: LiveHome, lead: Agent) => Promise<unknown>) => {
+      let once = false;
+      const home = await start({
+        async answer(real, call) {
+          if (when(call) && !once) {
+            once = true;
+            await write(home, await home.as("lead"));
+          }
+          return real;
+        },
+      });
+      return home;
+    };
+    const isCheck = ({ by, tool }: ToolCall) => by === "outsider" && tool === "send";
+    const card = await writes(isCheck, (home, lead) => send(lead, create(home, `${OTHER}.a`)));
+    const mail = await writes(isCheck, (home, lead) => send(lead, message(home, `${OTHER}.m`, IDS.worker)));
+    for (const home of [card, mail]) {
+      const { report } = await run(home);
+      expect(report.run.ended).toStartWith("another run of this command is using this board");
+      expect(report.counts.failed).toBe(0);
+      expect(exitCode(report)).toBe(2);
+    }
+    // The other run still finds its message.
+    expect((await good(await mail.as("worker"), "inbox", { board: mail.board })).items[0].envelope.message_id).toBe(`${OTHER}.m`);
+
+    let asked = 0;
+    const early = await writes(({ by, tool }) => by === "outsider" && tool === "list_cards" && ++asked === 1, (home, lead) => send(lead, create(home, `${OTHER}.b`)));
+    const lead = await early.as("lead");
+    await send(lead, create(early, `${OTHER}.0.marker`));
+    await good(lead, "transition", { board: early.board, message_id: `${OTHER}.good`, card_id: `${OTHER}.0.marker`, generation: 1, to: "rejected" });
+    await send(lead, create(early, `${OTHER}.a`));
+    await stops(early, /^another run of this command/, { written: 1 });
   });
 
   test("two tokens for one agent", async () => {

@@ -52,18 +52,25 @@ export async function read(agent: Agent, tool: string, args: Record<string, unkn
   return out;
 }
 
+/** Whether another run than `run` has sent the delivery. The board's own can be about a card of a run that is over. */
+export const isOfOther = (run: string, item: Item): boolean => isOwn(item) && item.envelope.sender !== "@board" && !item.envelope.message_id.startsWith(`${run}.`);
+
+export const COMPANY = "another run of this command is using this board. Run one at a time";
+
 /**
  * Read and acknowledge everything in the agent's inbox. Each page is looked
  * at before its `ack`: mail that is not from this command stays unread, and
- * ends the run.
+ * ends the run. So does mail that another run than `run` has sent, if that is
+ * given.
  */
-export async function drain(agent: Agent, board: string): Promise<Item[]> {
+export async function drain(agent: Agent, board: string, run?: string): Promise<Item[]> {
   const all: Item[] = [];
   for (let page = 0; page < MOST_PAGES; page++) {
     const { epoch, items } = (await read(agent, "inbox", { board, limit: PAGE })) as { epoch: string; items: Item[] };
     if (items.length === 0) return all;
     const foreign = items.filter((item) => !isOwn(item)).length;
     if (foreign > 0) throw new Stop(`the inbox of the ${agent.role} has mail that is not from this command (${foreign} on one page). Someone else uses this board`);
+    if (run !== undefined && items.some((item) => isOfOther(run, item))) throw new Stop(COMPANY);
     await read(agent, "ack", { board, epoch, through: items.at(-1)!.dseq });
     all.push(...items);
   }
@@ -273,7 +280,7 @@ export class Ctx {
 
   /** Read and acknowledge all that waits for `agent`. Every check begins with four empty inboxes. */
   drain(agent: Agent): Promise<Item[]> {
-    return drain(agent, this.board);
+    return drain(agent, this.board, this.run);
   }
 
   /**

@@ -52,7 +52,8 @@ export const HELP = [
   `Usage: ${PROGRAM} --url <MCP URL> --test-board <board ID> (--ticket <ticket> | --key <board key>) [options]`,
   `It writes messages, cards and receipts to the board, and they cannot be
 deleted. It empties the inboxes of the four agents. Use a board that is made
-for this and that nobody else uses. README.md says how to set one up.`,
+for this and that nobody else uses, and make one run at a time. README.md says
+how to set one up.`,
   `Options:\n${columns([...Object.entries(OPTIONS).map(([name, o]): [string, string] => [`--${name}${o.value === undefined ? "" : ` <${o.value}>`}`, o.help]), ["-h, --help", "Print this help"]])}`,
   `Exit codes:\n${columns([
     ["0", "Nothing failed, and at least one item passed"],
