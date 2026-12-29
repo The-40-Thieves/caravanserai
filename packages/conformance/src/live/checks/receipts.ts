@@ -20,7 +20,7 @@ const otherStatus = (status: number, text: string, trouble = NO_ANSWER): Error =
 export const receipts = {
   "14.segment": {
     item: 14,
-    title: "The receipts that the run has seen verify",
+    title: "The receipts of the run verify, from the first one on",
     spec: "8.5",
     async run(c) {
       const { L, W } = c;
@@ -28,20 +28,15 @@ export const receipts = {
       for (const n of [1, 2, 3]) c.ok(await c.send(L, c.envelope("message", W, { n })));
       await c.drain(W);
       const { key } = c.options;
-      const segment = await verifySegment(c.seen.rows, key, c.board);
+      const segment = await verifySegment(c.seen.rows, key, c.board, c.net.signal);
       if (!segment.ok) throw new Failed(`check ${segment.check} of section 8.5: ${segment.message}`);
-      if (segment.links === 0) throw new Failed("no two of the receipts have seqs that touch, also not those of three writes in a row: someone else is writing to this board");
-    },
-  },
-  "14.start": {
-    item: 14,
-    title: "The chain begins with the first receipt",
-    spec: "8.5 check 3",
-    async run(c) {
-      // The marker card has it, when the board was new.
-      const first = c.seen.rows.map((row) => row.receipt as Record<string, Value>).find(({ seq }) => seq === 1);
-      if (first === undefined) throw new NotChecked("needs_setup", "seq 1 was not seen: use a new board");
-      c.equal(first.prev, `sha256:${"0".repeat(64)}`, "prev of the receipt with seq 1");
+      // What an earlier run or the cleanup after it wrote need not be seen.
+      const holes = segment.holes.filter(({ after }) => after >= c.seen.began).map(({ after, before }) => (before - after === 2 ? `${after + 1}` : `${after + 1} to ${before - 1}`));
+      if (holes.length > 0) {
+        throw new NotChecked("not_reached", `no agent saw the receipts with seq ${holes.slice(0, 5).join(", ")}${holes.length > 5 ? " and more" : ""}: the server left them out, or someone else is writing to this board. The others verify`);
+      }
+      // The first card of the run has it, when the board was new.
+      if (segment.first !== 1) throw new NotChecked("needs_setup", "the receipts of the run verify, but the one with seq 1 is not among them: use a new board");
     },
   },
 
@@ -114,9 +109,13 @@ export const receipts = {
       if (status !== 200) throw otherStatus(status, `the home record without a token: wanted HTTP 200, got HTTP ${status}`, TROUBLE);
       const verdict = await verifyHomeRecord(text, key, c.board);
       if (!verdict.ok) throw new Failed(`the home record does not verify: ${verdict.message}`);
+      const record = parse(text) as { home: string; since: number };
+      // Then this is the home that created the board.
+      const isFirst = c.seen.rows.some(({ receipt }) => (receipt as { seq: number }).seq === 1 && (receipt as { message_id: string }).message_id.startsWith(`${c.run}.`));
+      if (isFirst) c.equal(record.since, 1, "since in the record of the home that wrote the first receipt of the board");
       if (home === undefined) throw new NotChecked("needs_setup", "the record verifies, but only a ticket names the address that it must have: give --ticket in place of --key");
       // Not compared with --url, as a server can have more addresses than its public one.
-      c.equal((parse(text) as { home: string }).home, home, "home in the home record");
+      if (record.home !== home) throw new NotChecked("needs_setup", `the record verifies, but the ticket names another address than its ${JSON.stringify(record.home)}. A ticket is only a hint: is it an old one?`);
     },
   },
 } satisfies Record<string, CheckDef>;

@@ -1,11 +1,15 @@
 // What single checks (src/live/checks) say when they cannot tell, and wrong
 // servers beyond the one that faults.ts has for each of them.
 
+import { canonicalize } from "@caravanserai/jcs";
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import type { Call } from "../../src/live/agent";
+import { createHash, createPrivateKey, createPublicKey, sign } from "node:crypto";
+import { type Call, Seen } from "../../src/live/agent";
 import { homeUrlOf } from "../../src/live/args";
 import { expiry } from "../../src/live/checks/steps";
+import { Ctx, type Shared } from "../../src/live/context";
 import { CHECKS, type CheckId, ITEMS } from "../../src/live/items";
+import { Net } from "../../src/live/net";
 import type { Report } from "../../src/live/report";
 import { type RunOptions, runLive } from "../../src/live/run";
 import { accepts, edits, GOOD, late, letsIn, misnames, refuses } from "./faults";
@@ -362,6 +366,30 @@ describe.skipIf(!built)("item 16", () => {
   });
 });
 
+describe.skipIf(!built)("item 14", () => {
+  test("a receipt that is good, but for another envelope than the one that was sent, fails", async () => {
+    const home = await start({ answer: (real, { args }, { receipts }) => (args.envelope?.payload.n === 2 ? { error: false, out: receipts.at(-1)! } : real) });
+    expect(await check(home, "14.segment")).toMatchObject({ status: "failed", reason: expect.stringMatching(/^check 7 of section 8\.5: seq 3: envelope is not the hash of the envelope that was sent/) });
+  });
+
+  test("a receipt that no agent saw is not passed over", async () => {
+    const home = await start({
+      async answer(real, { by, args }) {
+        // Someone else writes between the first message and the second.
+        if (by === "lead" && args.envelope?.payload.n === 1) await home.host.send(IDS.reviewer, { v: 1, board: home.board, message_id: "theirs", recipient: "@board", kind: "card.create", card: { id: "theirs" }, payload: { title: "t" } });
+        return real;
+      },
+    });
+    expect(await check(home, "14.segment")).toMatchObject({ status: "not_checked", kind: "not_reached", reason: expect.stringMatching(/^no agent saw the receipts with seq 4: /) });
+  });
+
+  test("on an older board it says that seq 1 is missing", async () => {
+    const home = await start();
+    await check(home, "14.segment");
+    expect(await check(home, "14.segment")).toMatchObject({ status: "not_checked", kind: "needs_setup", reason: expect.stringMatching(/use a new board$/) });
+  });
+});
+
 describe.skipIf(!built)("items 17 and 21", () => {
   test("a server that takes no envelope as text is not wrong", async () => {
     const home = await start(refuses(({ args }) => typeof args.envelope === "string", "bad_request", { path: "envelope", retry: "changed" }));
@@ -385,15 +413,48 @@ describe.skipIf(!built)("items 17 and 21", () => {
     expect(await check(home, "17.hash")).toMatchObject({ status: "failed", reason: expect.stringMatching(/^the envelope in the inbox of the worker/) });
   });
 
+  test("the home that wrote the first receipt has a since of 1", async () => {
+    // Signed with a key of its own: the seed is the hash of a public label.
+    const seed = createHash("sha256").update("caravanserai live test home").digest();
+    const priv = createPrivateKey({ key: Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), seed]), format: "der", type: "pkcs8" });
+    const key = `ed25519:${createPublicKey(priv).export({ format: "der", type: "spki" }).subarray(-32).toString("base64url")}`;
+    const board = "01JF3Q2Z8X5V7W9Y0A1B2C3D4E";
+    const home = `https://live.example/boards/${board}`;
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        const body = { v: 1, board, key, home, since: Number(new URL(req.url).pathname.slice(1)), issued_at: 1 };
+        return Response.json({ ...body, sig: sign(null, Buffer.from(`caravanserai/1 home\n${canonicalize(body)}`), priv).toString("base64url") });
+      },
+    });
+    const net = new Net([server.url.origin]);
+    try {
+      const record = (since: number, run: string) => {
+        const seen = new Seen();
+        seen.rows.push({ receipt: { seq: 1, message_id: "cvlive.testtestte.m1" } });
+        const options = { board, key, home, homeUrl: new URL(`/${since}`, server.url) } as RunOptions;
+        return CHECKS["21.record"].run(new Ctx("21.record", { agents: {} as Shared["agents"], options, run, net, seen, mid: () => "" }));
+      };
+      await record(1, "cvlive.testtestte");
+      await expect(record(2, "cvlive.testtestte")).rejects.toThrow("since in the record of the home that wrote the first receipt of the board: wanted 1, got 2");
+      // The board may have moved since another run wrote that receipt.
+      await record(2, "cvlive.anotherrun");
+    } finally {
+      net.close();
+      server.stop(true);
+    }
+  });
+
   test("a home record that is not there, or has no ticket to compare with, is no failure", async () => {
     const home = await start();
     expect(await check(home, "21.record", { homeUrl: new URL("/nowhere", home.url) })).toMatchObject({ status: "not_checked", kind: "not_offered", reason: "there is no home record at /nowhere: give --home-url" });
     expect(await check(home, "21.record", { home: undefined })).toMatchObject({ status: "not_checked", kind: "needs_setup", reason: expect.stringMatching(/^the record verifies, but /) });
   });
 
-  test("a home record that names another home, or is for another board, fails", async () => {
+  test("a home record that names another home than an old ticket is no failure, and one for another board is", async () => {
     const home = await start();
-    expect(await check(home, "21.record", { home: `https://other.example/boards/${home.board}` })).toMatchObject({ status: "failed", reason: expect.stringMatching(/^home in the home record: wanted "https:\/\/other\.example/) });
+    expect(await check(home, "21.record", { home: `https://other.example/boards/${home.board}` })).toMatchObject({ status: "not_checked", kind: "needs_setup", reason: expect.stringMatching(/^the record verifies, but the ticket names another address than its "https:\/\/live\.example/) });
     expect(await check(home, "21.record", { homeUrl: homeUrlOf(home.url, home.otherBoard) })).toMatchObject({ status: "failed", reason: expect.stringMatching(/^the home record does not verify: /) });
   });
 });

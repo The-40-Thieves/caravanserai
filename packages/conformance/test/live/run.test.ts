@@ -137,6 +137,29 @@ describe.skipIf(!built)("a live run", () => {
     expect(report.written).toMatchObject({ cards: 3, cards_left_open: 1 });
   });
 
+  test("a card whose answer was lost is canceled, and one that was refused is not looked for", async () => {
+    let lost = 0;
+    const home = await start({
+      async answer(real, { tool, args }) {
+        // The write is there, but nobody hears of it in time.
+        if (tool === "send" && args.envelope?.card?.id.endsWith(".10.epoch.a") && ++lost === 1) await Bun.sleep(1_500);
+        return real;
+      },
+    });
+    const seen: string[][] = [];
+    const report = await run(home, { only: ["10.epoch"], limits: { callMs: 1_000 } });
+    expect(report.items[9]!.checks[0]).toMatchObject({ status: "not_checked", kind: "not_reached" });
+    const { out } = await (await home.as("lead")).call("list_cards", { board: home.board });
+    for (const { id, state } of out.cards) seen.push([id.replace(/^cvlive\.[a-z2-7]+\./, ""), state]);
+    expect(seen).toEqual([["0.marker", "rejected"], ["10.epoch.a", "canceled"]]);
+
+    const refused = new Seen();
+    const ask = refused.asks("x", "send", { envelope: { kind: "card.create", card: { id: "c" } } });
+    expect([...refused.open]).toEqual(["c"]);
+    await ask({ error: true, out: { error: "no_edge" } });
+    expect([...refused.open]).toEqual([]);
+  });
+
   test("a board that stops answering leaves the rest not reached", async () => {
     let gone = false;
     const home = await start({
@@ -150,6 +173,7 @@ describe.skipIf(!built)("a live run", () => {
     const report = await run(home, { limits: { callMs: 2_000, cleanupMs: 500 } });
     expect(performance.now() - begin).toBeLessThan(20_000);
     expect(report.items[1]!.checks[0]).toMatchObject({ status: "not_checked", kind: "not_reached", reason: "no answer in 2 s" });
+    expect(report.written.cards_left_open).toBeNull();
     expect(exitCode(report)).toBe(2);
   });
 

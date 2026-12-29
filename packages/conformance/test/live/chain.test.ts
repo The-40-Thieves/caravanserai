@@ -8,7 +8,7 @@ import { verifySegment } from "../../src/live/chain";
 import { H, verifySig } from "../../src/verify";
 
 type Obj = Record<string, Value>;
-type Row = { receipt: Obj; envelope?: Obj };
+type Row = { receipt: Obj; envelope?: string };
 
 const BOARD = "01JF3Q2Z8X5V7W9Y0A1B2C3D4E";
 const ZERO = `sha256:${"0".repeat(64)}`;
@@ -36,7 +36,7 @@ async function rows(from: number, to: number): Promise<Row[]> {
     const envelope: Obj = { v: 1, board: BOARD, message_id: `m${seq}`, sender: "a", recipient: "b", kind: "message", payload: { n: seq } };
     const body: Obj = { v: 1, board: BOARD, seq, sender: "a", message_id: `m${seq}`, envelope: await H(envelope), prev, committed_at: seq, key: ours.key };
     prev = await H(body);
-    if (seq >= from) out.push({ receipt: signed(body), envelope });
+    if (seq >= from) out.push({ receipt: signed(body), envelope: await H(envelope) });
   }
   return out;
 }
@@ -53,20 +53,24 @@ const verify = (all: Row[], key = ours.key) => verifySegment(all, key, BOARD);
 const failsAt = (check: number) => ({ ok: false as const, check, message: expect.any(String) });
 
 test("a segment from the middle of a chain verifies", async () => {
-  expect(await verify(await rows(4, 8))).toEqual({ ok: true, receipts: 5, links: 4, unseen: 0, first: 4 });
-  expect(await verify(await rows(1, 3))).toEqual({ ok: true, receipts: 3, links: 2, unseen: 0, first: 1 });
-  expect(await verify([])).toEqual({ ok: true, receipts: 0, links: 0, unseen: 0, first: 0 });
+  expect(await verify(await rows(4, 8))).toEqual({ ok: true, receipts: 5, links: 4, unseen: 0, first: 4, holes: [] });
+  expect(await verify(await rows(1, 3))).toEqual({ ok: true, receipts: 3, links: 2, unseen: 0, first: 1, holes: [] });
+  expect(await verify([])).toEqual({ ok: true, receipts: 0, links: 0, unseen: 0, first: 0, holes: [] });
 });
 
 test("the order of the rows does not matter, and one receipt seen twice counts once", async () => {
   const all = await rows(4, 6);
   const { envelope: _, ...bare } = all[1]!;
-  expect(await verify([...all, bare].reverse())).toEqual({ ok: true, receipts: 3, links: 2, unseen: 0, first: 4 });
+  expect(await verify([...all, bare].reverse())).toEqual({ ok: true, receipts: 3, links: 2, unseen: 0, first: 4, holes: [] });
+});
+
+test("a run that ends stops the work", async () => {
+  await expect(verifySegment(await rows(1, 3), ours.key, BOARD, AbortSignal.abort(new Error("over")))).rejects.toThrow("over");
 });
 
 test("a gap is counted, and prev is not compared across it", async () => {
   const all = await rows(4, 9);
-  expect(await verify([all[0]!, all[1]!, all[4]!, all[5]!])).toEqual({ ok: true, receipts: 4, links: 2, unseen: 2, first: 4 });
+  expect(await verify([all[0]!, all[1]!, all[4]!, all[5]!])).toEqual({ ok: true, receipts: 4, links: 2, unseen: 2, first: 4, holes: [{ after: 5, before: 8 }] });
   // The receipt after the gap may say anything of the one before it: nobody saw that one.
   expect(await verify([all[0]!, ...changed(all, 4, { prev: ZERO }).slice(4, 5)])).toMatchObject({ ok: true, links: 0, unseen: 3 });
 });
@@ -91,7 +95,7 @@ test("each of checks 1, 2, 4, 5, 6 and 7 is reported by its number", async () =>
   expect(await verify([...all.slice(0, 3), { ...all[3]!, receipt: { ...unsigned, sig: "AAAA" } }])).toEqual(failsAt(6));
   expect(await verify([...all.slice(0, 3), { ...all[3]!, receipt: unsigned }])).toEqual(failsAt(6));
   // 7
-  expect(await verify([...all.slice(0, 3), { ...all[3]!, envelope: { ...all[3]!.envelope!, payload: { n: 0 } } }])).toEqual(failsAt(7));
+  expect(await verify([...all.slice(0, 3), { ...all[3]!, envelope: await H({ n: 0 }) }])).toEqual(failsAt(7));
 });
 
 test("check 3 is reported only for seq 1", async () => {
@@ -107,7 +111,7 @@ test("two receipts with one seq fail", async () => {
 
 test("an envelope is checked in every row that has one", async () => {
   const all = await rows(4, 5);
-  expect(await verify([...all, { ...all[0]!, envelope: { ...all[0]!.envelope!, kind: "assign" } }])).toEqual(failsAt(7));
+  expect(await verify([...all, { ...all[0]!, envelope: await H({ n: 0 }) }])).toEqual(failsAt(7));
 });
 
 test("a signature is checked over the whole message, its domain included", async () => {

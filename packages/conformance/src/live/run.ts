@@ -199,6 +199,7 @@ class Run {
     const envelope = { v: 1, board: this.o.board, message_id: this.shared.mid(), recipient: "@board", kind: "card.create", card: { id: card_id }, payload: { title: "Conformance run" } };
     const { error, out } = await lead.call("send", { envelope });
     if (error) throw new Stop(`the first card was refused: ${out.error}`);
+    this.seen.began = out.seq;
     if (this.earlier || out.seq === 1) this.#marker = card_id;
     await this.#cancelOne(lead, { id: card_id, generation: 1 });
     if (this.#marker === undefined) throw new Stop("this board has other receipts, so it is not a test board");
@@ -248,33 +249,34 @@ class Run {
     await this.cancel(own).catch(() => {});
   }
 
-  /** Leave no open card and no mail. Returns how many cards are still open. */
-  async cleanUp(): Promise<number> {
+  /** Leave no open card and no mail. Returns how many cards are still open, or null when it could not tell. */
+  async cleanUp(): Promise<number | null> {
     this.net.restart();
     const pace = { left: this.net.limits.cleanupMs };
     for (const agent of this.all) agent.pace = pace;
     const timer = setTimeout(() => this.net.stop("the cleanup took too long"), this.net.limits.cleanupMs);
+    let left: number | null = null;
     try {
-      const left = await this.cancel(`${this.id}.`);
+      left = await this.cancel(`${this.id}.`);
       for (const agent of this.all) await drain(agent, this.o.board);
-      return left;
     } catch {
-      return this.seen.open.size;
+      // What it has not done is in the report, and the run has said why it ended.
     } finally {
       clearTimeout(timer);
     }
+    return left;
   }
 
   /** What the receipts of the run amount to. */
   async chain(): Promise<Report["chain"]> {
-    const segment = await verifySegment(this.seen.rows, this.o.key, this.o.board).catch(() => undefined);
+    const segment = await verifySegment(this.seen.rows, this.o.key, this.o.board, AbortSignal.timeout(this.net.limits.cleanupMs)).catch(() => undefined);
     if (!segment?.ok || segment.receipts === 0) return null;
     const { receipts, links, unseen, first } = segment;
     return { receipts, links, unseen, from_start: first === 1 };
   }
 
   /** What the run has written, as far as it was told. */
-  written(cards_left_open: number): Report["written"] {
+  written(cards_left_open: number | null): Report["written"] {
     const receipts = new Set<unknown>();
     const cards = new Set<unknown>();
     for (const { receipt } of this.seen.rows) {
@@ -304,7 +306,7 @@ export async function runLive(o: RunOptions): Promise<Report> {
   say?.(`This writes about ${RECEIPTS} receipts to board ${o.board} at ${o.url.host}, for good: message IDs, cards and receipts cannot be deleted. It takes about ${SECONDS} seconds, and longer over a slow network.`);
   let ended: string | null = null;
   let wrote = false;
-  let left = 0;
+  let left: number | null = 0;
   try {
     await run.guard();
     wrote = true;

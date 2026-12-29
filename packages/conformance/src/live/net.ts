@@ -11,6 +11,8 @@ export interface NetLimits {
   callMs: number;
   /** The most bytes read of an answer, after decompression. */
   bodyBytes: number;
+  /** The most bytes read of all answers together. What the run keeps of them has to fit in memory. */
+  runBytes: number;
   /** The longest wait before a call that a limit refused is repeated. */
   pauseMs: number;
   /** How long one check may wait for limits in all. */
@@ -25,7 +27,7 @@ export interface NetLimits {
   cleanupMs: number;
 }
 
-export const LIMITS: Readonly<NetLimits> = Object.freeze({ callMs: 30_000, bodyBytes: 4 * 1024 * 1024, pauseMs: 10_000, limitMs: 60_000, arriveMs: 30_000, wakeMs: 5_000, runMs: 600_000, cleanupMs: 20_000 });
+export const LIMITS: Readonly<NetLimits> = Object.freeze({ callMs: 30_000, bodyBytes: 4 * 1024 * 1024, runBytes: 256 * 1024 * 1024, pauseMs: 10_000, limitMs: 60_000, arriveMs: 30_000, wakeMs: 5_000, runMs: 600_000, cleanupMs: 20_000 });
 
 /** So many network errors in a row end the run. */
 const LOST = 3;
@@ -175,6 +177,7 @@ export class Net {
   readonly #origins: ReadonlySet<string>;
   #phase = new AbortController();
   #lost = 0;
+  #total = 0;
 
   /** `origins`: those of the addresses that the operator gave. */
   constructor(origins: Iterable<string>, limits: Partial<NetLimits> = {}) {
@@ -198,6 +201,7 @@ export class Net {
   restart(): void {
     this.stopped = undefined;
     this.#lost = 0;
+    this.#total = 0;
     this.#phase = new AbortController();
   }
 
@@ -321,6 +325,8 @@ export class Net {
         if (done) break;
         size += value.byteLength;
         if (size > this.limits.bodyBytes) throw new Failed(`the answer is over ${this.limits.bodyBytes} bytes`);
+        this.#total += value.byteLength;
+        if (this.#total > this.limits.runBytes) this.stop(`the server sent more than ${this.limits.runBytes} bytes in all`);
         const chunk = decoder.decode(value, { stream: true });
         if (!events) {
           text += chunk;

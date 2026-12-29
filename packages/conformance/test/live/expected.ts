@@ -47,7 +47,7 @@ export const FOUR_TOKENS: Outcome = {
 };
 
 /** What a later run on the same board gives where the first gave `first`: it does not see the receipt with seq 1. */
-export const again = (first: Outcome): Outcome => ({ ...first, 14: { status: "not_checked", open: { "14.start": "needs_setup", "14.tamper": "other_surface" } } });
+export const again = (first: Outcome): Outcome => ({ ...first, 14: { status: "not_checked", open: { "14.segment": "needs_setup", "14.tamper": "other_surface" } } });
 
 /** A report in the form of EXPECTED. A part that should have worked shows what it says. */
 export const outcome = ({ items }: Report) =>

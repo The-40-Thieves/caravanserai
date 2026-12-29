@@ -120,6 +120,17 @@ test("stops reading after 4 MiB, also with gzip and with an event stream", async
   }
 });
 
+test("the answers of a whole run have a limit together", async () => {
+  const { url } = await serve((_req, res) => json(res, ANSWER));
+  const net = guard(url, { runBytes: 3 * ANSWER.length + 1 });
+  const ask = () => net.fetch(url, { method: "POST", body: ASK });
+  for (let i = 0; i < 3; i++) await ask();
+  expect(await error(ask())).toMatchObject({ kind: "not_reached", message: `the server sent more than ${3 * ANSWER.length + 1} bytes in all` });
+  // The cleanup may still send.
+  net.restart();
+  expect((await ask()).status).toBe(200);
+});
+
 test("a server that never answers is given up in time, and so is one that sends a byte now and then", async () => {
   const { url, got } = await serve((req, res) => {
     if (req.url === "/silent") return;

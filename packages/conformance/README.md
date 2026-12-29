@@ -205,7 +205,7 @@ On a server that is right, with the four tokens and the ticket, these parts stay
 - It then writes one card, and stops if the receipt shows that the board has been used before by something else. On a board with an earlier run it cannot see what others did since, if that was read or is hidden. So this is a safety net, not proof that the board is a test board.
 - It takes about 15 seconds with a server on the same machine, and longer over a slow network. After 10 minutes it ends itself.
 - Checks run one after another. At the end, and also after Ctrl+C, it cancels its open cards and empties the four inboxes.
-- You can run it again on the same board. Item 14 then lacks `14.start`, because the run does not see the first receipt of the board.
+- You can run it again on the same board. The part `14.segment` of item 14 is then not checked, because the run does not see the first receipt of the board.
 - It sends requests only to the host of `--url` and that of `--home-url`. It follows no redirect and no address that the server names, and it sends a token only to the host of `--url`.
 
 ## For a host in TypeScript

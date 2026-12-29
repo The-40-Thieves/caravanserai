@@ -104,6 +104,16 @@ test("an answer that does not fit the spec fails the call, and so does one that 
   }
 });
 
+test("a page with more than its limit fails", async () => {
+  const cards = Array.from({ length: 3 }, (_, i) => ({ id: `c${i}`, generation: 1, title: "t", owner: "cv-lead" }));
+  const { url } = await mcp(() => ({ content: [], structuredContent: { cards } }));
+  const { agent } = await connect(url);
+  expect((await agent.call("ready", { board: BOARD, limit: 3 })).out.cards).toHaveLength(3);
+  const e = await error(agent.call("ready", { board: BOARD, limit: 2 }));
+  expect(e).toBeInstanceOf(Failed);
+  expect(String(e)).toContain("ready with a limit of 2 gave 3");
+});
+
 test("an HTTP refusal of the token or of a proxy is trouble, and any other is a failure", async () => {
   let status = 200;
   const { url } = await mcp((_rpc, _req, res) => void res.writeHead(status).end("no"));

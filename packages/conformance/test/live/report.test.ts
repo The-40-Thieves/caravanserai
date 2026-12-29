@@ -93,6 +93,7 @@ test("the text says when a run ended early and when cards are left open", () => 
   const text = reportText(report([passed("2.a")], { run: { ...facts([]).run, complete: false, ended: "the run was interrupted" }, written: { receipts: 9, cards: 3, cards_left_open: 2 } }));
   expect(text).toContain("\nThe run ended early: the run was interrupted\n");
   expect(text).toContain("\nCards left open: 2\n");
+  expect(reportText(report([], { written: { receipts: 9, cards: 3, cards_left_open: null } }))).toContain("\nCards left open: not known, ");
 });
 
 test("exit codes", () => {

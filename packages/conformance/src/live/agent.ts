@@ -7,6 +7,7 @@ import type { Value } from "@caravanserai/jcs";
 import retries from "../../../../spec/error-retry.json";
 import type { Call, Out } from "../driver";
 import { checkShape } from "../schemas";
+import { H } from "../verify";
 import { SUITE_VERSION } from "../version";
 import type { Row } from "./chain";
 import type { Net } from "./net";
@@ -38,34 +39,53 @@ export function retryClass(out: Out): string | undefined {
   return codes[out.error];
 }
 
+/** The tools that answer with a receipt. */
+const COMMITS = ["send", "claim", "heartbeat", "transition", "link"];
+
+/** The envelope that `tool` makes of `args` (section 11), as the board stores it. A member that is not given is undefined. */
+function envelopeOf(tool: string, args: Record<string, unknown>, sender: string): Out {
+  if (tool === "send") return { ...(args.envelope as object), sender };
+  const { board, message_id, card_id: id, generation, lease_epoch, ...payload } = args;
+  return { v: 1, board, sender, recipient: "@board", message_id, kind: `card.${tool}`, card: { id, generation, lease_epoch }, payload };
+}
+
 /** What the agents of a run have seen. */
 export class Seen {
-  /** Every receipt, and every envelope that came with one. */
+  /** Every receipt, with the hash of its envelope. The envelopes themselves are not kept. */
   readonly rows: Row[] = [];
   /** Every refusal by a tool. */
   readonly refusals: { tool: string; out: Out }[] = [];
   /** The highest `seq` of any receipt. */
   last = 0;
-  /** The cards made and not known to be over. */
+  /** The `seq` of the run's first write. From there on every receipt should be seen. */
+  began = 0;
+  /** The cards that may be there and are not known to be over. */
   readonly open = new Set<string>();
 
-  /** Keep what `tool` answered to `args`. */
-  take(tool: string, args: Record<string, unknown> | undefined, { error, out }: Call): void {
-    if (error) {
-      this.refusals.push({ tool, out });
-      return;
-    }
-    if (tool === "inbox") for (const { envelope, receipt } of out.items as Row[]) this.#row({ receipt, envelope });
-    if (!["send", "claim", "heartbeat", "transition", "link"].includes(tool)) return;
-    this.#row({ receipt: out as Value });
-    const { kind, card, payload } = (tool === "transition" ? { kind: "card.transition", card: { id: args?.card_id }, payload: args } : (args?.envelope ?? {})) as Out;
-    if (kind === "card.create") this.open.add(card?.id);
-    if (kind === "card.transition" && TERMINAL.includes(payload?.to)) this.open.delete(card?.id);
+  /** `sender` is about to call `tool`. Returns what keeps the answer. */
+  asks(sender: string, tool: string, args: Record<string, unknown> | undefined): (call: Call) => Promise<void> {
+    const envelope = args && COMMITS.includes(tool) ? envelopeOf(tool, args, sender) : undefined;
+    const { kind, card, payload } = envelope ?? {};
+    const made = kind === "card.create" && !this.open.has(card?.id);
+    // Without an answer nobody knows whether the card is there.
+    if (made) this.open.add(card?.id);
+    return async ({ error, out }) => {
+      if (error) {
+        this.refusals.push({ tool, out });
+        if (made) this.open.delete(card?.id);
+        return;
+      }
+      if (kind === "card.transition" && TERMINAL.includes(payload?.to)) this.open.delete(card?.id);
+      if (tool === "inbox") for (const item of out.items as { receipt: Out; envelope: Out }[]) await this.#row(item.receipt, item.envelope);
+      if (COMMITS.includes(tool)) await this.#row(out, envelope);
+    };
   }
 
-  #row(row: Row): void {
-    this.rows.push(row);
-    this.last = Math.max(this.last, (row.receipt as { seq: number }).seq);
+  async #row(receipt: Out, envelope: Out | undefined): Promise<void> {
+    this.last = Math.max(this.last, receipt.seq);
+    // Text that has no canonical bytes has no hash. The check that sent it says what it thinks of that.
+    const hash = envelope && (await H(JSON.parse(JSON.stringify(envelope)) as Value).catch(() => undefined));
+    this.rows.push({ receipt: receipt as Value, ...(hash !== undefined && { envelope: hash }) });
   }
 }
 
@@ -175,8 +195,9 @@ export class Agent {
   call(tool: string, args: Record<string, unknown>, options?: CallOptions): Promise<Call> {
     const hold = typeof args.wait_ms === "number" ? Math.max(0, args.wait_ms) : 0;
     return this.#patiently(options, async () => {
+      const keep = this.seen.asks(this.id, tool, args);
       const result = await this.#client.callTool({ name: tool, arguments: args }, undefined, this.#timeout(hold)).catch((e) => this.#trouble(tool, e));
-      return this.#answer(tool, args, result as Result);
+      return this.#answer(tool, args, result as Result, keep);
     });
   }
 
@@ -193,7 +214,7 @@ export class Agent {
       if (status !== 200) last.message = text;
       const { result, error } = status === 200 ? (JSON.parse(text) as { result?: Result; error?: { message?: unknown } }) : {};
       if (error !== undefined) last.message = String(error?.message);
-      return result === undefined ? undefined : this.#answer(tool, undefined, result);
+      return result === undefined ? undefined : this.#answer(tool, undefined, result, this.seen.asks(this.id, tool, undefined));
     });
     return { ...last!, ...(call && { call }) };
   }
@@ -225,7 +246,7 @@ export class Agent {
   }
 
   /** A tool result, once it is known to fit the spec. */
-  #answer(tool: string, args: Record<string, unknown> | undefined, result: Result): Call {
+  async #answer(tool: string, args: Record<string, unknown> | undefined, result: Result, keep: (call: Call) => Promise<void>): Promise<Call> {
     const error = result.isError === true;
     try {
       checkShape(tool, error, result.structuredContent);
@@ -233,7 +254,10 @@ export class Agent {
       throw new Failed(messageOf(e));
     }
     const call: Call = { error, out: result.structuredContent as Out };
-    this.seen.take(tool, args, call);
+    const { limit = 50 } = args ?? {};
+    const list: unknown[] | undefined = error ? undefined : ({ inbox: call.out.items, ready: call.out.cards, list_cards: call.out.cards } as Record<string, unknown[]>)[tool];
+    if (list && list.length > (limit as number)) throw new Failed(`${tool} with a limit of ${limit} gave ${list.length}`);
+    await keep(call);
     if (tool === "inbox" && !error) for (const { dseq, envelope, receipt } of call.out.items) this.deliveries.set(dseq, { seq: receipt.seq, kind: envelope.kind });
     return call;
   }

@@ -148,6 +148,11 @@ export class Ctx {
     this.#shared = shared;
   }
 
+  /** The run ID, which every message ID and card ID of the run begins with. */
+  get run(): string {
+    return this.#shared.run;
+  }
+
   get agents(): Agent[] {
     return [this.L, this.W, this.R, this.O];
   }

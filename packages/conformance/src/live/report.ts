@@ -52,7 +52,8 @@ export interface Report {
   items: ItemReport[];
   /** What the receipts that were seen amount to. Null when there are none or they do not verify. */
   chain: { receipts: number; links: number; unseen: number; from_start: boolean } | null;
-  written: { receipts: number; cards: number; cards_left_open: number };
+  /** `cards_left_open` is null when the cleanup broke off, so that nobody knows. */
+  written: { receipts: number; cards: number; cards_left_open: number | null };
 }
 
 /** The most characters of one text from the server. */
@@ -124,7 +125,7 @@ export function reportText({ target, run, counts, items, chain, written }: Repor
     `Board ${target.board} at ${new URL(target.url).host}, run ${run.id ?? "not begun"}, ${Math.round(run.ms / 1000)} s, ${written.receipts} receipts written`,
   ];
   if (chain) lines.push(`Receipts seen: ${chain.receipts}. Links to the receipt before checked: ${chain.links}. Receipts between them not seen: ${chain.unseen}`);
-  if (written.cards_left_open > 0) lines.push(`Cards left open: ${written.cards_left_open}`);
+  if (written.cards_left_open !== 0) lines.push(`Cards left open: ${written.cards_left_open ?? "not known, as the cleanup broke off. The next run on this board cancels them"}`);
   if (run.ended !== null) lines.push(`The run ended early: ${run.ended}`);
   lines.push("");
   for (const { item, title, status, parts, checks } of items) {

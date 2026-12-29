@@ -323,10 +323,6 @@ export const FAULTS: Record<CheckId, Fault> = {
     says: /check 6 of section 8\.5: seq 4: sig/,
     ...receiptWith(4, (receipt) => (receipt.sig = `${receipt.sig[0] === "A" ? "B" : "A"}${receipt.sig.slice(1)}`)),
   },
-  "14.start": {
-    says: /prev of the receipt with seq 1: wanted "sha256:0+", got "sha256:1+"/,
-    ...receiptWith(1, (receipt) => (receipt.prev = `sha256:${"1".repeat(64)}`)),
-  },
 
   "16.heartbeat": {
     says: /the dseq of the message after a heartbeat: wanted 2, got 3/,
@@ -423,7 +419,7 @@ export const FAULTS: Record<CheckId, Fault> = {
 /** Good homes of their own, for the checks that the shared one cannot show. */
 export const GOOD: Partial<Record<CheckId, Partial<Fault>>> = {
   // It needs a board that no run has written to.
-  "14.start": {},
+  "14.segment": {},
   "27.unlisted": {
     ...unlisted,
     answer: (real, { tool, args }) => (tool === "inbox" && args.wait_ms !== undefined ? { error: true, out: { error: "bad_request", message: "unknown argument wait_ms", details: { path: "wait_ms", retry: "changed" } } } : real),
