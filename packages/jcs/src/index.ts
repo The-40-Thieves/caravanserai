@@ -6,6 +6,7 @@
 //              finiteness, depth, lone surrogates, non-JSON types). Use it on
 //              values that arrive already parsed, such as MCP tool arguments.
 // parsePlain   parse + checkPlain, what a host runs on raw input.
+//              parsePlainWithin is the same with another depth limit.
 // canonicalize RFC 8785 (JCS) serialization.
 //
 // Conformance is checked against the shared vectors in spec/vectors (THE-1932).
@@ -55,8 +56,17 @@ const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 /** Parse, then apply checkPlain. */
 export function parsePlain(input: Uint8Array | string): Value {
-  const v = parse(input);
-  checkPlain(v);
+  return parsePlainWithin(input, MAX_DEPTH);
+}
+
+/**
+ * `parsePlain` with another depth limit: a federation frame may nest to 37
+ * (section 3.1). A function of its own, not an optional parameter, so
+ * `texts.map(parsePlain)` cannot pass an index as the limit.
+ */
+export function parsePlainWithin(input: Uint8Array | string, maxDepth: number): Value {
+  const v = parseWithin(input, maxDepth);
+  check(v, 1, maxDepth);
   return v;
 }
 
@@ -65,6 +75,10 @@ export function parsePlain(input: Uint8Array | string): Value {
  * apply the integer range rule; see parsePlain.
  */
 export function parse(input: Uint8Array | string): Value {
+  return parseWithin(input, MAX_DEPTH);
+}
+
+function parseWithin(input: Uint8Array | string, maxDepth: number): Value {
   let text: string;
   if (typeof input === "string") {
     if (!wellFormed(input)) refuse("lone_surrogate");
@@ -76,7 +90,7 @@ export function parse(input: Uint8Array | string): Value {
       return refuse("invalid_utf8");
     }
   }
-  const p = new Parser(text);
+  const p = new Parser(text, maxDepth);
   try {
     p.ws();
     const v = p.value(1);
@@ -94,7 +108,10 @@ const NUMBER = /-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/y;
 class Parser {
   /** The next character to read, and so an error's offset: do not step past a character before refusing it. */
   i = 0;
-  constructor(private readonly s: string) {}
+  constructor(
+    private readonly s: string,
+    private readonly maxDepth: number,
+  ) {}
 
   ws(): void {
     for (;;) {
@@ -132,7 +149,7 @@ class Parser {
   }
 
   private array(depth: number): Value[] {
-    if (depth > MAX_DEPTH) refuse("too_deep");
+    if (depth > this.maxDepth) refuse("too_deep");
     this.i++;
     const items: Value[] = [];
     this.ws();
@@ -152,7 +169,7 @@ class Parser {
   }
 
   private object(depth: number): { [name: string]: Value } {
-    if (depth > MAX_DEPTH) refuse("too_deep");
+    if (depth > this.maxDepth) refuse("too_deep");
     this.i++;
     const obj: { [name: string]: Value } = {};
     const names = new Set<string>();
@@ -249,10 +266,10 @@ class Parser {
 
 /** The rules of spec/v1.md section 3.1 that a parsed value can still break. */
 export function checkPlain(v: unknown): asserts v is Value {
-  check(v, 1);
+  check(v, 1, MAX_DEPTH);
 }
 
-function check(v: unknown, depth: number): void {
+function check(v: unknown, depth: number, maxDepth: number): void {
   if (v === null || typeof v === "boolean") return;
   if (typeof v === "number") {
     if (!Number.isFinite(v)) refuse("not_finite");
@@ -264,20 +281,20 @@ function check(v: unknown, depth: number): void {
     return;
   }
   if (Array.isArray(v)) {
-    if (depth > MAX_DEPTH) refuse("too_deep");
+    if (depth > maxDepth) refuse("too_deep");
     for (let i = 0; i < v.length; i++) {
       if (!(i in v)) refuse("not_json"); // sparse array
-      check(v[i], depth + 1);
+      check(v[i], depth + 1, maxDepth);
     }
     return;
   }
   if (typeof v === "object") {
     const proto = Object.getPrototypeOf(v);
     if (proto !== Object.prototype && proto !== null) refuse("not_json");
-    if (depth > MAX_DEPTH) refuse("too_deep");
+    if (depth > maxDepth) refuse("too_deep");
     for (const k of Object.keys(v)) {
       if (!wellFormed(k)) refuse("lone_surrogate");
-      check((v as Record<string, unknown>)[k], depth + 1);
+      check((v as Record<string, unknown>)[k], depth + 1, maxDepth);
     }
     return;
   }

@@ -4,7 +4,7 @@ import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { canonicalize, checkPlain, formatNumber, parse, parsePlain, PlainJsonError, type Value } from "../src/index";
+import { canonicalize, checkPlain, formatNumber, parse, parsePlain, parsePlainWithin, PlainJsonError, type Value } from "../src/index";
 
 const dir = join(import.meta.dir, "../../../spec/vectors");
 const load = (name: string) => JSON.parse(readFileSync(join(dir, name), "utf8")).vectors as any[];
@@ -54,6 +54,16 @@ describe("plain.json", () => {
       }
     });
   }
+});
+
+test("a deeper limit can be given", () => {
+  const nested = (depth: number) => "[".repeat(depth) + "]".repeat(depth);
+  expect(reason(() => parsePlain(nested(37)))).toBe("too_deep");
+  expect(canonicalize(parsePlainWithin(nested(37), 37))).toBe(nested(37));
+  expect(reason(() => parsePlain(nested(38)))).toBe("too_deep");
+  expect(reason(() => parsePlainWithin(nested(38), 37))).toBe("too_deep");
+  // The rest of section 3.1 still holds.
+  expect(reason(() => parsePlainWithin("[9007199254740992]", 37))).toBe("integer_out_of_range");
 });
 
 describe("already-parsed values (MCP path)", () => {
