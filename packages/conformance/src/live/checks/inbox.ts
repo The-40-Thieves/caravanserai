@@ -83,21 +83,23 @@ async function holding(c: Ctx): Promise<() => Promise<Out>> {
   return async () => c.ok(inTime(await c.call(W, "heartbeat", { card_id, lease_epoch: card.lease_epoch, lease_ms: LONG_MS })));
 }
 
-/** Longer than a check may take when there is something new. */
+/** Much longer than HELD_MS. */
 const WAIT_MS = 20_000;
-/** An answer that comes sooner was not held. */
-const SOON_MS = 5_000;
+/** An answer that takes so much longer than one without a wait was held, when that happens twice in a row. */
+const HELD_MS = 1_500;
 
 /** A page of the worker's inbox. */
 const page = async (c: Ctx, args: object = {}): Promise<Out> => c.ok(await c.call(c.W, "inbox", { ...args }, { note: JSON.stringify(args) }));
 
 /** The same, from a call that must not be held. */
 async function soon(c: Ctx, args: object): Promise<Out> {
-  const start = performance.now();
-  const out = await page(c, args);
-  const ms = Math.round(performance.now() - start);
-  if (ms >= SOON_MS) throw new Failed(`inbox by the worker (${JSON.stringify(args)}): the answer took ${ms} ms, with a delivery there from the start`);
-  return out;
+  for (let again = false; ; again = true) {
+    await page(c);
+    const plain = c.W.took;
+    const out = await page(c, args);
+    if (c.W.took < plain + HELD_MS) return out;
+    if (again) throw new Failed(`inbox by the worker (${JSON.stringify(args)}): the answer took ${Math.round(c.W.took)} ms, and ${Math.round(plain)} ms without a wait, with a delivery there from the start`);
+  }
 }
 
 /** Send the worker a message. */
@@ -156,26 +158,39 @@ export const inbox = {
     spec: "11, inbox",
     async run(c) {
       await needsWait(c);
+      const { W } = c;
       const { arriveMs } = c.net.limits;
-      const send = async () => {
-        await c.sleep(300);
-        const { message_id } = await post(c);
-        return { message_id, at: performance.now() };
-      };
-      const wait = async () => {
-        for (const end = performance.now() + arriveMs; ; await c.sleep(100)) {
-          const out = await page(c, { wait_ms: WAIT_MS });
-          // An early answer with nothing new is allowed.
-          if (out.items.length > 0 || performance.now() >= end) return { out, at: performance.now() };
-        }
-      };
-      const both = [send(), wait()] as const;
-      await together<unknown>([...both]);
-      const [sent, { out, at }] = [await both[0], await both[1]];
-      c.equal(out.items.map((i: Item) => i.envelope.message_id), [sent.message_id], "the page of the inbox call that waited");
-      const ms = Math.round(at - sent.at);
-      if (ms >= SOON_MS) throw new Failed(`the inbox call that waited was held for ${ms} ms after the delivery was there`);
-      c.equal(out, await page(c), "the page of the inbox call that waited, beside one without a wait");
+      for (let again = false; ; again = true) {
+        await page(c);
+        const plain = W.took;
+        const send = async () => {
+          // The call that waits is with the server by then.
+          await c.sleep(plain + 300);
+          const { message_id } = await post(c);
+          return { message_id, at: performance.now() };
+        };
+        const wait = async () => {
+          const answers: { out: Out; asked: number; at: number }[] = [];
+          for (const end = performance.now() + arriveMs; ; await c.sleep(100)) {
+            const out = await page(c, { wait_ms: WAIT_MS });
+            answers.push({ out, asked: W.asked, at: W.asked + W.took });
+            // An early answer with nothing new is allowed.
+            if (out.items.length > 0 || performance.now() >= end) return answers;
+          }
+        };
+        const both = [send(), wait()] as const;
+        await together<unknown>([...both]);
+        const [sent, answers] = [await both[0], await both[1]];
+        const { out } = answers.at(-1)!;
+        const what = `the page of an inbox call that waited${answers.length > 1 ? ", after others" : ""}`;
+        for (const answer of [...answers.filter(({ asked }) => asked >= sent.at), answers.at(-1)!]) c.equal(answer.out.items.map((i: Item) => i.envelope.message_id), [sent.message_id], what);
+        c.equal(out, await page(c), "the page of the inbox call that waited, beside one without a wait");
+        // How long each call was held with the delivery there. An empty page that comes late was held too.
+        const ms = Math.max(...answers.map(({ asked, at }) => at - Math.max(asked, sent.at)));
+        if (ms < plain + HELD_MS) return;
+        if (again) throw new Failed(`an inbox call that waited was held for ${Math.round(ms)} ms after the delivery was there, and one without a wait took ${Math.round(plain)} ms`);
+        await c.drain(W);
+      }
     },
   },
   "27.not-held": {
@@ -216,7 +231,8 @@ export const inbox = {
       await needsWait(c);
       const wrong: [path: string, args: object][] = [
         ...[-1, 1.5, 50_001, "5"].map((wait_ms): [string, object] => ["wait_ms", { wait_ms }]),
-        ...[-1, 1.5, "5"].map((seen): [string, object] => ["seen", { wait_ms: 1, seen }]),
+        // The last one is 2^53.
+        ...[-1, 1.5, "5", 9_007_199_254_740_992].map((seen): [string, object] => ["seen", { wait_ms: 1, seen }]),
       ];
       for (const [path, args] of wrong) c.refused(await c.call(c.W, "inbox", { ...args }, { note: JSON.stringify(args) }), "bad_request", { path });
     },

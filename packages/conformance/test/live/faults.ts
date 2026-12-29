@@ -90,9 +90,9 @@ function byCodePoint(value: Value): string {
 }
 
 /** The worker's inbox answers a call that waits only once it is late. */
-const late: Pick<Fault, "answer"> = {
+export const late: Pick<Fault, "answer"> = {
   async answer(real, { by, tool, args }) {
-    if (by === "worker" && tool === "inbox" && args.wait_ms >= 20_000) await Bun.sleep(5_500);
+    if (by === "worker" && tool === "inbox" && args.wait_ms >= 20_000) await Bun.sleep(2_000);
     return real;
   },
 };
@@ -410,8 +410,8 @@ export const FAULTS: Record<CheckId, Fault> = {
     }),
   },
 
-  "27.arrives": { says: /the inbox call that waited was held for \d+ ms after the delivery was there/, ...late },
-  "27.not-held": { says: /inbox by the worker \(\{"wait_ms":20000\}\): the answer took \d+ ms, with a delivery there from the start/, ...late },
+  "27.arrives": { says: /an inbox call that waited was held for \d+ ms after the delivery was there, and one without a wait took \d+ ms/, ...late },
+  "27.not-held": { says: /inbox by the worker \(\{"wait_ms":20000\}\): the answer took \d+ ms, and \d+ ms without a wait, with a delivery there from the start/, ...late },
   "27.same-page": {
     says: /the page with \{"seen":1\}, beside one without, member items: wanted .*, got \[\]/,
     ...edits(({ tool, args }) => tool === "inbox" && args.seen !== undefined, ({ items }) => items.shift()),

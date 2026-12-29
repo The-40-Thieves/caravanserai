@@ -106,6 +106,9 @@ export class Agent {
   readonly deliveries = new Map<number, { seq: number; kind: string }>();
   /** How long the check that runs may still wait for limits, in ms. The run gives each check its own. */
   pace: { left: number };
+  /** When its last request went out (`performance.now`), and how long the answer took in ms. The waits for a limit are not in it. */
+  asked = 0;
+  took = 0;
   readonly #client: Client;
   readonly #transport: StreamableHTTPClientTransport;
   #tools: Map<string, object> | undefined;
@@ -198,7 +201,9 @@ export class Agent {
   async #patiently<T extends Call | undefined>({ waits }: CallOptions = {}, ask: () => Promise<T>): Promise<T> {
     const { pauseMs } = this.net.limits;
     for (;;) {
+      this.asked = performance.now();
       const call = await ask();
+      this.took = performance.now() - this.asked;
       if (waits === false || !call?.error || call.out.error !== "rate_limited" || retryClass(call.out) !== "same") return call;
       const asked = Number(call.out.details?.retry_after_ms);
       const wait = Math.min(pauseMs, Math.max(LEAST_PAUSE_MS, Number.isFinite(asked) ? asked : 1_000));

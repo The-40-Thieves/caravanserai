@@ -7,7 +7,7 @@ import { expiry } from "../../src/live/checks/steps";
 import { CHECKS, type CheckId, ITEMS } from "../../src/live/items";
 import type { Report } from "../../src/live/report";
 import { type RunOptions, runLive } from "../../src/live/run";
-import { accepts, edits, GOOD, letsIn, misnames, refuses } from "./faults";
+import { accepts, edits, GOOD, late, letsIn, misnames, refuses } from "./faults";
 import { built, type Fault, IDS, type LiveHome, liveHome, TOKENS, type ToolCall } from "./home";
 
 // The usual 5 s are too few on a busy machine.
@@ -402,6 +402,52 @@ describe.skipIf(!built)("item 27", () => {
     });
     const report = await runLive(home.options({ only: ids }));
     expect(report.items[26]).toMatchObject({ status: "passed", parts: { passed: ids.length - 1, not_applicable: 1 } });
+  });
+
+  test("a server that is slow is not wrong, and neither is one that is late once", async () => {
+    const slow = await start({
+      async answer(real, { by, tool, args }) {
+        // Not the calls that only empty the inbox: they would take a minute.
+        if (by === "worker" && tool === "inbox" && args.limit !== 200) await Bun.sleep(1_600);
+        return real;
+      },
+    });
+    const report = await runLive(slow.options({ only: ["27.arrives", "27.not-held"] }));
+    expect(report.items[26]!.checks.filter(({ status }) => status === "passed")).toHaveLength(2);
+    for (const id of ["27.arrives", "27.not-held"] as const) {
+      let n = 0;
+      const once = await start({ answer: (real, call, answered) => (call.args.wait_ms >= 20_000 && ++n === 1 ? late.answer!(real, call, answered) : real) });
+      expect([id, await check(once, id)]).toMatchObject([id, { status: "passed" }]);
+    }
+  });
+
+  test("a call that is held although the delivery is there, and gives an empty page then, fails", async () => {
+    let n = 0;
+    const home = await start({
+      async answer(real, { tool, args }) {
+        if (tool !== "inbox" || args.wait_ms !== 20_000 || real.out.items.length === 0 || ++n % 2 === 0) return real;
+        await Bun.sleep(2_000);
+        return { error: false, out: { ...real.out, items: [] } };
+      },
+    });
+    expect(await check(home, "27.arrives")).toMatchObject({ status: "failed", reason: expect.stringMatching(/^an inbox call that waited was held for \d+ ms/) });
+  });
+
+  test("a call that begins after the delivery and does not have it fails", async () => {
+    let first = 0;
+    const home = await start({
+      answer(real, { by, tool, args }) {
+        if (by !== "worker" || tool !== "inbox" || args.wait_ms !== 20_000 || real.out.items.length === 0) return real;
+        first ||= performance.now();
+        return performance.now() < first + 500 ? { error: false, out: { ...real.out, items: [] } } : real;
+      },
+    });
+    expect(await check(home, "27.arrives")).toMatchObject({ status: "failed", reason: expect.stringMatching(/^the page of an inbox call that waited, after others: wanted \["cvlive\S+"\], got \[\]/) });
+  });
+
+  test("a seen of 2^53 is out of range", async () => {
+    const home = await start({ answer: (real, { tool, args }) => (tool === "inbox" && args.seen === 2 ** 53 ? { error: false, out: { epoch: "0".repeat(26), cursor: 0, items: [] } } : real) });
+    expect(await check(home, "27.range")).toMatchObject({ status: "failed", reason: expect.stringContaining('"seen":9007199254740992') });
   });
 
   test("a server that does not list wait_ms passes with one check", async () => {
