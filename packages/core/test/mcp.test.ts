@@ -522,6 +522,66 @@ describe("tool layer", () => {
     expect(asked).toEqual([{}, query]);
   });
 
+  /** A host that records what each `inbox` call gives it. */
+  function waiter() {
+    const asked: unknown[] = [];
+    const host: ToolHost = {
+      ...recorder().host,
+      inbox: async (board, agent, limit, wait) => (asked.push({ board, agent, limit, wait }), { ok: {} }),
+    };
+    return { host, asked };
+  }
+
+  test("inbox refuses a bad wait_ms or seen without a call to the host", async () => {
+    const { host, asked } = waiter();
+    const wait = "wait_ms must be an integer from 0 to 50000";
+    const seen = "seen must be a non-negative integer";
+    for (const [path, message, args] of [
+      ["limit", "limit must be an integer from 1 to 200", { limit: 0, wait_ms: -1 }],
+      ["wait_ms", wait, { wait_ms: -1, seen: -1 }],
+      ["wait_ms", wait, { wait_ms: 1.5 }],
+      ["wait_ms", wait, { wait_ms: 50_001 }],
+      ["wait_ms", wait, { wait_ms: "5" }],
+      ["wait_ms", wait, { wait_ms: null }],
+      // Without a wait too, where `seen` has no effect.
+      ["seen", seen, { seen: -1 }],
+      ["seen", seen, { wait_ms: 5, seen: 0.5 }],
+      ["seen", seen, { wait_ms: 5, seen: 2 ** 53 }],
+      ["seen", seen, { wait_ms: 5, seen: null }],
+    ] as const) {
+      // Before a board this handler does not serve too, as at the daemon.
+      for (const to of [host, onlyBoards(host, ["A"])]) {
+        const { structuredContent } = await callTool(to, "bob", "inbox", { board: "B", ...args });
+        expect(structuredContent).toEqual({ error: "bad_request", message, details: { path, retry: "changed" } });
+      }
+    }
+    // No other tool waits.
+    for (const path of ["wait_ms", "seen"]) {
+      expect((await callTool(host, "bob", "ready", { board: "B", [path]: 1 })).structuredContent).toMatchObject({ error: "bad_request", details: { path } });
+    }
+    expect(asked).toEqual([]);
+  });
+
+  test("inbox gives the host a wait only when the caller asks for one", async () => {
+    const { host, asked } = waiter();
+    const signal = new AbortController().signal;
+    const check = async () => undefined;
+    const call = { board: "B", agent: "bob", limit: undefined };
+    for (const [args, hold, wait] of [
+      [{}, { signal, check }, undefined],
+      [{ wait_ms: 0, seen: 4 }, { signal, check }, undefined],
+      [{ seen: 4 }, undefined, undefined],
+      [{ wait_ms: 1 }, undefined, { ms: 1 }],
+      [{ wait_ms: 50_000, seen: 2 ** 53 - 1 }, undefined, { ms: 50_000, seen: 2 ** 53 - 1 }],
+      [{ wait_ms: 300, seen: 0 }, { signal, check }, { ms: 300, seen: 0, signal, check }],
+    ] as const) {
+      asked.length = 0;
+      expect(await callTool(host, "bob", "inbox", { board: "B", ...args }, hold)).toEqual({ structuredContent: {} });
+      await callTool(onlyBoards(host, ["B"]), "bob", "inbox", { board: "B", ...args }, hold);
+      expect(asked).toStrictEqual([{ ...call, wait }, { ...call, wait }]);
+    }
+  });
+
   test("whoami and list_cards on a board this handler does not serve are refused", async () => {
     const host = onlyBoards(recorder().host, ["A"]);
     for (const tool of ["whoami", "list_cards"]) {
@@ -632,7 +692,7 @@ describe("tool layer", () => {
   // Every session of every agent pays for these bytes. The limit leaves little
   // room on purpose: raising it is a decision, for the change that needs it.
   test("the tool list stays under its size limit", () => {
-    expect(Buffer.byteLength(JSON.stringify(TOOL_DEFINITIONS))).toBeLessThan(36_000);
+    expect(Buffer.byteLength(JSON.stringify(TOOL_DEFINITIONS))).toBeLessThan(36_500);
   });
 
   test("every tool's outputSchema takes every refusal, one with a code or a member it does not know too", () => {
