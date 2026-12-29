@@ -288,7 +288,7 @@ export class Ctx {
     };
   }
 
-  /** What comes to `agent` and fits `match`: until `count` are there, or for `ms` at most. */
+  /** What comes to `agent` and fits `match`: until `count` are there, or for `ms` at most. The rest is mail of this run too (see `drain`), and is acknowledged with it. */
   async arrivals(agent: Agent, count: number, match: (item: Item) => boolean, ms = this.net.limits.arriveMs): Promise<Item[]> {
     const end = performance.now() + ms;
     const found: Item[] = [];

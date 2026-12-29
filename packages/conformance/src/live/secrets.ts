@@ -101,7 +101,7 @@ export function redactor(tokens: Tokens): (text: string) => string {
     for (const form of [token, JSON.stringify(token).slice(1, -1), percent, percent.replace(/%../g, (byte) => byte.toLowerCase())]) forms.add(form);
     // Inside a longer text that is encoded it can begin at any of three places, and the characters at its two ends depend on what is beside it.
     for (const before of [0, 1, 2]) {
-      const whole = Buffer.from("\0".repeat(before) + token).toString("base64").replace(/=+$/, "").slice(before && before + 1);
+      const whole = Buffer.from("\0".repeat(before) + token).toString("base64").replace(/={1,2}$/, "").slice(before && before + 1);
       const inner = (before + token.length) % 3 === 0 ? whole : whole.slice(0, -1);
       for (const form of before === 0 ? [whole, inner] : [inner]) forms.add(form).add(form.replaceAll("+", "-").replaceAll("/", "_"));
     }

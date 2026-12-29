@@ -196,15 +196,19 @@ test("the answer to another call fails the call, and so does one that is not JSO
   const { url, got } = await serve((req, res) => {
     if (req.url === "/unread") return void json(res, NO_ID);
     if (req.url === "/other") return void json(res, ANSWER.replace("7", "8"));
+    if (req.url === "/text") return void res.writeHead(200, { "content-type": "text/plain" }).end(ANSWER);
+    if (req.url === "/untyped") return void res.writeHead(200).end("ok");
     json(res, "{");
   });
   const net = guard(url);
-  for (const [path, why] of [["/other", "is not the answer to the call"], ["/unread", "is not the answer to the call"], ["/broken", "is not JSON"]] as const) {
+  for (const [path, why] of [["/other", "is not the answer to the call"], ["/unread", "is not the answer to the call"], ["/broken", "is not JSON"], ["/text", "is not JSON, but text/plain"], ["/untyped", "is not JSON"]] as const) {
     const e = await error(net.fetch(new URL(path, url), { method: "POST", body: ASK }));
     expect(e).toBeInstanceOf(Failed);
     expect(String(e)).toContain(why);
   }
-  expect(got).toHaveLength(3);
+  expect(got).toHaveLength(5);
+  // The caller of `post` reads the text as JSON.
+  for (const path of ["/text", "/untyped"]) expect(await error(net.post(new URL(path, url), ASK, {}))).toBeInstanceOf(Failed);
   // For bytes that the server may not be able to read, an error without an ID is an answer.
   expect((await net.post(new URL("/unread", url), ASK, {})).text).toBe(NO_ID);
 });

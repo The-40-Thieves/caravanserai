@@ -388,7 +388,8 @@ export class Net {
       void reader?.cancel().catch(() => {});
     }
     if (events) return undefined;
-    if (id === undefined || type !== "application/json") return { type, text };
+    if (id === undefined) return { type, text };
+    if (type !== "application/json") throw new Failed(`the answer is not JSON, but ${type || "of no type"}`);
     const message = messageWith(id, text, unread);
     if (message === undefined) throw new Failed("the answer is not the answer to the call");
     return { type, text: message };

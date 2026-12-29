@@ -5,7 +5,7 @@ import type { Agent, Out } from "../agent";
 import { type CheckDef, type Ctx, MOST_PAGES, together } from "../context";
 import { Failed, NotChecked } from "../outcome";
 import { compareEdges, edgeDiff, type OwnEdge } from "../setup";
-import { argsOf, claim, claimAnd, create, LEAST_MS, LONG_MS, move, otherStatus, OVER_MS, ready, waitsOn } from "./steps";
+import { argsOf, claim, claimAnd, create, LEAST_MS, move, otherStatus, OVER_MS, ready, waitsOn } from "./steps";
 
 /** What `get_card` gives for this check's card `name`. */
 const show = (c: Ctx, by: Agent, name: string, note?: string) => c.call(by, "get_card", { card_id: c.card(name) }, { note });

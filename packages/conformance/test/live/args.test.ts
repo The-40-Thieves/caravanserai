@@ -1,7 +1,7 @@
 // The command line of the live run (src/live/args.ts).
 
 import { expect, test } from "bun:test";
-import { type Args, HELP, homeUrlOf, OPTIONS, otherUrlOf, readArgs, UsageError, wakeUrlOf } from "../../src/live/args";
+import { type Args, HELP, homeUrlOf, OPTIONS, otherUrlOf, pathOf, readArgs, UsageError, wakeUrlOf } from "../../src/live/args";
 
 const BOARD = "01JF3Q2Z8X5V7W9Y0A1B2C3D4E";
 const OTHER = "01JF3Q2Z8X5V7W9Y0A1B2C3D4F";
@@ -148,6 +148,14 @@ test("home, wake and other URLs come from the MCP URL, with a prefix and without
   const prefix = "http://localhost:8787/a/b/boards/";
   expect(at(`${prefix}${BOARD}/mcp?k=1`)).toEqual([`${prefix}${BOARD}/home`, `${prefix}${BOARD}/partyline/wake`, `${prefix}${OTHER}/mcp?k=1`]);
   expect(at("https://board.example/api/mcp")).toEqual([`${HOME}/home`, `${HOME}/partyline/wake`, "https://board.example/api/mcp"]);
+});
+
+test("only the parts of a path that every server may have are shown, as the rest can hold a secret", () => {
+  const shown = (path: string) => pathOf(new URL(path, "https://board.example"));
+  for (const path of ["/", "/mcp", ...["mcp", "home", "partyline/wake"].map((end) => `/boards/${BOARD}/${end}`)]) expect(shown(`${path}?k=S3CRET`)).toBe(path);
+  expect(shown(`/s/S3CRET/boards/${BOARD}/mcp`)).toBe(`/.../boards/${BOARD}/mcp`);
+  expect(shown("/S3CRET/mcp")).toBe("/.../mcp");
+  for (const path of ["/S3CRET", "/mcp/S3CRET", "/boards/S3CRET/", "/S3CRETmcp"]) expect(shown(path)).toBe("/...");
 });
 
 test("another origin is refused for the wake stream, which gets a token", () => {

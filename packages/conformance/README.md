@@ -165,7 +165,7 @@ Exit code 0 does not mean that all items passed. Read the counts.
 
 ## Read the result
 
-The report goes to stdout, and warnings and progress go to stderr. It begins with the three counts, then lists all 27 items:
+The report goes to stdout, and warnings and progress go to stderr. An address in it has no query, and `...` for a part of the path that the command does not know, because either can hold a secret. The report begins with the three counts, then lists all 27 items:
 
 - **passed**: every part of the item was checked and is right.
 - **FAILED**: at least one part is wrong. The report says what was wanted, what came, and the section of the spec.

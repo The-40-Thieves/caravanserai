@@ -301,6 +301,9 @@ describe.skipIf(!built)("items 9 to 13", () => {
     }
     const denied = await start(misnames(({ by, args }, { out }) => by === "lead" && args.to === "completed" && out.details?.from === "input-required", (out) => Object.assign(out, { error: "role_denied", details: { role: "reviewer", retry: "no" } })));
     expect(await check(denied, "13.complete")).toMatchObject({ status: "passed" });
+    // No other refusal will do.
+    const wrong = await start(misnames(({ by, args }, { out }) => by === "lead" && args.to === "completed" && out.details?.from === "input-required", (out) => Object.assign(out, { error: "not_holder", details: { retry: "no" } })));
+    expect(await check(wrong, "13.complete")).toMatchObject({ status: "failed", reason: expect.stringContaining("wanted illegal_transition, got not_holder") });
   });
 
   /** The lead's inbox without the cascades of the cards that `match` fits. */
@@ -395,7 +398,7 @@ describe.skipIf(!built)("item 16", () => {
     const home = await start();
     expect(await check(home, "16.wake", { wakeUrl: undefined })).toMatchObject({ status: "not_checked", kind: "needs_setup" });
     const elsewhere = new URL("/nowhere", home.url);
-    expect(await check(home, "16.wake", { wakeUrl: elsewhere })).toMatchObject({ status: "not_checked", kind: "not_offered", reason: expect.stringMatching(/^there is no wake stream at \/nowhere \(.+\)\. If it is elsewhere, give --wake-url$/) });
+    expect(await check(home, "16.wake", { wakeUrl: elsewhere })).toMatchObject({ status: "not_checked", kind: "not_offered", reason: expect.stringMatching(/^there is no wake stream at \/\.\.\. \(.+\)\. If it is elsewhere, give --wake-url$/) });
     const none = await start({ http: (req) => (upgrade(req) ? new Response("no", { status: 404 }) : undefined) });
     expect(await check(none, "16.wake-refused")).toMatchObject({ status: "not_checked", kind: "not_offered" });
   });
@@ -524,7 +527,7 @@ describe.skipIf(!built)("items 17 and 21", () => {
 
   test("a home record that is not there, or has no ticket to compare with, is no failure", async () => {
     const home = await start();
-    expect(await check(home, "21.record", { homeUrl: new URL("/nowhere", home.url) })).toMatchObject({ status: "not_checked", kind: "not_offered", reason: "there is no home record at /nowhere: give --home-url" });
+    expect(await check(home, "21.record", { homeUrl: new URL("/nowhere", home.url) })).toMatchObject({ status: "not_checked", kind: "not_offered", reason: "there is no home record at /...: give --home-url" });
     expect(await check(home, "21.record", { home: undefined })).toMatchObject({ status: "not_checked", kind: "needs_setup", reason: expect.stringMatching(/^the record verifies, but /) });
   });
 

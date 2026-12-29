@@ -9,7 +9,7 @@ import { cleaner, exitCode, type Facts, itemStatus, makeReport, type Part, type 
 
 const TOKENS = { lead: "tok-of-the-lead", worker: "tok-w", reviewer: "tok-r", outsider: "tok-o" };
 const facts = (parts: Part[], more: Partial<Facts> = {}): Facts => ({
-  url: new URL("https://board.example/boards/x/mcp?secret=1"),
+  url: new URL("https://board.example/boards/01JF3Q2Z8X5V7W9Y0A1B2C3D4E/mcp?secret=1"),
   board: "01JF3Q2Z8X5V7W9Y0A1B2C3D4E",
   run: { id: "cvlive.abcdefghij", started_at: 1, ms: 17_300, complete: true, ended: null },
   parts,
@@ -118,7 +118,7 @@ test("the JSON has exactly these members", () => {
   expect(r.suite).toEqual({ name: "@the-40-thieves/caravanserai-conformance", version: expect.any(String) });
   expect(r.spec).toBe("caravanserai/1");
   // Without the query, which may hold something private.
-  expect(r.target).toEqual({ url: "https://board.example/boards/x/mcp", board: "01JF3Q2Z8X5V7W9Y0A1B2C3D4E" });
+  expect(r.target).toEqual({ url: "https://board.example/boards/01JF3Q2Z8X5V7W9Y0A1B2C3D4E/mcp", board: "01JF3Q2Z8X5V7W9Y0A1B2C3D4E" });
   expect(r.run).toEqual({ id: "cvlive.abcdefghij", started_at: 1, ms: 17_300, complete: true, ended: null });
   expect(r.items[11]).toEqual({
     item: 12,

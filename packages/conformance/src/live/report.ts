@@ -3,6 +3,7 @@
 // every part of it was checked and passed.
 
 import { SUITE_VERSION } from "../version";
+import { pathOf } from "./args";
 import { ITEMS } from "./items";
 import type { ReasonKind, Status } from "./outcome";
 import { redactor, type Tokens } from "./secrets";
@@ -110,7 +111,7 @@ export function makeReport({ url, board, run, parts, chain, written }: Facts, ti
     v: 1,
     suite: { name: "@the-40-thieves/caravanserai-conformance", version: SUITE_VERSION },
     spec: "caravanserai/1",
-    target: { url: url.origin + url.pathname, board },
+    target: { url: url.origin + pathOf(url), board },
     run: { ...run, ended: run.ended === null ? null : tidy(run.ended) },
     counts,
     items,

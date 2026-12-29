@@ -4,6 +4,7 @@
 import { parse, type Value } from "@caravanserai/jcs";
 import { H, verifyHomeRecord } from "../../verify";
 import { NO_ANSWER, TROUBLE } from "../agent";
+import { pathOf } from "../args";
 import { verifySegment } from "../chain";
 import type { CheckDef, Ctx, Envelope } from "../context";
 import { Failed, NotChecked } from "../outcome";
@@ -100,7 +101,7 @@ export const receipts = {
     async run(c) {
       const { homeUrl, home, key } = c.options;
       const { status, text } = await c.net.get(homeUrl);
-      if (status === 404) throw new NotChecked("not_offered", `there is no home record at ${homeUrl.pathname}: give --home-url`);
+      if (status === 404) throw new NotChecked("not_offered", `there is no home record at ${pathOf(homeUrl)}: give --home-url`);
       if (status !== 200) throw otherStatus(status, `the home record without a token: wanted HTTP 200, got HTTP ${status}`, TROUBLE);
       const verdict = await verifyHomeRecord(text, key, c.board);
       if (!verdict.ok) throw new Failed(`the home record does not verify: ${verdict.message}`);
