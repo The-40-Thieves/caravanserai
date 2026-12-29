@@ -88,4 +88,6 @@ The operator calls of [section 12.4](https://github.com/The-40-Thieves/caravanse
 
 ### Conformance
 
+To test a server over the network, in any language, use the [conformance command](https://github.com/The-40-Thieves/caravanserai/blob/main/packages/conformance/README.md). It needs only an address, a board and tokens, and it reports what it cannot check from outside as not checked.
+
 A backend is a host only once `@caravanserai/conformance` passes against it. Each existing host has a test file that builds a `HostDriver` and calls `runConformance`; a new backend would do the same. Some cases need an optional hook of the driver, such as a token restricted to one board (the optional members of `BoardHandle` in [`driver.ts`](https://github.com/The-40-Thieves/caravanserai/blob/main/packages/conformance/src/driver.ts)). A driver without the hook sees those cases reported as skipped, so check that none are.

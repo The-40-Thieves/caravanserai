@@ -12,6 +12,6 @@ To build and test the code, or to report a bug, see [Build, test and report a pr
 
 ## Packages
 
-To host boards in another server, use the npm packages: `@the-40-thieves/caravanserai-core` (the host, with the wasm core at `@the-40-thieves/caravanserai-core/wasm`), `-standalone` (token checks and policy), `-conformance` (the conformance suite) and `-jcs`. The host runs on Bun.
+To host boards in another server, use the npm packages: `@the-40-thieves/caravanserai-core` (the host, with the wasm core at `@the-40-thieves/caravanserai-core/wasm`), `-standalone` (token checks and policy), `-conformance` (the conformance suite, and a [command](packages/conformance/README.md) that tests any server over the network) and `-jcs`. The host runs on Bun.
 
 `bun run pack` builds them into `dist/npm`, and `bun run pack:check` installs and runs them as a consumer would (`bun run pack:check <dir>` checks the tarballs in `<dir>` instead of building its own). Both need the release wasm build (`cargo build --locked -p caravanserai-core-wasm --target wasm32-unknown-unknown --release`). Pushing a tag `packages-v<version>` on a commit that is on `main` publishes all four at that version, which every package.json must already have. The npm token is the secret `NPM_TOKEN` of the GitHub environment `npm`, not a repository secret.
