@@ -109,6 +109,13 @@ test("a URL with a password, a user or a fragment is refused", () => {
   expect(refusal([...good, "--home-url", "https://u:p@board.example/home"])).toContain("--home-url must not have a user");
 });
 
+test("a board ID is a ULID", () => {
+  for (const id of [BOARD.toLowerCase(), `8${BOARD.slice(1)}`, `${BOARD}0`, BOARD.replace("D", "U")]) {
+    expect(refusal(put(withKey, "--test-board", id))).toContain("--test-board is not a board ID");
+    expect(refusal([...good, "--other-board", id])).toContain("--other-board is not a board ID");
+  }
+});
+
 test("the ticket and --test-board must name one board", () => {
   expect(refusal(put(put(good, "--test-board", OTHER), "--url", "https://board.example/mcp"))).toContain("--ticket is for another board than --test-board");
   expect(refusal(put(withKey, "--test-board", OTHER))).toContain("--url is for another board than --test-board");

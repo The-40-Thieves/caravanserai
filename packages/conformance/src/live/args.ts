@@ -64,7 +64,9 @@ how to set one up.`,
 
 const usage = (message: string) => new UsageError(`${message}. For what it takes, run: ${PROGRAM} --help`);
 
-const BOARD_ID = /^[0-9A-HJKMNP-TV-Z]{26}$/;
+/** A board ID: a ULID, whose first character is 7 at most. */
+const ID = "[0-7][0-9A-HJKMNP-TV-Z]{25}";
+const BOARD_ID = new RegExp(`^${ID}$`);
 /** The hosts of this machine, as a URL parser writes them. */
 const LOOPBACK = ["127.0.0.1", "[::1]", "localhost"];
 export const isLoopback = (url: URL): boolean => LOOPBACK.includes(url.hostname);
@@ -90,7 +92,6 @@ function boardId(name: string, text: string): string {
   return text;
 }
 
-
 /** A ticket (section 12.2), or undefined for a text that is none. A parameter it does not know is ignored. */
 function readTicket(text: string): { board: string; key: string; home: string } | undefined {
   const m = /^caravanserai:1\/([^?]*)\?(.*)$/.exec(text);
@@ -106,7 +107,7 @@ function readTicket(text: string): { board: string; key: string; home: string } 
 }
 
 /** `/boards/{board}/mcp` at the end of a path, and what is before it. */
-const MCP_PATH = /^(.*)\/boards\/([0-9A-HJKMNP-TV-Z]{26})\/mcp$/;
+const MCP_PATH = new RegExp(`^(.*)/boards/(${ID})/mcp$`);
 
 /** `path` of the board, next to its MCP endpoint, or at the root when that has another form. */
 function beside(url: URL, board: string, path: string): URL {
