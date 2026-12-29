@@ -31,7 +31,7 @@ async function listening(c: Ctx, agent: Agent, run: (stream: Stream) => Promise<
   try {
     const first = await stream.next(callMs);
     if (first === undefined && stream.ended === undefined) throw new NotChecked("not_reached", `the wake stream said nothing in ${callMs / 1000} s`);
-    if (frameOf(first)?.t !== "hello") throw new NotChecked("not_offered", `there is no wake stream at ${pathOf(wakeUrl)} (${stream.ended ?? "it does not begin with hello"}). If it is elsewhere, give --wake-url`);
+    if (frameOf(first)?.t !== "hello") throw new NotChecked("not_offered", `there is no wake stream at ${pathOf(wakeUrl, c.board)} (${stream.ended ?? "it does not begin with hello"}). If it is elsewhere, give --wake-url`);
     await run(stream);
   } finally {
     stream.close();

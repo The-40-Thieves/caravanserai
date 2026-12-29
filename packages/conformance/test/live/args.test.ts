@@ -151,10 +151,12 @@ test("home, wake and other URLs come from the MCP URL, with a prefix and without
 });
 
 test("only the parts of a path that every server may have are shown, as the rest can hold a secret", () => {
-  const shown = (path: string) => pathOf(new URL(path, "https://board.example"));
+  const shown = (path: string) => pathOf(new URL(path, "https://board.example"), BOARD);
   for (const path of ["/", "/mcp", ...["mcp", "home", "partyline/wake"].map((end) => `/boards/${BOARD}/${end}`)]) expect(shown(`${path}?k=S3CRET`)).toBe(path);
   expect(shown(`/s/S3CRET/boards/${BOARD}/mcp`)).toBe(`/.../boards/${BOARD}/mcp`);
   expect(shown("/S3CRET/mcp")).toBe("/.../mcp");
+  // One in the form of a board ID too.
+  expect(shown(`/boards/${OTHER}/home`)).toBe("/.../home");
   for (const path of ["/S3CRET", "/mcp/S3CRET", "/boards/S3CRET/", "/S3CRETmcp"]) expect(shown(path)).toBe("/...");
 });
 

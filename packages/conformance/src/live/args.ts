@@ -107,12 +107,10 @@ function readTicket(text: string): { board: string; key: string; home: string } 
 /** `/boards/{board}/mcp` at the end of a path, and what is before it. */
 const MCP_PATH = new RegExp(`^(.*)/boards/(${ID})/mcp$`);
 
-/** The end of a path that every server may have. */
-const KNOWN_PATH = new RegExp(`(?:/boards/${ID})?/(?:mcp|home|partyline/wake)$`);
-
-/** The path of `url` to print, with `...` for what this command does not know: that can hold a secret, like the query, which is left out. */
-export function pathOf({ pathname }: URL): string {
-  const known = KNOWN_PATH.exec(pathname)?.[0] ?? "";
+/** The path of `url` to print, with `...` for what is not of `board` or the same on every server: that can hold a secret, like the query, which is left out. */
+export function pathOf({ pathname }: URL, board: string): string {
+  const ends = ["/mcp", "/home", "/partyline/wake"];
+  const known = [...ends.map((end) => `/boards/${board}${end}`), ...ends].find((end) => pathname.endsWith(end)) ?? "";
   return pathname === known || pathname === "/" ? pathname : `/...${known}`;
 }
 

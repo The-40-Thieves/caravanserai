@@ -111,7 +111,7 @@ export function makeReport({ url, board, run, parts, chain, written }: Facts, ti
     v: 1,
     suite: { name: "@the-40-thieves/caravanserai-conformance", version: SUITE_VERSION },
     spec: "caravanserai/1",
-    target: { url: url.origin + pathOf(url), board },
+    target: { url: url.origin + pathOf(url, board), board },
     run: { ...run, ended: run.ended === null ? null : tidy(run.ended) },
     counts,
     items,
