@@ -1,36 +1,23 @@
-// Generates the shared canonical-JSON vectors (THE-1932).
+// Generates the shared test vectors.
 //
-//   bun spec/vectors/generate.ts          write the three vector files
+//   bun spec/vectors/generate.ts          write the seven vector files
 //   bun spec/vectors/generate.ts --check  fail if the files are out of date
 //
-// The expected canonical bytes come from the ECMAScript oracle that RFC 8785
-// is defined against: Number.prototype.toString for numbers and
-// JSON.stringify for strings. Members are sorted by UTF-16 code units.
+// The four files of signed objects come from signed.ts. The three below are
+// about canonical JSON. Their canonical bytes come from the ECMAScript oracle
+// that RFC 8785 is defined against (oracle.ts): Number.prototype.toString for
+// numbers and JSON.stringify for strings. Members are sorted by UTF-16 code
+// units.
 // The Rust crate (crates/jcs) re-derives everything independently in CI.
 // Refusals are hand-written expectations, not computed.
 
-import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { oracle, sha } from "./oracle";
+import { files as signedFiles } from "./signed";
 
 const DIR = import.meta.dir;
 const MAX_SAFE = 2 ** 53 - 1;
-
-// ---------- oracle ----------
-
-function oracle(v: unknown): string {
-  if (v === null) return "null";
-  if (typeof v === "boolean") return v ? "true" : "false";
-  if (typeof v === "number") {
-    if (!Number.isFinite(v)) throw new Error("not_finite");
-    return Object.is(v, -0) ? "0" : String(v);
-  }
-  if (typeof v === "string") return JSON.stringify(v);
-  if (Array.isArray(v)) return "[" + v.map(oracle).join(",") + "]";
-  const o = v as Record<string, unknown>;
-  const keys = Object.keys(o).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)); // JS string order = UTF-16 code units
-  return "{" + keys.map((k) => JSON.stringify(k) + ":" + oracle(o[k])).join(",") + "}";
-}
 
 function plainOk(v: unknown): boolean {
   if (typeof v === "number") return !(Number.isInteger(v) && Math.abs(v) > MAX_SAFE);
@@ -38,8 +25,6 @@ function plainOk(v: unknown): boolean {
   if (v && typeof v === "object") return Object.values(v).every(plainOk);
   return true;
 }
-
-const sha = (s: string) => createHash("sha256").update(Buffer.from(s, "utf8")).digest("hex");
 
 // ---------- canonical.json: RFC 8785 serialization only ----------
 
@@ -265,6 +250,7 @@ const files: Record<string, unknown> = {
     reasons: ["syntax", "invalid_utf8", "duplicate_name", "lone_surrogate", "too_deep", "not_finite", "integer_out_of_range"],
     vectors: plain,
   },
+  ...signedFiles,
 };
 
 const check = process.argv.includes("--check");

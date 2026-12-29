@@ -7,9 +7,9 @@
 //! * [`check_frame`] runs checks 1, 3, 4 and 5, the first half of 7
 //!   (`board` equals the forwarded envelope's board) and 9. They need only
 //!   the frame bytes, the receiver's own key and its clock.
-//! * The transport runs check 2 (`from` is the connection's endpoint ID),
-//!   check 6 with a [`Seen`] table, and check 8 with [`verify_reply`] once it
-//!   has matched `re` to a request it is waiting on.
+//! * [`check_received`] runs those and check 2 (`from` is the connection's
+//!   endpoint ID). The transport then runs check 6 with a [`Seen`] table, and
+//!   check 8 on a reply with [`check_reply`].
 //! * The second half of check 7 (the receiver is or was the board's home)
 //!   is the host's: it knows which boards it holds.
 //!
@@ -23,11 +23,11 @@ use crate::envelope::{is_agent_id, is_board_id, is_card_state, is_id, is_key_id}
 use crate::error::CODES;
 use crate::json::{as_int, canonical, get, get_str, obj, s};
 use crate::read::int_arg;
-use crate::receipt::{RECEIPT_DOMAIN, b64url, b64url_decode};
+use crate::receipt::{RECEIPT_DOMAIN, b64url, b64url_decode, verify_sig};
 use crate::write::WakeEvent;
 use crate::{Board, Host, Refusal, Result, Signer, read};
 use caravanserai_jcs::{self as jcs, Value};
-use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
+use ed25519_dalek::{Signer as _, SigningKey};
 
 /// Domain prefix for frame signatures (section 12.5).
 pub const FEDERATION_DOMAIN: &[u8] = b"caravanserai/1 federation\n";
@@ -481,9 +481,8 @@ pub fn check_frame(bytes: &[u8], me: &str, now: i64) -> std::result::Result<Fram
     let id = field("id", is_board_id)?;
     let body = get(&v, "body").cloned().unwrap_or(Value::Null);
     check_body(kind, &body)?;
-    let sig: [u8; 64] = get_str(&v, "sig")
-        .and_then(b64url_decode)
-        .and_then(|b| b.try_into().ok())
+    let sig = get_str(&v, "sig")
+        .filter(|s| b64url_decode(s).is_some_and(|b| b.len() == 64))
         .ok_or_else(|| shape("sig"))?;
 
     // 3. addressed to me.
@@ -496,9 +495,9 @@ pub fn check_frame(bytes: &[u8], me: &str, now: i64) -> std::result::Result<Fram
         Value::Object(m) => Value::Object(m.iter().filter(|(k, _)| k != "sig").cloned().collect()),
         _ => unreachable!("checked above"),
     };
-    let vk = verifying_key(&from).ok_or_else(|| Dropped::new(4, "from is not a usable key"))?;
-    vk.verify_strict(&signed_message(&unsigned), &Signature::from_bytes(&sig))
-        .map_err(|_| Dropped::new(4, "sig does not verify against from"))?;
+    if !verify_sig(&from, &signed_message(&unsigned), sig) {
+        return Err(Dropped::new(4, "sig does not verify against from"));
+    }
 
     // 5. fresh.
     check_time(&id, now)?;
@@ -537,13 +536,21 @@ pub fn check_time(id: &str, now: i64) -> std::result::Result<(), Dropped> {
     Ok(())
 }
 
-fn verifying_key(key_id: &str) -> Option<VerifyingKey> {
-    let bytes: [u8; 32] = key_id
-        .strip_prefix("ed25519:")
-        .and_then(b64url_decode)
-        .and_then(|b| b.try_into().ok())?;
-    let vk = VerifyingKey::from_bytes(&bytes).ok()?;
-    (!vk.is_weak()).then_some(vk)
+/// [`check_frame`], then check 2: `connection`, the endpoint ID of the
+/// connection the frame came over, is the machine that signed it. The
+/// receiver still has to run check 6 ([`Seen`]) and, on a reply, check 8
+/// ([`check_reply`]).
+pub fn check_received(
+    bytes: &[u8],
+    me: &str,
+    connection: &str,
+    now: i64,
+) -> std::result::Result<Frame, Dropped> {
+    let frame = check_frame(bytes, me, now)?;
+    if frame.from != connection {
+        return Err(Dropped::new(2, "from is not the connection's endpoint"));
+    }
+    Ok(frame)
 }
 
 /// The most ids [`Seen`] keeps for one peer (threat model section 6): 200
@@ -724,19 +731,17 @@ pub fn verify_receipt(
     if get_str(receipt, "board") != Some(board) {
         return Err("board".into());
     }
-    let vk = verifying_key(board_key).ok_or("board key is not a usable key")?;
     let Value::Object(m) = receipt else {
         return Err("not an object".into());
     };
-    let sig: [u8; 64] = get_str(receipt, "sig")
-        .and_then(b64url_decode)
-        .and_then(|b| b.try_into().ok())
-        .ok_or("sig is not canonical")?;
     let body = Value::Object(m.iter().filter(|(k, _)| k != "sig").cloned().collect());
     let mut message = RECEIPT_DOMAIN.to_vec();
     message.extend_from_slice(canonical(&body).as_bytes());
-    vk.verify_strict(&message, &Signature::from_bytes(&sig))
-        .map_err(|_| "bad signature".to_owned())
+    let sig = get_str(receipt, "sig").ok_or("no sig")?;
+    if !verify_sig(board_key, &message, sig) {
+        return Err("bad signature".into());
+    }
+    Ok(())
 }
 
 /// Exactly these members, in name order.
@@ -884,8 +889,42 @@ fn has_card_members(v: &Value, required: &[&str], optional: &[&str]) -> bool {
         })
 }
 
-/// The rest of check 8, for a `result` or `answer` the transport has already
-/// matched to a request it sent to `frame.from`. `asked` is the query's
+/// A `forward` or `query` that this machine sent, and whose reply it still
+/// waits for (check 8).
+#[derive(Debug, Clone, Copy)]
+pub struct Request<'a> {
+    pub kind: FrameType,
+    /// The machine it was sent to.
+    pub to: &'a str,
+    pub board: &'a str,
+    pub id: &'a str,
+    /// The tool a query is for, if this version has it.
+    pub tool: Option<QueryTool>,
+}
+
+/// Check 8: `frame` is the reply to `request`, and what it holds passes
+/// [`verify_reply`].
+pub fn check_reply(
+    frame: &Frame,
+    request: &Request<'_>,
+    board_key: &str,
+) -> std::result::Result<(), Dropped> {
+    let answers = matches!(
+        (request.kind, frame.kind),
+        (FrameType::Forward, FrameType::Result) | (FrameType::Query, FrameType::Answer)
+    );
+    if !answers
+        || frame.from != request.to
+        || frame.re() != Some(request.id)
+        || frame.board != request.board
+    {
+        return Err(Dropped::new(8, "not the reply to this request"));
+    }
+    verify_reply(frame, board_key, request.tool)
+}
+
+/// The rest of check 8, for a `result` or `answer` that [`check_reply`] has
+/// matched to a request this machine sent to `frame.from`. `asked` is the query's
 /// tool, `None` for a forward. A receipt must verify against the board key,
 /// and so must a home record answered to a `home` query. Any other answer
 /// must be what the tool asked returns. An error reply needs no signature.

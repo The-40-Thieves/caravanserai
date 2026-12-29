@@ -27,7 +27,7 @@ Status: **accepted** 2026-12-27.
 | A trial with hosted clients on a public test board | [#61](https://github.com/The-40-Thieves/caravanserai/issues/61), [#65](https://github.com/The-40-Thieves/caravanserai/issues/65) | It can still change a tool or how a token names its board. |
 | The first 0.x releases | [#57](https://github.com/The-40-Thieves/caravanserai/issues/57), [#66](https://github.com/The-40-Thieves/caravanserai/issues/66) | Version 1 should be used before it is frozen. The Worker package follows the first release. |
 | Checks on Windows and macOS that can block a merge | [#67](https://github.com/The-40-Thieves/caravanserai/issues/67) | The first releases include builds for both systems. Today a failure there is only reported. |
-| Signed test vectors that the Rust and TypeScript code both check | [#65](https://github.com/The-40-Thieves/caravanserai/issues/65) | Another implementation needs more to test against than canonical bytes. |
+| Signed test vectors that the Rust and TypeScript code both check | [#65](https://github.com/The-40-Thieves/caravanserai/issues/65) | Another implementation needs more to test against than canonical bytes. Done. |
 | A conformance command that runs against someone else's server | [#65](https://github.com/The-40-Thieves/caravanserai/issues/65) | The suite needs hooks inside the host today, so it cannot test another implementation. |
 
 The last step is a review of the exact commit to be frozen. No outside audit is planned ([threat model](0002-threat-model.md), F-01).
