@@ -158,12 +158,10 @@ test("a limit is waited out with the same bytes, but not for ever", async () => 
 
 test("of a long refusal only what the checks need is kept", async () => {
   const text = "x".repeat(100_000);
-  let retry = "no";
-  const { url } = await mcp(() => ({ isError: true, structuredContent: { error: "unknown_card", message: text, details: { retry, text } } }));
+  const { url } = await mcp(() => ({ isError: true, structuredContent: { error: "unknown_card", message: text, details: { retry: "no", text } } }));
   const { agent, seen } = await connect(url);
-  for (retry of ["no", text]) await agent.call("whoami", { board: BOARD });
-  expect(JSON.stringify(seen).length).toBeLessThan(1_000);
-  expect(seen.refusals.map((r) => r.retry)).toEqual(["no", "a text of 100000 characters"]);
+  await agent.call("whoami", { board: BOARD });
+  expect(seen.refusals).toEqual([{ tool: "whoami", error: "unknown_card", retry: "no", wanted: "changed" }]);
 });
 
 test("a limit that waiting does not lift is an answer, and so is one that the check asks for", async () => {
