@@ -1,14 +1,18 @@
 {
   "name": "@caravanserai/conformance",
   "version": "0.1.0",
-  "description": "One conformance suite (spec/v1.md section 16) run against every caravanserai host",
+  "description": "Test a caravanserai host against section 16 of the spec: a command for any server, and a suite for hosts in TypeScript",
   "license": "Apache-2.0",
   "private": true,
   "type": "module",
+  "bin": {
+    "caravanserai-conformance": "./src/main.ts"
+  },
   "exports": {
     ".": "./src/suite.ts",
     "./policy": "./src/policy.ts",
     "./driver": "./src/driver.ts",
+    "./live": "./src/live/run.ts",
     "./schemas": "./src/schemas.ts",
     "./verify": "./src/verify.ts"
   },

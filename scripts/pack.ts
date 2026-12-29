@@ -48,6 +48,15 @@ export function checkLegalFiles(pkg: string, dir: string, root = ROOT): void {
   }
 }
 
+const SHEBANG = "#!/usr/bin/env node";
+
+/** Throw unless the file of every command (`bin`) of the package at `dir` says that Node runs it. */
+export function checkCommands(pkg: string, dir: string, bin: Record<string, string>): void {
+  for (const file of Object.values(bin)) {
+    if (!readFileSync(join(dir, file), "utf8").startsWith(`${SHEBANG}\n`)) throw new Error(`${pkg}: ${file} does not begin with ${SHEBANG}`);
+  }
+}
+
 /** The packages published, in dependency order. */
 export const PACKAGES = ["jcs", "core", "standalone", "conformance"] as const;
 
@@ -86,6 +95,7 @@ type Manifest = {
   description?: string;
   license?: string;
   exports: string | Record<string, string>;
+  bin?: Record<string, string>;
   dependencies?: Record<string, string>;
 };
 
@@ -119,13 +129,16 @@ export function publishedManifest(pkg: string, source: Manifest, versions: Recor
     type: "module",
     repository: { type: "git", url: "git+https://github.com/The-40-Thieves/caravanserai.git", directory: `packages/${pkg}` },
     exports: exportsMap,
+    // Without the "./": npm warns about it when it publishes.
+    ...(source.bin && { bin: Object.fromEntries(Object.entries(source.bin).map(([name, path]) => [name, compiled(path).default.slice(2)])) }),
     dependencies,
     publishConfig: { access: "public", provenance: true },
   };
   if (pkg === "core" || pkg === "conformance") {
     // The host runs on Bun (bun:sqlite, Bun.serve), and the suite on bun:test.
     // Before 1.4.4, values() of a statement without result columns (an INSERT, say) is null, not [].
-    manifest.engines = { bun: ">=1.4.4" };
+    // The conformance command runs on Node too.
+    manifest.engines = { ...(pkg === "conformance" && { node: ">=22.19" }), bun: ">=1.4.4" };
     manifest.peerDependencies = { "@types/bun": "*" };
     manifest.peerDependenciesMeta = { "@types/bun": { optional: true } };
   }
@@ -194,6 +207,7 @@ export function pack(outDir: string): Record<string, string> {
       writeFileSync(target, rewriteSpecifiers(text));
     }
     const manifest = publishedManifest(pkg, source, versions);
+    checkCommands(pkg, dir, (manifest.bin as Record<string, string> | undefined) ?? {});
     if (pkg === "core") {
       copyFileSync(WASM, join(dir, WASM_NAME));
       writeFileSync(join(dir, "wasm.js"), `/** The release build of the board core, for HostOptions.wasm (read it, or pass the URL to fetch). */\nexport const wasmUrl = new URL("./${WASM_NAME}", import.meta.url);\n`);

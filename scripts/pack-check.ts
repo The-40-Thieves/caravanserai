@@ -7,8 +7,11 @@
 // tarballs into a scratch project, type-checks a consumer under
 // TypeScript's `nodenext` resolution, and runs a board end to end on the
 // installed packages: create a board, send a message, read it from the inbox
-// and verify the receipt chain. Needs the release wasm build and network
-// access (or a warm cache) for the third-party dependencies.
+// and verify the receipt chain. Then it serves another board and runs the
+// installed conformance command against it, with Node and with Bun. This is
+// the only test of that command on Node, so Node has to be here. Needs the
+// release wasm build and network access (or a warm cache) for the third-party
+// dependencies.
 
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -29,7 +32,11 @@ import { BoardHost } from "@the-40-thieves/caravanserai-core/host";
 import { wasmUrl } from "@the-40-thieves/caravanserai-core/wasm";
 import { canonicalize } from "@the-40-thieves/caravanserai-jcs";
 import { standalonePolicy } from "@the-40-thieves/caravanserai-standalone/policy";
+import { type Report, type RunOptions, runLive } from "@the-40-thieves/caravanserai-conformance/live";
 import { verifyChain } from "@the-40-thieves/caravanserai-conformance/verify";
+
+const live: (options: RunOptions) => Promise<Report> = runLive;
+if (typeof live !== "function") throw new Error("the ./live export has no runLive");
 
 const dir = mkdtempSync(join(tmpdir(), "cvs-pack-board-"));
 const host = await BoardHost.start({
@@ -59,6 +66,100 @@ try {
 }
 `;
 
+// JavaScript, as the MCP SDK's own declarations do not check without the DOM's.
+const LIVE = `import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { connect, createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { homeHandler } from "@the-40-thieves/caravanserai-core/home";
+import { BoardHost } from "@the-40-thieves/caravanserai-core/host";
+import { mcpHandler } from "@the-40-thieves/caravanserai-core/mcp";
+import { wakeHandler } from "@the-40-thieves/caravanserai-core/wake";
+import { wasmUrl } from "@the-40-thieves/caravanserai-core/wasm";
+import { standalonePolicy } from "@the-40-thieves/caravanserai-standalone/policy";
+
+const NAME = "caravanserai-conformance";
+const installed = join(import.meta.dir, "node_modules/@the-40-thieves", NAME);
+const manifest = JSON.parse(readFileSync(join(installed, "package.json"), "utf8"));
+const main = join(installed, manifest.bin[NAME]);
+
+async function run(...cmd) {
+  const child = Bun.spawn(cmd, { stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 180_000 });
+  const [code, out, err] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+  return { code, out, err };
+}
+
+const node = (await run("node", "-p", "process.versions.node")).out.trim();
+if (!Bun.semver.satisfies(node, manifest.engines.node)) throw new Error(\`the package asks for Node \${manifest.engines.node}, and this is \${node}\`);
+// As it is, and as the install has linked it.
+for (const cmd of [["node", main], ["bun", main], [join(import.meta.dir, "node_modules/.bin", NAME)]]) {
+  const { code, out, err } = await run(...cmd, "--help");
+  if (code !== 0 || !out.includes(\`Usage: \${NAME} \`)) throw new Error(\`\${cmd.join(" ")} --help: exit code \${code}: \${err}\`);
+}
+
+// The policy that the package's own README asks for.
+const policy = readFileSync(join(installed, "README.md"), "utf8").split("\`\`\`json board.json")[1]?.split("\`\`\`")[0];
+if (policy === undefined) throw new Error("the README has no board.json");
+const { edges } = JSON.parse(policy);
+
+const locator = (board) => \`https://board.example/boards/\${board}\`;
+const dir = mkdtempSync(join(tmpdir(), "cvs-pack-live-"));
+const host = await BoardHost.start({ dir, wasm: readFileSync(wasmUrl), locator, policy: () => standalonePolicy({ edges }) });
+const authenticate = (token) => /^pack-check-(cv-[a-z]+)$/.exec(token)?.[1];
+const wake = wakeHandler({ host, authenticate });
+const home = homeHandler(host);
+const endpoints = new Map();
+const server = Bun.serve({
+  port: 0,
+  hostname: "127.0.0.1",
+  idleTimeout: 120,
+  websocket: wake.websocket,
+  async fetch(req, server) {
+    const stream = await wake.fetch(req, server);
+    if (stream !== undefined) return stream ?? undefined;
+    return (await home(req)) ?? endpoints.get(new URL(req.url).pathname)?.(req) ?? new Response("not found", { status: 404 });
+  },
+});
+// In front of it, a server that never answers when a wake stream is closed. Node waits for that answer.
+const deaf = createServer((client) => {
+  const board = connect(server.port, "127.0.0.1");
+  for (const socket of [client, board]) socket.on("error", () => {});
+  client.on("close", () => board.destroy());
+  board.pipe(client);
+  let wakes = false;
+  client.on("data", (bytes) => {
+    if (!wakes) board.write(bytes);
+    // Node may ask for the stream on a connection that has had other calls.
+    wakes ||= bytes.includes("/partyline/wake/");
+  });
+});
+await new Promise((resolve) => deaf.listen(0, "127.0.0.1", resolve));
+
+try {
+  const tokens = join(dir, "tokens");
+  mkdirSync(tokens);
+  for (const role of ["lead", "worker", "reviewer", "outsider"]) writeFileSync(join(tokens, \`\${role}.token\`), \`pack-check-cv-\${role}\\n\`, { mode: 0o600 });
+  for (const [runtime, port] of [["node", deaf.address().port], ["bun", server.port]]) {
+    const { board, key } = await host.create();
+    const path = \`/boards/\${board}/mcp\`;
+    const ticket = \`caravanserai:1/\${board}?key=\${encodeURIComponent(key)}&home=\${encodeURIComponent(locator(board))}\`;
+    endpoints.set(path, mcpHandler({ host, board, authenticate }));
+    const { code, out, err } = await run(runtime, main, "--url", \`http://127.0.0.1:\${port}\${path}\`, "--test-board", board, "--ticket", ticket, "--tokens", tokens, "--json");
+    if (code !== 0) throw new Error(\`the conformance command on \${runtime}: exit code \${code}: \${err}\${out}\`);
+    const { counts, items, run: { ms }, written } = JSON.parse(out);
+    // A wake stream that this runtime cannot open would only be "not offered".
+    const absent = items.some((item) => item.checks.some((check) => check.kind === "not_offered"));
+    if (counts.passed !== 12 || counts.failed !== 0 || absent) throw new Error(\`the conformance command on \${runtime}: \${out}\`);
+    console.log(\`ok: conformance command on \${runtime}, \${counts.passed} passed, \${written.receipts} receipts, \${Math.round(ms / 1000)} s\`);
+  }
+} finally {
+  deaf.close();
+  server.stop(true);
+  await host.close();
+  rmSync(dir, { recursive: true, force: true });
+}
+`;
+
 const work = mkdtempSync(join(tmpdir(), "cvs-pack-check-"));
 try {
   const given = process.argv[2];
@@ -76,6 +177,7 @@ try {
     JSON.stringify({ name: "pack-check", private: true, type: "module", dependencies: deps, overrides: deps }, null, 2),
   );
   writeFileSync(join(app, "check.ts"), CONSUMER);
+  writeFileSync(join(app, "live.js"), LIVE);
   writeFileSync(
     join(app, "tsconfig.json"),
     JSON.stringify(
@@ -121,7 +223,8 @@ try {
   }
   run([join(ROOT, "node_modules/.bin/tsc"), "-p", "tsconfig.json"], app);
   run(["bun", "check.ts"], app);
-  console.log("pack-check: the packed packages install, type-check and run a board");
+  run(["bun", "live.js"], app);
+  console.log("pack-check: the packed packages install, type-check, run a board and test one");
 } finally {
   rmSync(work, { recursive: true, force: true });
 }
