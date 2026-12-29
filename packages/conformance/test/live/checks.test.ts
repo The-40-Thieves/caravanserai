@@ -411,3 +411,38 @@ describe.skipIf(!built)("item 27", () => {
     expect(part(report, "27.arrives").reason).toBe("the server does not list wait_ms");
   });
 });
+
+describe.skipIf(!built)("item 26", () => {
+  type Card = { id: string; state: string; owner: string; awaiting?: string };
+  /** `list_cards` with other cards than the board's, for the calls that `match` fits. */
+  const lists = (match: (args: ToolCall["args"]) => boolean, keep: (card: Card, args: ToolCall["args"]) => boolean) =>
+    edits(({ tool, args }) => tool === "list_cards" && match(args), (out, { args }) => (out.cards = out.cards.filter((card: Card) => keep(card, args))));
+
+  test.each(["input-required", "completed", "failed", "canceled", "rejected"])("a list that has no card of state %s fails", async (state) => {
+    const home = await start(lists((args) => args.state === state, () => false));
+    expect(await check(home, "26.same-cards")).toMatchObject({ status: "failed", reason: expect.stringMatching(new RegExp(`^the cards that list_cards shows to the \\w+ by state ${state}`)) });
+  });
+
+  test("a list by role that leaves out cards that are over, or whose lease has passed, fails", async () => {
+    const over = await start(lists((args) => args.role === "owner", ({ state }) => state !== "completed"));
+    expect(await check(over, "26.same-cards")).toMatchObject({ status: "failed", reason: expect.stringMatching(/^the cards that list_cards shows to the lead by role owner/) });
+    const passed = await start(lists((args) => args.role === "ready", ({ id }) => !id.endsWith(".passed")));
+    expect(await check(passed, "26.same-cards")).toMatchObject({ status: "failed", reason: expect.stringMatching(/by role ready/) });
+  });
+
+  test("pages that go wrong only where cards of others come between fail", async () => {
+    const loses = await start(lists((args) => args.role === undefined && args.limit === 2, ({ id }) => !id.endsWith(".T11")));
+    expect(await check(loses, "26.pages")).toMatchObject({ status: "failed", reason: expect.stringMatching(/^the cards on the pages of list_cards so far/) });
+    // It cuts the page first, and looks at the role then.
+    const cuts = await start({
+      async answer(real, { by, tool, args }) {
+        if (by !== "lead" || tool !== "list_cards" || args.role !== "owner" || args.limit !== 2) return real;
+        const { role: _, ...rest } = args;
+        const lead = await cuts.as("lead");
+        const { out } = await lead.call("list_cards", rest);
+        return { error: false, out: { ...out, cards: out.cards.filter(({ owner }: Card) => owner === IDS.lead) } };
+      },
+    });
+    expect(await check(cuts, "26.pages")).toMatchObject({ status: "failed", reason: expect.stringMatching(/^the cards on the pages of list_cards by role owner|^next, on a page of list_cards by role owner/) });
+  });
+});

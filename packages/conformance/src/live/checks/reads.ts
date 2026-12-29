@@ -2,7 +2,7 @@
 // says about the next step.
 
 import { type Agent, type Out, retryClass } from "../agent";
-import type { CheckDef, Ctx } from "../context";
+import { type CheckDef, type Ctx, together } from "../context";
 import { Failed } from "../outcome";
 import { edgeDiff, ownEdges } from "../setup";
 import { claim, claimAnd, create, LEAST_MS, LONG_MS, move, OVER_MS, ready, waitsOn } from "./steps";
@@ -13,6 +13,9 @@ const show = (c: Ctx, by: Agent, name: string, note?: string) => c.call(by, "get
 /** One page of `list_cards`, from this check's first card on. */
 const list = async (c: Ctx, by: Agent, args: object = {}): Promise<{ cards: Out[]; next?: string }> =>
   c.ok(await c.call(by, "list_cards", { after: c.card(""), limit: 200, ...args })) as { cards: Out[]; next?: string };
+
+/** Every state that a card can have (section 6.1). */
+const STATES = ["submitted", "working", "input-required", "completed", "failed", "canceled", "rejected"];
 
 /** The members of a card record that `list_cards` has too. */
 const LISTED = ["id", "state", "generation", "title", "owner", "reviewer", "holder", "awaiting"];
@@ -140,25 +143,32 @@ export const reads = {
     spec: "11, list_cards",
     async run(c) {
       const { L, W, R, O } = c;
-      await create(c, L, "held", { reviewer: R.id });
-      await create(c, L, "open");
-      await create(c, L, "reviewed", { reviewer: R.id, body: { note: "n" } });
-      await create(c, L, "waits", waitsOn(c, "block", "open"));
-      await create(c, W, "workers");
+      const every = ["canceled", "done", "failed", "held", "input", "open", "passed", "rejected", "review", "reviewed", "waits", "workers"];
+      const payload: Record<string, object> = { held: { reviewer: R.id }, review: { reviewer: R.id }, reviewed: { reviewer: R.id, body: { note: "n" } }, waits: waitsOn(c, "block", "open") };
+      for (const name of every) await create(c, name === "workers" ? W : L, name, payload[name]);
+      await claim(c, W, "passed", 1, LEAST_MS);
+      const over = performance.now() + OVER_MS;
       await claim(c, W, "held", 1);
+      await claimAnd(c, W, "done", 1, "completed");
+      await claimAnd(c, W, "failed", 1, "failed");
+      for (const [name, awaiting] of [["input", "input"], ["review", "review"]] as const) {
+        const { card } = await claim(c, W, name, 1);
+        c.ok(await move(c, W, name, card, "input-required", { awaiting }));
+      }
+      for (const to of ["canceled", "rejected"]) c.ok(await move(c, L, to, { generation: 1 }, to));
+      await c.sleep(Math.max(0, over - performance.now()));
 
       const own = c.card("");
-      const every = ["held", "open", "reviewed", "waits", "workers"];
       const isOwn = ({ id }: Out) => id.startsWith(own);
-      const names = async (by: Agent, args?: object) => (await list(c, by, args)).cards.filter(isOwn).map(({ id }) => id.slice(own.length));
-      // Only the lead sees the card that waits, and the outsider may claim none.
+      // Only the lead sees a card that waits or is over, and the outsider may claim none.
       const table: [agent: Agent, seen: string[], roles: Record<string, string[]>][] = [
-        [L, every, { owner: ["held", "open", "reviewed", "waits"], reviewer: [], holder: [], ready: ["open", "reviewed", "workers"] }],
-        [W, ["held", "open", "reviewed", "workers"], { owner: ["workers"], reviewer: [], holder: ["held"], ready: ["open", "reviewed", "workers"] }],
-        [R, ["held", "open", "reviewed", "workers"], { owner: [], reviewer: ["held", "reviewed"], holder: [], ready: ["open", "workers"] }],
+        [L, every, { owner: every.filter((name) => name !== "workers"), reviewer: [], holder: [], ready: ["open", "passed", "reviewed", "workers"] }],
+        [W, ["held", "input", "open", "passed", "reviewed", "workers"], { owner: ["workers"], reviewer: [], holder: ["held", "input"], ready: ["open", "passed", "reviewed", "workers"] }],
+        [R, ["held", "open", "passed", "review", "reviewed", "workers"], { owner: [], reviewer: ["held", "review", "reviewed"], holder: [], ready: ["open", "passed", "workers"] }],
         [O, [], { owner: [], reviewer: [], holder: [], ready: [] }],
       ];
-      for (const [agent, seen, roles] of table) {
+      const look = async ([agent, seen, roles]: (typeof table)[number]) => {
+        const names = async (args?: object) => (await list(c, agent, args)).cards.filter(isOwn).map(({ id }) => id.slice(own.length));
         const cards: Out[] = [];
         for (const name of every) {
           const call = await show(c, agent, name);
@@ -170,14 +180,15 @@ export const reads = {
         for (const [i, card] of cards.entries()) {
           c.equal(shown[i], Object.fromEntries(LISTED.flatMap((member) => (card[member] === undefined ? [] : [[member, card[member]]]))), `card ${card.id} in the list of the ${agent.role}`);
         }
-        for (const [role, want] of Object.entries(roles)) c.equal(await names(agent, { role }), want, `the cards that list_cards shows to the ${agent.role} by role ${role}`);
+        for (const [role, want] of Object.entries(roles)) c.equal(await names({ role }), want, `the cards that list_cards shows to the ${agent.role} by role ${role}`);
         c.equal(await ready(c, agent), roles.ready, `the cards that ready lists to the ${agent.role}`);
-        for (const state of ["submitted", "working"]) {
+        for (const state of STATES) {
           const want = cards.filter((card) => card.state === state).map(({ id }) => id.slice(own.length));
-          c.equal(await names(agent, { state }), want, `the cards that list_cards shows to the ${agent.role} by state ${state}`);
+          c.equal(await names({ state }), want, `the cards that list_cards shows to the ${agent.role} by state ${state}`);
         }
-      }
-      c.equal(await names(R, { role: "reviewer", state: "submitted" }), ["reviewed"], "the cards that list_cards shows to the reviewer by role and state");
+        if (agent === R) c.equal(await names({ role: "reviewer", state: "submitted" }), ["reviewed"], "the cards that list_cards shows to the reviewer by role and state");
+      };
+      await together(table.map(look));
     },
   },
   "26.pages": {
@@ -185,30 +196,35 @@ export const reads = {
     title: "The pages of list_cards have every card once, in order",
     spec: "11, list_cards",
     async run(c) {
-      const { L } = c;
+      const { L, W } = c;
       for (const name of ["b", "T10", "T2", "a", "T1"]) await create(c, L, name);
-      const order = ["T1", "T10", "T2", "a", "b"].map((name) => c.card(name));
-      const page = async (after: string, more: object = {}) => {
-        const { cards, next } = await list(c, L, { role: "owner", limit: 2, after, ...more });
+      // The lead may claim these two, so it sees them, but they are not its own. Together they fill a page.
+      for (const name of ["T12", "T11"]) await create(c, W, name);
+      const page = async (after: string, more: object) => {
+        const { cards, next } = await list(c, L, { limit: 2, after, ...more });
         if (cards.length > 2) throw new Failed(`list_cards with a limit of 2 gave ${cards.length} cards`);
         return { ids: cards.map(({ id }) => id as string), next };
       };
-      // A page may have fewer cards than it could, but not none.
-      const found: string[] = [];
-      let after = c.card("");
-      while (found.length < order.length) {
-        const { ids, next } = await page(after);
-        found.push(...ids);
-        c.equal(found.slice(0, order.length), order.slice(0, found.length), "the cards on the pages of list_cards so far");
-        if (found.length >= order.length) break;
-        c.equal(next, ids.at(-1) ?? "the ID of a card", "next, on a page of list_cards that more cards follow");
-        after = next!;
-      }
+      const walk = async (names: string[], more: object, what: string) => {
+        const order = names.map((name) => c.card(name));
+        const found: string[] = [];
+        for (let after = c.card(""); ; ) {
+          const { ids, next } = await page(after, more);
+          found.push(...ids);
+          c.equal(found.slice(0, order.length), order.slice(0, found.length), `the cards on the pages of list_cards${what} so far`);
+          if (found.length >= order.length) return;
+          // A page may have fewer cards than it could, but not none.
+          c.equal(next, ids.at(-1) ?? "the ID of a card", `next, on a page of list_cards${what} that more cards follow`);
+          after = next!;
+        }
+      };
+      await walk(["T1", "T10", "T2", "a", "b"], { role: "owner" }, " by role owner");
+      await walk(["T1", "T10", "T11", "T12", "T2", "a", "b"], {}, "");
       // Cards of other checks and runs can come after the last one. Those are over, but for one that could not be canceled.
-      const last = await page(c.card("a"), { state: "submitted" });
+      const last = await page(c.card("a"), { role: "owner", state: "submitted" });
       c.equal(last.ids[0], c.card("b"), "the last open card of list_cards");
       if (last.ids.length === 1) c.equal(last.next, undefined, "next, on the last page of list_cards");
-      const between = await page(c.card("T11"));
+      const between = await page(c.card("T13"), { role: "owner" });
       c.equal(between.ids[0], c.card("T2"), "the first card after an ID that no card has");
     },
   },

@@ -403,7 +403,7 @@ export const FAULTS: Record<CheckId, Fault> = {
     }),
   },
   "26.pages": {
-    says: /the cards on the pages of list_cards so far: wanted/,
+    says: /the cards on the pages of list_cards by role owner so far: wanted/,
     ...edits(({ tool, args }) => tool === "list_cards" && /\.26\.pages\.T10$/.test(args.after), (out) => {
       out.cards = [{ ...out.cards[0], id: out.next.replace(/a$/, "T10") }, out.cards[0]];
       out.next = out.cards[1].id;
