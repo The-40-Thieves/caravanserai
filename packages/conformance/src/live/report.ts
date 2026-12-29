@@ -13,6 +13,7 @@ export type PartStatus = Status | "not_applicable";
 export interface Part {
   id: string;
   item: number;
+  title: string;
   status: PartStatus;
   /** How long the check took. Absent when it did not begin. */
   ms?: number;
@@ -20,6 +21,8 @@ export interface Part {
   kind?: ReasonKind;
   /** Why it has not passed. */
   reason?: string;
+  /** For a part that failed: the sections of the spec that it goes by. */
+  spec?: string;
 }
 
 /** What a run has to tell. */
@@ -37,7 +40,8 @@ export interface ItemReport {
   title: string;
   status: Status;
   parts: Record<PartStatus, number>;
-  checks: Omit<Part, "item">[];
+  /** The `reason` of one that failed ends with its sections. */
+  checks: Omit<Part, "item" | "spec">[];
 }
 
 /** The JSON report. */
@@ -61,7 +65,8 @@ const LONGEST = 300;
 
 /** Text from a server, on one line and without anything that a terminal would act on. */
 function clean(text: string): string {
-  const out = text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Cs}]/gu, (c) => `\\u{${c.codePointAt(0)!.toString(16)}}`);
+  // Several spaces in a row could look like the columns of the report.
+  const out = text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Cs}]/gu, (c) => `\\u{${c.codePointAt(0)!.toString(16)}}`).replace(/\p{Zs}{2,}/gu, " ");
   return out.length > LONGEST ? `${out.slice(0, LONGEST - 3)}...` : out;
 }
 
@@ -91,7 +96,14 @@ export function makeReport({ url, board, run, parts, chain, written }: Facts, ti
       title,
       status,
       parts: { passed: count("passed"), failed: count("failed"), not_checked: count("not_checked"), not_applicable: count("not_applicable") },
-      checks: own.map(({ id, status, ms, kind, reason }) => ({ id, status, ...(ms !== undefined && { ms }), ...(kind !== undefined && { kind }), ...(reason !== undefined && { reason: tidy(reason) }) })),
+      checks: own.map(({ id, title, status, ms, kind, reason, spec }) => ({
+        id,
+        title,
+        status,
+        ...(ms !== undefined && { ms }),
+        ...(kind !== undefined && { kind }),
+        ...(reason !== undefined && { reason: `${tidy(reason)}${spec === undefined ? "" : ` (section ${spec})`}` }),
+      })),
     };
   });
   return {
@@ -130,18 +142,22 @@ export function reportText({ target, run, counts, items, chain, written }: Repor
   lines.push("");
   for (const { item, title, status, parts, checks } of items) {
     const share = status === "not_checked" && parts.passed > 0 ? `: ${parts.passed} of ${parts.passed + parts.not_checked} parts passed` : "";
-    lines.push(`${WORD[status].padEnd(11)}  ${String(item).padStart(2)}  ${title}${share}`);
-    for (const { id, status, kind, reason } of checks) {
-      if (status === "failed" || status === "not_checked") lines.push(`${" ".repeat(17)}${id}: ${reason}${kind === undefined ? "" : ` (${KIND[kind]})`}`);
+    const unused = [...new Set(checks.flatMap((c) => (c.status === "not_applicable" ? [c.reason] : [])))];
+    lines.push(`${WORD[status].padEnd(11)}  ${String(item).padStart(2)}  ${title}${share}${unused.length === 0 ? "" : ` (${parts.not_applicable} not applicable: ${unused.join(", ")})`}`);
+    for (const { id, title, status, kind, reason } of checks) {
+      if (status === "failed") lines.push(`${" ".repeat(17)}${id}, ${title}: ${reason}`);
+      if (status === "not_checked") lines.push(`${" ".repeat(17)}${id}: ${reason} (${KIND[kind!]})`);
     }
   }
   lines.push("", "Not checked is not passed. This run says nothing about those rules.");
   return `${lines.join("\n")}\n`;
 }
 
+/** The checks that ended without an answer. */
+export const trouble = ({ items }: Report): string[] => items.flatMap(({ checks }) => checks.flatMap(({ id, kind }) => (kind === "not_reached" || kind === "runner_error" ? [id] : [])));
+
 /** 1 when an item failed, 0 when the run was made to its end and has something to show, else 2. */
-export function exitCode({ run, counts, items }: Report): 0 | 1 | 2 {
-  if (counts.failed > 0) return 1;
-  const trouble = items.some((i) => i.checks.some((c) => c.kind === "not_reached" || c.kind === "runner_error"));
-  return run.ended !== null || trouble || counts.passed === 0 ? 2 : 0;
+export function exitCode(report: Report): 0 | 1 | 2 {
+  if (report.counts.failed > 0) return 1;
+  return report.run.ended !== null || trouble(report).length > 0 || report.counts.passed === 0 ? 2 : 0;
 }

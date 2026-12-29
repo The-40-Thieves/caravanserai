@@ -58,7 +58,7 @@ how to set one up.`,
   `Exit codes:\n${columns([
     ["0", "Nothing failed, and at least one item passed"],
     ["1", "At least one item failed"],
-    ["2", "The arguments are wrong, or the run could not be made to its end"],
+    ["2", "The arguments are wrong, the run could not be made to its end, a check did not get its answer, or no item passed"],
   ])}`,
 ].join("\n\n");
 
@@ -140,7 +140,7 @@ export function readArgs(argv: string[]): Args | "help" {
     if (token.kind !== "option") continue;
     const { name, rawName, value, inlineValue } = token;
     const option = name === "help" ? { help: "" } : Object.hasOwn(OPTIONS, name) ? OPTIONS[name]! : undefined;
-    if (option === undefined) throw usage(`unknown option ${rawName}${/token/i.test(name) ? ": tokens come from files or the environment" : ""}`);
+    if (option === undefined) throw usage(`unknown option${/^--?[a-z][a-z-]{0,30}$/.test(rawName) ? ` ${rawName}` : ""}${/token/i.test(name) ? ": tokens come from files or the environment" : ""}`);
     if (option.value === undefined && value !== undefined) throw usage(`${rawName} takes no value`);
     if (option.value !== undefined && (!value || (!inlineValue && value.startsWith("-")))) throw usage(`${rawName} needs a value`);
     if (name === "help") {

@@ -20,8 +20,8 @@ function files(tokens: Record<string, string>): string {
   return dir;
 }
 
-const FOUR = { lead: "tok-l", worker: "tok-w", reviewer: "tok-r", outsider: "tok-o" };
-const ENV = { CARAVANSERAI_LEAD_TOKEN: "env-l", CARAVANSERAI_WORKER_TOKEN: "env-w", CARAVANSERAI_REVIEWER_TOKEN: "env-r", CARAVANSERAI_OUTSIDER_TOKEN: "env-o" };
+const FOUR = { lead: "token-llll", worker: "token-wwww", reviewer: "token-rrrr", outsider: "token-oooo" };
+const ENV = { CARAVANSERAI_LEAD_TOKEN: "token-env-l", CARAVANSERAI_WORKER_TOKEN: "token-env-w", CARAVANSERAI_REVIEWER_TOKEN: "token-env-r", CARAVANSERAI_OUTSIDER_TOKEN: "token-env-o" };
 
 function refusal(dir: string | undefined, env: Record<string, string | undefined> = {}): string {
   try {
@@ -34,10 +34,10 @@ function refusal(dir: string | undefined, env: Record<string, string | undefined
 }
 
 test("four tokens are read from files or the environment, and three more if they are there", () => {
-  expect(readTokens(files({ ...FOUR, lead: "  tok-l\r\n" }), {})).toEqual(FOUR);
-  expect(readTokens(files({ ...FOUR, restricted: "x", "bad-subject": "y", failing: "z" }), {})).toEqual({ ...FOUR, restricted: "x", badSubject: "y", failing: "z" });
-  expect(readTokens(undefined, ENV)).toEqual({ lead: "env-l", worker: "env-w", reviewer: "env-r", outsider: "env-o" });
-  expect(readTokens(undefined, { ...ENV, CARAVANSERAI_BAD_SUBJECT_TOKEN: "y" })).toMatchObject({ badSubject: "y" });
+  expect(readTokens(files({ ...FOUR, lead: "  token-llll\r\n" }), {})).toEqual(FOUR);
+  expect(readTokens(files({ ...FOUR, restricted: "token-xx", "bad-subject": "token-yy", failing: "token-zz" }), {})).toEqual({ ...FOUR, restricted: "token-xx", badSubject: "token-yy", failing: "token-zz" });
+  expect(readTokens(undefined, ENV)).toEqual({ lead: "token-env-l", worker: "token-env-w", reviewer: "token-env-r", outsider: "token-env-o" });
+  expect(readTokens(undefined, { ...ENV, CARAVANSERAI_BAD_SUBJECT_TOKEN: "token-yy" })).toMatchObject({ badSubject: "token-yy" });
 });
 
 test("with --tokens the environment is not read", () => {
@@ -47,7 +47,7 @@ test("with --tokens the environment is not read", () => {
 });
 
 test("a token that is missing, empty, two tokens or not a token is refused by its name, not its text", () => {
-  for (const [text, why] of [["", "is empty"], [" \n", "is empty"], ["S3CRET two", "more than one token"], ["S3CR\u0000ET", "more than one token"], ["S3CR\u00e9T", "characters that a token cannot have"]] as const) {
+  for (const [text, why] of [["", "is empty"], [" \n", "is empty"], ["S3CRET two", "more than one token"], ["S3CR\u0000E\u0000T", "UTF-16"], ["S3CR\u0007ETS", "more than one token"], ["S3CRETS", "fewer than 8 characters"], ["S3CR\u00e9T", "characters that a token cannot have"]] as const) {
     const said = refusal(files({ ...FOUR, worker: text }));
     expect(said).toContain("worker.token");
     expect(said).toContain(why);
@@ -59,13 +59,15 @@ test("a token that is missing, empty, two tokens or not a token is refused by it
   expect(refusal("S3CRET")).not.toContain("S3CRET");
   // One that need not be there must still be good when it is.
   expect(refusal(files({ ...FOUR, failing: "" }))).toContain("failing.token");
+  // CI sets a variable for a secret that is not there to nothing.
+  expect(readTokens(undefined, { ...ENV, CARAVANSERAI_FAILING_TOKEN: "" }).failing).toBeUndefined();
 });
 
 test("two roles with one token are refused", () => {
   const said = refusal(files({ ...FOUR, worker: FOUR.lead }));
   expect(said).toContain("lead.token and worker.token hold the same token");
   expect(said).not.toContain(FOUR.lead);
-  expect(refusal(undefined, { ...ENV, CARAVANSERAI_RESTRICTED_TOKEN: "env-l" })).toContain("CARAVANSERAI_LEAD_TOKEN and CARAVANSERAI_RESTRICTED_TOKEN hold the same token");
+  expect(refusal(undefined, { ...ENV, CARAVANSERAI_RESTRICTED_TOKEN: "token-env-l" })).toContain("CARAVANSERAI_LEAD_TOKEN and CARAVANSERAI_RESTRICTED_TOKEN hold the same token");
 });
 
 test.skipIf(process.platform === "win32")("a token file that others can read is refused", () => {
@@ -84,5 +86,12 @@ test("a token is taken out of a text in every form it is likely to have there", 
   expect(redact(encodeURIComponent(lead))).toBe("[token]");
   expect(redact(Buffer.from(lead).toString("base64"))).not.toContain(Buffer.from(lead).toString("base64").replace(/=+$/, ""));
   expect(redact(Buffer.from(lead).toString("base64url"))).toBe("[token]");
+  expect(redact(encodeURIComponent(lead).replace(/%../g, (byte) => byte.toLowerCase()))).toBe("[token]");
+  // In a longer text it can begin anywhere.
+  for (const before of ["", "u", "us", "usr", "user:"]) {
+    for (const after of ["", ":", ":x", ":xy"]) {
+      for (const form of ["base64", "base64url"] as const) expect([before, after, redact(Buffer.from(before + lead + after).toString(form))]).toEqual([before, after, expect.stringContaining("[token]")]);
+    }
+  }
   expect(redact("no token here")).toBe("no token here");
 });

@@ -10,7 +10,7 @@ import { CHECKS, type CheckId, GAPS, ITEMS, RECEIPTS, SECONDS } from "./items";
 import { Net, type NetLimits } from "./net";
 import { Failed, messageOf, NotApplicable, NotChecked, Stop } from "./outcome";
 import { cleaner, makeReport, type Part, type Report } from "./report";
-import type { Tokens } from "./secrets";
+import { redactor, type Tokens } from "./secrets";
 import { edgeDiff } from "./setup";
 
 export type { Report } from "./report";
@@ -43,6 +43,10 @@ export interface RunOptions {
 }
 
 const ROLES: readonly Role[] = ["lead", "worker", "reviewer", "outsider"];
+/** The most rows of a wrong policy that are printed. */
+const LINES = 50;
+/** How long the ends of the four sessions may take together. A server need not answer them. */
+const CLOSE_MS = 3_000;
 /** How long the guard watches a board that has open cards of another run. */
 const WATCH_MS = 2_000;
 /** The items whose checks look at all that the run has seen, so they come last. */
@@ -90,7 +94,7 @@ class Run {
     this.net = new Net(new Set(urls.map((url) => url.origin)), o.limits);
     const agent = (role: Role) => new Agent(role, this.net, o.url, o.tokens[role as "lead"], this.seen);
     this.agents = { lead: agent("lead"), worker: agent("worker"), reviewer: agent("reviewer"), outsider: agent("outsider") };
-    this.shared = { agents: this.agents, options: o, run: this.id, net: this.net, seen: this.seen, mid: () => `${this.id}.m${++this.#messages}` };
+    this.shared = { agents: this.agents, options: o, run: this.id, net: this.net, seen: this.seen, mid: () => `${this.id}.m${++this.#messages}`, redact: redactor(o.tokens) };
   }
 
   get all(): Agent[] {
@@ -137,6 +141,7 @@ class Run {
       const line = (word: string) => (e: { action: string; resource: string }) => `${word}: ${agent.id} ${e.action} ${e.resource}`;
       return [...missing.map(line("missing")), ...extra.map(line("extra"))];
     });
+    if (lines.length > LINES) lines.splice(LINES, Infinity, `and ${lines.length - LINES} more`);
     if (lines.length > 0 && !policyIsSet) throw new Stop("whoami does not list the edges that the test board needs (see README.md). If the policy is right all the same, give --policy-is-set", lines);
 
     let foreign = 0;
@@ -245,13 +250,13 @@ class Run {
 
   /** Run one check, and cancel the cards it leaves open: a lease that passed later would write a receipt into another check. */
   async #check(id: CheckId): Promise<void> {
-    const { item, spec, run } = CHECKS[id];
+    const { item, title, spec, run } = CHECKS[id];
     const pace = { left: this.net.limits.limitMs };
     for (const agent of this.all) agent.pace = pace;
     const c = new Ctx(id, this.shared);
     const start = performance.now();
     let stop: Stop | undefined;
-    const part = await (async (): Promise<Omit<Part, "id" | "item">> => {
+    const part = await (async (): Promise<Omit<Part, "id" | "item" | "title">> => {
       try {
         await together(this.all.map((agent) => c.drain(agent)));
         await run(c);
@@ -260,13 +265,13 @@ class Run {
         if (e instanceof Stop) stop = e;
         // The writes of another run are not the server's fault.
         if (e instanceof Failed && (await this.#hasCompany().catch(() => false))) e = stop = new Stop(COMPANY);
-        if (e instanceof Failed) return { status: "failed", reason: `${e.message} (section ${spec})` };
+        if (e instanceof Failed) return { status: "failed", reason: c.short(e.message), spec };
         if (e instanceof NotApplicable) return { status: "not_applicable", reason: e.message };
-        if (e instanceof NotChecked) return { status: "not_checked", kind: e.kind, reason: e.message };
+        if (e instanceof NotChecked) return { status: "not_checked", kind: e.kind, reason: c.short(e.message) };
         return { status: "not_checked", kind: "runner_error", reason: messageOf(e) };
       }
     })();
-    this.parts.set(id, { id, item, ms: Math.round(performance.now() - start), ...part });
+    this.parts.set(id, { id, item, title, ms: Math.round(performance.now() - start), ...part });
     if (stop) throw stop;
     const own = c.card("");
     if (![...this.seen.open].some((card) => card.startsWith(own))) return;
@@ -323,7 +328,11 @@ export async function runLive(o: RunOptions): Promise<Report> {
   const run = new Run({ ...o, say });
   const { net } = run;
 
-  const interrupt = () => net.stop("the run was interrupted");
+  let cleaning = false;
+  // The cleanup has a limit of its own.
+  const interrupt = () => {
+    if (!cleaning) net.stop("the run was interrupted");
+  };
   if (o.signal?.aborted) interrupt();
   o.signal?.addEventListener("abort", interrupt);
   const timer = setTimeout(() => net.stop(`the run took longer than ${net.limits.runMs / 60_000} minutes`), net.limits.runMs);
@@ -343,15 +352,19 @@ export async function runLive(o: RunOptions): Promise<Report> {
     if (e instanceof Stop) for (const line of e.lines) say?.(line);
   }
   clearTimeout(timer);
-  o.signal?.removeEventListener("abort", interrupt);
+  cleaning = true;
   if (wrote) left = await run.cleanUp();
+  cleaning = false;
 
-  for (const [id, { item }] of Object.entries(CHECKS)) {
-    if (!run.parts.has(id)) run.parts.set(id, { id, item, status: "not_checked", kind: "not_reached", reason: o.only && !o.only.includes(id as CheckId) ? "not selected" : (ended ?? "the run did not come to it") });
+  for (const [id, { item, title }] of Object.entries(CHECKS)) {
+    if (!run.parts.has(id)) run.parts.set(id, { id, item, title, status: "not_checked", kind: "not_reached", reason: o.only && !o.only.includes(id as CheckId) ? "not selected" : (ended ?? "the run did not come to it") });
   }
-  const gaps = GAPS.map(({ id, item, kind, reason }): Part => ({ id, item, status: "not_checked", kind, reason: typeof reason === "string" ? reason : reason(run.seen) }));
+  const gaps = GAPS.map(({ id, item, title, kind, reason }): Part => ({ id, item, title, status: "not_checked", kind, reason: typeof reason === "string" ? reason : reason(run.seen) }));
   const chain = await run.chain();
-  for (const agent of run.all) await agent.close();
+  const closing = setTimeout(() => net.close(), CLOSE_MS);
+  await Promise.all(run.all.map((agent) => agent.close()));
+  clearTimeout(closing);
+  o.signal?.removeEventListener("abort", interrupt);
   net.close();
   return makeReport(
     {

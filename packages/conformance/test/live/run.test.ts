@@ -8,6 +8,7 @@ import { Net } from "../../src/live/net";
 import { Failed, NotChecked } from "../../src/live/outcome";
 import { exitCode } from "../../src/live/report";
 import { type RunOptions, runLive } from "../../src/live/run";
+import { redactor } from "../../src/live/secrets";
 import { accepts, edits, refuses } from "./faults";
 import { built, type Fault, IDS, type LiveHome, liveHome, TOKENS } from "./home";
 
@@ -39,7 +40,7 @@ async function context(fault?: Partial<Fault>) {
   const net = new Net([home.url.origin]);
   nets.push(net);
   let n = 0;
-  return { home, c: new Ctx("9.x", { agents, options: home.options(), run: "cvlive.testtestte", net, seen, mid: () => `cvlive.testtestte.m${++n}` }) };
+  return { home, c: new Ctx("9.x", { agents, options: home.options(), run: "cvlive.testtestte", net, seen, mid: () => `cvlive.testtestte.m${++n}`, redact: redactor(TOKENS) }) };
 }
 const error = (p: Promise<unknown>): Promise<Error> => p.then(() => Promise.reject(new Error("it ended well")), (e) => e);
 
@@ -73,7 +74,7 @@ describe.skipIf(!built)("a live run", () => {
           ? { error: false, out: { id: args.card_id, state: "submitted", generation: 1, lease_epoch: 0, owner: IDS.outsider, title: "x", prerequisites: [] } }
           : real,
     });
-    expect(reason(await run(card))).toMatch(/^card cvlive\.\S+\.2\.no-edge\.x after refused writes: wanted "unknown_card", got \{"id"/);
+    expect(reason(await run(card))).toMatch(/^card x after refused writes: wanted "unknown_card", got \{"id"/);
   });
 
   test("a refusal by the host's own limits is not a failure", async () => {
@@ -244,7 +245,20 @@ describe.skipIf(!built)("the context of a check", () => {
     expect(() => c.equal([1, 2], [2, 1], "x")).toThrow(new Failed("x: wanted [2,1], got [1,2]"));
     // Of two objects it names what differs.
     expect(() => c.equal({ a: 1, b: { d: 2, c: 1 } }, { b: { c: 1 }, a: 1 }, "x")).toThrow(new Failed("x, member b, member d: wanted nothing, got 2"));
+    // A long list too, and it says no more than it must of the IDs.
+    const long = Array.from({ length: 40 }, (_, i) => c.card(`card-${i}`));
+    expect(() => c.equal(long.map((id, i) => (i === 20 ? "x" : id)), long, "the list")).toThrow(new Failed('the list, entry 21 (40 wanted, 40 there): wanted "card-20", got "x"'));
+    expect(() => c.equal(long.slice(0, 30), long, "the list")).toThrow(new Failed('the list, entry 31 (40 wanted, 30 there): wanted "card-30", got nothing'));
+    expect(() => c.equal([...long, "more"], long, "the list")).toThrow(new Failed('the list, entry 41 (40 wanted, 41 there): wanted nothing, got "more"'));
     expect(() => c.equal("\ud800", "\ud800", "x")).toThrow(Failed);
+  });
+
+  test("a value that is cut short has no part of a token", async () => {
+    const { c } = await context();
+    for (const at of [80, 90, 99]) {
+      const e = await error(Promise.resolve().then(() => c.equal(`${"x".repeat(at)}${TOKENS.lead}`, "y", "the text")));
+      expect(e.message).not.toContain(TOKENS.lead.slice(0, 3));
+    }
   });
 
   test("the same call twice gives one receipt", async () => {

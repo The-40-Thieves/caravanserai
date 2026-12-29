@@ -94,10 +94,9 @@ export const WRITES = ["claim", "heartbeat", "transition", "link"];
  */
 const HOST = ["rate_limited", "approval_denied", "approval_pending", "home_unreachable"];
 
-const cut = (value: unknown): string => {
-  const text = value === undefined ? "nothing" : JSON.stringify(value);
-  return text.length > 100 ? `${text.slice(0, 97)}...` : text;
-};
+/** The most characters of one value in a message. */
+const MOST = 100;
+const textOf = (value: unknown): string => (value === undefined ? "nothing" : JSON.stringify(value));
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
@@ -122,6 +121,8 @@ export interface Shared {
   seen: Seen;
   /** A message ID that nobody has used. */
   mid(): string;
+  /** Puts `[token]` in place of every token in a text. */
+  redact(text: string): string;
 }
 
 export class Ctx {
@@ -234,14 +235,27 @@ export class Ctx {
     return call.out;
   }
 
+  /** `text` without a token, and with the names of this check's cards in place of their IDs. */
+  short(text: string): string {
+    return this.#shared.redact(text).replaceAll(this.card(""), "");
+  }
+
   equal(got: unknown, want: unknown, what: string): void {
     if (same(got, want)) return;
+    // Before the cut, which could leave a part of a token.
+    const texts = [want, got].map((value) => this.short(textOf(value)));
     // Of two objects the first member that differs: cut short, they can look the same.
     if (isObject(got) && isObject(want)) {
       const member = Object.keys({ ...want, ...got }).find((m) => !same(got[m], want[m]));
       if (member !== undefined) this.equal(got[member], want[member], `${what}, member ${member}`);
     }
-    throw new Failed(`${what}: wanted ${cut(want)}, got ${cut(got)}`);
+    // And of two long lists the first entry.
+    if (Array.isArray(got) && Array.isArray(want) && texts.some((text) => text.length > MOST)) {
+      const at = [...want, undefined].findIndex((entry, i) => !same(got[i], entry));
+      this.equal(got[at], want[at], `${what}, entry ${at + 1} (${want.length} wanted, ${got.length} there)`);
+    }
+    const [wanted, is] = texts.map((text) => (text.length > MOST ? `${text.slice(0, MOST - 3)}...` : text));
+    throw new Failed(`${what}: wanted ${wanted}, got ${is}`);
   }
 
   /** Throw unless `good`. `message` says what the server did. */

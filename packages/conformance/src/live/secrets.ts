@@ -19,6 +19,9 @@ export interface Tokens {
   failing?: string;
 }
 
+/** The fewest characters of a token. A shorter one could not be told from other text in a report, and would be easy to guess. */
+const SHORTEST = 8;
+
 /** A token that cannot be used. The message names where it should come from. */
 export class TokenError extends Error {}
 
@@ -36,8 +39,10 @@ const NAMES: readonly { role: keyof Tokens; env: string; file: string; optional?
 function checked(raw: string, source: string): string {
   const token = raw.trim();
   if (token === "") throw new TokenError(`${source} is empty`);
+  if (raw.includes("\0")) throw new TokenError(`${source} is not plain text. Is it UTF-16? Save it as UTF-8`);
   if (/[\s\p{Cc}]/u.test(token)) throw new TokenError(`${source} holds more than one token`);
   if (!/^[!-~]+$/.test(token)) throw new TokenError(`${source} holds characters that a token cannot have`);
+  if (token.length < SHORTEST) throw new TokenError(`${source} holds fewer than ${SHORTEST} characters, which is no good token`);
   return token;
 }
 
@@ -72,7 +77,9 @@ export function readTokens(dir: string | undefined, env: Record<string, string |
   const seen = new Map<string, string>();
   for (const { role, env: variable, file, optional } of NAMES) {
     const source = dir === undefined ? variable : file;
-    const raw = dir === undefined ? env[variable] : fromFile(dir, file);
+    const value = dir === undefined ? env[variable] : fromFile(dir, file);
+    // CI sets a variable for a secret that is not there to nothing.
+    const raw = dir === undefined && optional && value === "" ? undefined : value;
     if (raw === undefined) {
       if (optional) continue;
       throw new TokenError(dir === undefined ? `${variable} is not set. Give the tokens there, or name a directory with --tokens` : `${file} is not in the directory that --tokens names`);
@@ -90,8 +97,14 @@ export function readTokens(dir: string | undefined, env: Record<string, string |
 export function redactor(tokens: Tokens): (text: string) => string {
   const forms = new Set<string>();
   for (const token of Object.values(tokens) as string[]) {
-    const base64 = Buffer.from(token).toString("base64").replace(/=+$/, "");
-    for (const form of [token, JSON.stringify(token).slice(1, -1), encodeURIComponent(token), base64, base64.replaceAll("+", "-").replaceAll("/", "_")]) forms.add(form);
+    const percent = encodeURIComponent(token);
+    for (const form of [token, JSON.stringify(token).slice(1, -1), percent, percent.replace(/%../g, (byte) => byte.toLowerCase())]) forms.add(form);
+    // Inside a longer text that is encoded it can begin at any of three places, and the characters at its two ends depend on what is beside it.
+    for (const before of [0, 1, 2]) {
+      const whole = Buffer.from("\0".repeat(before) + token).toString("base64").replace(/=+$/, "").slice(before && before + 1);
+      const inner = (before + token.length) % 3 === 0 ? whole : whole.slice(0, -1);
+      for (const form of before === 0 ? [whole, inner] : [inner]) forms.add(form).add(form.replaceAll("+", "-").replaceAll("/", "_"));
+    }
   }
   // The longest first: a token can be the beginning of another.
   const sorted = [...forms].sort((a, b) => b.length - a.length);

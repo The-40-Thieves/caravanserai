@@ -4,7 +4,7 @@
 import { HELP, PROGRAM, readArgs, UsageError } from "./args";
 import type { CheckId } from "./items";
 import { messageOf } from "./outcome";
-import { cleaner, exitCode, reportText } from "./report";
+import { cleaner, exitCode, reportText, trouble } from "./report";
 import { runLive } from "./run";
 import { readTokens, TokenError } from "./secrets";
 
@@ -36,7 +36,12 @@ export async function main(argv: string[], env: Record<string, string | undefine
     if (json) io.out(`${JSON.stringify(report, null, 2)}\n`);
     else if (begun) io.out(reportText(report));
     if (report.run.ended !== null) say(`${PROGRAM}: stopped: ${report.run.ended}`);
-    return exitCode(report);
+    const code = exitCode(report);
+    if (code === 2 && report.run.ended === null) {
+      const ids = trouble(report);
+      say(`${PROGRAM}: exit code 2: ${ids.length === 0 ? "no item passed" : `${ids.length} checks did not get their answer: ${ids.slice(0, 10).join(", ")}${ids.length > 10 ? " and more" : ""}`}`);
+    }
+    return code;
   } catch (e) {
     const known = e instanceof UsageError || e instanceof TokenError;
     say(`${PROGRAM}: ${known ? "" : "a fault in this command: "}${tidy(messageOf(e))}`);

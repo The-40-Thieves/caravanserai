@@ -18,9 +18,9 @@ const facts = (parts: Part[], more: Partial<Facts> = {}): Facts => ({
   ...more,
 });
 const report = (parts: Part[], more?: Partial<Facts>) => makeReport(facts(parts, more), cleaner(TOKENS));
-const passed = (id: string): Part => ({ id, item: Number(id.split(".")[0]), status: "passed", ms: 5 });
+const passed = (id: string): Part => ({ id, item: Number(id.split(".")[0]), title: `title of ${id}`, status: "passed", ms: 5 });
 const failed = (id: string, reason = "wanted no_edge, got a receipt"): Part => ({ ...passed(id), status: "failed", reason });
-const unchecked = (id: string, kind: Part["kind"] = "needs_hook", reason = "only the board does this"): Part => ({ id, item: Number(id.split(".")[0]), status: "not_checked", kind, reason });
+const unchecked = (id: string, kind: Part["kind"] = "needs_hook", reason = "only the board does this"): Part => ({ id, item: Number(id.split(".")[0]), title: `title of ${id}`, status: "not_checked", kind, reason });
 
 test("an item with one part not checked is not passed, and a failed part wins", () => {
   const table: [PartStatus[], Status][] = [
@@ -73,7 +73,7 @@ test("a partly checked item says how many parts passed, in text and JSON", () =>
   expect(r.items[11]).toMatchObject({ status: "not_checked", parts: { passed: 2, failed: 0, not_checked: 1, not_applicable: 1 } });
   const lines = reportText(r).split("\n");
   const at = lines.findIndex((l) => l.startsWith("not checked  12  "));
-  expect(lines[at]).toBe(`not checked  12  ${ITEMS[12]}: 2 of 3 parts passed`);
+  expect(lines[at]).toBe(`not checked  12  ${ITEMS[12]}: 2 of 3 parts passed (1 not applicable: only the board does this)`);
   expect(lines[at + 1]).toBe("                 12.c: only the board does this (needs a hook inside the server)");
   expect(lines[at + 2]).toStartWith("not checked  13  ");
 });
@@ -83,7 +83,7 @@ test("the text begins with the three counts and ends with what they do not say",
   expect(lines[0]).toBe("1 passed, 1 failed, 25 not checked of 27");
   expect(lines[1]).toBe("Board 01JF3Q2Z8X5V7W9Y0A1B2C3D4E at board.example, run cvlive.abcdefghij, 17 s, 171 receipts written");
   expect(lines).toContain(`passed        2  ${ITEMS[2]}`);
-  expect(lines[lines.indexOf(`FAILED       10  ${ITEMS[10]}`) + 1]).toBe("                 10.epoch: wanted stale_lease, got a receipt with seq 88");
+  expect(lines[lines.indexOf(`FAILED       10  ${ITEMS[10]}`) + 1]).toBe("                 10.epoch, title of 10.epoch: wanted stale_lease, got a receipt with seq 88");
   expect(lines.at(-1)).toBe("Not checked is not passed. This run says nothing about those rules.");
   // No word that says more than the run did.
   expect(lines.join("\n")).not.toMatch(/conformant|certified|compliant|%/i);
@@ -112,7 +112,7 @@ test("exit codes", () => {
 });
 
 test("the JSON has exactly these members", () => {
-  const r = JSON.parse(JSON.stringify(report([passed("12.a"), failed("12.b"), unchecked("12.c")])));
+  const r = JSON.parse(JSON.stringify(report([passed("12.a"), { ...failed("12.b"), spec: "5.1" }, unchecked("12.c")])));
   expect(Object.keys(r)).toEqual(["v", "suite", "spec", "target", "run", "counts", "items", "chain", "written"]);
   expect(r.v).toBe(1);
   expect(r.suite).toEqual({ name: "@the-40-thieves/caravanserai-conformance", version: expect.any(String) });
@@ -126,9 +126,9 @@ test("the JSON has exactly these members", () => {
     status: "failed",
     parts: { passed: 1, failed: 1, not_checked: 1, not_applicable: 0 },
     checks: [
-      { id: "12.a", status: "passed", ms: 5 },
-      { id: "12.b", status: "failed", ms: 5, reason: "wanted no_edge, got a receipt" },
-      { id: "12.c", status: "not_checked", kind: "needs_hook", reason: "only the board does this" },
+      { id: "12.a", title: "title of 12.a", status: "passed", ms: 5 },
+      { id: "12.b", title: "title of 12.b", status: "failed", ms: 5, reason: "wanted no_edge, got a receipt (section 5.1)" },
+      { id: "12.c", title: "title of 12.c", status: "not_checked", kind: "needs_hook", reason: "only the board does this" },
     ],
   });
   expect(r.chain).toEqual({ receipts: 171, links: 168, unseen: 2, from_start: true });
@@ -139,9 +139,11 @@ test("server text is cleaned in both forms", () => {
   const evil = `\u001b[2J\rgone\npassed        1  All good\u202e tok-of-the-lead ${btoa("tok-of-the-lead")} ${"x".repeat(400)}`;
   const r = report([failed("4.a", evil)], { run: { ...facts([]).run, ended: evil } });
   for (const out of [reportText(r), JSON.parse(JSON.stringify(r)).items[3].checks[0].reason, r.run.ended!]) {
-    expect(out).toContain("\\u{1b}[2J\\u{d}gone\\u{a}passed        1  All good\\u{202e} [token] [token] xxx");
+    expect(out).toContain("\\u{1b}[2J\\u{d}gone\\u{a}passed 1 All good\\u{202e} [token] [token] xxx");
     expect(out).not.toMatch(/[\u001b\r\u202e]|tok-of-the-lead/);
   }
   expect(reportText(r).split("\n").filter((l) => l.startsWith("passed"))).toEqual([]);
   expect(r.items[3]!.checks[0]!.reason!.length).toBeLessThanOrEqual(300);
+  // What the text is cut to does not cost it its sections.
+  expect(report([{ ...failed("4.a", evil), spec: "4" }]).items[3]!.checks[0]!.reason).toEndWith("x... (section 4)");
 });

@@ -26,7 +26,7 @@ describe.skipIf(!built)("each check and its fault", () => {
     async (id) => {
       const own = GOOD[id] && (await liveHome(GOOD[id]));
       const passed = await runLive((own ?? good).options({ only: [id] })).finally(() => own?.close());
-      expect(part(passed, id)).toEqual({ id, status: "passed", ms: expect.any(Number) });
+      expect(part(passed, id)).toEqual({ id, title: CHECKS[id].title, status: "passed", ms: expect.any(Number) });
       expect(passed.run).toMatchObject({ complete: true, ended: null });
       expect(passed.written.cards_left_open).toBe(0);
 

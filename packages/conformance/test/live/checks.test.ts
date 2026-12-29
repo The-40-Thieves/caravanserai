@@ -335,7 +335,7 @@ describe.skipIf(!built)("items 9 to 13", () => {
         return { error: false, out };
       },
     });
-    expect(await check(home, "12.terminal")).toMatchObject({ status: "failed", reason: expect.stringMatching(/^card\.expire for \S+\.12\.terminal\.completed, which is over/) });
+    expect(await check(home, "12.terminal")).toMatchObject({ status: "failed", reason: expect.stringMatching(/^card\.expire for completed, which is over/) });
   });
 });
 
@@ -434,7 +434,7 @@ describe.skipIf(!built)("items 17 and 21", () => {
         const seen = new Seen();
         seen.rows.push({ receipt: { seq: 1, message_id: "cvlive.testtestte.m1" } });
         const options = { board, key, home, homeUrl: new URL(`/${since}`, server.url) } as RunOptions;
-        return CHECKS["21.record"].run(new Ctx("21.record", { agents: {} as Shared["agents"], options, run, net, seen, mid: () => "" }));
+        return CHECKS["21.record"].run(new Ctx("21.record", { agents: {} as Shared["agents"], options, run, net, seen, mid: () => "", redact: (text) => text }));
       };
       await record(1, "cvlive.testtestte");
       await expect(record(2, "cvlive.testtestte")).rejects.toThrow("since in the record of the home that wrote the first receipt of the board: wanted 1, got 2");

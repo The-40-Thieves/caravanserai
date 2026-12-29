@@ -36,7 +36,7 @@ export const ITEMS: Readonly<Record<number, string>> = {
   24: "Every refusal says whether to repeat the call",
   25: "whoami shows the caller's own edges",
   26: "list_cards shows the cards that get_card shows",
-  27: "An inbox call can wait for a delivery",
+  27: "A wait for a delivery follows its rules, or is refused",
 };
 
 /** How many receipts all checks write together, about. */

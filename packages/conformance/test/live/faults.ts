@@ -225,7 +225,7 @@ export const FAULTS: Record<CheckId, Fault> = {
   },
 
   "9.cycle": {
-    says: /link by the lead: cycle whose details\.path lacks \S+\.q /,
+    says: /link by the lead: cycle whose details\.path lacks q /,
     ...misnames((_, { out }) => out.error === "cycle", (out) => (out.details.path = out.details.path.filter((id: string) => !id.endsWith(".q")))),
   },
   "9.undeclared": {
@@ -263,7 +263,7 @@ export const FAULTS: Record<CheckId, Fault> = {
     }),
   },
   "11.block": {
-    says: /card\.cascade for \S+\.11\.block\.d, which waits with on_failure block/,
+    says: /card\.cascade for d, which waits with on_failure block/,
     async answer(real, { by, tool }) {
       if (by !== "lead" || tool !== "inbox" || real.error) return real;
       const failed = real.out.items.find(({ envelope }: { envelope: Answer["out"] }) => envelope.kind === "card.transition" && envelope.card.id.endsWith(".11.block.p"));
@@ -280,7 +280,7 @@ export const FAULTS: Record<CheckId, Fault> = {
     }),
   },
   "11.cascade-bytes": {
-    says: /the card\.cascade of c1, member payload, member cause: wanted "\S+\.b1", got "\S+\.root"/,
+    says: /the card\.cascade of c1, member payload, member cause: wanted "b1", got "root"/,
     ...edits(({ by, tool }) => by === "lead" && tool === "inbox", ({ items }) => {
       // The first card that failed, in place of the one that this card waits on.
       for (const { envelope } of items) if (envelope.kind === "card.cascade") envelope.payload.cause = envelope.payload.cause.replace(/b1$/, "root");
@@ -406,7 +406,7 @@ export const FAULTS: Record<CheckId, Fault> = {
   "27.arrives": { says: /an inbox call that waited was held for \d+ ms after the delivery was there, and one without a wait took \d+ ms/, ...late },
   "27.not-held": { says: /inbox by the worker \(\{"wait_ms":20000\}\): the answer took \d+ ms, and \d+ ms without a wait, with a delivery there from the start/, ...late },
   "27.same-page": {
-    says: /the page with \{"seen":1\}, beside one without, member items: wanted .*, got \[\]/,
+    says: /the page with \{"seen":1\}, beside one without, member items, entry 1 \(1 wanted, 0 there\): wanted .*, got nothing/,
     ...edits(({ tool, args }) => tool === "inbox" && args.seen !== undefined, ({ items }) => items.shift()),
   },
   "27.range": {

@@ -4,6 +4,7 @@
 
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HELP } from "../../src/live/args";
@@ -69,9 +70,10 @@ describe.skipIf(!built)("the command against a home", () => {
 
   test("the JSON report, also when a guard stops the run", async () => {
     const good = await start();
-    const { code, out } = await command([...argsFor(good), "--json"]);
+    const { code, out, err } = await command([...argsFor(good), "--json"]);
     // Not every check was made.
     expect(code).toBe(2);
+    expect(err).toMatch(/\ncaravanserai-conformance: exit code 2: \d+ checks did not get their answer: 1\.forged-sender, .* and more\n$/);
     expect(JSON.parse(out)).toMatchObject({ v: 1, target: { url: good.url.href, board: good.board }, run: { complete: true, ended: null } });
 
     const home = await start({ edges: (rows) => rows.slice(1) });
@@ -128,6 +130,13 @@ describe.skipIf(!built)("the command against a home", () => {
     }
   });
 
+  test("a very long list of wrong rows is cut", async () => {
+    const home = await start(edits(({ tool, by }) => tool === "whoami" && by === "lead", (out) => out.edges.push(...Array.from({ length: 80 }, (_, i) => ({ action: `x${i}`, resource: "y" })))));
+    const { err } = await command(argsFor(home));
+    expect(err.match(/^extra: /gm)).toHaveLength(50);
+    expect(err).toContain("\nand 30 more\n");
+  });
+
   test("an address in an answer gets no request", async () => {
     let asked = 0;
     const trap = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => (asked++, new Response("{}")) });
@@ -161,6 +170,30 @@ describe.skipIf(!built)("the command against a home", () => {
     const never = await command(argsFor(home));
     expect(never).toMatchObject({ code: 2, out: "" });
     expect(never.err).toMatch(/stopped: the server (cannot|could not) be reached/);
+  });
+
+  test("the program cancels its cards when nobody reads its output any more", async () => {
+    let gone = false;
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const home = await start({
+      async answer(real, { by, tool }) {
+        // It has written its first lines by now, and says more with each item.
+        if (by === "lead" && tool === "send" && !gone) {
+          gone = true;
+          child.stderr!.destroy();
+          await Bun.sleep(100);
+          resolve();
+        }
+        return real;
+      },
+    });
+    const child = spawn(process.execPath, [join(import.meta.dir, "../../src/main.ts"), ...argsFor(home), "--json"], { stdio: ["ignore", "ignore", "pipe"], env: { ...process.env, ...ENV } });
+    const code = new Promise((resolve) => child.on("exit", resolve));
+    await promise;
+    expect(await code).toBe(2);
+    const { cards } = (await (await home.as("lead")).call("list_cards", { board: home.board })).out;
+    expect(cards.length).toBeLessThan(20);
+    expect(cards.every(({ state }: { state: string }) => ["rejected", "canceled"].includes(state))).toBe(true);
   });
 
   test("the program itself, with token files", async () => {

@@ -12,6 +12,15 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
   });
 }
 
+// The reader of a pipe may go. The run cancels its cards then, as nobody sees its report.
+let isRead = true;
+for (const stream of [process.stdout, process.stderr]) {
+  stream.on("error", () => {
+    isRead = false;
+    interrupted.abort();
+  });
+}
+
 const code = await main(process.argv.slice(2), process.env, {
   out: (text) => void process.stdout.write(text),
   err: (text) => void process.stderr.write(text),
@@ -21,4 +30,4 @@ const code = await main(process.argv.slice(2), process.env, {
 // Once all is written. A server may never answer the close of a wake stream,
 // and Node would wait for that without end.
 await Promise.all([process.stdout, process.stderr].map((stream) => new Promise((resolve) => stream.write("", resolve))));
-process.exit(code);
+process.exit(isRead ? code : 2);

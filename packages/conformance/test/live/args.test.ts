@@ -66,6 +66,8 @@ test("every option is refused when given twice, empty or unknown, and no message
   }
   const wrong = [
     [...good, "--no-such=S3CRET"],
+    [...good, "--S3CRET"],
+    [...good, "-S3CRET"],
     [...good, "S3CRET"],
     [...good, "--tokens", "S3CRET", "--tokens", "S3CRET"],
     ...["--url", "--test-board", "--ticket"].map((option) => put(good, option, "S3CRET")),
