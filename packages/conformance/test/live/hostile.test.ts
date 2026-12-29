@@ -146,14 +146,24 @@ test("a limit is waited out with the same bytes, but not for ever", async () => 
   const calls = got.filter((g) => g.rpc.method === "tools/call").map((g) => JSON.stringify(g.rpc.params));
   expect(calls).toHaveLength(3);
   expect(new Set(calls).size).toBe(1);
-  // The refusals are kept: their details are checked too.
-  expect(seen.refusals.map((r) => r.out.error)).toEqual(["rate_limited", "rate_limited"]);
+  // The refusals are kept: how each says to repeat it is checked too.
+  expect(seen.refusals).toEqual([1, 2].map(() => ({ tool: "whoami", error: "rate_limited", retry: "same", wanted: "same" })));
   left = Infinity;
   for (after of [3_600_000, -5, "soon"]) {
     agent.pace.left = 500;
     const e = await error(agent.call("whoami", { board: BOARD }));
     expect(e).toMatchObject({ kind: "not_reached", message: "the server kept answering rate_limited" });
   }
+});
+
+test("of a long refusal only what the checks need is kept", async () => {
+  const text = "x".repeat(100_000);
+  let retry = "no";
+  const { url } = await mcp(() => ({ isError: true, structuredContent: { error: "unknown_card", message: text, details: { retry, text } } }));
+  const { agent, seen } = await connect(url);
+  for (retry of ["no", text]) await agent.call("whoami", { board: BOARD });
+  expect(JSON.stringify(seen).length).toBeLessThan(1_000);
+  expect(seen.refusals.map((r) => r.retry)).toEqual(["no", "a text of 100000 characters"]);
 });
 
 test("a limit that waiting does not lift is an answer, and so is one that the check asks for", async () => {

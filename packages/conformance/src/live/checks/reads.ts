@@ -1,7 +1,7 @@
 // Items 23 to 26 of section 16: what each agent may read, and what a refusal
 // says about the next step.
 
-import { type Agent, type Out, retryClass } from "../agent";
+import type { Agent, Out } from "../agent";
 import { type CheckDef, type Ctx, MOST_PAGES, together } from "../context";
 import { Failed, NotChecked } from "../outcome";
 import { compareEdges, edgeDiff, type OwnEdge } from "../setup";
@@ -176,11 +176,10 @@ export const reads = {
         if (!call && !statuses.includes(status)) throw otherStatus(status, `send by the lead (${note}): wanted ${code}, got HTTP ${status} without a tool result`);
       }
 
-      for (const { tool, out } of c.seen.refusals) {
-        const got = out.details?.retry;
+      for (const { tool, error, retry, wanted } of c.seen.refusals) {
         // A token that ran out while the call was held is good again in the next one.
-        if (tool === "inbox" && out.error === "unauthenticated" && got === "same") continue;
-        c.equal(got, retryClass(out), `${tool}: ${out.error} with details.retry`);
+        if (tool === "inbox" && error === "unauthenticated" && retry === "same") continue;
+        c.equal(retry, wanted, `${tool}: ${error} with details.retry`);
       }
     },
   },

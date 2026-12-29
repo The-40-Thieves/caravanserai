@@ -49,12 +49,15 @@ function envelopeOf(tool: string, args: Record<string, unknown>, sender: string)
   return { v: 1, board, sender, recipient: "@board", message_id, kind: `card.${tool}`, card: { id, generation, lease_epoch }, payload };
 }
 
-/** What the agents of a run have seen. */
+/** `text`, or only its length when no code and no `retry` of the spec is as long. */
+const brief = <T extends string | undefined>(text: T): T | string => (text === undefined || text.length <= 40 ? text : `a text of ${text.length} characters`);
+
+/** What the agents of a run have seen. A server can make its answers long, so only what the checks need is kept. */
 export class Seen {
   /** Every receipt, with the hash of its envelope. The envelopes themselves are not kept. */
   readonly rows: Row[] = [];
-  /** Every refusal by a tool. */
-  readonly refusals: { tool: string; out: Out }[] = [];
+  /** Every refusal by a tool: its code, its `retry`, and the one that the table has for it. */
+  readonly refusals: { tool: string; error: string; retry: string | undefined; wanted: string | undefined }[] = [];
   /** The highest `seq` of any receipt. */
   last = 0;
   /** The `seq` of the run's first write. From there on every receipt should be seen. */
@@ -71,7 +74,7 @@ export class Seen {
     if (made) this.open.add(card?.id);
     return async ({ error, out }) => {
       if (error) {
-        this.refusals.push({ tool, out });
+        this.refusals.push({ tool, error: brief(out.error as string), retry: brief(out.details?.retry as string | undefined), wanted: retryClass(out) });
         if (made) this.open.delete(card?.id);
         return;
       }

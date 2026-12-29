@@ -40,7 +40,7 @@ export const ITEMS: Readonly<Record<number, string>> = {
 };
 
 /** How many receipts all checks write together, about. */
-export const RECEIPTS = 340;
+export const RECEIPTS = 350;
 /** How long all checks take together, about, with a server on the same machine. Most of it is waiting for real leases. */
 export const SECONDS = 20;
 
@@ -59,7 +59,7 @@ const RARE = ["unauthenticated", "moved", "home_unreachable", "rate_limited", "a
 
 /** The codes of section 10 that no tool of the run has answered with. */
 function unmet(seen: Seen): string {
-  const met = new Set(seen.refusals.map(({ out }) => out.error));
+  const met = new Set(seen.refusals.map(({ error }) => error));
   const codes = Object.keys(retries.codes).filter((code) => !met.has(code));
   if (codes.length === 0) return "every code was met, but not with every value in its details";
   const why = codes.every((code) => RARE.includes(code)) ? ". They need more tokens, another policy, a limit, a board that has moved or a fault in the server" : "";

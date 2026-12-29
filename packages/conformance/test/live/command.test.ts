@@ -63,7 +63,7 @@ describe.skipIf(!built)("the command against a home", () => {
     const { code, out, err } = await command([...argsFor(good), "--json"]);
     // Not every check was made.
     expect(code).toBe(2);
-    expect(err).toStartWith(`This writes about 340 receipts to board ${good.board} at ${good.url.host}, for good: `);
+    expect(err).toStartWith(`This writes about 350 receipts to board ${good.board} at ${good.url.host}, for good: `);
     expect(err).toContain("\nItem 2: ");
     expect(err).toMatch(/\ncaravanserai-conformance: exit code 2: \d+ checks did not get their answer: 1\.forged-sender, .* and more\n$/);
     expect(JSON.parse(out)).toMatchObject({ v: 1, target: { url: good.url.href, board: good.board }, run: { complete: true, ended: null } });

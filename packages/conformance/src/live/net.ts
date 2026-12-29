@@ -11,7 +11,7 @@ export interface NetLimits {
   callMs: number;
   /** The most bytes read of an answer, after decompression. */
   bodyBytes: number;
-  /** The most bytes read of all answers together. What the run keeps of them has to fit in memory. */
+  /** The most bytes read of all answers together. What the run keeps of them has to fit in memory. A good run reads some 2 MiB. */
   runBytes: number;
   /** The longest wait before a call that a limit refused is repeated. */
   pauseMs: number;
@@ -27,7 +27,7 @@ export interface NetLimits {
   cleanupMs: number;
 }
 
-export const LIMITS: Readonly<NetLimits> = Object.freeze({ callMs: 30_000, bodyBytes: 4 * 1024 * 1024, runBytes: 256 * 1024 * 1024, pauseMs: 10_000, limitMs: 60_000, arriveMs: 30_000, wakeMs: 5_000, runMs: 600_000, cleanupMs: 20_000 });
+export const LIMITS: Readonly<NetLimits> = Object.freeze({ callMs: 30_000, bodyBytes: 4 * 1024 * 1024, runBytes: 64 * 1024 * 1024, pauseMs: 10_000, limitMs: 60_000, arriveMs: 30_000, wakeMs: 5_000, runMs: 600_000, cleanupMs: 20_000 });
 
 /** So many network errors in a row end the run. */
 const LOST = 3;
