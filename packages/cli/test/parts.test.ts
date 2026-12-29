@@ -1117,6 +1117,8 @@ describe.skipIf(!built)("a set-up", () => {
       const envelope = { v: 1, board, message_id: "m1", recipient: "bob", kind: "assign", payload: { task: "Count the pages." } };
       await call(alice, "send", { envelope });
       expect((await first).page.items).toHaveLength(1);
+      // Both requests are over, so neither connection keeps the longer limit.
+      expect([...new Map(limits.mock.calls).values()]).toEqual([10, 10]);
 
       const second = call(bob, "inbox", { board, wait_ms: 50_000, seen: 1 });
       await waiting(2, second);

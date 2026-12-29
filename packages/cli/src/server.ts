@@ -171,15 +171,24 @@ export async function startServer(options: ServerOptions): Promise<Running> {
       if (answer !== undefined) return answer;
       const board = MCP_PATH.exec(new URL(req.url).pathname)?.[1];
       if (board !== undefined) {
+        let longer = false;
         const authenticate = async (token: string, on: string) => {
           const who = await check(token, on);
           // An `inbox` call that waits sends nothing for up to 50 seconds, and
           // Bun's documented limit is 10. More only for a caller whose whole
           // request is in and whose token is good.
-          if (who) server.timeout(req, 75);
+          if (who) {
+            longer = true;
+            server.timeout(req, 75);
+          }
           return who;
         };
-        return mcpHandler({ host, board, authenticate, onError: failed("MCP") })(req);
+        try {
+          return await mcpHandler({ host, board, authenticate, onError: failed("MCP") })(req);
+        } finally {
+          // The limit is the connection's, which outlives the answer.
+          if (longer) server.timeout(req, 10);
+        }
       }
       return new Response("Not Found", { status: 404 });
     };
