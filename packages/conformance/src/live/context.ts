@@ -48,6 +48,7 @@ export const PAGE = 200;
 /** The answer to a read that the run itself needs. */
 export async function read(agent: Agent, tool: string, args: Record<string, unknown>): Promise<Out> {
   const { error, out } = await agent.call(tool, args);
+  if (error && out.error === "moved") throw new Stop(MOVED);
   if (error) throw new NotChecked("not_reached", `${tool} of the ${agent.role} was refused: ${out.error}`);
   return out;
 }
@@ -56,6 +57,7 @@ export async function read(agent: Agent, tool: string, args: Record<string, unkn
 export const isOfOther = (run: string, item: Item): boolean => isOwn(item) && item.envelope.sender !== "@board" && !item.envelope.message_id.startsWith(`${run}.`);
 
 export const COMPANY = "another run of this command is using this board. Run one at a time";
+export const MOVED = "this board has moved";
 
 /**
  * Read and acknowledge everything in the agent's inbox. Each page is looked

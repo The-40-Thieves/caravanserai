@@ -5,7 +5,7 @@
 import { Agent, HttpRefusal, HttpTrouble, type Role, Seen, TERMINAL } from "./agent";
 import { otherUrlOf } from "./args";
 import { verifySegment } from "./chain";
-import { COMPANY, Ctx, drain, isOfOther, isOwn, isOwnId, type Item, MOST_PAGES, PAGE, PREFIX, read, type Shared, together } from "./context";
+import { COMPANY, Ctx, drain, isOfOther, isOwn, isOwnId, type Item, MOST_PAGES, MOVED, PAGE, PREFIX, read, type Shared, together } from "./context";
 import { CHECKS, type CheckId, GAPS, ITEMS, RECEIPTS, SECONDS } from "./items";
 import { Net, type NetLimits } from "./net";
 import { Failed, messageOf, NotApplicable, NotChecked, Stop } from "./outcome";
@@ -112,7 +112,7 @@ class Run {
           answers.push(out as { agent: string; board: string; inbox: { cursor: number }; edges: { action: string; resource: string }[]; complete: boolean });
           continue;
         }
-        if (out.error === "moved") throw new Stop("this board has moved");
+        if (out.error === "moved") throw new Stop(MOVED);
         throw new Stop(`whoami of the ${agent.role} was refused: ${out.error}. Is --test-board a board of this server, and are the tokens good on it?`);
       } catch (e) {
         if (!(e instanceof HttpRefusal || e instanceof HttpTrouble)) throw e;
@@ -167,6 +167,15 @@ class Run {
     if (!isOpen) return;
     await this.net.sleep(WATCH_MS);
     for await (const { id } of cards(this.agents.lead, board, {})) if (!this.#others.has(id)) throw new Stop(COMPANY);
+  }
+
+  /** Whether the board has moved since the run began. A home that has moved it need refuse only writes, so it asks for one that commits on no board. */
+  async #hasMoved(): Promise<boolean> {
+    const args = { board: this.o.board, message_id: this.shared.mid(), card_id: `${this.id}.0.none`, generation: 1, to: "canceled" };
+    return this.agents.lead.call("transition", args).then(
+      ({ error, out }) => error && out.error === "moved",
+      (e) => e instanceof HttpTrouble && e.status === 409,
+    );
   }
 
   /** Whether another run has made a card since the guard looked, or has sent a message that is not read yet. */
@@ -263,7 +272,8 @@ class Run {
         return { status: "passed" };
       } catch (e) {
         if (e instanceof Stop) stop = e;
-        // The writes of another run are not the server's fault.
+        // A board that has moved is not the server's fault, and neither are the writes of another run.
+        if ((e instanceof Failed || (e instanceof HttpTrouble && e.status === 409)) && (await this.#hasMoved())) e = stop = new Stop(MOVED);
         if (e instanceof Failed && (await this.#hasCompany().catch(() => false))) e = stop = new Stop(COMPANY);
         if (e instanceof Failed) return { status: "failed", reason: c.short(e.message), spec };
         if (e instanceof NotApplicable) return { status: "not_applicable", reason: e.message };

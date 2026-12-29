@@ -266,4 +266,29 @@ describe.skipIf(!built)("the guard", () => {
     await home.host.move(home.board, `https://next.example/boards/${home.board}`, (await createSealKey()).publicKey);
     await stops(home, /^this board has moved/);
   });
+
+  test("a board that moves during the run ends it, and that is no fault of the server", async () => {
+    // The answer of a tool, and the one that a host may give before it reads the call (section 15.5).
+    for (const http of [false, true]) {
+      let gone = false;
+      const home = await start({
+        // In the middle of the first of two checks.
+        async answer(real, { by, tool }) {
+          if (by === "outsider" && tool === "send" && !gone) {
+            gone = true;
+            await home.host.move(home.board, `https://next.example/boards/${home.board}`, (await createSealKey()).publicKey);
+            // This call was before that, and the next one is not.
+            return { error: true, out: { error: "no_edge", message: "no", details: { retry: "no" } } };
+          }
+          return real;
+        },
+        http: () => (http && gone ? Response.json({ error: "moved", message: "gone", details: { retry: "no" } }, { status: 409 }) : undefined),
+      });
+      const { report } = await run(home, { only: ["2.no-edge", "3.owner"] });
+      expect(report.run.ended).toBe("this board has moved");
+      expect(report.counts.failed).toBe(0);
+      expect(exitCode(report)).toBe(2);
+      expect(report.items[2]!.checks[0]).toMatchObject({ status: "not_checked", kind: "not_reached", reason: "this board has moved" });
+    }
+  });
 });
