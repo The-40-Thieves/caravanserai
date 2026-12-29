@@ -5,7 +5,7 @@
 import { Agent, type Call, HttpRefusal, HttpTrouble, type Role, Seen, TERMINAL } from "./agent";
 import { otherUrlOf } from "./args";
 import { verifySegment } from "./chain";
-import { COMPANY, Ctx, drain, isOfOther, isOwn, isOwnId, type Item, MOST_PAGES, MOVED, PAGE, PREFIX, read, type Shared, together } from "./context";
+import { COMPANY, Ctx, drain, isOfOther, isOwn, isOwnId, type Item, MOST_PAGES, MOVED, PAGE, PREFIX, read, type Shared, stopAtForeign, together } from "./context";
 import { CHECKS, type CheckId, GAPS, ITEMS, RECEIPTS, SECONDS } from "./items";
 import { Net, type NetLimits } from "./net";
 import { Failed, messageOf, NotApplicable, NotChecked, Stop } from "./outcome";
@@ -201,22 +201,30 @@ class Run {
     );
   }
 
-  /** Whether another run has made a card since the guard looked, or has sent a message that is not read yet. */
-  async #hasCompany(): Promise<boolean> {
+  /** Stop when another run has made a card since the guard looked, or when it or someone else has sent a message that is not read yet. */
+  async #stopAtCompany(): Promise<void> {
     for (const agent of this.all) {
       const { items } = (await read(agent, "inbox", { board: this.o.board, limit: PAGE })) as { items: Item[] };
-      if (items.some((item) => isOfOther(this.id, item))) return true;
+      stopAtForeign(agent, items);
+      if (items.some((item) => isOfOther(this.id, item))) throw new Stop(COMPANY);
     }
-    return this.#hasNewCards();
+    if (await this.#hasNewCards()) throw new Stop(COMPANY);
   }
 
-  /** Whether a check may have failed because of another run. One that has gone on since before this one shows itself with its next card. */
-  async #isDisturbed(): Promise<boolean> {
-    if (await this.#hasCompany()) return true;
-    if (this.#watched || this.#others.size === 0) return false;
-    this.#watched = true;
-    await this.net.sleep(WATCH_MS);
-    return this.#hasCompany();
+  /** Why a check may have failed though the server is good. */
+  async #disturbed(): Promise<Stop | undefined> {
+    try {
+      if (await this.#hasMoved()) return new Stop(MOVED);
+      await this.#stopAtCompany();
+      // A run that has gone on since before this one shows itself with its next card.
+      if (this.#watched || this.#others.size === 0) return undefined;
+      this.#watched = true;
+      await this.net.sleep(WATCH_MS);
+      await this.#stopAtCompany();
+    } catch (e) {
+      if (e instanceof Stop) return e;
+    }
+    return undefined;
   }
 
   /** Cancel the open cards whose ID begins with `prefix`, or only those `of` a set. Returns how many stay open. */
@@ -298,10 +306,8 @@ class Run {
         await run(c);
         return { status: "passed" };
       } catch (e) {
+        if (e instanceof Failed || (e instanceof HttpTrouble && e.status === 409)) e = (await this.#disturbed()) ?? e;
         if (e instanceof Stop) stop = e;
-        // A board that has moved is not the server's fault, and neither are the writes of another run.
-        if ((e instanceof Failed || (e instanceof HttpTrouble && e.status === 409)) && (await this.#hasMoved())) e = stop = new Stop(MOVED);
-        if (e instanceof Failed && (await this.#isDisturbed().catch(() => false))) e = stop = new Stop(COMPANY);
         if (e instanceof Failed) return { status: "failed", reason: c.short(e.message), spec };
         if (e instanceof NotApplicable) return { status: "not_applicable", reason: e.message };
         if (e instanceof NotChecked) return { status: "not_checked", kind: e.kind, reason: c.short(e.message) };

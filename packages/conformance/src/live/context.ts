@@ -59,6 +59,12 @@ export const isOfOther = (run: string, item: Item): boolean => isOwn(item) && it
 export const COMPANY = "another run of this command is using this board. Run one at a time";
 export const MOVED = "this board has moved";
 
+/** Stop at mail that is not from this command. */
+export function stopAtForeign(agent: Agent, items: Item[]): void {
+  const foreign = items.filter((item) => !isOwn(item)).length;
+  if (foreign > 0) throw new Stop(`the inbox of the ${agent.role} has mail that is not from this command (${foreign} on one page). Someone else uses this board`);
+}
+
 /**
  * Read and acknowledge everything in the agent's inbox. Each page is looked
  * at before its `ack`: mail that is not from this command stays unread, and
@@ -70,8 +76,7 @@ export async function drain(agent: Agent, board: string, run?: string): Promise<
   for (let page = 0; page < MOST_PAGES; page++) {
     const { epoch, items } = (await read(agent, "inbox", { board, limit: PAGE })) as { epoch: string; items: Item[] };
     if (items.length === 0) return all;
-    const foreign = items.filter((item) => !isOwn(item)).length;
-    if (foreign > 0) throw new Stop(`the inbox of the ${agent.role} has mail that is not from this command (${foreign} on one page). Someone else uses this board`);
+    stopAtForeign(agent, items);
     if (run !== undefined && items.some((item) => isOfOther(run, item))) throw new Stop(COMPANY);
     await read(agent, "ack", { board, epoch, through: items.at(-1)!.dseq });
     all.push(...items);

@@ -312,6 +312,30 @@ describe.skipIf(!built)("the guard", () => {
     expect(page.items[0].envelope.message_id).toBe("foreign");
   });
 
+  test("a foreign message in the middle of a check ends the run there", async () => {
+    let once = false;
+    const home = await start({
+      async answer(real, { by, tool }) {
+        if (by === "outsider" && tool === "send" && !once) {
+          once = true;
+          await send(await home.as("lead"), message(home, "foreign", IDS.worker));
+        }
+        return real;
+      },
+    });
+    const { report } = await run(home, { only: ["2.no-edge", "3.owner"] });
+    const why = "the inbox of the worker has mail that is not from this command (1 on one page). Someone else uses this board";
+    expect(report.run.ended).toBe(why);
+    expect(exitCode(report)).toBe(2);
+    const parts = [1, 2].map((item) => report.items[item]!.checks[0]!);
+    expect(parts).toMatchObject(parts.map(() => ({ status: "not_checked", kind: "not_reached", reason: why })));
+    // The second one has not begun.
+    expect(parts.map(({ ms }) => ms !== undefined)).toEqual([true, false]);
+    expect(JSON.stringify(home.receipts())).not.toContain(".3.owner.");
+    // The message stays unread.
+    expect((await good(await home.as("worker"), "inbox", { board: home.board })).items.map((i: { envelope: { message_id: string } }) => i.envelope.message_id)).toContain("foreign");
+  });
+
   test("the wrong board ID", async () => {
     const home = await start();
     // The endpoint is for the other board.
