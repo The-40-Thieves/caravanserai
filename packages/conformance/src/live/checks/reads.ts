@@ -10,14 +10,29 @@ import { argsOf, claim, claimAnd, create, LEAST_MS, LONG_MS, move, otherStatus, 
 /** What `get_card` gives for this check's card `name`. */
 const show = (c: Ctx, by: Agent, name: string, note?: string) => c.call(by, "get_card", { card_id: c.card(name) }, { note });
 
+/** Whether `word` begins as `a` and `b` both do, up to the last character there that is no letter or digit: after it an ID may begin. */
+function begins(word: string, a: string, b: string): boolean {
+  let end = 0;
+  for (let i = 0; i < a.length && a[i] === b[i]; i++) if (!/[\p{L}\p{N}]/u.test(a[i]!)) end = i + 1;
+  return word.startsWith(a.slice(0, end));
+}
+
+const reversed = (text: string) => text.split("").reverse().join("");
+
+/** Whether `word` says something else than `a` and `b`, which differ. An ID says nothing, but what is joined to it does. */
+function tells(word: string, a: string, b: string): boolean {
+  // Where only the numbers change, the rest says something.
+  const [own, first, second] = [word, a, b].map((w) => w.replace(/\d+/g, "0")) as [string, string, string];
+  if (first === second) return own !== first;
+  return !begins(own, first, second) || !begins(reversed(own), reversed(first), reversed(second));
+}
+
 /** `text` with the words of `a` that differ between `a` and `b`. */
 function maskedText(text: string, a: string, b: string): string {
   const [words, first, second] = [text, a, b].map((t) => t.split(/(\s+)/)) as [string[], string[], string[]];
   if (first.length !== second.length) throw new NotChecked("not_offered", "the refusals for two cards that do not exist have other words, so nothing shows whether one for a hidden card tells it apart");
   if (words.length !== first.length) return text;
-  // Where only the numbers of a word change, the rest of it says something.
-  const rest = (word: string) => word.replace(/\d+/g, "0");
-  return words.map((word, i) => (first[i] === second[i] || (rest(first[i]!) === rest(second[i]!) && rest(word) !== rest(first[i]!)) ? word : first[i])).join("");
+  return words.map((word, i) => (first[i] === second[i] || tells(word, first[i]!, second[i]!) ? word : first[i])).join("");
 }
 
 /** `got` with what differs between `a` and `b`, two answers to the same question: a time or the ID of a request says nothing. */

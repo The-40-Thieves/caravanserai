@@ -687,6 +687,9 @@ describe.skipIf(!built)("item 23", () => {
       () => `${crypto.randomUUID()}: no card`,
       // Short ones are now and then all digits.
       () => `no card (${Math.floor(Math.random() * 65536).toString(16)})`,
+      // One that has a "-", a "_" or a "." at any place, or at none.
+      () => `no card (req=${Buffer.from(crypto.getRandomValues(new Uint8Array(15))).toString("base64url")})`,
+      () => `no card (${(++n / 7).toFixed(1)}ms)`,
       // It changes between any two calls, or only now and then.
       () => `${new Date().toISOString()} no card`,
       () => `${new Date(Math.floor(++n / 2) * 1000).toISOString().slice(0, 19)}Z no card`,
@@ -708,6 +711,9 @@ describe.skipIf(!built)("item 23", () => {
       [() => `${crypto.randomUUID()} not for you`, () => `${crypto.randomUUID()} not there`],
       // As one word, and with a member that only one of them has.
       [() => `E${++n}:hidden`, () => `E${++n}:none`],
+      [() => `forbidden:${crypto.randomUUID()}`, () => `missing:${crypto.randomUUID()}`],
+      [() => `no access (exists,req=${crypto.randomUUID()})`, () => `no access (missing,req=${crypto.randomUUID()})`],
+      [() => `${crypto.randomUUID()}:forbidden`, () => `${crypto.randomUUID()}:missing`],
     ];
     for (const [i, [there, none]] of texts.entries()) {
       const home = await start(misnames(({ tool }, { out }) => tool === "get_card" && out.error === "unknown_card", (out, call) => (out.message = (isHeld(call) ? there : none)())));
