@@ -36,17 +36,25 @@ export type HoldStub = Pick<BoardRpc, "inbox"> & {
 /**
  * The agent's inbox. If nothing is new it comes once the object has closed
  * the socket, the time is over or the signal fires, and only if `check` gives
- * no refusal. `stub` makes a new stub for each request: one whose object was
- * reset during the wait does not work again.
+ * no refusal. A signal that fires before the call is held asks `check` too,
+ * and one that has fired already asks for no socket: that could end the wait
+ * of another call. The time counts from the request for the socket, since the
+ * object holds the call before its answer is here. `stub` makes a new stub
+ * for each request: one whose object was reset during the wait does not work
+ * again.
  */
 export async function heldInbox(stub: () => HoldStub, agent: string, limit: number | undefined, wait: InboxWait): Promise<Json> {
   const { ms, seen, signal, check, waited } = wait;
+  const read = async () => (await check?.()) ?? stub().inbox(agent, limit);
+  if (signal?.aborted) return read();
+  const asked = performance.now();
   const ask: HeldAsk = { agent, ms, ...(limit !== undefined && { limit }), ...(seen !== undefined && { seen }) };
   const answer = await stub().fetch(new Request("https://board/inbox", { headers: { upgrade: "websocket", [HOLD_HEADER]: JSON.stringify(ask) } }));
   const socket = answer.webSocket;
   if (!socket) {
     if (!answer.ok) throw new Error(`the board object answered ${answer.status} to an inbox call that waits`);
-    return (await answer.json()) as Json;
+    const page = (await answer.json()) as Json;
+    return signal?.aborted ? ((await check?.()) ?? page) : page;
   }
   const began = performance.now();
   await new Promise<void>((resolve) => {
@@ -55,7 +63,7 @@ export async function heldInbox(stub: () => HoldStub, agent: string, limit: numb
       signal?.removeEventListener("abort", over);
       resolve();
     };
-    const timer = setTimeout(over, ms);
+    const timer = setTimeout(over, Math.max(0, ms - (began - asked)));
     signal?.addEventListener("abort", over, { once: true });
     socket.addEventListener("close", over);
     socket.addEventListener("error", over);
@@ -68,5 +76,5 @@ export async function heldInbox(stub: () => HoldStub, agent: string, limit: numb
     // Already closed.
   }
   waited?.(performance.now() - began);
-  return (await check?.()) ?? stub().inbox(agent, limit);
+  return read();
 }

@@ -19,8 +19,8 @@ class FakeSocket extends EventTarget implements HeldSocket {
   }
 }
 
-/** A board object that answers the upgrade with `answer`, or with its socket. */
-function object(answer?: Response) {
+/** A board object that answers the upgrade with `answer`, or with its socket, once `before` is done. */
+function object(answer?: Response, before: () => unknown = () => {}) {
   const socket = new FakeSocket();
   const log: string[] = [];
   const asks: unknown[] = [];
@@ -32,6 +32,7 @@ function object(answer?: Response) {
         log.push(`fetch ${n}`);
         asks.push(JSON.parse(request.headers.get(HOLD_HEADER)!));
         expect(request.headers.get("upgrade")).toBe("websocket");
+        await before();
         return answer ?? { ok: false, status: 101, json: () => Promise.reject(new Error("no body")), webSocket: socket };
       },
       inbox: async (agent, limit) => {
@@ -87,11 +88,36 @@ describe("heldInbox", () => {
     });
   }
 
-  test("a signal that has fired holds nothing, and the caller is still checked", async () => {
+  test("a signal that has fired asks for no socket, and the caller is still checked", async () => {
     const { log, fresh } = object();
     const refusal = { error: "unauthenticated" };
-    expect(await heldInbox(fresh, "bob", undefined, { ms: 60_000, signal: AbortSignal.abort(), check: async () => refusal })).toBe(refusal);
+    const wait = { ms: 60_000, signal: AbortSignal.abort() };
+    expect(await heldInbox(fresh, "bob", 5, { ...wait, check: async () => refusal })).toBe(refusal);
+    expect(log).toEqual([]);
+    expect(await heldInbox(fresh, "bob", 5, { ...wait, check: async () => undefined })).toEqual(PAGE);
+    expect(log).toEqual(["inbox 1 bob 5"]);
+  });
+
+  test("a signal that fires while the object is asked: the caller is checked, whatever the object answers", async () => {
+    const news = { ok: { epoch: "e", cursor: 0, items: [{ dseq: 1 }] } };
+    const refusal = { error: "unauthenticated" };
+    for (const answer of [Response.json(news), undefined]) {
+      const stop = new AbortController();
+      const { log, fresh } = object(answer, () => stop.abort());
+      expect(await heldInbox(fresh, "bob", undefined, { ms: 60_000, signal: stop.signal, check: async () => refusal })).toBe(refusal);
+      expect(log).toEqual(["fetch 1"]);
+    }
+    const stop = new AbortController();
+    const { log, fresh } = object(Response.json(news), () => stop.abort());
+    expect(await heldInbox(fresh, "bob", undefined, { ms: 60_000, signal: stop.signal, check: async () => undefined })).toEqual(news);
     expect(log).toEqual(["fetch 1"]);
+  });
+
+  test("the time that the object takes to answer is part of the wait", async () => {
+    const told: number[] = [];
+    const { fresh } = object(undefined, () => Bun.sleep(400));
+    expect(await heldInbox(fresh, "bob", undefined, { ms: 300, waited: (ms) => void told.push(ms) })).toEqual(PAGE);
+    expect(told[0]!).toBeLessThan(200);
   });
 });
 
