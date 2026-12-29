@@ -7,10 +7,10 @@ Shared vectors for [spec/v1.md](../v1.md). Three files are about canonical JSON 
 | `canonical.json` | 25 | RFC 8785 serialization of a parsed value: member order by UTF-16 code units, string escaping, number forms. Includes the RFC's own examples. |
 | `numbers.json` | 3,668 | Number serialization from IEEE 754 bits: RFC 8785 appendix B values, the decimal/exponent switch points, 2,000 random doubles, 1,000 short decimals, 200 exact ties, and non-finite values that must fail. |
 | `plain.json` | 57 | Admission under section 3.1: what is accepted, and why each refusal is refused. |
-| `signatures.json` | 11 keys, 17 signatures | Strict Ed25519 (section 8.5): which keys a verifier may use, and which signatures it accepts. |
+| `signatures.json` | 14 keys, 17 signatures | Strict Ed25519 (section 8.5): which keys a verifier may use, and which signatures it accepts. |
 | `receipts.json` | 31 | Receipt chains under the seven checks of section 8.5. |
-| `homes.json` | 28 records, 9 choices | Home records (section 12.3): which are valid, and which home a reader picks from several. |
-| `frames.json` | 48 | Federation frames under the nine checks of section 12.5. |
+| `homes.json` | 33 records, 10 choices | Home records (section 12.3): which are valid, and which home a reader picks from several. |
+| `frames.json` | 51 | Federation frames under the nine checks of section 12.5. |
 
 ## How to run them
 
@@ -56,7 +56,9 @@ In the next four files, every receipt, envelope, record and frame is JSON text i
 | `seen` | The `(from, id)` pairs that it took in the last 600 seconds. None when absent |
 | `sent` | The one `forward` or `query` that still waits for its reply: `type`, `to`, `id`, `board`, the `tool` of a query, and `board_key`, the trusted key of that board. None when absent |
 
-`valid` means that the frame passes the nine checks, not that the call in it succeeds. An invalid frame fails exactly one check, so the order in which you run them does not matter.
+`valid` means that the frame passes the nine checks, not that the call in it succeeds. Run check 1 first, because the others read the members that it checks. An invalid frame that passes check 1 fails exactly one of the others, so their order does not matter.
+
+If you run a whole receiver and not only the nine checks, it also needs to know who the home of the board is: `me` in every `forward` and `query`, and the sender in every valid `event`, `result` and `answer`, except that `result-error` comes from a former home. The forward behind `result-receipt` carried envelope 4 of `chain` in `receipts.json`.
 
 ### What has no vector
 
@@ -68,6 +70,8 @@ No vector is not a rule. These cases are left out on purpose:
 - A receipt in a `result` that names another key than the one that signed it, or that the board key signed for another board. A board key serves one board and never makes such a receipt.
 - A receipt with a member that section 8.1 does not have. A reader SHOULD refuse it (section 15.1), but the checks of section 8.5 do not look for it.
 - The second half of check 7, that the receiver is or was the board's home. It needs the state of a home.
+- Two rules of section 12.5 outside the nine checks: an `event` is accepted only from the board's current home, and the `envelope` of a receipt is the hash of the envelope that was forwarded.
+- A board ID whose first character is over 7. It is no ULID, but a reader may refuse it before it reads a record.
 - Receipts that are not plain JSON. `plain.json` covers the parser, and a reader refuses them before check 1.
 - The edges of the 600 seconds of check 6. The spec says "at least", so implementations may differ.
 - Board tickets, and whole move exports. The signature of an export is in `signatures.json`.

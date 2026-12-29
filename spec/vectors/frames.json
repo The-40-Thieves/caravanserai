@@ -12,8 +12,8 @@
   },
   {
    "id": "result-receipt",
-   "note": "the receipt for a forward this machine sent",
-   "frame": "{\"board\":\"01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"body\":{\"re\":\"01M9KTJ8D60000000000000002\",\"receipt\":{\"board\":\"01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"committed_at\":1797035468174,\"envelope\":\"sha256:10ba9bc1c72cc57f512095929568d1c5fd23f5d80cf181f5f322a4d2cc97ac34\",\"key\":\"ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo\",\"message_id\":\"m1\",\"prev\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"sender\":\"alice\",\"seq\":1,\"sig\":\"6OuTwfD_iD24flBI0dLvE45zKDj5XPaCxcz0q6B6J5yJaqljAqXcU0kNyZc4Yfxf4PO6msJI51ixNZoh4SklAw\",\"v\":1}},\"from\":\"ed25519:Ap0Za8f9ongJAf7-XHdMfg_J0YluYeANMLBsN4zsG3A\",\"id\":\"01M9KTJ9CE0000000000000001\",\"sig\":\"QzgiiCliQ1DnERMRO3QHQva4w4QXg3Ps69c0pl82Ny1w6efUwltKTTc4BeQpQI2cIiJiUitGIDXx1GBkDLD_Aw\",\"to\":\"ed25519:QFQTc4uBXcQl2SOVjAViMqRPHmqoNSCwHgEHsnCwIZU\",\"type\":\"result\",\"v\":1}",
+   "note": "the receipt for a forward this machine sent: receipt 4 of receipts.json `chain`, so neither `seq` nor `prev` is that of a first receipt",
+   "frame": "{\"board\":\"01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"body\":{\"re\":\"01M9KTJ8D60000000000000002\",\"receipt\":{\"board\":\"01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"committed_at\":1797035471174,\"envelope\":\"sha256:b6336ca27052824f735fd4ca754866a45f3ff666fedd2b2d1b04c0aed4e5f24c\",\"key\":\"ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo\",\"message_id\":\"m2\",\"prev\":\"sha256:c39a2c24906c952f4379e44a33debb52e4abd3ee9143924e9f3b0b1c410f6b08\",\"sender\":\"bob\",\"seq\":4,\"sig\":\"dq7uBm1JgIOQj9QByY_arhhQupEX9EV2oPobCnDUoZRxCuaolHZPGz6PykshpWTzdNdekjOjugLFDcInv9ZuCw\",\"v\":1}},\"from\":\"ed25519:Ap0Za8f9ongJAf7-XHdMfg_J0YluYeANMLBsN4zsG3A\",\"id\":\"01M9KTJ9CE0000000000000001\",\"sig\":\"wnz2kK2WxK_zOrJ27jArVQ9hkWvt8CwLubbiQdvRoQomC4mAp-yMMOuborGl_H-v8a3IGIZopkwteSpuxKUBDA\",\"to\":\"ed25519:QFQTc4uBXcQl2SOVjAViMqRPHmqoNSCwHgEHsnCwIZU\",\"type\":\"result\",\"v\":1}",
    "me": "ed25519:QFQTc4uBXcQl2SOVjAViMqRPHmqoNSCwHgEHsnCwIZU",
    "connection": "ed25519:Ap0Za8f9ongJAf7-XHdMfg_J0YluYeANMLBsN4zsG3A",
    "now": 1797035468174,
@@ -497,6 +497,60 @@
     "id": "01M9KTJ8D60000000000000002",
     "board": "01JF3Q2Z8X5V7W9Y0A1B2C3D4E",
     "board_key": "ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo"
+   },
+   "valid": false,
+   "check": 8
+  },
+  {
+   "id": "answer-re-other",
+   "note": "`re` names no query that waits",
+   "frame": "{\"board\":\"01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"body\":{\"re\":\"01M9KTJ9CE0000000000000009\",\"result\":{\"board\":\"01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"home\":\"https://a.example/boards/01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"issued_at\":1797035468174,\"key\":\"ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo\",\"sig\":\"bE8VrqEpz-Bh9EG54zw5OmDeo9f-LEsI_x3_iimv5VXTa5LWNsfbxSKwVRdy2wLGuC8sdNcAkrbdaV1mstfeCw\",\"since\":1,\"v\":1}},\"from\":\"ed25519:Ap0Za8f9ongJAf7-XHdMfg_J0YluYeANMLBsN4zsG3A\",\"id\":\"01M9KTJ9CE0000000000000001\",\"sig\":\"gvqpaTF0fVnsp4g_6WTdL-zHVV9UHUERhyUmk7ZbAAksRqpzVCRHOxQrd6N0vKYdWR6rEp_Nx13-F4DvQrgtAQ\",\"to\":\"ed25519:QFQTc4uBXcQl2SOVjAViMqRPHmqoNSCwHgEHsnCwIZU\",\"type\":\"answer\",\"v\":1}",
+   "me": "ed25519:QFQTc4uBXcQl2SOVjAViMqRPHmqoNSCwHgEHsnCwIZU",
+   "connection": "ed25519:Ap0Za8f9ongJAf7-XHdMfg_J0YluYeANMLBsN4zsG3A",
+   "now": 1797035468174,
+   "sent": {
+    "type": "query",
+    "to": "ed25519:Ap0Za8f9ongJAf7-XHdMfg_J0YluYeANMLBsN4zsG3A",
+    "id": "01M9KTJ8D60000000000000002",
+    "board": "01JF3Q2Z8X5V7W9Y0A1B2C3D4E",
+    "board_key": "ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo",
+    "tool": "home"
+   },
+   "valid": false,
+   "check": 8
+  },
+  {
+   "id": "answer-from-another",
+   "note": "the third machine answers a query sent to the peer",
+   "frame": "{\"board\":\"01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"body\":{\"re\":\"01M9KTJ8D60000000000000002\",\"result\":{\"board\":\"01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"home\":\"https://a.example/boards/01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"issued_at\":1797035468174,\"key\":\"ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo\",\"sig\":\"bE8VrqEpz-Bh9EG54zw5OmDeo9f-LEsI_x3_iimv5VXTa5LWNsfbxSKwVRdy2wLGuC8sdNcAkrbdaV1mstfeCw\",\"since\":1,\"v\":1}},\"from\":\"ed25519:j6nHvNHla20gZzAj_1Of4ki7qjr-64tRf5aRMQvhEac\",\"id\":\"01M9KTJ9CE0000000000000001\",\"sig\":\"jRYlEVB-VTmJ4oHnZeY6bhr4yQgxhCNnzLcUhlId78Kj6JOM1c2BkpDAWnBCJ4OkuUm50xCzrGgeDzvpEQUqCg\",\"to\":\"ed25519:QFQTc4uBXcQl2SOVjAViMqRPHmqoNSCwHgEHsnCwIZU\",\"type\":\"answer\",\"v\":1}",
+   "me": "ed25519:QFQTc4uBXcQl2SOVjAViMqRPHmqoNSCwHgEHsnCwIZU",
+   "connection": "ed25519:j6nHvNHla20gZzAj_1Of4ki7qjr-64tRf5aRMQvhEac",
+   "now": 1797035468174,
+   "sent": {
+    "type": "query",
+    "to": "ed25519:Ap0Za8f9ongJAf7-XHdMfg_J0YluYeANMLBsN4zsG3A",
+    "id": "01M9KTJ8D60000000000000002",
+    "board": "01JF3Q2Z8X5V7W9Y0A1B2C3D4E",
+    "board_key": "ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo",
+    "tool": "home"
+   },
+   "valid": false,
+   "check": 8
+  },
+  {
+   "id": "answer-board-other",
+   "note": "`board` is not the board of the query",
+   "frame": "{\"board\":\"01JF3Q2Z8X5V7W9Y0A1B2C3D4F\",\"body\":{\"error\":{\"details\":{\"home\":\"https://b.example/boards/01JF3Q2Z8X5V7W9Y0A1B2C3D4E\"},\"error\":\"moved\",\"message\":\"the board has moved\"},\"re\":\"01M9KTJ8D60000000000000002\"},\"from\":\"ed25519:Ap0Za8f9ongJAf7-XHdMfg_J0YluYeANMLBsN4zsG3A\",\"id\":\"01M9KTJ9CE0000000000000001\",\"sig\":\"MRqRbbawtmAMpmIxP5KRMkSnMhcqiVhISkY0T-KdWPwhrbbdbjtj1ay3eAijxhNhvUAvYOaQ9TE1GezSuSrsAQ\",\"to\":\"ed25519:QFQTc4uBXcQl2SOVjAViMqRPHmqoNSCwHgEHsnCwIZU\",\"type\":\"answer\",\"v\":1}",
+   "me": "ed25519:QFQTc4uBXcQl2SOVjAViMqRPHmqoNSCwHgEHsnCwIZU",
+   "connection": "ed25519:Ap0Za8f9ongJAf7-XHdMfg_J0YluYeANMLBsN4zsG3A",
+   "now": 1797035468174,
+   "sent": {
+    "type": "query",
+    "to": "ed25519:Ap0Za8f9ongJAf7-XHdMfg_J0YluYeANMLBsN4zsG3A",
+    "id": "01M9KTJ8D60000000000000002",
+    "board": "01JF3Q2Z8X5V7W9Y0A1B2C3D4E",
+    "board_key": "ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo",
+    "tool": "home"
    },
    "valid": false,
    "check": 8

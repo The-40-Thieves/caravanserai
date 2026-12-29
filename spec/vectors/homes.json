@@ -26,6 +26,22 @@
    "valid": true
   },
   {
+   "id": "https-port-65535",
+   "note": "the highest port",
+   "key": "ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo",
+   "board": "01JF3Q2Z8X5V7W9Y0A1B2C3D4E",
+   "record": "{\"board\":\"01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"home\":\"https://a.example:65535/boards/01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"issued_at\":1797035468174,\"key\":\"ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo\",\"sig\":\"XWqY95MW5XbIUIAwlSwWvkoT4yz9bxFSoIyRKE9iL2B5Ze_jc-2A5c2jpltkLfisqoCuQKysqxdp2c48Ls5YAg\",\"since\":1,\"v\":1}",
+   "valid": true
+  },
+  {
+   "id": "https-port-00443",
+   "note": "a port may start with zeros, in at most five digits",
+   "key": "ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo",
+   "board": "01JF3Q2Z8X5V7W9Y0A1B2C3D4E",
+   "record": "{\"board\":\"01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"home\":\"https://a.example:00443/boards/01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"issued_at\":1797035468174,\"key\":\"ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo\",\"sig\":\"fMyv-UgaSoxmaOPQZC6PrTFxABoRByf4VYoVuXfuYuePw-QjHLU9bpTPiMRzuou6C7Tgy4oxjiDf3OHxT7QwBQ\",\"since\":1,\"v\":1}",
+   "valid": true
+  },
+  {
    "id": "https-ipv6",
    "note": "an IPv6 address",
    "key": "ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo",
@@ -168,6 +184,15 @@
    "reason": "home"
   },
   {
+   "id": "home-port-000443",
+   "note": "a port of six digits",
+   "key": "ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo",
+   "board": "01JF3Q2Z8X5V7W9Y0A1B2C3D4E",
+   "record": "{\"board\":\"01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"home\":\"https://a.example:000443/boards/01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"issued_at\":1797035468174,\"key\":\"ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo\",\"sig\":\"KRoVsWMa1tDytgUw9L7jRrsp6EStgRKJuTqszPL6MHfeRiOwjPip8Ix9-q1qIhkT3_CGNsr9qh9yHXQUPH1aAg\",\"since\":1,\"v\":1}",
+   "valid": false,
+   "reason": "home"
+  },
+  {
    "id": "home-port-empty",
    "note": "a colon and no port",
    "key": "ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo",
@@ -191,6 +216,15 @@
    "key": "ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo",
    "board": "01JF3Q2Z8X5V7W9Y0A1B2C3D4E",
    "record": "{\"board\":\"01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"home\":\"https://a.example/boards/01JF3Q2Z8X5V7W9Y0A1B2C3D4E/mcp\",\"issued_at\":1797035468174,\"key\":\"ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo\",\"sig\":\"j-g2OYxW4UsiBijCFcUj8NMxEKA6bwUTbwWkiwyHqTidbnZzxN92icuMdCbVflIPnIXD0EFEFPt0OjNOmHtrBw\",\"since\":1,\"v\":1}",
+   "valid": false,
+   "reason": "home"
+  },
+  {
+   "id": "home-iroh-unused-bits",
+   "note": "the last character of the machine key has an unused bit set",
+   "key": "ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo",
+   "board": "01JF3Q2Z8X5V7W9Y0A1B2C3D4E",
+   "record": "{\"board\":\"01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"home\":\"iroh:ed25519:QFQTc4uBXcQl2SOVjAViMqRPHmqoNSCwHgEHsnCwIZV\",\"issued_at\":1797035468174,\"key\":\"ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo\",\"sig\":\"lamvOrghP56luaxUeAKtt-C-CeaebFYA-XBVVLsAaBX5m9bSNvgK9I2VKuRS_m4BpZ4qp_zwN0SzgMrQdCrACg\",\"since\":1,\"v\":1}",
    "valid": false,
    "reason": "home"
   },
@@ -240,6 +274,15 @@
    "reason": "not plain JSON"
   },
   {
+   "id": "since-2-to-the-53",
+   "note": "`since` is 2^53, over the range of section 3.1, signed",
+   "key": "ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo",
+   "board": "01JF3Q2Z8X5V7W9Y0A1B2C3D4E",
+   "record": "{\"board\":\"01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"home\":\"https://a.example/boards/01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"issued_at\":1797035468174,\"key\":\"ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo\",\"sig\":\"UlCVwJmGh4gDCWNADp2HlJoKJKHZmgnNnS4ZBwwhgup0mxml6ZEA0dPEljvcKb-xvKjC-1kfaDzE4WfrxzxcDA\",\"since\":9007199254740992,\"v\":1}",
+   "valid": false,
+   "reason": "not plain JSON"
+  },
+  {
    "id": "not-an-object",
    "note": "an array",
    "key": "ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo",
@@ -270,6 +313,18 @@
    "records": [
     "{\"board\":\"01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"home\":\"https://b.example/boards/01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"issued_at\":1797035468174,\"key\":\"ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo\",\"sig\":\"cFf2QUdi-RIYR-JcencuU28xVkjdFos2qQ5SLAs9huU_9XguBdcu5W39pXN1oY5KKqTK7SHZKsDTizZqj5nPDA\",\"since\":5,\"v\":1}",
     "{\"board\":\"01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"home\":\"https://a.example/boards/01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"issued_at\":1797035468174,\"key\":\"ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo\",\"sig\":\"bE8VrqEpz-Bh9EG54zw5OmDeo9f-LEsI_x3_iimv5VXTa5LWNsfbxSKwVRdy2wLGuC8sdNcAkrbdaV1mstfeCw\",\"since\":1,\"v\":1}"
+   ],
+   "choice": "home",
+   "home": "https://b.example/boards/01JF3Q2Z8X5V7W9Y0A1B2C3D4E"
+  },
+  {
+   "id": "issued-earlier",
+   "note": "the highest `since` wins, also when that record was issued first",
+   "key": "ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo",
+   "board": "01JF3Q2Z8X5V7W9Y0A1B2C3D4E",
+   "records": [
+    "{\"board\":\"01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"home\":\"https://a.example/boards/01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"issued_at\":1797035468174,\"key\":\"ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo\",\"sig\":\"bE8VrqEpz-Bh9EG54zw5OmDeo9f-LEsI_x3_iimv5VXTa5LWNsfbxSKwVRdy2wLGuC8sdNcAkrbdaV1mstfeCw\",\"since\":1,\"v\":1}",
+    "{\"board\":\"01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"home\":\"https://b.example/boards/01JF3Q2Z8X5V7W9Y0A1B2C3D4E\",\"issued_at\":1797035468173,\"key\":\"ed25519:zAPCTV5vAV69GIXaxtYAJenPMbCOdWc4IRyiRnHQXdo\",\"sig\":\"-Y5bPyKBl6Qg75rA3SNRuWqor1ZjcfQbJj6qaRmlsoxALvNr1p6ljn6ospaoqJBpfxOd2z9BKMlta9QUs0DNAA\",\"since\":5,\"v\":1}"
    ],
    "choice": "home",
    "home": "https://b.example/boards/01JF3Q2Z8X5V7W9Y0A1B2C3D4E"

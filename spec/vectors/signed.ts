@@ -125,9 +125,11 @@ function withDash(): { message: string; sig: string } {
 }
 const dash = withDash();
 
-/** The lowest y from 2 up that no point has, and the lowest that a point has. */
+/** The lowest y from 2 up that no point has. */
 const offCurve = (() => { for (let y = 2n; ; y++) if (ed.xOf(y) === undefined) return y; })();
-const smallY = (() => { for (let y = 2n; ; y++) if (ed.xOf(y) !== undefined) return y; })();
+/** The lowest y at or above `from` that a point has. */
+const onCurve = (from: bigint) => { for (let y = from; ; y++) if (ed.xOf(y) !== undefined) return y; };
+const smallY = onCurve(2n);
 
 const keys = [
   { id: "ordinary", note: "the board key", key: BOARD_KEY.id, valid: true },
@@ -135,7 +137,10 @@ const keys = [
   { id: "identity", note: "small order: with this key one signature fits every message", key: keyId(identity), valid: false },
   { id: "order-8", note: "small order", key: keyId(ed.encode(ed.T8)), valid: false },
   { id: "non-canonical-y", note: `y is written as p + ${smallY}, not ${smallY}. Not small order`, key: keyId(ed.bytes32(ed.P + smallY)), valid: false },
-  { id: "negative-zero-x", note: "x is 0 and its sign bit is set", key: keyId(ed.bytes32(1n | (1n << 255n))), valid: false },
+  { id: "non-canonical-y-sign", note: "the same, with the sign bit of x set", key: keyId(ed.bytes32((ed.P + smallY) | (1n << 255n))), valid: false },
+  { id: "y-below-p", note: `y is p - ${smallY}, close below the limit`, key: keyId(ed.bytes32(ed.P - smallY)), valid: true },
+  { id: "y-high-bytes", note: "the first and the last byte are those of p, but the second is lower, so y is below p", key: keyId(ed.bytes32(onCurve(ed.P - 256n))), valid: true },
+  { id: "negative-zero-x", note: "x is 0 and its sign bit is set. Also small order, as both points with x = 0 are", key: keyId(ed.bytes32(1n | (1n << 255n))), valid: false },
   { id: "not-on-curve", note: `no point has y = ${offCurve}`, key: keyId(ed.bytes32(offCurve)), valid: false },
   { id: "unused-bits", note: "the last character has an unused bit set", key: unusedBits(BOARD_KEY.id), valid: false },
   { id: "padding", note: "`=` at the end", key: `${BOARD_KEY.id}=`, valid: false },
@@ -238,6 +243,8 @@ const records = [
   recordCase("https", "the record of the home that made the board", record()),
   recordCase("iroh", "a home behind a machine key, after a move at seq 1042", record({ home: `iroh:${HOME.id}`, since: 1043 })),
   recordCase("https-port", "a host with a port", record({ home: home("a.example:8443") })),
+  recordCase("https-port-65535", "the highest port", record({ home: home("a.example:65535") })),
+  recordCase("https-port-00443", "a port may start with zeros, in at most five digits", record({ home: home("a.example:00443") })),
   recordCase("https-ipv6", "an IPv6 address", record({ home: home("[2001:db8::1]:8443") })),
   recordCase("other-text", "another member order, with spaces and escapes", loose(record())),
   recordCase("key-other", "another key, which signed it", record({ key: OTHER_BOARD_KEY.id }, OTHER_BOARD_KEY), "key is not the trusted board key"),
@@ -254,14 +261,17 @@ const records = [
   recordCase("home-user", "a user name before the host", record({ home: home("user@a.example") }), "home"),
   recordCase("home-port-65536", "a port over 65535", record({ home: home("a.example:65536") }), "home"),
   recordCase("home-port-0", "ports count from 1", record({ home: home("a.example:0") }), "home"),
+  recordCase("home-port-000443", "a port of six digits", record({ home: home("a.example:000443") }), "home"),
   recordCase("home-port-empty", "a colon and no port", record({ home: home("a.example:") }), "home"),
   recordCase("home-ipv6-bare", "an IPv6 address without brackets", record({ home: home("2001:db8::1") }), "home"),
   recordCase("home-path", "more path after the board ID", record({ home: `${home()}/mcp` }), "home"),
+  recordCase("home-iroh-unused-bits", "the last character of the machine key has an unused bit set", record({ home: `iroh:${unusedBits(HOME.id)}` }), "home"),
   recordCase("since-0", "`since` counts from 1", record({ since: 0 }), "since"),
   recordCase("since-fraction", "`since` is 1.5", record({ since: 1.5 }), "since"),
   recordCase("issued-at-text", "`issued_at` is a string", record({ issued_at: String(T0) }), "issued_at"),
   recordCase("issued-at-negative", "`issued_at` before 1970", record({ issued_at: -1 }), "issued_at"),
   recordCase("duplicate-name", "`since` twice", oracle(record()).replace('"since":1,', '"since":1,"since":1,'), "not plain JSON"),
+  recordCase("since-2-to-the-53", "`since` is 2^53, over the range of section 3.1, signed", record({ since: 2 ** 53 }), "not plain JSON"),
   recordCase("not-an-object", "an array", "[]", "not an object"),
 ];
 
@@ -276,6 +286,7 @@ const choice = (id: string, note: string, list: string[], outcome: "home" | "non
 const choices = [
   choice("highest-since", "", [first, at5], "home", "b.example"),
   choice("order", "the order of the records does not matter", [at5, first], "home", "b.example"),
+  choice("issued-earlier", "the highest `since` wins, also when that record was issued first", [first, oracle(record({ home: home("b.example"), since: 5, issued_at: T0 - 1 }))], "home", "b.example"),
   choice("same-record-twice", "", [at5, at5], "home", "b.example"),
   choice("issued-again", "the same home and `since`, made at another time, is no fork", [at5, oracle(record({ home: home("b.example"), since: 5, issued_at: T0 + 1 }))], "home", "b.example"),
   choice("forged-higher", "a higher `since` signed by another key is skipped", [first, oracle(record({ home: home("x.example"), since: 99 }, OTHER_BOARD_KEY))], "home", "a.example"),
@@ -317,7 +328,7 @@ function deepAnswer(depth: number): Obj {
 
 const frames = [
   frameCase("forward", "alice's machine forwards her message", "forward", forward),
-  frameCase("result-receipt", "the receipt for a forward this machine sent", "result", { re: RE, receipt: good[0]! }, undefined, { sent: sentForward }),
+  frameCase("result-receipt", "the receipt for a forward this machine sent: receipt 4 of receipts.json `chain`, so neither `seq` nor `prev` is that of a first receipt", "result", { re: RE, receipt: good[3]! }, undefined, { sent: sentForward }),
   frameCase("result-error", "a refusal needs no signature of the board", "result", { re: RE, error: moved }, undefined, { sent: sentForward }),
   frameCase("query-inbox", "", "query", query("inbox", { limit: 10 })),
   frameCase("query-later-tool", "a tool that this version does not have: not dropped, answered with `bad_request`", "query", query("board_stats")),
@@ -364,6 +375,9 @@ const frames = [
   frameCase("result-re-other", "`re` names no forward that waits", "result", { re: ulid(T0, 9), receipt: good[0]! }, 8, { sent: sentForward }),
   frameCase("result-from-another", "the third machine answers a forward sent to the peer", "result", { re: RE, receipt: good[0]! }, 8, { by: THIRD, sent: sentForward }),
   frameCase("result-board-other", "`board` is not the board of the forward", "result", { re: RE, error: moved }, 8, { over: { board: OTHER_BOARD }, sent: sentForward }),
+  frameCase("answer-re-other", "`re` names no query that waits", "answer", { re: ulid(T0, 9), result: record() }, 8, { sent: asked("home") }),
+  frameCase("answer-from-another", "the third machine answers a query sent to the peer", "answer", { re: RE, result: record() }, 8, { by: THIRD, sent: asked("home") }),
+  frameCase("answer-board-other", "`board` is not the board of the query", "answer", { re: RE, error: moved }, 8, { over: { board: OTHER_BOARD }, sent: asked("home") }),
   frameCase("answer-to-a-forward", "a forward is answered with a `result`, not with an `answer`", "answer", { re: RE, error: moved }, 8, { sent: sentForward }),
   frameCase("receipt-other-key", "a receipt of a board key this machine does not trust", "result", { re: RE, receipt: signed(OTHER_BOARD_KEY, RECEIPT, { ...without(good[0]!), key: OTHER_BOARD_KEY.id }) }, 8, { sent: sentForward }),
   frameCase("receipt-changed", "`seq` of the receipt is changed after the board signed it", "result", { re: RE, receipt: { ...good[0], seq: 2 } }, 8, { sent: sentForward }),

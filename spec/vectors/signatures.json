@@ -59,8 +59,26 @@
    "valid": false
   },
   {
+   "id": "non-canonical-y-sign",
+   "note": "the same, with the sign bit of x set",
+   "key": "ed25519:8P________________________________________8",
+   "valid": false
+  },
+  {
+   "id": "y-below-p",
+   "note": "y is p - 3, close below the limit",
+   "key": "ed25519:6v_______________________________________38",
+   "valid": true
+  },
+  {
+   "id": "y-high-bytes",
+   "note": "the first and the last byte are those of p, but the second is lower, so y is below p",
+   "key": "ed25519:7f7______________________________________38",
+   "valid": true
+  },
+  {
    "id": "negative-zero-x",
-   "note": "x is 0 and its sign bit is set",
+   "note": "x is 0 and its sign bit is set. Also small order, as both points with x = 0 are",
    "key": "ed25519:AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIA",
    "valid": false
   },
