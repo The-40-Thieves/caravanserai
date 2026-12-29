@@ -325,7 +325,7 @@ export const FAULTS: Record<CheckId, Fault> = {
   },
 
   "16.heartbeat": {
-    says: /the dseq of the message after a heartbeat: wanted 2, got 3/,
+    says: /the dseq of the message to the lead after a heartbeat: wanted 2, got 3/,
     ...edits(({ by, tool }) => by === "lead" && tool === "inbox", ({ items }) => {
       for (const item of items) if (item.envelope.kind === "message") item.dseq++;
     }),

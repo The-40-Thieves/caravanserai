@@ -55,29 +55,33 @@ async function heard(c: Ctx, stream: Stream, agent: Agent, want: Item): Promise<
     } catch (e) {
       throw new Failed(messageOf(e));
     }
-    const { board, recipient, seq, dseq, kind } = frame.event!;
+    const { board, recipient, epoch, seq, dseq, kind, card } = frame.event!;
     c.equal({ board, recipient }, { board: c.board, recipient: agent.id }, `a wake event on the stream of the ${agent.role}`);
     // What the agent read before the run began is not known here.
     if (dseq <= agent.start) continue;
     const read = agent.deliveries.get(dseq);
-    if (read?.seq !== seq || read?.kind !== kind) throw new Failed(`a wake event for ${kind} with seq ${seq} and dseq ${dseq}, which the ${agent.role} has not in its inbox`);
+    if (read === undefined || read.seq !== seq || read.kind !== kind) throw new Failed(`a wake event for ${kind} with seq ${seq} and dseq ${dseq}, which the ${agent.role} has not in its inbox`);
+    const what = `the wake event with dseq ${dseq}, beside the inbox of the ${agent.role}`;
+    c.equal(epoch, read.epoch, `${what}, member epoch`);
+    // The schema does not ask for a card.
+    if (card !== undefined) c.equal(card, read.card, `${what}, member card`);
     if (dseq === want.dseq) return;
   }
 }
 
-/** Send the lead a message from the worker, and read it. Returns its delivery. */
+/** Send the lead a message from the worker about its card, and read it. Returns its delivery. */
 async function tell(c: Ctx): Promise<Item> {
-  const envelope = c.envelope("message", c.L);
+  const envelope = c.envelope("message", c.L, {}, { card: { id: c.card("a") } });
   c.ok(await c.send(c.W, envelope));
   const item = (await c.drain(c.L)).find((i) => i.envelope.message_id === envelope.message_id);
   if (item === undefined) throw new Failed("the message of the worker is not in the inbox of the lead");
   return item;
 }
 
-/** Have the worker claim this check's card. Returns what sends its heartbeat, which makes the lease long, so that it cannot pass and make a delivery of its own. */
+/** Have the worker claim this check's card, which has a reviewer. Returns what sends its heartbeat, which makes the lease long, so that it cannot pass and make a delivery of its own. */
 async function holding(c: Ctx): Promise<() => Promise<Out>> {
-  const { L, W } = c;
-  const card_id = await create(c, L, "a");
+  const { L, W, R } = c;
+  const card_id = await create(c, L, "a", { reviewer: R.id });
   const inTime = c.lease(SHORT_MS);
   const { card } = await claim(c, W, "a", 1, SHORT_MS);
   return async () => c.ok(inTime(await c.call(W, "heartbeat", { card_id, lease_epoch: card.lease_epoch, lease_ms: LONG_MS })));
@@ -116,23 +120,33 @@ export const inbox = {
     title: "A heartbeat has a receipt and no delivery",
     spec: "9.1",
     async run(c) {
-      const { L } = c;
       const beat = await holding(c);
-      await c.drain(L);
-      const { cursor } = c.ok(await c.call(L, "inbox"));
+      // Both would hear of another write on the card.
+      const others = [c.L, c.R];
+      const before: number[] = [];
+      for (const agent of others) {
+        await c.drain(agent);
+        before.push(c.ok(await c.call(agent, "inbox")).cursor);
+      }
       await beat();
-      const { message_id } = c.ok(await c.send(c.W, c.envelope("message", L)));
-      const { items } = c.ok(await c.call(L, "inbox"));
-      c.equal(items.map((i: Item) => i.envelope.message_id), [message_id], "the inbox of the lead after a heartbeat and a message");
-      // One that the server keeps to itself would leave a gap.
-      c.equal(items[0].dseq, cursor + 1, "the dseq of the message after a heartbeat");
+      for (const [i, agent] of others.entries()) {
+        const { message_id } = c.ok(await c.send(c.W, c.envelope("message", agent)));
+        const { items } = c.ok(await c.call(agent, "inbox"));
+        c.equal(items.map((item: Item) => item.envelope.message_id), [message_id], `the inbox of the ${agent.role} after a heartbeat and a message`);
+        // One that the server keeps to itself would leave a gap.
+        c.equal(items[0].dseq, before[i]! + 1, `the dseq of the message to the ${agent.role} after a heartbeat`);
+      }
     },
   },
   "16.wake": {
     item: 16,
     title: "A delivery has a wake event",
     spec: "9.3",
-    run: (c) => listening(c, c.L, async (stream) => heard(c, stream, c.L, await tell(c))),
+    async run(c) {
+      const { L } = c;
+      await create(c, L, "a");
+      await listening(c, L, async (stream) => heard(c, stream, L, await tell(c)));
+    },
   },
   "16.wake-refused": {
     item: 16,

@@ -126,7 +126,7 @@ export class Agent {
   /** Its inbox cursor when the run began, as `whoami` gives it. */
   start = 0;
   /** What it has read of its inbox, by `dseq`. */
-  readonly deliveries = new Map<number, { seq: number; kind: string }>();
+  readonly deliveries = new Map<number, { epoch: string; seq: number; kind: string; card?: string }>();
   /** How long the check that runs may still wait for limits, in ms. The run gives each check its own. */
   pace: { left: number };
   /** When its last request went out (`performance.now`), and how long the answer took in ms. The waits for a limit are not in it. */
@@ -258,7 +258,7 @@ export class Agent {
     const list: unknown[] | undefined = error ? undefined : ({ inbox: call.out.items, ready: call.out.cards, list_cards: call.out.cards } as Record<string, unknown[]>)[tool];
     if (list && list.length > (limit as number)) throw new Failed(`${tool} with a limit of ${limit} gave ${list.length}`);
     await keep(call);
-    if (tool === "inbox" && !error) for (const { dseq, envelope, receipt } of call.out.items) this.deliveries.set(dseq, { seq: receipt.seq, kind: envelope.kind });
+    if (tool === "inbox" && !error) for (const { dseq, envelope, receipt } of call.out.items) this.deliveries.set(dseq, { epoch: call.out.epoch, seq: receipt.seq, kind: envelope.kind, card: envelope.card?.id });
     return call;
   }
 

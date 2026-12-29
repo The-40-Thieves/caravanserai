@@ -364,6 +364,27 @@ describe.skipIf(!built)("item 16", () => {
     const wrong = await start({ wake: (event) => [{ ...event, recipient: IDS.worker }] });
     expect(await check(wrong, "16.wake")).toMatchObject({ status: "failed", reason: expect.stringMatching(/^a wake event on the stream of the lead, member recipient: /) });
   });
+
+  test("an event with the epoch or the card of another delivery fails, and one without a card does not", async () => {
+    const other = "0".repeat(26);
+    const old = await start({ wake: (event) => [{ ...event, epoch: other }] });
+    expect(await check(old, "16.wake")).toMatchObject({ status: "failed", reason: expect.stringMatching(/^the wake event with dseq 1, beside the inbox of the lead, member epoch: wanted /) });
+    const wrong = await start({ wake: (event) => [{ ...event, card: "another" }] });
+    expect(await check(wrong, "16.wake")).toMatchObject({ status: "failed", reason: expect.stringMatching(/^the wake event with dseq 1, beside the inbox of the lead, member card: wanted "a", got "another"/) });
+    const bare = await start({ wake: ({ card: _, ...event }) => [event] });
+    expect(await check(bare, "16.wake")).toMatchObject({ status: "passed" });
+  });
+
+  test("a heartbeat that the reviewer of the card hears of fails", async () => {
+    const home = await start({
+      async answer(real, { by, tool }) {
+        const out = structuredClone(real.out);
+        if (by === "reviewer" && tool === "inbox") for (const item of out.items) if (item.envelope.kind === "message") item.dseq++;
+        return { ...real, out };
+      },
+    });
+    expect(await check(home, "16.heartbeat")).toMatchObject({ status: "failed", reason: expect.stringMatching(/^the dseq of the message to the reviewer after a heartbeat: wanted 3, got 4/) });
+  });
 });
 
 describe.skipIf(!built)("item 14", () => {
