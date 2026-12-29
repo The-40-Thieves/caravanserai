@@ -89,8 +89,6 @@ class Run {
   #good = false;
   /** The cards of other runs that the guard has seen. */
   readonly #others = new Set<string>();
-  /** Whether a failed check has waited for another run to show itself. */
-  #watched = false;
   #messages = 0;
 
   constructor(readonly o: RunOptions) {
@@ -215,11 +213,6 @@ class Run {
   async #disturbed(): Promise<Stop | undefined> {
     try {
       if (await this.#hasMoved()) return new Stop(MOVED);
-      await this.#stopAtCompany();
-      // A run that has gone on since before this one shows itself with its next card.
-      if (this.#watched || this.#others.size === 0) return undefined;
-      this.#watched = true;
-      await this.net.sleep(WATCH_MS);
       await this.#stopAtCompany();
     } catch (e) {
       if (e instanceof Stop) return e;
