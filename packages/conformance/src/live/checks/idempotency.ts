@@ -17,14 +17,26 @@ const built = (c: Ctx, message_id: string, kind: string, card: object, payload: 
 export const idempotency = {
   "4.payload": {
     item: 4,
-    title: "The same message ID with another payload is a conflict",
+    title: "The same message ID with another envelope is a conflict, and for each sender it is another ID",
     spec: "7 step 4 and 10",
     async run(c) {
       const { L, W } = c;
+      const card = { id: await create(c, L, "a") };
       const envelope = c.envelope("message", W, { a: 1 });
       const first = c.ok(await c.send(L, envelope));
       c.equal(first.envelope, await H({ ...envelope, sender: L.id } as unknown as Value), "the envelope hash in the receipt");
-      c.refused(await c.send(L, { ...envelope, payload: { a: 2 } }, { note: "a used message ID" }), "conflict", { stored: first.envelope });
+      const others: [note: string, change: object][] = [
+        ["another payload", { payload: { a: 2 } }],
+        ["another kind", { kind: "assign" }],
+        ["a card", { card }],
+        ["a reply_to", { reply_to: c.mid() }],
+      ];
+      for (const [note, change] of others) c.refused(await c.send(L, { ...envelope, ...change }, { note: `a used message ID and ${note}` }), "conflict", { stored: first.envelope });
+      // Two agents that use one ID have two envelopes.
+      const { message_id } = envelope;
+      const own = c.ok(await c.send(W, { ...c.envelope("message", L), message_id }, { note: "a message ID that the lead has used" }));
+      c.equal({ sender: own.sender, seq: own.seq }, { sender: W.id, seq: first.seq + 1 }, "the receipt of the worker for a message ID that the lead has used");
+      sameReceipt(c, await c.send(L, envelope), first, "the lead's envelope again, after the worker has used its message ID");
     },
   },
   "4.recipient": {
@@ -125,6 +137,10 @@ export const idempotency = {
       const repeated = await c.call(W, "heartbeat", h1, { waits: false });
       if (repeated.error) throw new Failed(`the heartbeat again at the limit: wanted its first receipt, got ${repeated.out.error}`);
       sameReceipt(c, repeated, first, "the heartbeat again at the limit");
+      // The limit must still have been there, or this shows nothing.
+      const third = await c.call(W, "heartbeat", beat(), { waits: false });
+      if (!third.error) throw new NotChecked("not_reached", "the limit for heartbeats was over before the heartbeat was sent again");
+      c.refused(third, "rate_limited");
     },
   },
 } satisfies Record<string, CheckDef>;

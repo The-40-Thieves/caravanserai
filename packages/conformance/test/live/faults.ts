@@ -172,7 +172,7 @@ export const FAULTS: Record<CheckId, Fault> = {
   },
 
   "4.payload": {
-    says: /message by the lead to the worker \(a used message ID\): conflict with details\.stored: wanted "sha256:/,
+    says: /message by the lead to the worker \(a used message ID and another payload\): conflict with details\.stored: wanted "sha256:/,
     ...misnames(isConflict("lead"), (out) => (out.details.stored = `sha256:${"0".repeat(64)}`)),
   },
   "4.recipient": {
@@ -214,7 +214,7 @@ export const FAULTS: Record<CheckId, Fault> = {
     ...accepts(sends("worker", "progress")),
   },
   "8.closed": {
-    says: /result by the worker to the lead \(after the result\): wanted invalid_reply, got a receipt/,
+    says: /result by the worker to the lead \(after the result completed\): wanted invalid_reply, got a receipt/,
     ...accepts(sends("worker", "result")),
   },
   "8.cancel-target": {
@@ -242,8 +242,9 @@ export const FAULTS: Record<CheckId, Fault> = {
   },
 
   "10.generation": {
-    says: /claim by the worker: stale_generation with details\.current: wanted 1, got 2/,
-    ...misnames((_, { out }) => out.error === "stale_generation", (out) => out.details.current++),
+    says: /claim by the worker \(with the first generation\): wanted stale_generation, got a receipt/,
+    // It refuses only a generation that is still to come.
+    ...accepts(({ args }, { out }) => out.error === "stale_generation" && (args.generation ?? args.envelope.card.generation) < out.details.current),
   },
   "10.epoch": {
     says: /heartbeat by the worker: wanted stale_lease, got a receipt/,
@@ -275,7 +276,7 @@ export const FAULTS: Record<CheckId, Fault> = {
   "11.cascade-order": {
     says: /the order of the cascades: wanted/,
     ...edits(({ by, tool }) => by === "lead" && tool === "inbox", ({ items }) => {
-      for (const { envelope } of items) if (envelope.kind === "card.cascade") envelope.card.id = envelope.card.id.replace(/c[12]$/, (name: string) => (name === "c1" ? "c2" : "c1"));
+      for (const { envelope } of items) if (envelope.kind === "card.cascade") envelope.card.id = envelope.card.id.replace(/[aB]$/, (name: string) => (name === "a" ? "B" : "a"));
     }),
   },
   "11.cascade-bytes": {

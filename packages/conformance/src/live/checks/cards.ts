@@ -1,6 +1,7 @@
 // Items 9, 10, 11 and 13 of section 16: prerequisites, stale writes, ready
 // cards and cascades, and the review. Leases that pass are in leases.ts.
 
+import type { Agent } from "../agent";
 import type { CheckDef, Ctx, Item } from "../context";
 import { Failed } from "../outcome";
 import { cascade, claim, claimAnd, create, LONG_MS, move, ready, SHORT_MS, waitsOn } from "./steps";
@@ -44,9 +45,12 @@ export const cards = {
     async run(c) {
       const { L } = c;
       const none = { card: c.card("none") };
-      c.refused(await c.send(L, c.create("a", waitsOn(c, "block", "none"))), "undeclared_prerequisite", none);
       await create(c, L, "b");
+      const mark = await c.mark([L, c.card("a")], [L, c.card("b")]);
+      const wrong = c.create("a", waitsOn(c, "block", "none"));
+      c.refused(await c.send(L, wrong), "undeclared_prerequisite", none);
       c.refused(await link(c, "b", 1, "none"), "undeclared_prerequisite", none);
+      await mark.nothingStored([{ by: L, message_id: wrong.message_id }]);
     },
   },
   "9.failed": {
@@ -58,11 +62,17 @@ export const cards = {
       for (const name of ["failed", "canceled", "rejected", "b"]) await create(c, L, name);
       await claimAnd(c, W, "failed", 1, "failed");
       for (const name of ["canceled", "rejected"]) c.ok(await move(c, L, name, { generation: 1 }, name));
-      for (const name of ["failed", "canceled", "rejected"]) {
+      const ends = ["failed", "canceled", "rejected"];
+      const mark = await c.mark([L, c.card("b")], ...ends.map((name): [Agent, string] => [L, c.card(`on-${name}`)]));
+      const refused = [];
+      for (const name of ends) {
         const card = c.card(name);
-        c.refused(await c.send(L, c.create(`on-${name}`, waitsOn(c, "block", name)), { note: `on a ${name} card` }), "prerequisite_failed", { card });
+        const wrong = c.create(`on-${name}`, waitsOn(c, "block", name));
+        c.refused(await c.send(L, wrong, { note: `on a ${name} card` }), "prerequisite_failed", { card });
         c.refused(await link(c, "b", 1, name), "prerequisite_failed", { card });
+        refused.push({ by: L, message_id: wrong.message_id });
       }
+      await mark.nothingStored(refused);
     },
   },
   "9.duplicate": {
@@ -73,9 +83,12 @@ export const cards = {
       const { L } = c;
       const twice = { card: await create(c, L, "p") };
       const two = [...waitsOn(c, "block", "p").prerequisites, ...waitsOn(c, "cancel", "p").prerequisites];
-      c.refused(await c.send(L, c.create("a", { prerequisites: two })), "duplicate_prerequisite", twice);
       await create(c, L, "b", waitsOn(c, "block", "p"));
+      const mark = await c.mark([L, c.card("a")], [L, c.card("b")]);
+      const wrong = c.create("a", { prerequisites: two });
+      c.refused(await c.send(L, wrong), "duplicate_prerequisite", twice);
       c.refused(await link(c, "b", 1, "p"), "duplicate_prerequisite", twice);
+      await mark.nothingStored([{ by: L, message_id: wrong.message_id }]);
     },
   },
 
@@ -87,16 +100,21 @@ export const cards = {
       const { L, W } = c;
       await create(c, L, "p");
       const card_id = await create(c, L, "a");
-      const now = { current: 1 };
-      c.refused(await c.call(W, "claim", { card_id, generation: 2, lease_ms: LONG_MS }), "stale_generation", now);
-      c.refused(await link(c, "a", 3, "p"), "stale_generation", now);
-      c.refused(await move(c, L, "a", { generation: 5 }, "canceled"), "stale_generation", now);
+      const old = { generation: 1 };
+      c.equal((await claimAnd(c, W, "a", 1, "submitted")).card, { id: card_id, generation: 3, lease_epoch: 1 }, "the card in the receipt of its release");
+      const now = { current: 3 };
+      const claims = (generation: number, note: string) => c.call(W, "claim", { card_id, generation, lease_ms: LONG_MS }, { note });
+      c.refused(await claims(1, "with the first generation"), "stale_generation", now);
+      c.refused(await claims(4, "with a generation to come"), "stale_generation", now);
+      c.refused(await link(c, "a", 1, "p"), "stale_generation", now);
+      c.refused(await c.send(L, c.envelope("card.handoff", "@board", { to: W.id }, { card: { id: card_id, ...old } })), "stale_generation", now);
+      c.refused(await move(c, L, "a", old, "canceled"), "stale_generation", now);
 
       const inTime = c.lease(SHORT_MS);
-      const { card } = await claim(c, W, "a", 1, SHORT_MS);
-      c.equal(card, { id: card_id, generation: 2, lease_epoch: 1 }, "the card in the receipt of the claim");
-      c.refused(inTime(await move(c, W, "a", { ...card, generation: 1 }, "completed")), "stale_generation", { current: 2 });
-      const beat = c.ok(inTime(await c.call(W, "heartbeat", { card_id, lease_epoch: 1 })));
+      const { card } = await claim(c, W, "a", 3, SHORT_MS);
+      c.equal(card, { id: card_id, generation: 4, lease_epoch: 2 }, "the card in the receipt of the claim");
+      c.refused(inTime(await move(c, W, "a", { ...card, generation: 3 }, "completed")), "stale_generation", { current: 4 });
+      const beat = c.ok(inTime(await c.call(W, "heartbeat", { card_id, lease_epoch: 2 })));
       c.equal(beat.card, card, "the card in the receipt of the heartbeat");
       c.ok(await move(c, W, "a", card, "completed"));
     },
@@ -186,12 +204,13 @@ export const cards = {
     async run(c) {
       const { L, W } = c;
       await create(c, L, "root");
-      // Not in the order of their IDs, so that this cannot be where the order comes from.
-      for (const [name, on] of [["c2", "root"], ["c1", "root"], ["a1", "c2"], ["z9", "c1"]] as const) await create(c, L, name, waitsOn(c, "cancel", on));
+      // Not made in the order of their IDs, so that this cannot be where the order comes from. A dictionary has "a"
+      // before "B", and in UTF-8 it comes after.
+      for (const [name, on] of [["a", "root"], ["B", "root"], ["A1", "a"], ["z9", "B"]] as const) await create(c, L, name, waitsOn(c, "cancel", on));
       const { seq } = await claimAnd(c, W, "root", 1, "failed");
       const found = await cascades(c, 4);
       // First what waits on the root, by ID, then what waits on those, in their order.
-      c.equal(found.map(({ envelope }) => envelope.card.id), ["c1", "c2", "z9", "a1"].map((name) => c.card(name)), "the order of the cascades");
+      c.equal(found.map(({ envelope }) => envelope.card.id), ["B", "a", "z9", "A1"].map((name) => c.card(name)), "the order of the cascades");
       if (found[0]!.receipt.seq <= seq) throw new Failed(`a cascade with seq ${found[0]!.receipt.seq}, before the failure of its cause with seq ${seq}`);
     },
   },
@@ -201,18 +220,19 @@ export const cards = {
     spec: "6.6",
     async run(c) {
       const { L, W } = c;
-      await create(c, L, "root");
-      await create(c, L, "other");
+      for (const name of ["root", "other", "third"]) await create(c, L, name);
       // The first in line, so its cascade would come before all others.
       await create(c, L, "a0", waitsOn(c, "cancel", "root"));
-      for (const [name, on] of [["b1", "root"], ["c1", "b1"], ["d1", "other"]] as const) await create(c, L, name, waitsOn(c, "cancel", on));
+      for (const [name, on] of [["b1", "root"], ["c1", "b1"], ["d1", "other"], ["e1", "third"]] as const) await create(c, L, name, waitsOn(c, "cancel", on));
       c.ok(await move(c, L, "a0", { generation: 1 }, "canceled"));
       await claimAnd(c, W, "root", 1, "failed");
       const found = await cascades(c, 2);
-      c.ok(await move(c, L, "other", { generation: 1 }, "rejected"));
-      found.push(...(await cascades(c, 1)));
+      for (const [name, to] of [["other", "canceled"], ["third", "rejected"]] as const) {
+        c.ok(await move(c, L, name, { generation: 1 }, to));
+        found.push(...(await cascades(c, 1)));
+      }
 
-      const causes = [["b1", "root"], ["c1", "b1"], ["d1", "other"]] as const;
+      const causes = [["b1", "root"], ["c1", "b1"], ["d1", "other"], ["e1", "third"]] as const;
       c.equal(found.map(({ envelope }) => envelope.card.id), causes.map(([name]) => c.card(name)), "the cards of the cascades");
       for (const [i, [name, cause]] of causes.entries()) {
         const { envelope, receipt } = found[i]!;
@@ -255,6 +275,15 @@ export const cards = {
       const second = await claim(c, W, "a", back.card.generation);
       const again = c.ok(await move(c, W, "a", second.card, "input-required", { awaiting: "review" }));
       c.ok(await move(c, R, "a", { generation: again.card.generation }, "completed"));
+
+      // An owner that holds its card does not get by, and neither does a holder that waits for input.
+      await create(c, L, "b", { reviewer: R.id });
+      const own = await claim(c, L, "b", 1);
+      c.refused(await move(c, L, "b", own.card, "completed"), "illegal_transition");
+      const waiting = c.ok(await move(c, L, "b", own.card, "input-required", { awaiting: "input" }));
+      const early = await move(c, L, "b", waiting.card, "completed");
+      // Section 6.5 has this pair of states only for the reviewer, and a server may see the agent as what is wrong.
+      c.refused(early, early.out.error === "role_denied" ? "role_denied" : "illegal_transition");
     },
   },
   "13.no-reviewer": {

@@ -3,7 +3,7 @@
 import { LATEST_PROTOCOL_VERSION } from "@modelcontextprotocol/sdk/types.js";
 import { Agent, HttpRefusal, HttpTrouble, Seen } from "../agent";
 import { otherUrlOf } from "../args";
-import type { CheckDef, Ctx } from "../context";
+import { type CheckDef, type Ctx, WRITES } from "../context";
 import type { Reply } from "../net";
 import { Failed, NotChecked } from "../outcome";
 import { claim, create, expiry, move, TROUBLE } from "./steps";
@@ -152,7 +152,11 @@ export const identity = {
           ["ready", { board: other }],
           ["list_cards", { board: other }],
           // No board can accept these, so they change nothing there even if the token gets through.
+          ["get_card", { board: other, card_id: c.card("none") }],
           ["claim", { board: other, message_id: c.mid(), card_id: c.card("none"), generation: 1 }],
+          ["heartbeat", { board: other, message_id: c.mid(), card_id: c.card("none"), lease_epoch: 1 }],
+          ["transition", { board: other, message_id: c.mid(), card_id: c.card("none"), generation: 1, to: "canceled" }],
+          ["link", { board: other, message_id: c.mid(), card_id: c.card("none"), generation: 1, prerequisite: c.card("none") }],
           ["ack", { board: other, epoch: "0".repeat(26), through: 0 }],
           ["send", { envelope }],
         ];
@@ -163,8 +167,11 @@ export const identity = {
             const got = call?.error ? call.out.error : call ? "an answer" : `HTTP ${status}`;
             const wrong = `${tool} on --other-board with restricted.token: wanted unauthenticated or wrong_board, got ${got}`;
             if (TROUBLE.includes(status)) throw new NotChecked("not_reached", wrong);
+            // A tool that makes no envelope may have a board as a wrong argument like any other (section 11).
+            const argument = got === "bad_request" && call?.out.details?.path === "board" && !WRITES.includes(tool);
             // Where the session was refused, a server may say only that there is none.
-            const out = call?.error ? ["unauthenticated", "wrong_board"].includes(got) : (status === 401 && isUnauthenticated(message)) || (refused?.status === 401 && [400, 404].includes(status));
+            const session = [401, 403].includes(refused?.status ?? 0) && [400, 404].includes(status);
+            const out = call?.error ? argument || ["unauthenticated", "wrong_board"].includes(got) : (status === 401 && isUnauthenticated(message)) || status === 403 || session;
             if (!out) throw new Failed(wrong);
           }
         }
@@ -201,7 +208,8 @@ export const identity = {
     spec: "7 step 6",
     async run(c) {
       const { L, W, R, O } = c;
-      const mark = await c.mark([O, c.card("x")]);
+      const card_id = await create(c, L, "a");
+      const mark = await c.mark([L, card_id], [O, c.card("x")]);
       const writes = [
         { by: O, envelope: c.envelope("message", L) },
         // The worker may message the lead, but not give it work.
@@ -209,8 +217,17 @@ export const identity = {
         // The lead may assign to the reviewer, which does not go the other way.
         { by: R, envelope: c.envelope("message", L) },
         { by: O, envelope: c.create("x") },
+        { by: O, envelope: c.envelope("card.handoff", "@board", { to: O.id }, { card: { id: card_id, generation: 1 } }) },
       ];
       for (const { by, envelope } of writes) c.refused(await c.send(by, envelope), "no_edge");
+      // The edge comes before every rule of the card.
+      const calls: [tool: string, args: object][] = [
+        ["claim", { generation: 1 }],
+        ["heartbeat", { lease_epoch: 0 }],
+        ["transition", { generation: 1, to: "canceled" }],
+        ["link", { generation: 1, prerequisite: c.card("none") }],
+      ];
+      for (const [tool, args] of calls) c.refused(await c.call(O, tool, { card_id, ...args }), "no_edge");
       // This also has the worker's message to the lead, for which there is an edge.
       await mark.nothingStored(writes.map(({ by, envelope }) => ({ by, message_id: envelope.message_id })));
     },
@@ -269,7 +286,10 @@ export const identity = {
     spec: "6.4",
     async run(c) {
       const { L, W, R } = c;
-      c.refused(await c.send(R, c.create("a", { owner: L.id })), "no_edge", { agent: L.id });
+      const mark = await c.mark([L, c.card("a")]);
+      const wrong = c.create("a", { owner: L.id });
+      c.refused(await c.send(R, wrong), "no_edge", { agent: L.id });
+      await mark.nothingStored([{ by: R, message_id: wrong.message_id }]);
       c.ok(await c.send(R, c.create("b", { owner: R.id })));
       c.ok(await c.send(L, c.create("c", { owner: W.id })));
     },
@@ -280,9 +300,12 @@ export const identity = {
     spec: "6.4",
     async run(c) {
       const { L, W, R, O } = c;
-      c.refused(await c.send(R, c.create("a", { reviewer: W.id })), "no_edge", { agent: W.id });
+      const mark = await c.mark([W, c.card("a")], [W, c.card("b")]);
       // One name without an edge is enough.
-      c.refused(await c.send(L, c.create("b", { owner: W.id, reviewer: O.id })), "no_edge", { agent: O.id });
+      const [a, b] = [c.create("a", { reviewer: W.id }), c.create("b", { owner: W.id, reviewer: O.id })];
+      c.refused(await c.send(R, a), "no_edge", { agent: W.id });
+      c.refused(await c.send(L, b), "no_edge", { agent: O.id });
+      await mark.nothingStored([{ by: R, message_id: a.message_id }, { by: L, message_id: b.message_id }]);
       c.ok(await c.send(L, c.create("c", { reviewer: R.id })));
     },
   },
@@ -294,7 +317,10 @@ export const identity = {
       const { L, W, R } = c;
       const id = await create(c, W, "a");
       const handoff = (to: Agent) => c.envelope("card.handoff", "@board", { to: to.id }, { card: { id, generation: 1 } });
-      c.refused(await c.send(W, handoff(R)), "no_edge", { agent: R.id });
+      const mark = await c.mark([W, id]);
+      const wrong = handoff(R);
+      c.refused(await c.send(W, wrong), "no_edge", { agent: R.id });
+      await mark.nothingStored([{ by: W, message_id: wrong.message_id }]);
       c.ok(await c.send(W, handoff(L)));
     },
   },

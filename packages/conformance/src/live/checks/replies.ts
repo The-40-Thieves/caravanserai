@@ -5,8 +5,8 @@ import type { Agent } from "../agent";
 import type { CheckDef, Ctx, Envelope } from "../context";
 
 /** A reply to the message `to` of the lead. */
-const reply = (c: Ctx, kind: "progress" | "result" | "message", to: string | undefined): Envelope =>
-  c.envelope(kind, c.L, kind === "result" ? { status: "completed" } : {}, to === undefined ? {} : { reply_to: to });
+const reply = (c: Ctx, kind: "progress" | "result" | "message", to: string | undefined, status = "completed"): Envelope =>
+  c.envelope(kind, c.L, kind === "result" ? { status } : {}, to === undefined ? {} : { reply_to: to });
 
 /** Send an envelope that must commit. Returns its message ID. */
 async function sent(c: Ctx, by: Agent, envelope: Envelope): Promise<string> {
@@ -66,7 +66,10 @@ export const replies = {
     async run(c) {
       const { W, R } = c;
       const work = await assign(c, R);
-      await refuses(c, W, { reason: "not_addressed" }, [[reply(c, "result", work), "to an assign for the reviewer"]]);
+      await refuses(c, W, { reason: "not_addressed" }, [
+        [reply(c, "result", work), "to an assign for the reviewer"],
+        [reply(c, "message", work), "to an assign for the reviewer"],
+      ]);
       await answers(c, R, work);
     },
   },
@@ -93,12 +96,14 @@ export const replies = {
     spec: "5.3 rule 4 and 10",
     async run(c) {
       const { W } = c;
-      const work = await assign(c, W);
-      await sent(c, W, reply(c, "result", work));
-      await refuses(c, W, { reason: "closed", retry: "no" }, [
-        [reply(c, "result", work), "after the result"],
-        [reply(c, "progress", work), "after the result"],
-      ]);
+      const wrong: [Envelope, string][] = [];
+      // Each status closes the assign.
+      for (const status of ["completed", "failed", "canceled", "rejected"]) {
+        const work = await assign(c, W);
+        await sent(c, W, reply(c, "result", work, status));
+        for (const kind of ["result", "progress"] as const) wrong.push([reply(c, kind, work), `after the result ${status}`]);
+      }
+      await refuses(c, W, { reason: "closed", retry: "no" }, wrong);
     },
   },
   "8.cancel-target": {

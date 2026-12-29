@@ -8,7 +8,7 @@ import { CHECKS, type CheckId, ITEMS } from "../../src/live/items";
 import type { Report } from "../../src/live/report";
 import { type RunOptions, runLive } from "../../src/live/run";
 import { accepts, edits, GOOD, letsIn, misnames, refuses } from "./faults";
-import { built, type Fault, IDS, type LiveHome, liveHome, TOKENS } from "./home";
+import { built, type Fault, IDS, type LiveHome, liveHome, TOKENS, type ToolCall } from "./home";
 
 // The usual 5 s are too few on a busy machine.
 setDefaultTimeout(60_000);
@@ -67,6 +67,23 @@ describe.skipIf(!built)("item 1", () => {
     expect(await check(home, "1.restricted")).toMatchObject({ status: "failed", reason: expect.stringMatching(/^whoami on --other-board .* got an answer/) });
   });
 
+  test("a server may refuse the other board as a wrong argument, and at its address with HTTP 403", async () => {
+    const makes = ["send", "claim", "heartbeat", "transition", "link"];
+    const argument = (tools: (tool: string) => boolean): Partial<Fault> => misnames(({ by, tool }, { out }) => by === undefined && out.error === "wrong_board" && tools(tool), (out) => Object.assign(out, { error: "bad_request", details: { path: "board", retry: "changed" } }));
+    expect(await check(await start(argument((tool) => !makes.includes(tool))), "1.restricted")).toMatchObject({ status: "passed" });
+    // An envelope for another board has a code of its own.
+    expect(await check(await start(argument((tool) => tool === "claim")), "1.restricted")).toMatchObject({ status: "failed", reason: expect.stringMatching(/^claim on --other-board .* got bad_request/) });
+    let other = "";
+    const forbids = await start({ http: (req) => (req.url.includes(other) && req.headers.get("authorization")?.endsWith(TOKENS.restricted) ? new Response("no", { status: 403 }) : undefined) });
+    other = forbids.otherBoard;
+    expect(await check(forbids, "1.restricted")).toMatchObject({ status: "passed" });
+  });
+
+  test.each(["get_card", "heartbeat", "transition", "link"])("a restricted token that gets through to the cards of the other board with %s fails", async (name) => {
+    const home = await start({ answer: (real, { by, tool, args }) => (by === undefined && tool === name ? { error: true, out: { error: "unknown_card", message: "none", details: { card: args.card_id, retry: "changed" } } } : real) });
+    expect(await check(home, "1.restricted")).toMatchObject({ status: "failed", reason: expect.stringMatching(new RegExp(`^${name} on --other-board .* got unknown_card`)) });
+  });
+
   test("a slow server does not lose the lease of the card that the board's kinds name", async () => {
     // Its lease of 5 s would pass among the answers.
     const home = await start({
@@ -112,7 +129,50 @@ describe.skipIf(!built)("item 1", () => {
   });
 });
 
+describe.skipIf(!built)("items 2 and 3", () => {
+  test.each(["claim", "heartbeat", "transition", "link", "card.handoff"])("a server that asks for no edge for a %s fails", async (what) => {
+    const home = await start(accepts(({ by, tool, args }) => by === "outsider" && [tool, args.envelope?.kind].includes(what)));
+    expect(await check(home, "2.no-edge")).toMatchObject({ status: "failed", reason: expect.stringMatching(new RegExp(`^${what} by the outsider: wanted no_edge, got a receipt`)) });
+  });
+
+  /** An edge that the policy must not have, and a server that says no all the same. */
+  const lies = (subject: string, resource: string, match: (envelope: ToolCall["args"]) => unknown): Partial<Fault> => ({
+    edges: (rows) => [...rows, { subject, action: "send:card.notify", resource }],
+    ...refuses(({ args }) => Boolean(args.envelope && match(args.envelope)), "no_edge", { agent: resource, retry: "no" }),
+  });
+  test.each([
+    ["3.owner", lies(IDS.reviewer, IDS.lead, ({ payload }) => payload.owner === IDS.lead)],
+    ["3.reviewer", lies(IDS.lead, IDS.outsider, ({ payload }) => payload.reviewer === IDS.outsider)],
+    ["3.handoff", lies(IDS.worker, IDS.reviewer, ({ kind, payload }) => kind === "card.handoff" && payload.to === IDS.reviewer)],
+  ] as [CheckId, Partial<Fault>][])("%s fails for a server that refuses the name and stores the write", async (id, fault) => {
+    expect(await check(await start(fault), id)).toMatchObject({ status: "failed", reason: expect.stringMatching(/the server stored a write it did not return|after refused writes/) });
+  });
+});
+
 describe.skipIf(!built)("items 4 to 6", () => {
+  test("a server that knows a message ID without its sender fails", async () => {
+    const used = new Set<string>();
+    const home = await start({
+      answer(real, { by, args }) {
+        const { message_id, kind } = args.envelope ?? {};
+        if (by === "lead" && kind === "message") used.add(message_id);
+        return by === "worker" && used.has(message_id) ? { error: true, out: { error: "conflict", message: "used", details: { stored: `sha256:${"0".repeat(64)}`, retry: "changed" } } } : real;
+      },
+    });
+    expect(await check(home, "4.payload")).toMatchObject({ status: "failed", reason: expect.stringMatching(/^message by the worker to the lead \(a message ID that the lead has used\): wanted it to be accepted, got conflict/) });
+  });
+
+  test.each([["another kind", "kind"], ["a card", "card"], ["a reply_to", "reply_to"]])("a server that does not compare %s fails", async (note, member) => {
+    const home = await start(accepts(({ args }, { out }) => out.error === "conflict" && (member === "kind" ? args.envelope.kind === "assign" : args.envelope[member] !== undefined)));
+    expect(await check(home, "4.payload")).toMatchObject({ status: "failed", reason: expect.stringMatching(new RegExp(`\\(a used message ID and ${note}\\): wanted conflict, got a receipt`)) });
+  });
+
+  test("a limit that is over when the heartbeat is sent again shows nothing", async () => {
+    let limited = 0;
+    const home = await start(accepts(({ tool }, { out }) => tool === "heartbeat" && out.error === "rate_limited" && ++limited > 1));
+    expect(await check(home, "6.limited")).toMatchObject({ status: "not_checked", kind: "not_reached", reason: expect.stringMatching(/^the limit for heartbeats was over/) });
+  });
+
   test("a server without a limit for heartbeats is not wrong", async () => {
     const home = await start(accepts(({ tool }, { out }) => tool === "heartbeat" && out.error === "rate_limited"));
     expect(await check(home, "6.limited")).toMatchObject({ status: "not_checked", kind: "not_offered", reason: "the server does not limit heartbeats" });
@@ -143,6 +203,24 @@ describe.skipIf(!built)("items 4 to 6", () => {
 });
 
 describe.skipIf(!built)("item 8", () => {
+  test.each(["failed", "canceled", "rejected"])("a result with the status %s that does not close the assign fails", async (status) => {
+    const over = new Set<string>();
+    const takes = accepts(({ args }, { out }) => out.details?.reason === "closed" && over.has(args.envelope.reply_to));
+    const home = await start({
+      answer(real, call, answered) {
+        const { kind, payload, reply_to } = call.args.envelope ?? {};
+        if (kind === "result" && !real.error && payload.status === status) over.add(reply_to);
+        return takes.answer!(real, call, answered);
+      },
+    });
+    expect(await check(home, "8.closed")).toMatchObject({ status: "failed", reason: expect.stringContaining(`(after the result ${status}): wanted invalid_reply, got a receipt`) });
+  });
+
+  test("a message that replies to an assign for someone else must be refused too", async () => {
+    const home = await start(accepts(({ args }, { out }) => args.envelope?.kind === "message" && out.details?.reason === "not_addressed"));
+    expect(await check(home, "8.not-addressed")).toMatchObject({ status: "failed", reason: expect.stringMatching(/^message by the worker to the lead \(to an assign for the reviewer\): wanted invalid_reply/) });
+  });
+
   test("a refused reply that closes the assign fails", async () => {
     let refused = false;
     const home = await start({
@@ -158,6 +236,45 @@ describe.skipIf(!built)("item 8", () => {
 });
 
 describe.skipIf(!built)("items 9 to 13", () => {
+  test.each(["9.undeclared", "9.failed", "9.duplicate"] as const)("%s fails when the refused link has changed the card", async (id) => {
+    let asked = 0;
+    const home = await start(edits(({ tool, args }) => tool === "get_card" && args.card_id.endsWith(`.${id}.b`) && ++asked > 1, (out) => out.generation++));
+    expect(await check(home, id)).toMatchObject({ status: "failed", reason: expect.stringMatching(/^card \S+ after refused writes, member generation: wanted 1, got 2/) });
+  });
+
+  test.each([["link by the lead", "link"], ["card.handoff by the lead", "card.handoff"], ["transition by the lead", "transition"]])("a server that takes a %s with an old generation fails", async (what, kind) => {
+    const home = await start(accepts(({ by, tool, args }, { out }) => by === "lead" && out.error === "stale_generation" && [tool, args.envelope?.kind].includes(kind) && (args.generation ?? args.envelope.card.generation) < out.details.current));
+    expect(await check(home, "10.generation")).toMatchObject({ status: "failed", reason: expect.stringMatching(new RegExp(`^${what}.*: wanted stale_generation, got a receipt`)) });
+  });
+
+  test("cascades in the order of a dictionary fail", async () => {
+    const home = await start(
+      edits(({ by, tool }) => by === "lead" && tool === "inbox", (out) => {
+        // Only the order of the first two changes, and with it that of the two that wait on them.
+        const rank = (id: string) => ["a", "B", "A1", "z9"].findIndex((name) => id.endsWith(`.11.cascade-order.${name}`));
+        const found = out.items.filter(({ envelope }: { envelope: { kind: string } }) => envelope.kind === "card.cascade");
+        const ids = found.map(({ envelope }: { envelope: { card: { id: string } } }) => envelope.card.id).sort((a: string, b: string) => rank(a) - rank(b));
+        for (const [i, item] of found.entries()) item.envelope.card.id = ids[i];
+      }),
+    );
+    expect(await check(home, "11.cascade-order")).toMatchObject({ status: "failed", reason: expect.stringMatching(/^the order of the cascades/) });
+  });
+
+  test("a card that its owner cancels has its cascades too", async () => {
+    const home = await start(hides(/\.d1$/));
+    expect(await check(home, "11.cascade-bytes", { limits: { arriveMs: 500 } })).toMatchObject({ status: "failed", reason: expect.stringMatching(/^wanted 1 cascades/) });
+  });
+
+  test("a holder that owns the card, or waits for input, does not complete it without the review", async () => {
+    for (const [nth, what] of [[1, "an owner"], [2, "one that waits"]] as const) {
+      let n = 0;
+      const home = await start(accepts(({ by, tool, args }) => by === "lead" && tool === "transition" && args.to === "completed" && ++n === nth));
+      expect([what, await check(home, "13.complete")]).toMatchObject([what, { status: "failed", reason: expect.stringMatching(/^transition by the lead \(to completed\): wanted illegal_transition, got a receipt/) }]);
+    }
+    const denied = await start(misnames(({ by, args }, { out }) => by === "lead" && args.to === "completed" && out.details?.from === "input-required", (out) => Object.assign(out, { error: "role_denied", details: { role: "reviewer", retry: "no" } })));
+    expect(await check(denied, "13.complete")).toMatchObject({ status: "passed" });
+  });
+
   /** The lead's inbox without the cascades of the cards that `match` fits. */
   const hides = (match: RegExp) =>
     edits(({ by, tool }) => by === "lead" && tool === "inbox", (out) => {
@@ -165,7 +282,7 @@ describe.skipIf(!built)("items 9 to 13", () => {
     });
 
   test("a cascade that does not come fails, and the failure says how many did", async () => {
-    const home = await start(hides(/\.a1$/));
+    const home = await start(hides(/\.A1$/));
     expect(await check(home, "11.cascade-order", { limits: { arriveMs: 500 } })).toMatchObject({ status: "failed", reason: "wanted 4 cascades in the inbox of the lead, got 3 in 0.5 s (section 6.6)" });
   });
 

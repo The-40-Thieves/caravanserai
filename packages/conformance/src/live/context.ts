@@ -74,8 +74,8 @@ export async function together<T>(promises: Promise<T>[]): Promise<T[]> {
   return results.map((r) => (r as PromiseFulfilledResult<T>).value);
 }
 
-/** The tools that write take a message ID. */
-const WRITES = ["claim", "heartbeat", "transition", "link"];
+/** The tools that make an envelope of their arguments. */
+export const WRITES = ["claim", "heartbeat", "transition", "link"];
 
 /**
  * The refusals that are up to the host: its limits and its approval gate.
@@ -303,7 +303,7 @@ class Mark {
     const { L, W, R, O } = c;
     const wanted = new Map(c.agents.map((a) => [a, [] as string[]]));
     const commit = async (by: Agent, kind: string, to: Agent, message_id: string) => {
-      const receipt = c.ok(await c.send(by, { ...c.envelope(kind, to), message_id }));
+      const receipt = c.ok(await c.send(by, { ...c.envelope(kind, to), message_id }, { note: "after refused writes" }));
       if (receipt.seq !== this.#last + 1) {
         throw new Failed(`seq went from ${this.#last} to ${receipt.seq} for one write: the server stored a write it did not return, or someone else is writing to this board`);
       }

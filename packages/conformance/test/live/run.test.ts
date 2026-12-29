@@ -52,7 +52,7 @@ describe.skipIf(!built)("a live run", () => {
       ...refuses(by("outsider", "message"), "no_edge", { retry: "no" }),
     });
     const report = await run(home, { policyIsSet: true });
-    expect(reason(report)).toMatch(/^seq went from 2 to 4 for one write: the server stored a write it did not return, or someone else is writing to this board \(section 7 step 6\)$/);
+    expect(reason(report)).toMatch(/^seq went from 3 to 5 for one write: the server stored a write it did not return, or someone else is writing to this board \(section 7 step 6\)$/);
     expect(exitCode(report)).toBe(1);
   });
 
@@ -106,7 +106,7 @@ describe.skipIf(!built)("a live run", () => {
     expect(report.written.cards_left_open).toBe(0);
     expect(exitCode(report)).toBe(2);
     const { out } = await (await home.as("lead")).call("list_cards", { board: home.board });
-    expect(out.cards.map((c: { state: string }) => c.state)).toEqual(["canceled"]);
+    expect(out.cards.map((c: { state: string }) => c.state)).toEqual(["canceled", "canceled"]);
   });
 
   test("Ctrl+C still cancels the open cards, and a card that cannot be canceled is counted", async () => {
@@ -125,16 +125,16 @@ describe.skipIf(!built)("a live run", () => {
     });
     expect((await run(home, { signal: stop.signal })).written.cards_left_open).toBe(0);
     const { out } = await (await home.as("lead")).call("list_cards", { board: home.board });
-    expect(out.cards.map((c: { state: string }) => c.state)).toEqual(["canceled"]);
+    expect(out.cards.map((c: { state: string }) => c.state)).toEqual(["canceled", "canceled"]);
 
     const stuck = await start({ request: wrong });
-    expect((await run(stuck)).written.cards_left_open).toBe(1);
+    expect((await run(stuck)).written.cards_left_open).toBe(2);
 
     // A card that a wrong policy let the outsider make, and does not let it cancel.
     const made = await start({ edges: (rows) => [...rows, { subject: IDS.outsider, action: "send:card.create", resource: "@board" }] });
     const report = await run(made, { policyIsSet: true });
     expect(reason(report)).toStartWith("card.create by the outsider: wanted no_edge, got a receipt with seq ");
-    expect(report.written).toMatchObject({ cards: 2, cards_left_open: 1 });
+    expect(report.written).toMatchObject({ cards: 3, cards_left_open: 1 });
   });
 
   test("a board that stops answering leaves the rest not reached", async () => {
