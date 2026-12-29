@@ -373,11 +373,11 @@ export const FAULTS: Record<CheckId, Fault> = {
       by === "worker" && tool === "get_card" && real.error ? { error: false, out: { id: args.card_id, state: "submitted", generation: 1, lease_epoch: 0, owner: IDS.lead, title: "d", prerequisites: [] } } : real,
   },
   "23.hidden": {
-    says: /the refusal for a card of others, beside the one for no card, member message: wanted/,
+    says: /the refusal to the reviewer for a card that is hidden \(a card of others\), beside the one for no card, member message: wanted/,
     ...misnames(({ tool, args }) => tool === "get_card" && args.card_id.endsWith(".held"), (out) => (out.message = "this card is not for you")),
   },
   "23.passed-lease": {
-    says: /the card after its lease, member state: wanted "submitted", got "working"/,
+    says: /the card after its lease, as the reviewer sees it, member state: wanted "submitted", got "working"/,
     ...edits(({ by, tool }) => by === "reviewer" && tool === "get_card", (out) => (out.state = "working")),
   },
   "24.retry": {

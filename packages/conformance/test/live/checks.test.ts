@@ -2,6 +2,7 @@
 // servers beyond the one that faults.ts has for each of them.
 
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import type { Call } from "../../src/live/agent";
 import { homeUrlOf } from "../../src/live/args";
 import { expiry } from "../../src/live/checks/steps";
 import { CHECKS, type CheckId, ITEMS } from "../../src/live/items";
@@ -455,6 +456,35 @@ describe.skipIf(!built)("item 27", () => {
     const report = await runLive(home.options({ only: ids }));
     expect(report.items[26]).toMatchObject({ status: "passed", parts: { passed: 1, not_applicable: ids.length - 1 } });
     expect(part(report, "27.arrives").reason).toBe("the server does not list wait_ms");
+  });
+});
+
+describe.skipIf(!built)("item 23", () => {
+  const says = (match: (call: ToolCall) => boolean, change: (out: Call["out"]) => void) => misnames((call, { out }) => call.tool === "get_card" && out.error === "unknown_card" && match(call), change);
+
+  test("a hidden card with a refusal of its own fails, whoever asks and whatever differs", async () => {
+    for (const change of [(out: Call["out"]) => (out.message = "not for you"), (out: Call["out"]) => (out.details.state = "submitted")]) {
+      const early = await start(says(({ args }) => args.card_id.endsWith(".23.parties.d"), change));
+      expect(await check(early, "23.parties")).toMatchObject({ status: "failed", reason: expect.stringMatching(/^the refusal to the worker for a card that is hidden \(before the card is ready\)/) });
+    }
+    for (const by of ["worker", "reviewer"] as const) {
+      let n = 0;
+      const over = await start(says((call) => call.by === by && call.args.card_id.endsWith(".held") && ++n === (by === "worker" ? 1 : 2), (out) => (out.message = "this card is over")));
+      expect(await check(over, "23.hidden")).toMatchObject({ status: "failed", reason: expect.stringMatching(new RegExp(`^the refusal to the ${by} for a card that is hidden \\(a card (that it held|of others that is over)\\)`)) });
+    }
+  });
+
+  test("a refusal that names its request is not wrong", async () => {
+    let n = 0;
+    const home = await start(says(() => true, (out) => (out.message = `request ${++n}: no card`)));
+    for (const id of ["23.parties", "23.hidden"] as const) expect([id, await check(home, id)]).toMatchObject([id, { status: "passed" }]);
+  });
+
+  test("a passed lease that only its owner or its former holder still sees fails", async () => {
+    for (const by of ["lead", "worker"] as const) {
+      const home = await start(edits((call) => call.by === by && call.tool === "get_card", (out) => Object.assign(out, { state: "working", holder: IDS.worker })));
+      expect(await check(home, "23.passed-lease")).toMatchObject({ status: "failed", reason: expect.stringMatching(new RegExp(`^the card after its lease, as the ${by} sees it`)) });
+    }
   });
 });
 

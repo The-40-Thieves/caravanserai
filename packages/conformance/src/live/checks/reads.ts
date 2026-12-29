@@ -10,6 +10,25 @@ import { claim, claimAnd, create, LEAST_MS, LONG_MS, move, OVER_MS, ready, waits
 /** What `get_card` gives for this check's card `name`. */
 const show = (c: Ctx, by: Agent, name: string, note?: string) => c.call(by, "get_card", { card_id: c.card(name) }, { note });
 
+/** `got` with the members of `a` that differ between `a` and `b`, two answers to the same question: a time or the ID of a request says nothing. */
+function masked(got: unknown, a: unknown, b: unknown): unknown {
+  if (JSON.stringify(a) === JSON.stringify(b)) return got;
+  const isObject = (value: unknown): value is Out => typeof value === "object" && value !== null && !Array.isArray(value);
+  if (!isObject(got) || !isObject(a) || !isObject(b)) return a;
+  return Object.fromEntries(Object.keys({ ...got, ...a, ...b }).map((member) => [member, masked(got[member], a[member], b[member])]));
+}
+
+/** Fails unless `get_card` refuses this check's card `name` to `by` just as it refuses a card that does not exist. */
+async function hidden(c: Ctx, by: Agent, name: string, note: string): Promise<void> {
+  const ask = async (name: string, note: string): Promise<Out> => {
+    const card = c.card(name);
+    return JSON.parse(JSON.stringify(c.refused(await show(c, by, name, note), "unknown_card", { card })).replaceAll(card, "(its ID)"));
+  };
+  const got = await ask(name, note);
+  const [none, other] = [await ask("none", "no card"), await ask("nil", "no card")];
+  c.equal(masked(got, none, other), none, `the refusal to the ${by.role} for a card that is hidden (${note}), beside the one for no card`);
+}
+
 /** One page of `list_cards`, from this check's first card on. */
 const list = async (c: Ctx, by: Agent, args: object = {}): Promise<{ cards: Out[]; next?: string }> =>
   c.ok(await c.call(by, "list_cards", { after: c.card(""), limit: 200, ...args })) as { cards: Out[]; next?: string };
@@ -33,7 +52,7 @@ export const reads = {
       const id = await create(c, L, "d", { reviewer: R.id, body, ...waits });
       const open = { id, state: "submitted", generation: 1, lease_epoch: 0, owner: L.id, reviewer: R.id, title: "d", body, ...waits };
       for (const agent of [L, R]) c.equal(c.ok(await show(c, agent, "d")), open, `the card as the ${agent.role} sees it`);
-      c.refused(await show(c, W, "d", "before the card is ready"), "unknown_card", { card: id });
+      await hidden(c, W, "d", "before the card is ready");
 
       await claimAnd(c, W, "p", 1, "completed");
       c.equal(c.ok(await show(c, W, "d", "once the card is ready")), open, "the card as the worker sees it once it is ready");
@@ -51,11 +70,12 @@ export const reads = {
     spec: "11, get_card",
     async run(c) {
       const { L, W, R } = c;
-      const id = await create(c, L, "held");
-      await claim(c, W, "held", 1);
-      const hidden = c.refused(await show(c, R, "held", "a card of others"), "unknown_card", { card: id });
-      const none = c.refused(await show(c, R, "none", "no card"), "unknown_card", { card: c.card("none") });
-      c.equal(hidden, JSON.parse(JSON.stringify(none).replaceAll(c.card("none"), id)), "the refusal for a card of others, beside the one for no card");
+      await create(c, L, "held");
+      const { card } = await claim(c, W, "held", 1);
+      await hidden(c, R, "held", "a card of others");
+      c.ok(await move(c, W, "held", card, "completed"));
+      await hidden(c, R, "held", "a card of others that is over");
+      await hidden(c, W, "held", "a card that it held");
     },
   },
   "23.passed-lease": {
@@ -67,11 +87,14 @@ export const reads = {
       const id = await create(c, L, "a");
       await claim(c, W, "a", 1, LEAST_MS);
       await c.sleep(OVER_MS);
-      const card = c.ok(await show(c, R, "a", "after its lease"));
-      c.equal({ state: card.state, holder: card.holder ?? null, lease_expires_at: card.lease_expires_at ?? null }, { state: "submitted", holder: null, lease_expires_at: null }, "the card after its lease");
-      const { cards } = c.ok(await c.call(R, "ready", { limit: 200 }));
-      c.equal(cards.find((other: Out) => other.id === id)?.generation, card.generation, "the generation of the card in ready");
-      c.ok(await c.call(R, "claim", { card_id: id, generation: card.generation, lease_ms: LONG_MS }));
+      // As its card.expire leaves it, whether the board has written that by now or not. The worker is no longer its holder, but may claim it.
+      const free = { id, state: "submitted", generation: 3, lease_epoch: 1, owner: L.id, title: "a", prerequisites: [] };
+      for (const agent of [R, W, L]) {
+        c.equal(c.ok(await show(c, agent, "a", "after its lease")), free, `the card after its lease, as the ${agent.role} sees it`);
+        const { cards } = c.ok(await c.call(agent, "ready", { limit: 200 }));
+        c.equal(cards.find((other: Out) => other.id === id)?.generation, free.generation, `the generation of the card in ready for the ${agent.role}`);
+      }
+      await claim(c, R, "a", free.generation);
     },
   },
 
