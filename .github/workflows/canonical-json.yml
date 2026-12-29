@@ -73,6 +73,12 @@ jobs:
       # These two run on Linux only, where the packages are built for a release.
       - run: bun run vectors:check
         if: runner.os == 'Linux'
+      # pack:check runs the conformance command on Node too: on the lowest version that it promises.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: runner.os == 'Linux'
+        with:
+          node-version: 22.19.0 # keep in step with scripts/pack.ts
+          package-manager-cache: false
       # The npm packages as a consumer installs them (THE-2023).
       - run: bun run pack:check
         if: runner.os == 'Linux'

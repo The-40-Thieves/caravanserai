@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PACKAGES, checkLegalFiles, findTarballs, publishedManifest, tarballName } from "./pack";
+import { PACKAGES, checkCommands, checkLegalFiles, checkReadmes, findTarballs, publishedManifest, tarballName } from "./pack";
 
 const source = { name: "@caravanserai/core", version: "0.1.0", exports: "./src/index.ts" };
 
@@ -19,6 +19,40 @@ test("the command line package is not published yet", async () => {
   expect(PACKAGES as readonly string[]).not.toContain("cli");
   expect(await Bun.file(new URL("../packages/cli/package.json", import.meta.url)).json()).toMatchObject({ private: true });
   expect((await Bun.file(new URL("../tsconfig.pack.json", import.meta.url)).json()).include).not.toContain("packages/cli/src");
+});
+
+test("the conformance package has its command, and the others have none", () => {
+  const versions = Object.fromEntries(PACKAGES.map((pkg) => [pkg, "0.1.0"]));
+  const bins = PACKAGES.map((pkg) => [pkg, publishedManifest(pkg, JSON.parse(readFileSync(new URL(`../packages/${pkg}/package.json`, import.meta.url), "utf8")), versions).bin]);
+  expect(Object.fromEntries(bins)).toEqual({ jcs: undefined, core: undefined, standalone: undefined, conformance: { "caravanserai-conformance": "main.js" } });
+});
+
+test("a command that does not name Node is not packed", () => {
+  const dir = mkdtempSync(join(tmpdir(), "cvs-command-"));
+  try {
+    writeFileSync(join(dir, "main.js"), "#!/usr/bin/env node\nrun();\n");
+    expect(() => checkCommands("conformance", dir, { run: "main.js" })).not.toThrow();
+    writeFileSync(join(dir, "main.js"), "run();\n");
+    expect(() => checkCommands("conformance", dir, { run: "main.js" })).toThrow("conformance: main.js does not begin with #!/usr/bin/env node");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a release does not publish a README that says the package is not on npm", () => {
+  const root = mkdtempSync(join(tmpdir(), "cvs-readme-"));
+  try {
+    mkdirSync(join(root, "packages/conformance"), { recursive: true });
+    const readme = join(root, "packages/conformance/README.md");
+    // Not every package has one.
+    expect(() => checkReadmes(root)).not.toThrow();
+    writeFileSync(readme, "Run it with npx.\n");
+    expect(() => checkReadmes(root)).not.toThrow();
+    writeFileSync(readme, "The package is not on\nnpm yet.\n");
+    expect(() => checkReadmes(root)).toThrow("conformance: README.md says that the package is not on npm yet");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("a package holds the root LICENSE and NOTICE unchanged", () => {

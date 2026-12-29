@@ -7,7 +7,8 @@ import { canonicalize, parsePlain, type Value } from "@caravanserai/jcs";
 export type Verdict = { ok: true } | { ok: false; check: number; message: string };
 
 const ZERO = `sha256:${"0".repeat(64)}`;
-const DOMAIN = "caravanserai/1 receipt\n";
+/** What a receipt's signature covers before the canonical bytes of its body (section 8.3). */
+export const RECEIPT_DOMAIN = "caravanserai/1 receipt\n";
 
 function hex(bytes: ArrayBuffer): string {
   return Buffer.from(bytes).toString("hex");
@@ -142,7 +143,7 @@ export async function verifyChain(receipts: string[], key: string, envelopes?: s
     if (parsed[i]!.prev !== (await H(bodies[i - 1]!))) return fail(5, `receipt ${i + 1}: prev`);
   }
   for (const [i, r] of parsed.entries()) {
-    if (!(await verify(DOMAIN + canonicalize(bodies[i]!), r.sig))) return fail(6, `receipt ${i + 1}: sig`);
+    if (!(await verify(RECEIPT_DOMAIN + canonicalize(bodies[i]!), r.sig))) return fail(6, `receipt ${i + 1}: sig`);
   }
   if (envelopes) {
     if (envelopes.length !== parsed.length) return fail(7, "envelope count");
@@ -160,7 +161,7 @@ const RECORD_MEMBERS = ["board", "home", "issued_at", "key", "sig", "since", "v"
  * Whether `home` is a home locator (section 12.2) that can be a home of
  * `board`: an https one names the board, an iroh one only a machine.
  */
-function isHomeOf(home: Value | undefined, board: Value | undefined): boolean {
+export function isHomeOf(home: Value | undefined, board: Value | undefined): boolean {
   if (typeof home !== "string") return false;
   if (home.startsWith("iroh:ed25519:")) return b64url(home.slice(13), 32) !== undefined;
   // The host is an IPv6 address in brackets, or printable ASCII without
@@ -178,6 +179,11 @@ export type HomeVerdict = { ok: true } | { ok: false; message: string };
  * against the board id when one is given: its members, then `sig` (strict).
  */
 export async function verifyHomeRecord(record: string, key: string, board?: string): Promise<HomeVerdict> {
+  return checkHomeRecord(record, key, await verifierOf(key), board);
+}
+
+/** `verifyHomeRecord` with the verifier of `key`, undefined for a key that is not usable. */
+async function checkHomeRecord(record: string, key: string, verify: Verifier | undefined, board?: string): Promise<HomeVerdict> {
   const fail = (message: string): HomeVerdict => ({ ok: false, message });
   let r: Record<string, Value>;
   try {
@@ -193,7 +199,6 @@ export async function verifyHomeRecord(record: string, key: string, board?: stri
   if (!isHomeOf(r.home, r.board)) return fail("home");
   if (!Number.isSafeInteger(r.since) || (r.since as number) < 1) return fail("since");
   if (!Number.isSafeInteger(r.issued_at) || (r.issued_at as number) < 0) return fail("issued_at");
-  const verify = await verifierOf(key);
   if (!verify) return fail("trusted key");
   const { sig, ...body } = r;
   if (!(await verify(HOME_DOMAIN + canonicalize(body), sig))) return fail("sig");
@@ -208,10 +213,11 @@ export type HomeChoice = { ok: true; record: string; home: string; since: number
  * different homes are a fork, and neither is chosen.
  */
 export async function chooseHome(records: string[], key: string, board?: string): Promise<HomeChoice> {
+  const verify = await verifierOf(key);
   let best: { record: string; home: string; since: number } | undefined;
   let fork = false;
   for (const record of records) {
-    if (!(await verifyHomeRecord(record, key, board)).ok) continue;
+    if (!(await checkHomeRecord(record, key, verify, board)).ok) continue;
     const r = parsePlain(record) as { home: string; since: number };
     if (!best || r.since > best.since) {
       best = { record, home: r.home, since: r.since };

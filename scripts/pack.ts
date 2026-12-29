@@ -7,7 +7,8 @@
 // per source file, a package.json with the published name, and for core the
 // release wasm build. Nothing under `packages/` changes: the workspace names
 // `@caravanserai/*` become `@the-40-thieves/caravanserai-*` here.
-// `--version` refuses to build unless every package is at that version, and
+// `--version` is for a release: it refuses to build unless every package is at
+// that version and no README says that its package is not on npm yet.
 // `--tarballs` also packs each package into `dir`, as npm publishes it.
 //
 // Needs the release wasm build first:
@@ -45,6 +46,15 @@ export function checkLegalFiles(pkg: string, dir: string, root = ROOT): void {
     const packed = join(dir, file);
     if (!existsSync(packed)) throw new Error(`${pkg}: missing ${file}`);
     if (!readFileSync(packed).equals(readFileSync(join(root, file)))) throw new Error(`${pkg}: inconsistent ${file}`);
+  }
+}
+
+const SHEBANG = "#!/usr/bin/env node";
+
+/** Throw unless the file of every command (`bin`) of the package at `dir` says that Node runs it. */
+export function checkCommands(pkg: string, dir: string, bin: Record<string, string>): void {
+  for (const file of Object.values(bin)) {
+    if (!readFileSync(join(dir, file), "utf8").startsWith(`${SHEBANG}\n`)) throw new Error(`${pkg}: ${file} does not begin with ${SHEBANG}`);
   }
 }
 
@@ -86,6 +96,7 @@ type Manifest = {
   description?: string;
   license?: string;
   exports: string | Record<string, string>;
+  bin?: Record<string, string>;
   dependencies?: Record<string, string>;
 };
 
@@ -119,13 +130,16 @@ export function publishedManifest(pkg: string, source: Manifest, versions: Recor
     type: "module",
     repository: { type: "git", url: "git+https://github.com/The-40-Thieves/caravanserai.git", directory: `packages/${pkg}` },
     exports: exportsMap,
+    // Without the "./": npm warns about it when it publishes.
+    ...(source.bin && { bin: Object.fromEntries(Object.entries(source.bin).map(([name, path]) => [name, compiled(path).default.slice(2)])) }),
     dependencies,
     publishConfig: { access: "public", provenance: true },
   };
   if (pkg === "core" || pkg === "conformance") {
     // The host runs on Bun (bun:sqlite, Bun.serve), and the suite on bun:test.
     // Before 1.4.4, values() of a statement without result columns (an INSERT, say) is null, not [].
-    manifest.engines = { bun: ">=1.4.4" };
+    // The conformance command runs on Node too.
+    manifest.engines = { ...(pkg === "conformance" && { node: ">=22.19" }), bun: ">=1.4.4" };
     manifest.peerDependencies = { "@types/bun": "*" };
     manifest.peerDependenciesMeta = { "@types/bun": { optional: true } };
   }
@@ -194,6 +208,7 @@ export function pack(outDir: string): Record<string, string> {
       writeFileSync(target, rewriteSpecifiers(text));
     }
     const manifest = publishedManifest(pkg, source, versions);
+    checkCommands(pkg, dir, (manifest.bin as Record<string, string> | undefined) ?? {});
     if (pkg === "core") {
       copyFileSync(WASM, join(dir, WASM_NAME));
       writeFileSync(join(dir, "wasm.js"), `/** The release build of the board core, for HostOptions.wasm (read it, or pass the URL to fetch). */\nexport const wasmUrl = new URL("./${WASM_NAME}", import.meta.url);\n`);
@@ -247,6 +262,14 @@ export function checkVersion(version: string): void {
   }
 }
 
+/** Throw if the README of a package still says that it is not on npm: that page is published with it. */
+export function checkReadmes(root = ROOT): void {
+  for (const pkg of PACKAGES) {
+    const readme = join(root, "packages", pkg, "README.md");
+    if (existsSync(readme) && /not on npm yet/.test(readFileSync(readme, "utf8").replace(/\s+/g, " "))) throw new Error(`${pkg}: README.md says that the package is not on npm yet`);
+  }
+}
+
 if (import.meta.main) {
   const args = process.argv.slice(2);
   const at = args.indexOf("--version");
@@ -254,6 +277,7 @@ if (import.meta.main) {
     const version = args[at + 1];
     if (version === undefined || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)) throw new Error("--version needs a semver version");
     checkVersion(version);
+    checkReadmes();
     args.splice(at, 2);
   }
   const t = args.indexOf("--tarballs");

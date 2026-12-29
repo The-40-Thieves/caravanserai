@@ -47,6 +47,9 @@
     "packages/conformance": {
       "name": "@caravanserai/conformance",
       "version": "0.1.0",
+      "bin": {
+        "caravanserai-conformance": "./src/main.ts",
+      },
       "dependencies": {
         "@caravanserai/jcs": "workspace:*",
         "@modelcontextprotocol/sdk": "1.32.2",

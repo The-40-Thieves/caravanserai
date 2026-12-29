@@ -63,9 +63,10 @@ test("every action is pinned to a commit, and Bun to one version, the least that
   }
   // The least version that the packages and the docs ask for is the one that is tested.
   const source = { version: "0.1.0", license: "Apache-2.0", exports: "./src/index.ts" };
-  for (const pkg of ["core", "conformance"] as const) {
-    expect(publishedManifest(pkg, { ...source, name: `@caravanserai/${pkg}` }, {}).engines).toEqual({ bun: `>=${bun[0]}` });
-  }
+  const engines = (pkg: string) => publishedManifest(pkg, { ...source, name: `@caravanserai/${pkg}` }, {}).engines;
+  expect(engines("core")).toEqual({ bun: `>=${bun[0]}` });
+  // Its command runs on Node too.
+  expect(engines("conformance")).toEqual({ node: ">=22.19", bun: `>=${bun[0]}` });
   for (const page of ["hosts/bun", "contributing", "upgrading"]) {
     const named = [...readFileSync(new URL(`../docs/${page}.mdx`, import.meta.url), "utf8").matchAll(/\bBun\b.*? (\d+\.\d+\.\d+) or later/g)];
     expect<unknown[]>([page, ...named.map((m) => m[1])]).toEqual([page, bun[0]]);
