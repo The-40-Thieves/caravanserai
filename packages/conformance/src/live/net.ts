@@ -16,18 +16,23 @@ export interface NetLimits {
   limitMs: number;
   /** How long a check waits for a delivery that must come. */
   arriveMs: number;
+  /** How long a check waits for a wake event, which may be lost. */
+  wakeMs: number;
   /** How long the run may take, without the cleanup. */
   runMs: number;
   /** How long the cleanup may take. */
   cleanupMs: number;
 }
 
-export const LIMITS: Readonly<NetLimits> = Object.freeze({ callMs: 30_000, bodyBytes: 4 * 1024 * 1024, pauseMs: 10_000, limitMs: 60_000, arriveMs: 30_000, runMs: 600_000, cleanupMs: 20_000 });
+export const LIMITS: Readonly<NetLimits> = Object.freeze({ callMs: 30_000, bodyBytes: 4 * 1024 * 1024, pauseMs: 10_000, limitMs: 60_000, arriveMs: 30_000, wakeMs: 5_000, runMs: 600_000, cleanupMs: 20_000 });
 
 /** So many network errors in a row end the run. */
 const LOST = 3;
 /** The longest hold that a call may ask for (section 11), and some more for the calls that ask for too much. */
 const HOLD_MS = 60_000;
+
+/** The longest message of a WebSocket. A wake event has less than 1 KiB. */
+const MESSAGE_LENGTH = 64 * 1024;
 
 /** An answer that has been read to its end, or up to the message that was asked for. */
 export interface Reply {
@@ -99,6 +104,61 @@ function askOf(body: string | undefined): { id?: unknown; holdMs: number } {
   return { ...(id !== undefined && { id }), holdMs: typeof wait === "number" && wait > 0 ? Math.min(wait, HOLD_MS) : 0 };
 }
 
+/** The text messages of a WebSocket, in the order they came. */
+export class Stream {
+  /** Why no more of them come, once that is so. */
+  ended: string | undefined;
+  readonly #socket: WebSocket;
+  readonly #signal: AbortSignal;
+  readonly #texts: string[] = [];
+  #size = 0;
+  /** Lets `next` look again. */
+  #changed = () => {};
+
+  /** `bytes`: the most that is read of all messages together. */
+  constructor(socket: WebSocket, signal: AbortSignal, bytes: number) {
+    this.#socket = socket;
+    this.#signal = signal;
+    socket.onmessage = ({ data }) => {
+      if (this.ended !== undefined) return;
+      if (typeof data !== "string") return this.close("it sent a message that is not text");
+      if (data.length > MESSAGE_LENGTH) return this.close(`it sent a message over ${MESSAGE_LENGTH} characters`);
+      if ((this.#size += data.length) > bytes) return this.close(`it sent over ${bytes} characters`);
+      this.#texts.push(data);
+      this.#changed();
+    };
+    // A refused upgrade gives 1006 too: why it was refused is not told.
+    socket.onclose = ({ code }) => this.close(`it closed with ${code}`);
+    signal.addEventListener("abort", this.#abort, { once: true });
+  }
+
+  readonly #abort = () => this.close("the run ended");
+
+  /** The next message, or undefined when there is none in `ms`, or no more. */
+  async next(ms: number): Promise<string | undefined> {
+    if (this.#texts.length === 0 && this.ended === undefined) {
+      let timer: ReturnType<typeof setTimeout>;
+      const change = new Promise<void>((resolve) => {
+        this.#changed = resolve;
+        timer = setTimeout(resolve, ms);
+      });
+      await raced(change, this.#signal).finally(() => clearTimeout(timer));
+    }
+    return this.#texts.shift();
+  }
+
+  close(why = "it was closed"): void {
+    if (this.ended !== undefined) return;
+    this.ended = why;
+    this.#signal.removeEventListener("abort", this.#abort);
+    this.#changed();
+    // A server need not answer a close. Bun can end the connection without it.
+    const { terminate } = this.#socket as { terminate?(): void };
+    if (terminate) terminate.call(this.#socket);
+    else this.#socket.close();
+  }
+}
+
 export class Net {
   readonly limits: Readonly<NetLimits>;
   /** Why no more requests go out, once that is so. */
@@ -165,10 +225,24 @@ export class Net {
     return this.#send(url, { method: "GET" });
   }
 
-  async #send(url: URL, ask: Ask): Promise<Reply> {
-    // The address that a server names is never one of these.
+  /** Open a WebSocket at `url`, which begins with http or https. When the server refuses it, the stream has ended without a message. */
+  stream(url: URL, headers: Record<string, string>): Stream {
+    this.#check(url);
+    const at = new URL(url);
+    at.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+    // Bun and Node take headers here, a browser does not.
+    const Socket = WebSocket as unknown as new (url: string, options: { headers: Record<string, string> }) => WebSocket;
+    return new Stream(new Socket(at.href, { headers }), this.signal, this.limits.bodyBytes);
+  }
+
+  /** The address that a server names is never one of these. */
+  #check(url: URL): void {
     if (!this.#origins.has(url.origin)) throw new Error("a request to an address that was not given");
     this.signal.throwIfAborted();
+  }
+
+  async #send(url: URL, ask: Ask): Promise<Reply> {
+    this.#check(url);
     const { id, holdMs } = askOf(ask.body);
     const ms = this.limits.callMs + holdMs;
     const own = new AbortController();
