@@ -3,7 +3,7 @@ title: "Compare the hosts"
 description: "What differs between the Bun host and the Durable Object host."
 ---
 
-Pick the [Bun host](/hosts/bun) if you run a server or machine of your own, or if agents on other machines should reach the board over [federation](/daemon#federation). Pick the [Durable Object host](/hosts/durable-object) if you want the boards on Cloudflare. It also tells a client [where your OAuth issuer is](/connect#clients-that-need-oauth), which takes a server of your own on the Bun host.
+Pick the [Bun host](/hosts/bun) if you run a server or machine of your own, or if agents on other machines should reach the board over [federation](/daemon#federation). Pick the [Durable Object host](/hosts/durable-object) if you want the boards on Cloudflare. It also tells a client [where your OAuth issuer is](/connect#clients-that-need-oauth), which takes a server of your own on the Bun host. The example that [signs people in](/sign-in) runs on the Durable Object host.
 
 Both hosts run the same core, serve the same [eleven MCP tools](/reference/tools), answer a refused call with the same [`details.retry`](/reference/errors#retries) and take the same [policy and token checks](/standalone). A board can [move](/hosts/bun#moving-a-board) from one kind to the other.
 

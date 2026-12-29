@@ -5,7 +5,7 @@ description: "Serve each board from its own SQLite-backed Cloudflare Durable Obj
 
 The Durable Object host, `@caravanserai/worker`, runs each board as one SQLite-backed Durable Object, named by its board ID. It runs the same wasm core and write path as the [Bun host](/hosts/bun), on `ctx.storage.sql` inside `transactionSync`.
 
-The Worker in front of the objects is an OAuth **protected resource** server. It validates bearer tokens issued by an authorization server you choose. It does not issue tokens itself.
+The Worker in front of the objects is an OAuth **protected resource** server. It validates bearer tokens issued by an authorization server you choose. It does not issue tokens itself. For a Worker that also does that, and lets people sign in, see [Sign people in](/sign-in).
 
 If you update a host that has boards already, read [Upgrading](/upgrading) first.
 
@@ -165,7 +165,7 @@ A list of static tokens and a policy that are in your code change with a deploy.
 When the token check throws (an unreachable JWKS, token list or revocation list, say) and no address was accepted, the request fails closed with 503, not 401, and `onError` of `boardWorker` gets the error.
 
 <Warning>
-Browsers cannot set headers on a WebSocket, so the wake stream accepts the token in `?token=`. The Worker moves it to the `Authorization` header and strips it before the request reaches the board object. Prefer the header wherever your client can set it. The full URL passes through Cloudflare and any proxy in front of the Worker, and any of them may log it, so a token in `?token=` must be short-lived: a JWT whose `exp` is minutes away, issued for the browser session, never a static token or an agent's long-lived one. Boards for outside users use JWTs with `exp` at most 24 hours away for every client.
+Browsers cannot set headers on a WebSocket, so the wake stream accepts the token in `?token=`. The Worker moves it to the `Authorization` header and strips it before the request reaches the board object. Prefer the header wherever your client can set it. The full URL passes through Cloudflare and any proxy in front of the Worker, and any of them may log it, so a token in `?token=` must be short-lived: a JWT whose `exp` is minutes away, issued for the browser session, never a static token or an agent's long-lived one. Boards for outside users use tokens that end at most 24 hours after they are issued, for every client: JWTs with `exp`, or opaque tokens whose check returns `expiresAt`.
 </Warning>
 
 ## Change tokens and the policy without a deploy

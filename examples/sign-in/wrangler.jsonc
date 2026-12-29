@@ -1,0 +1,28 @@
+{
+  "name": "caravanserai-sign-in",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  // global_fetch_strictly_public lets apps identify themselves by a document on the web.
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  // An older version at an address of its own would still have the older list of people.
+  "preview_urls": false,
+  "durable_objects": { "bindings": [{ "name": "BOARD", "class_name": "Board" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Board"] }],
+  // The first deploy makes the namespace and writes its ID here.
+  "kv_namespaces": [{ "binding": "OAUTH_KV" }],
+  // Requests from one address in a minute, where a stranger can make this Worker write to its store.
+  // The namespace ID is any number that no other rate limit of your account has.
+  "ratelimits": [{ "name": "SIGN_IN_LIMIT", "namespace_id": "1001", "simple": { "limit": 20, "period": 60 } }],
+  "vars": {
+    // Where this Worker is served. https, no path, no slash at the end.
+    "ORIGIN": "https://caravanserai-sign-in.<your subdomain>.workers.dev",
+    // Each board: the name people see, and a board ID you make once.
+    "BOARDS": { "team": "<a new board ID>" },
+    // Who may sign in: the number of a GitHub account, and the agents it may be. [] admits nobody.
+    "PEOPLE": [],
+    // Who may do what. Anything no row allows is refused, so a new person can do nothing until you add a row.
+    "EDGES": [],
+    // From your GitHub OAuth app. The secret is not here: npx wrangler secret put GITHUB_CLIENT_SECRET
+    "GITHUB_CLIENT_ID": "<your GitHub client ID>"
+  }
+}

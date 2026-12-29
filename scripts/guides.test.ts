@@ -1,11 +1,11 @@
 // The examples in the guides, taken from the pages as they are. A host
-// guide's program must resolve its imports and type-check where the page says
-// to save it, at the repository root. The workflow page's calls must run, in
-// the page's order, and get the answers it shows, and the connect page's
-// program must work a board. Those two need the release wasm build. The connect
-// page's client configs must parse, none may hold a token, those that
-// `agent add --client` prints must be the same there, and the one that starts a
-// local command must reach a board. The command line page must show
+// guide's program, and the sign-in guide's, must resolve its imports and
+// type-check where the page says to save it, at the repository root. The
+// workflow page's calls must run, in the page's order, and get the answers it
+// shows, and the connect page's program must work a board. Those two need the
+// release wasm build. The connect page's client configs must parse, none may
+// hold a token, those that `agent add --client` prints must be the same there,
+// and the one that starts a local command must reach a board. The command line page must show
 // commands, options and files that the command takes, and the standalone page a
 // revocation list that loads.
 
@@ -58,6 +58,7 @@ describe("the programs in the guides", () => {
     ["docs/connect.mdx", "agent.ts", "tsconfig.json", []],
     ["docs/hosts/durable-object.mdx", "main.ts", "packages/worker/tsconfig.json", ["packages/worker/test/fixture/wasm.d.ts"]],
     ["docs/hosts/durable-object.mdx", "stored.ts", "packages/worker/tsconfig.json", ["packages/worker/test/fixture/wasm.d.ts"]],
+    ["docs/sign-in.mdx", "access.ts", "packages/worker/tsconfig.json", ["packages/worker/test/fixture/wasm.d.ts"]],
   ] as const) {
     test(`${name} of ${page} runs from the repository root`, () => {
       const code = example(page, name);

@@ -3,4 +3,6 @@ node_modules/
 
 # wrangler dev local state
 .wrangler/
+# Secrets for wrangler dev
+.dev.vars*
 /dist

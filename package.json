@@ -3,10 +3,11 @@
   "private": true,
   "license": "Apache-2.0",
   "workspaces": [
-    "packages/*"
+    "packages/*",
+    "examples/*"
   ],
   "scripts": {
-    "typecheck": "tsc --noEmit && tsc --noEmit -p packages/worker",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p packages/worker && tsc --noEmit -p examples/sign-in",
     "test": "bun test",
     "vectors": "bun spec/vectors/generate.ts",
     "vectors:check": "bun spec/vectors/generate.ts --check",

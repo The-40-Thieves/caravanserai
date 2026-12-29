@@ -30,6 +30,7 @@
           "hosts/compare",
           "hosts/bun",
           "hosts/durable-object",
+          "sign-in",
           "standalone",
           "daemon",
           "reload",

@@ -1,0 +1,22 @@
+{
+  "name": "@caravanserai/example-sign-in",
+  "version": "0.1.0",
+  "description": "A board Worker that signs people in with GitHub and lets them choose their agent",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev --ip 127.0.0.1 --host 127.0.0.1:8787",
+    "deploy": "wrangler deploy"
+  },
+  "dependencies": {
+    "@caravanserai/standalone": "workspace:*",
+    "@caravanserai/worker": "workspace:*",
+    "@cloudflare/workers-oauth-provider": "1.4.2"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20261210.1",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "wrangler": "4.173.1"
+  }
+}

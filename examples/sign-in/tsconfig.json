@@ -1,0 +1,4 @@
+{
+  "extends": "../../packages/worker/tsconfig.json",
+  "include": ["src", "test/entry.ts"]
+}

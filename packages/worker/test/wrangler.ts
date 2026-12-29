@@ -33,14 +33,16 @@ function nodeBinary(): string {
   return found;
 }
 
-/** Start `wrangler dev` on the fixture and resolve once it serves. */
-export async function startWrangler(port: number): Promise<{ child: ChildProcess; log: () => string }> {
-  const root = fileURLToPath(new URL("..", import.meta.url));
+/** Start `wrangler dev` on the fixture, or on the `config` in `cwd`, and resolve once it serves. */
+export async function startWrangler(
+  port: number,
+  { cwd = fileURLToPath(new URL("..", import.meta.url)), config = "test/fixture/wrangler.jsonc", args = [] as string[] } = {},
+): Promise<{ child: ChildProcess; log: () => string }> {
   const bin = fileURLToPath(new URL("../node_modules/wrangler/bin/wrangler.js", import.meta.url));
   const child = spawn(
     nodeBinary(),
-    [bin, "dev", "-c", "test/fixture/wrangler.jsonc", "--ip", "127.0.0.1", "--port", String(port), "--inspector-port", "0", "--show-interactive-dev-session=false"],
-    { cwd: root, env: { ...process.env, WRANGLER_SEND_METRICS: "false", CI: "1" } },
+    [bin, "dev", "-c", config, "--ip", "127.0.0.1", "--port", String(port), "--inspector-port", "0", "--show-interactive-dev-session=false", ...args],
+    { cwd, env: { ...process.env, WRANGLER_SEND_METRICS: "false", CI: "1" } },
   );
   let out = "";
   await new Promise<void>((resolve, reject) => {
