@@ -9,16 +9,22 @@ export const fits = (metadata: unknown) => new TextEncoder().encode(JSON.stringi
 
 /**
  * Whom the limit on requests counts as one: an IPv4 address, or the first 64
- * bits of an IPv6 address, as one home line or server has all the rest.
+ * bits of an IPv6 address, as one home line or server has all the rest. An IPv4
+ * address written as an IPv6 one (`::ffff:192.0.2.7`) counts as itself.
  */
 export function networkOf(address: string): string {
   if (!address.includes(":")) return address;
-  const [head = "", tail] = address.split("::");
+  const hex = address.replace(/(\d+)\.(\d+)\.(\d+)\.(\d+)$/, (_, a, b, c, d) => `${(a * 256 + +b).toString(16)}:${(c * 256 + +d).toString(16)}`);
+  const [head = "", tail] = hex.split("::");
   const groups = head.split(":").filter(Boolean);
   if (tail !== undefined) {
     const last = tail.split(":").filter(Boolean);
     while (groups.length + last.length < 8) groups.push("0");
     groups.push(...last);
   }
-  return `${groups.slice(0, 4).map((group) => Number.parseInt(group, 16).toString(16)).join(":")}::/64`;
+  const parts = groups.map((group) => Number.parseInt(group, 16));
+  if (parts.length === 8 && parts.slice(0, 5).every((part) => part === 0) && parts[5] === 0xffff) {
+    return parts.slice(6).flatMap((part) => [part >> 8, part & 0xff]).join(".");
+  }
+  return `${parts.slice(0, 4).map((part) => part.toString(16)).join(":")}::/64`;
 }

@@ -50,12 +50,16 @@ const store = (kv: KVNamespace, write: (method: "put" | "delete", key: string, g
     },
   });
 
+/** When each key was written last. */
+const written = new Map<string, number>();
+
 export { Board };
 export default {
   async fetch(request, env, ctx) {
-    // The account's writes for the day are used up.
-    if (request.headers.has("x-test-store-full")) {
-      const full = store(env.OAUTH_KV, (method, _key, go) => (method === "put" ? Promise.reject(new Error("KV put() limit exceeded for the day.")) : go()));
+    // The account's writes for the day are used up: all of them, or from the kind of key on that the header names.
+    const from = request.headers.get("x-test-store-full");
+    if (from !== null) {
+      const full = store(env.OAUTH_KV, (method, key, go) => (method === "put" && key.startsWith(from) ? Promise.reject(new Error("KV put() limit exceeded for the day.")) : go()));
       return example.fetch(request, { ...env, OAUTH_KV: full }, ctx);
     }
     // Say what the request changed in the store.
@@ -66,6 +70,17 @@ export default {
       answer.headers.set("x-test-store-changes", changes.join());
       return answer;
     }
-    return example.fetch(request, env, ctx);
+    // KV takes one write per second for each key. The local one does not mind.
+    const slow = request.headers.has("x-test-slow-token");
+    const busy = store(env.OAUTH_KV, async (method, key, go) => {
+      // Time for something else to happen between the reading of a grant and its writing.
+      if (slow && method === "put" && key.startsWith("token:")) await new Promise((resolve) => setTimeout(resolve, 600));
+      if (method === "put") {
+        if (Date.now() - (written.get(key) ?? 0) < 1000) throw new Error("KV PUT failed: 429 Too Many Requests");
+        written.set(key, Date.now());
+      }
+      return go();
+    });
+    return example.fetch(request, { ...env, OAUTH_KV: busy }, ctx);
   },
 } satisfies ExportedHandler<Env>;

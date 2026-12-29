@@ -71,6 +71,10 @@ test("the limit on requests counts an IPv6 network as one", () => {
   expect(networkOf("2001:db8:1:3::7")).toBe("2001:db8:1:3::/64");
   expect(networkOf("2001:db8::7")).toBe("2001:db8:0:0::/64");
   expect(networkOf("::1")).toBe("0:0:0:0::/64");
+  // An IPv4 address in the form of an IPv6 one is that address, and no network with all the others.
+  for (const same of ["::ffff:192.0.2.7", "::FFFF:c000:207", "0:0:0:0:0:ffff:192.0.2.7"]) expect(networkOf(same)).toBe("192.0.2.7");
+  expect(networkOf("::ffff:192.0.2.8")).toBe("192.0.2.8");
+  expect(networkOf("64:ff9b::192.0.2.7")).toBe("64:ff9b:0:0::/64");
 });
 
 test("the size of a registration is counted in bytes", () => {

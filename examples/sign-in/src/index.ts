@@ -18,7 +18,7 @@ import { counts, parseBoards, parseEdges, parseOrigin, parsePeople, type SignIn 
 import { accountNumber, authorizeUrl, type GitHubApp, newVerifier } from "./github";
 import { fits, networkOf } from "./limits";
 import { agentPage, consentPage, notListedPage, problemPage, refusedPage } from "./pages";
-import { storeOf } from "./store";
+import { storeOf, tokenStoreOf } from "./store";
 
 export interface Env {
   BOARD: DurableObjectNamespace<BoardRpc & Rpc.DurableObjectBranded>;
@@ -95,7 +95,12 @@ const boards = boardWorker<Env, SignIn>({
 /** What waits while the person is at GitHub, and then while they choose. */
 type Waiting = { step: "github"; verifier: string } | { step: "agent"; account: number; signed_in_at: number };
 
-const boardOf = (request: AuthRequest) => RESOURCES.get(String(request.resource))!;
+/** The board an app asked for. A deploy may have taken it off the list since this sign-in began. */
+function boardOf(request: AuthRequest): string {
+  const board = RESOURCES.get(String(request.resource));
+  if (!board) throw new AuthorizationError("invalid_target", { description: "This board is not served here" });
+  return board;
+}
 const boardNameOf = (request: AuthRequest) => BOARDS.get(boardOf(request))!;
 
 /** What a page of ours sent. A body that is no form chooses nothing. */
@@ -140,6 +145,7 @@ async function signIn(request: Request, env: Env): Promise<Response> {
         return redirect(denied.redirectTo, denied.headers);
       }
       const approved = await oauth.approveConsent(request, handle);
+      boardOf(approved.request);
       const verifier = newVerifier();
       const { state, headers } = await oauth.beginUpstream(approved.request, { data: { step: "github", verifier } satisfies Waiting, headers: approved.headers });
       return redirect(await authorizeUrl(app, state, verifier), headers);
@@ -150,6 +156,7 @@ async function signIn(request: Request, env: Env): Promise<Response> {
       if (data.step !== "github") return problemPage(400, "This page was opened out of turn.");
       const code = url.searchParams.get("code");
       if (!code) return redirect(authorizationErrorRedirect(asked, "access_denied"), headers);
+      boardOf(asked);
       const account = await accountNumber(app, code, data.verifier);
       const person = PEOPLE.find((p) => p.github_id === account);
       if (!person) return notListedPage(account, headers);
@@ -177,6 +184,8 @@ async function signIn(request: Request, env: Env): Promise<Response> {
 const SIGN_IN = new Set(["/authorize", "/github/callback", "/agent"]);
 /** Where a stranger makes this Worker write to its store. A made-up request for a token writes nothing. */
 const LIMITED = new Set(["/authorize", "/oauth/register"]);
+/** What a board answers, and what says where to sign in to it. */
+const AT_A_BOARD = /^(?:\/\.well-known\/oauth-protected-resource)?\/boards\/([^/]*)/;
 
 export default {
   async fetch(request, bindings, ctx) {
@@ -184,14 +193,20 @@ export default {
     const { origin, pathname } = new URL(request.url);
     // One address only: an older version at a preview address would still have the older list.
     if (origin !== ORIGIN) return new Response("Not Found", { status: 404 });
-    if (pathname.startsWith("/boards/") || pathname.startsWith("/.well-known/oauth-protected-resource/")) return boards.fetch!(request, env, ctx);
+    const board = AT_A_BOARD.exec(pathname)?.[1];
+    // A board off the list says nothing more, not even what a board tells everyone.
+    if (board !== undefined) return BOARDS.has(board) ? boards.fetch!(request, env, ctx) : new Response("Not Found", { status: 404 });
     if (LIMITED.has(pathname)) {
       const { success } = await env.SIGN_IN_LIMIT.limit({ key: networkOf(request.headers.get("cf-connecting-ip") ?? "") });
       if (!success) return new Response("Too many sign-ins from your address. Wait a minute, then try again.", { status: 429, headers: { "retry-after": "60" } });
     }
     if (!SIGN_IN.has(pathname)) {
       try {
-        return await auth.fetch(request, env, ctx);
+        if (pathname !== "/oauth/token") return await auth.fetch(request, env, ctx);
+        const { store, finish } = tokenStoreOf(env.OAUTH_KV);
+        const answer = await auth.fetch(request, { ...env, OAUTH_KV: store }, ctx);
+        if (answer.ok) await finish();
+        return answer;
       } catch (error) {
         // The store failed, say. That is no refusal: the app keeps its sign-in and tries again.
         console.error("authorization server failed", error);

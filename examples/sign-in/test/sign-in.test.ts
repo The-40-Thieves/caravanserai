@@ -217,8 +217,14 @@ describe.skipIf(!present)("the sign-in example in workerd", () => {
       expect(client.getServerVersion()?.name).toBe("team");
       expect((await client.callTool({ name: "whoami", arguments: { board: TEAM } })).structuredContent).toMatchObject({ agent, board: TEAM });
       await client.close();
-      // The client renews its token, and names the address again.
-      expect((await refresh({ app: saved.client.client_id, refresh_token: saved.tokens.refresh_token }, {}, { resource: tools(TEAM) })).status).toBe(200);
+      // The client renews its token, and names the address again. The new one is good there, and there only.
+      const renewed = await refresh({ app: saved.client.client_id, refresh_token: saved.tokens.refresh_token }, {}, { resource: tools(TEAM) });
+      expect(renewed.status).toBe(200);
+      const { access_token, resource } = (await renewed.json()) as { access_token: string; resource: string };
+      expect(resource).toBe(tools(TEAM));
+      expect(await whoami(access_token)).toEqual([200, agent]);
+      expect(await whoami(access_token, OTHER)).toEqual([401]);
+      expect((await fetch(`${board(TEAM)}/a2a`, { method: "POST", headers: { authorization: `Bearer ${access_token}` } })).status).toBe(401);
     });
   }
 
@@ -416,17 +422,24 @@ describe.skipIf(!present)("the sign-in example in workerd", () => {
         headers: { "content-type": "application/json", "cf-connecting-ip": address },
         body: JSON.stringify({ client_name: "Many", redirect_uris: [BACK], token_endpoint_auth_method: "none" }),
       });
-    for (const address of [() => "198.51.100.1", (i: number) => `2001:db8:1:2::${i.toString(16)}`]) {
-      // The limit counts by the minute of the clock: one that began in between gives a second go.
+    // The limit counts by the minute of the clock: one that began in between gives a second go.
+    const fill = async (address: (i: number) => string) => {
       const statuses: number[] = [];
       for (let i = 0; i < 41 && !statuses.includes(429); i++) statuses.push((await register(address(i))).status);
-      expect(statuses.length).toBeGreaterThan(20);
       expect(statuses.at(-1)).toBe(429);
+      return statuses.length;
+    };
+    expect(await fill((i) => `2001:db8:1:2::${i.toString(16)}`)).toBeGreaterThan(20);
+    expect(await fill(() => "198.51.100.1")).toBeGreaterThan(20);
+    const again = () => fetch(`${origin}/authorize`, { headers: { "cf-connecting-ip": "198.51.100.1" } });
+    let same = await again();
+    if (same.status !== 429) {
+      await fill(() => "198.51.100.1");
+      same = await again();
     }
+    expect([same.status, same.headers.get("retry-after")]).toEqual([429, "60"]);
     const browser = new Browser();
     expect((await browser.go(`${origin}/authorize`)).status).toBe(400);
-    const same = await fetch(`${origin}/authorize`, { headers: { "cf-connecting-ip": "198.51.100.1" } });
-    expect([same.status, same.headers.get("retry-after")]).toEqual([429, "60"]);
     // Somebody else, and somebody signed in already, notice nothing.
     expect((await register("198.51.100.2")).status).toBe(201);
     expect((await register("2001:db8:1:3::1")).status).toBe(201);
@@ -435,10 +448,68 @@ describe.skipIf(!present)("the sign-in example in workerd", () => {
 
   test("while the store takes no writes an app is told to try again, and keeps its sign-in", async () => {
     const signedIn = await signIn({ account: 1001, agent: "alice", resource: tools(TEAM) });
-    const answer = await refresh(signedIn, { "x-test-store-full": "1" });
-    expect([answer.status, answer.headers.get("retry-after"), await answer.json()]).toEqual([503, "60", { error: "temporarily_unavailable" }]);
+    // The writes may also run out in the middle of the answer.
+    for (const from of ["", "token:", "grant:"]) {
+      const answer = await refresh(signedIn, { "x-test-store-full": from });
+      expect([answer.status, answer.headers.get("retry-after"), await answer.json()]).toEqual([503, "60", { error: "temporarily_unavailable" }]);
+    }
     expect(await whoami(signedIn.access_token)).toEqual([200, "alice"]);
     expect((await refresh(signedIn)).status).toBe(200);
+  });
+
+  test("a code still works after the store failed, once", async () => {
+    const { action, browser, app, back, verifier } = await toAgents({ account: 1001, resource: tools(TEAM) });
+    const chosen = await browser.post(action!, { agent: "alice", decision: "approve" });
+    const code = new URL(chosen.headers.get("location")!).searchParams.get("code")!;
+    const use = (headers?: Record<string, string>) => token({ grant_type: "authorization_code", client_id: app, code, redirect_uri: back, code_verifier: verifier }, headers);
+    for (const from of ["", "token:", "grant:"]) expect((await use({ "x-test-store-full": from })).status).toBe(503);
+    const answer = await use();
+    expect(answer.status).toBe(200);
+    const { access_token } = (await answer.json()) as { access_token: string };
+    expect(await whoami(access_token)).toEqual([200, "alice"]);
+    // Used twice, it ends the sign-in.
+    const second = await use();
+    expect([second.status, ((await second.json()) as { error: string }).error]).toEqual([400, "invalid_grant"]);
+    expect(await whoami(access_token)).toEqual([401]);
+  });
+
+  test("of two requests at once with one code or one refresh token, one gets a token", async () => {
+    const slow = { "x-test-slow-token": "1" };
+    const { action, browser, app, back, verifier } = await toAgents({ account: 1001, resource: tools(TEAM) });
+    const chosen = await browser.post(action!, { agent: "alice", decision: "approve" });
+    const code = new URL(chosen.headers.get("location")!).searchParams.get("code")!;
+    const use = () => token({ grant_type: "authorization_code", client_id: app, code, redirect_uri: back, code_verifier: verifier }, slow);
+    const one = async (answers: Response[]) => {
+      expect(answers.map((a) => a.status).sort()).toEqual([200, 503]);
+      return { app, ...((await answers.find((a) => a.ok)!.json()) as { access_token: string; refresh_token: string }) };
+    };
+    const signedIn = await one(await Promise.all([use(), use()]));
+    const renewed = await one(await Promise.all([refresh(signedIn, slow), refresh(signedIn, slow)]));
+    // What the one that got an answer was told is good.
+    expect(await whoami(renewed.access_token)).toEqual([200, "alice"]);
+    expect((await refresh(renewed)).status).toBe(200);
+  });
+
+  test("a sign-in that ends while its token is renewed stays ended", async () => {
+    const signedIn = await signIn({ account: 1001, agent: "alice", resource: tools(TEAM) });
+    // KV takes the next write of this grant at its first try.
+    await Bun.sleep(1_000);
+    const renewal = refresh(signedIn, { "x-test-slow-token": "1" });
+    await Bun.sleep(200);
+    expect((await token({ client_id: signedIn.app, token: signedIn.refresh_token, token_type_hint: "refresh_token" })).status).toBe(200);
+    const answer = await renewal;
+    expect(answer.status).not.toBe(200);
+    expect((await refresh(signedIn)).status).toBe(400);
+  });
+
+  test("a board that is not on the list says nothing", async () => {
+    const unlisted = "01JF3Q2Z8X5V7W9Y0A1B2C3D4G";
+    const listed = [`/boards/${TEAM}/.well-known/agent-card.json`, `/.well-known/oauth-protected-resource/boards/${TEAM}/mcp`, `/.well-known/oauth-protected-resource/boards/${TEAM}`];
+    for (const path of listed) {
+      expect((await fetch(origin + path)).status).toBe(200);
+      expect((await fetch(origin + path.replace(TEAM, unlisted))).status).toBe(404);
+    }
+    for (const path of ["/mcp", "/a2a", "/home", ""]) expect((await fetch(board(unlisted) + path, { method: path.length === 4 ? "POST" : "GET" })).status).toBe(404);
   });
 
   test("another hostname of this Worker serves nothing", async () => {
@@ -485,7 +556,27 @@ describe.skipIf(!present)("the sign-in example in workerd", () => {
 
   test("with one board, an app that names none gets a token for its tools", async () => {
     const metadata = async () => (await (await fetch(`${origin}/.well-known/oauth-authorization-server`)).json()) as { protected_resources: string[] };
+    // Three people are in the middle of a sign-in to the board that leaves the list.
+    const asked = { account: 1002, resource: tools(OTHER) };
+    await redeploy({}, async () => (await toAgents(asked)).answer.status === 200);
+    const atPage1 = begin(asked);
+    const handle = decoded(/name="handle" value="([^"]+)"/.exec(await (await atPage1.response).text())![1]!);
+    const atGitHub = await toGitHub(asked);
+    const atPage2 = await toAgents(asked);
+    const open = async () => (await Promise.all(["/home", "/.well-known/agent-card.json"].map((path) => fetch(board(OTHER) + path)))).map((answer) => answer.status);
+    // A board signs no home record for an `http:` address, as it has here.
+    expect(await open()).toEqual([500, 200]);
     await redeploy({ BOARDS: { team: TEAM } }, async () => (await metadata()).protected_resources.length === 2);
+    // The board is still there, but it says nothing more, not even what a board tells everyone.
+    expect(await open()).toEqual([404, 404]);
+    for (const answer of [
+      await atPage1.browser.post(`${origin}/authorize`, { handle, decision: "approve" }),
+      await atGitHub.browser.go(fromGitHub(atGitHub.github, 1002)),
+      await atPage2.browser.post(atPage2.action!, { agent: "bob", decision: "approve" }),
+    ]) {
+      expect([answer.status, answer.headers.has("location")]).toEqual([400, false]);
+      expect(await answer.text()).toContain("This sign-in is not valid");
+    }
     const signedIn = await signIn({ account: 1002, agent: "bob" });
     expect(await whoami(signedIn.access_token)).toEqual([200, "bob"]);
     // As the app that has learned to name one asks later.
