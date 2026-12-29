@@ -221,8 +221,13 @@ impl Outcome {
 
 impl Fixture {
     pub fn new() -> Self {
+        Self::with_key(&[7; 32])
+    }
+
+    /// A board whose key comes from `seed`.
+    pub fn with_key(seed: &[u8; 32]) -> Self {
         let mut host = TestHost::new();
-        let board = Board::new(BOARD_ID, Ed25519Signer::from_seed(&[7; 32])).unwrap();
+        let board = Board::new(BOARD_ID, Ed25519Signer::from_seed(seed)).unwrap();
         tx(&mut host, |h| board.init(h, &[7; 16])).unwrap();
         Fixture {
             host,
