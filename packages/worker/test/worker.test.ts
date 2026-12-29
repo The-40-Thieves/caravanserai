@@ -928,6 +928,10 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
     await home.tokens("alice", "bob");
     expect((await home.post(b, "mcp", "tok-foreign", "ping")).status).toBe(401);
     expect((await heard()).length).toBe(4);
+    // Nor does it hide that the issuer asks to wait, which says nothing of the token.
+    const limited = await home.post(b, "mcp", "tok-limited", "ping");
+    expect([limited.status, limited.headers.get("retry-after")]).toEqual([429, "7"]);
+    expect((await heard()).length).toBe(4);
   });
 
   const envelope = (b: string, message_id: string) => ({ v: 1, board: b, message_id, recipient: "bob", kind: "message", payload: {} });

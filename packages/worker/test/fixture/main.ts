@@ -23,7 +23,8 @@
 // object to hibernate first. Their `onError` always throws, once it has kept
 // what it heard. Their token check throws for `tok-unlisted` unless it is asked
 // about the address of an MCP endpoint, as an issuer does that knows only that one,
-// and refuses `tok-foreign` there with an error of its own.
+// and refuses `tok-foreign` and `tok-limited` there with an error of its own.
+// For an MCP endpoint, it answers `tok-limited` with a 429.
 // Test-only routes, per home (prefixed with `/b` for home B):
 //
 //   POST /test/boards                 create a board, with the id of `?id=` if given;
@@ -420,7 +421,8 @@ const configWorker = (boards: (env: Env) => Namespace, origin: string) =>
       );
       return async (resource, token) => {
         if (token === "tok-unlisted" && !resource.endsWith("/mcp")) throw new Error("the resource is not listed");
-        if (token === "tok-foreign" && !resource.endsWith("/mcp")) throw new OAuthError("invalid_token", { description: "issued for another resource", statusCode: 401 });
+        if ((token === "tok-foreign" || token === "tok-limited") && !resource.endsWith("/mcp")) throw new OAuthError("invalid_token", { description: "issued for another resource" });
+        if (token === "tok-limited") throw new OAuthError("temporarily_unavailable", { description: "ask later", statusCode: 429, headers: { "Retry-After": "7" } });
         return validate(resource, token);
       };
     },

@@ -153,6 +153,8 @@ function unauthenticated(message: string): Response {
 /** How little an error of `validateToken` says of the token: 0 for a refusal, 1 for an answer such as 429, 2 for a check that failed. */
 function undecided(error: unknown): number {
   if (!(error instanceof OAuthError)) return 2;
+  // The library answers these two with 401 and 403, whatever `statusCode` says (400 by default).
+  if (error.code === "invalid_token" || error.code === "insufficient_scope") return 0;
   return error.statusCode === 401 || error.statusCode === 403 ? 0 : 1;
 }
 
