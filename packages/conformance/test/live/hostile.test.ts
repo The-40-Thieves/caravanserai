@@ -8,6 +8,7 @@ import type { AddressInfo } from "node:net";
 import { Agent, HttpRefusal, retryClass, Seen } from "../../src/live/agent";
 import { Net, type NetLimits } from "../../src/live/net";
 import { Failed, NotChecked } from "../../src/live/outcome";
+import { runLive } from "../../src/live/run";
 
 // The usual 5 s are too few on a busy machine.
 setDefaultTimeout(60_000);
@@ -31,8 +32,8 @@ const TOKEN = "tok-of-the-lead";
 const whoami = { agent: "cv-lead", board: BOARD, inbox: { cursor: 0, waiting: 0 }, edges: [], complete: true };
 const limited = (ms: unknown, more: object = {}) => ({ isError: true, structuredContent: { error: "rate_limited", message: "wait", details: { retry_after_ms: ms, retry: "same", ...more } } });
 
-/** An MCP server that answers a tool call or a list with what `answer` returns, or with what that wrote itself. */
-async function mcp(answer: (rpc: Rpc, req: IncomingMessage, res: ServerResponse) => object | undefined, session?: string) {
+/** An MCP server that answers a tool call or a list with what `answer` returns, or with what that wrote itself. Without `ends` it never answers the end of a session. */
+async function mcp(answer: (rpc: Rpc, req: IncomingMessage, res: ServerResponse) => object | undefined, session?: string, ends = true) {
   const got: { rpc: Rpc; text: string; headers: IncomingMessage["headers"]; method: string }[] = [];
   const server = createServer((req, res) => {
     let text = "";
@@ -41,6 +42,7 @@ async function mcp(answer: (rpc: Rpc, req: IncomingMessage, res: ServerResponse)
       const rpc = (text === "" ? {} : JSON.parse(text)) as Rpc;
       got.push({ rpc, text, headers: req.headers, method: req.method! });
       if (session !== undefined) res.setHeader("mcp-session-id", session);
+      if (req.method === "DELETE" && !ends) return;
       if (rpc.id === undefined) return void res.writeHead(202).end();
       const result = rpc.method === "initialize" ? { protocolVersion: "2025-11-25", capabilities: { tools: {} }, serverInfo: { name: "t", version: "1" } } : answer(rpc, req, res);
       if (result !== undefined) res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result }));
@@ -174,6 +176,19 @@ test("a server with sessions gets them on raw calls too", async () => {
   // And its session is ended.
   await agent.close();
   expect(got.at(-1)).toMatchObject({ method: "DELETE", headers: { "mcp-session-id": "session-1" } });
+});
+
+test("the sessions of a run end together, also when the server does not answer that", async () => {
+  const roles = ["lead", "worker", "reviewer", "outsider"] as const;
+  const { url, got } = await mcp((_rpc, req) => ({ content: [], structuredContent: { ...whoami, agent: `cv-${req.headers.authorization!.replace("Bearer token-of-", "")}` } }), "session-1", false);
+  const [lead, worker, reviewer, outsider] = roles.map((role) => `token-of-${role}`) as [string, string, string, string];
+  const start = performance.now();
+  const report = await runLive({ url, board: BOARD, key: "a".repeat(43), tokens: { lead, worker, reviewer, outsider }, homeUrl: new URL("/", url), limits: { callMs: 1_500 } });
+  // It has no edge at all, so the run ends there.
+  expect(report.run.ended).toContain("whoami does not list the edges that the test board needs");
+  expect(got.filter(({ method }) => method === "DELETE")).toHaveLength(4);
+  // One after the other they would take four times as long as a call may.
+  expect(performance.now() - start).toBeLessThan(4_500);
 });
 
 test("a raw call shows an error of the protocol and of HTTP, which a check may want", async () => {
