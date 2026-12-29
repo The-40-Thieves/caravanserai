@@ -62,5 +62,12 @@ describe.skipIf(!present)("conformance: durable object host", () => {
     expect(OPTIONAL_HOOKS.filter((hook) => board[hook] === undefined)).toEqual([]);
   });
 
+  // The same for the arguments of `inbox` that a home may lack.
+  test("inbox takes wait_ms and seen, so no case is skipped", async () => {
+    const bob = await (await driver.board()).agent("bob");
+    expect(["wait_ms", "seen"].filter((argument) => !bob.takes("inbox", argument))).toEqual([]);
+    await bob.close();
+  });
+
   runConformance(() => driver);
 });

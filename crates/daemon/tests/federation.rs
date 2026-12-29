@@ -920,6 +920,64 @@ async fn an_acp_session_reaches_an_iroh_home_through_the_proxy() {
         json!({"limit": 5})
     );
 
+    // `wait_ms` and `seen` are taken and stay here (section 12.5).
+    for args in [
+        json!({"board": BOARD, "limit": 6, "wait_ms": 50_000, "seen": 9_007_199_254_740_991_u64}),
+        json!({"board": BOARD, "limit": 6, "wait_ms": 0}),
+        json!({"board": BOARD, "limit": 6, "seen": 0}),
+    ] {
+        let calls = host.calls.lock().unwrap().len();
+        let (_, inbox) = rpc(&url, &auth, call(14, "inbox", args)).await;
+        let result = &inbox.unwrap()["result"];
+        assert_eq!(result["structuredContent"]["epoch"], EPOCH);
+        assert_ne!(result["isError"], true);
+        let sent = host.calls.lock().unwrap();
+        assert_eq!(sent.len(), calls + 1);
+        assert_eq!(sent.last().unwrap()["args"], json!({"limit": 6}));
+    }
+    // A bad one is refused before the home and the board, first the limit.
+    let calls = host.calls.lock().unwrap().len();
+    let wait = "wait_ms must be an integer from 0 to 50000";
+    let seen = "seen must be a non-negative integer";
+    for (path, message, args) in [
+        (
+            "limit",
+            "limit must be an integer from 1 to 200",
+            json!({"limit": 0, "wait_ms": -1}),
+        ),
+        ("wait_ms", wait, json!({"wait_ms": -1, "seen": -1})),
+        ("wait_ms", wait, json!({"wait_ms": 1.5})),
+        ("wait_ms", wait, json!({"wait_ms": 50_001})),
+        ("wait_ms", wait, json!({"wait_ms": "5"})),
+        ("wait_ms", wait, json!({"wait_ms": null})),
+        ("seen", seen, json!({"seen": -1})),
+        ("seen", seen, json!({"wait_ms": 5, "seen": 0.5})),
+        (
+            "seen",
+            seen,
+            json!({"wait_ms": 5, "seen": 9_007_199_254_740_992_u64}),
+        ),
+        ("seen", seen, json!({"wait_ms": 5, "seen": null})),
+    ] {
+        for board in [BOARD, "01JF3Q2Z8X5V7W9Y0A1B2C3D4F"] {
+            let mut args = args.clone();
+            args["board"] = json!(board);
+            let (_, bad) = rpc(&url, &auth, call(15, "inbox", args)).await;
+            let refusal = &bad.unwrap()["result"]["structuredContent"];
+            assert_eq!(
+                refusal,
+                &json!({"error": "bad_request", "message": message,
+                        "details": {"path": path, "retry": "changed"}})
+            );
+        }
+    }
+    // No other tool waits.
+    let args = json!({"board": BOARD, "wait_ms": 1});
+    let (_, bad) = rpc(&url, &auth, call(16, "ready", args)).await;
+    let refusal = &bad.unwrap()["result"]["structuredContent"];
+    assert_eq!(refusal["details"]["path"], "wait_ms");
+    assert_eq!(host.calls.lock().unwrap().len(), calls);
+
     // So does get_card, with nothing but the card's ID.
     let args = json!({"board": BOARD, "card_id": "T1"});
     let (_, card) = rpc(&url, &auth, call(8, "get_card", args)).await;

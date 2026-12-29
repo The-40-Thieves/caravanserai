@@ -379,6 +379,91 @@ describe("MCP handler", () => {
   });
 });
 
+// Needs no wasm either: `tools/list` asks the host for nothing.
+describe("the Origin check", () => {
+  const LIST = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+  /** A `tools/list` with a good token, unless `headers` says otherwise. */
+  const from = (origin: string | undefined, headers: Record<string, string> = { authorization: "Bearer t" }) =>
+    new Request("http://localhost/mcp", {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...headers, ...(origin !== undefined && { origin }) },
+      body: LIST,
+    });
+  const handler = (allowedOriginHostnames?: readonly string[]) =>
+    mcpHandler({ host: {} as ToolHost, authenticate: () => "alice", ...(allowedOriginHostnames && { allowedOriginHostnames }) });
+  const refusal = (message: string) => ({ jsonrpc: "2.0", error: { code: -32000, message }, id: null });
+
+  test("by default only a page of this machine passes, on any port, and so does a request without an Origin", async () => {
+    const handle = handler();
+    for (const origin of [undefined, "", "http://localhost", "http://localhost:3000", "https://127.0.0.1:1", "http://[::1]:9", "HTTP://LOCALHOST:3000"]) {
+      const res = await handle(from(origin));
+      expect([origin, res.status]).toEqual([origin, 200]);
+      expect(await res.json()).toMatchObject({ id: 1, result: { tools: expect.any(Array) } });
+    }
+    for (const [origin, message] of [
+      ["https://app.example", "Invalid Origin: app.example"],
+      ["https://app.example:8443", "Invalid Origin: app.example"],
+      ["https://localhost.evil.example", "Invalid Origin: localhost.evil.example"],
+      ["http://evil.example#localhost", "Invalid Origin: evil.example"],
+      ["moz-extension://4e1c0f5a", "Invalid Origin: 4e1c0f5a"],
+      ["null", "Invalid Origin header: null"],
+      ["file://", "Invalid Origin header: file://"],
+      ["localhost", "Invalid Origin header: localhost"],
+    ] as const) {
+      const res = await handle(from(origin));
+      expect([origin, res.status]).toEqual([origin, 403]);
+      expect(await res.json()).toEqual(refusal(message));
+    }
+  });
+
+  test("a list replaces the default, and an empty one refuses every Origin", async () => {
+    const status = async (list: readonly string[], origin: string | undefined) => (await handler(list)(from(origin))).status;
+    expect(await status(["boards.example.com"], "https://boards.example.com")).toBe(200);
+    expect(await status(["boards.example.com"], "https://boards.example.com:8443")).toBe(200);
+    expect(await status(["boards.example.com"], "http://localhost:3000")).toBe(403);
+    expect(await status(["boards.example.com"], undefined)).toBe(200);
+    expect(await status([], "http://localhost:3000")).toBe(403);
+    expect(await status([], undefined)).toBe(200);
+    // Every extension of a browser, whose IDs differ on every install; never every website.
+    expect(await status(["moz-extension://*"], "moz-extension://4e1c0f5a")).toBe(200);
+    expect(await status(["moz-extension://*"], "chrome-extension://4e1c0f5a")).toBe(403);
+    expect(await status(["https://*"], "https://app.example")).toBe(403);
+    // No list lets in an Origin without a hostname.
+    for (const origin of ["null", "file://"]) {
+      for (const entry of ["null", "null://*", "file://", "file://*", "*", ""]) expect([origin, entry, await status([entry], origin)]).toEqual([origin, entry, 403]);
+    }
+  });
+
+  test("the check lets a page of this machine through, but the handler answers no preflight", async () => {
+    const headers = { origin: "http://localhost:3000", "access-control-request-method": "POST" };
+    const preflight = await handler()(new Request("http://localhost:8787/mcp", { method: "OPTIONS", headers }));
+    expect(preflight.status).toBe(401);
+    const call = await handler()(from("http://localhost:3000"));
+    expect(call.status).toBe(200);
+    for (const res of [preflight, call]) expect(res.headers.get("access-control-allow-origin")).toBeNull();
+  });
+
+  test("a refused request goes no further: no body, no token check, no board", async () => {
+    const asked: string[] = [];
+    const handle = mcpHandler({
+      host: { moved: () => (asked.push("moved"), "https://new.example/boards/x") } as unknown as ToolHost,
+      board: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+      authenticate: () => (asked.push("authenticate"), "alice"),
+    });
+    for (const headers of [{ authorization: "Bearer t" }, {}] as Record<string, string>[]) {
+      const req = from("https://app.example", headers);
+      const res = await handle(req);
+      expect(res.status).toBe(403);
+      expect(res.headers.get("access-control-allow-origin")).toBeNull();
+      expect(req.bodyUsed).toBe(false);
+    }
+    expect(asked).toEqual([]);
+    // The same board says that it moved to a request that passes.
+    expect((await handle(from(undefined))).status).toBe(409);
+    expect(asked).toEqual(["moved"]);
+  });
+});
+
 describe("tool layer", () => {
   function recorder() {
     const sent: unknown[] = [];
@@ -466,6 +551,66 @@ describe("tool layer", () => {
     await callTool(host, "bob", "list_cards", { board: "B" });
     await callTool(host, "bob", "list_cards", { board: "B", ...query });
     expect(asked).toEqual([{}, query]);
+  });
+
+  /** A host that records what each `inbox` call gives it. */
+  function waiter() {
+    const asked: unknown[] = [];
+    const host: ToolHost = {
+      ...recorder().host,
+      inbox: async (board, agent, limit, wait) => (asked.push({ board, agent, limit, wait }), { ok: {} }),
+    };
+    return { host, asked };
+  }
+
+  test("inbox refuses a bad wait_ms or seen without a call to the host", async () => {
+    const { host, asked } = waiter();
+    const wait = "wait_ms must be an integer from 0 to 50000";
+    const seen = "seen must be a non-negative integer";
+    for (const [path, message, args] of [
+      ["limit", "limit must be an integer from 1 to 200", { limit: 0, wait_ms: -1 }],
+      ["wait_ms", wait, { wait_ms: -1, seen: -1 }],
+      ["wait_ms", wait, { wait_ms: 1.5 }],
+      ["wait_ms", wait, { wait_ms: 50_001 }],
+      ["wait_ms", wait, { wait_ms: "5" }],
+      ["wait_ms", wait, { wait_ms: null }],
+      // Without a wait too, where `seen` has no effect.
+      ["seen", seen, { seen: -1 }],
+      ["seen", seen, { wait_ms: 5, seen: 0.5 }],
+      ["seen", seen, { wait_ms: 5, seen: 2 ** 53 }],
+      ["seen", seen, { wait_ms: 5, seen: null }],
+    ] as const) {
+      // Before a board this handler does not serve too, as at the daemon.
+      for (const to of [host, onlyBoards(host, ["A"])]) {
+        const { structuredContent } = await callTool(to, "bob", "inbox", { board: "B", ...args });
+        expect(structuredContent).toEqual({ error: "bad_request", message, details: { path, retry: "changed" } });
+      }
+    }
+    // No other tool waits.
+    for (const path of ["wait_ms", "seen"]) {
+      expect((await callTool(host, "bob", "ready", { board: "B", [path]: 1 })).structuredContent).toMatchObject({ error: "bad_request", details: { path } });
+    }
+    expect(asked).toEqual([]);
+  });
+
+  test("inbox gives the host a wait only when the caller asks for one", async () => {
+    const { host, asked } = waiter();
+    const signal = new AbortController().signal;
+    const check = async () => undefined;
+    const call = { board: "B", agent: "bob", limit: undefined };
+    for (const [args, hold, wait] of [
+      [{}, { signal, check }, undefined],
+      [{ wait_ms: 0, seen: 4 }, { signal, check }, undefined],
+      [{ seen: 4 }, undefined, undefined],
+      [{ wait_ms: 1 }, undefined, { ms: 1 }],
+      [{ wait_ms: 50_000, seen: 2 ** 53 - 1 }, undefined, { ms: 50_000, seen: 2 ** 53 - 1 }],
+      [{ wait_ms: 300, seen: 0 }, { signal, check }, { ms: 300, seen: 0, signal, check }],
+    ] as const) {
+      asked.length = 0;
+      expect(await callTool(host, "bob", "inbox", { board: "B", ...args }, hold)).toEqual({ structuredContent: {} });
+      await callTool(onlyBoards(host, ["B"]), "bob", "inbox", { board: "B", ...args }, hold);
+      expect(asked).toStrictEqual([{ ...call, wait }, { ...call, wait }]);
+    }
   });
 
   test("whoami and list_cards on a board this handler does not serve are refused", async () => {
@@ -578,7 +723,7 @@ describe("tool layer", () => {
   // Every session of every agent pays for these bytes. The limit leaves little
   // room on purpose: raising it is a decision, for the change that needs it.
   test("the tool list stays under its size limit", () => {
-    expect(Buffer.byteLength(JSON.stringify(TOOL_DEFINITIONS))).toBeLessThan(36_000);
+    expect(Buffer.byteLength(JSON.stringify(TOOL_DEFINITIONS))).toBeLessThan(36_500);
   });
 
   test("every tool's outputSchema takes every refusal, one with a code or a member it does not know too", () => {

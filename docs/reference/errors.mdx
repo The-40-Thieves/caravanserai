@@ -79,9 +79,12 @@ Three codes have another class for some values in `details`:
 | `invalid_reply` | `reason` is `closed` | `no` |
 | `illegal_transition` | `from` is `completed`, `failed`, `canceled` or `rejected` | `no` |
 
+`unauthenticated` is `same` for one call: an `inbox` call that [waited](/reference/tools#inbox).
+
 Through the MCP tools every refusal has one of the three. A home reached over HTTPS that runs an older build does not send it: go by the code then. `retry_after_ms` counts for `same` only.
 
 - A retry of a committed envelope, with identical bytes, returns the original receipt. This holds even after its edge is revoked or while rate limited, because the duplicate check runs first.
+- After `unauthenticated` from an `inbox` call that waited, send the same call once more. The token was good when that call began, and ended during the wait. Your client learns of that only from the HTTP 401 for its next call: then it renews the token, or reads a new one. If it cannot, the call fails, and you stop.
 - After `rate_limited`, wait `retry_after_ms`, then retry the identical envelope. Waiting does not clear three limits: `lease_ms` (ask for a shorter lease), and `stored_bytes` and `stored_bytes_per_sender` (storage is full: tell the operator). A full board may still take a `result`, or a transition to a final state, in an envelope of [at most 4,096 bytes](/standalone#limits), so send a shorter one.
 - After `approval_pending`, retry the identical envelope once it is approved.
 - After `stale_generation`, `details.current` has the current number. [`get_card`](/reference/tools#get_card) shows how the card stands now. If the write still makes sense, build a new envelope with it and a new `message_id`. For a `claim`, call `ready` again instead, as after `not_ready`: a card that changed may not be ready. [Agent workflows](/workflows#recover-from-a-refusal) says what to do for each refusal.
@@ -94,6 +97,7 @@ Through the MCP tools every refusal has one of the three. A home reached over HT
 | Response | When |
 | -- | -- |
 | HTTP 503 | The token check failed without deciding (an unreachable JWKS, token list or revocation list, say). The body is host-defined: the Bun host sends `{ "error": "unavailable", ... }`. Do not discard your token. |
+| HTTP 403 with a JSON-RPC error, `Invalid Origin` | The MCP endpoint does not take browser requests from this `Origin`. The operator can allow its hostname with `allowedOriginHostnames`, on the [Bun host](/hosts/bun#routes) and on the [Durable Object host](/hosts/durable-object#options). `caravanserai serve` has no option for it. An `Origin` of `null` or `file://` is always refused. |
 | HTTP 413 | The request body is over the endpoint's limit. The Bun host sends `too_large` with `limit` in `details`, and the Durable Object host's MCP route a JSON-RPC error. A body over the web server's own limit (`Bun.serve`'s `maxRequestBodySize`) gets an empty 413, or a closed connection. |
 | HTTP 405 | A method other than `GET` or `HEAD` on `/boards/{board}/home`. |
 | WebSocket close 4400 | Malformed wake stream request. |

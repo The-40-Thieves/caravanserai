@@ -27,10 +27,31 @@ export interface CardListQuery {
   limit?: number;
 }
 
+/**
+ * A wait the caller of `inbox` asked for (spec section 11). A host may hold
+ * the call while the agent has no delivery with a `dseq` above both its
+ * cursor and `seen`, and answers with an ordinary page read after the wait.
+ */
+export interface InboxWait {
+  /** How long to hold the answer at most, 1 to 50,000. The host may answer sooner. */
+  ms: number;
+  /** The highest `dseq` the caller has read. It never filters the page. */
+  seen?: number;
+  /** Ends the wait early: the caller has gone, say. */
+  signal?: AbortSignal;
+  /**
+   * Whether the caller may still have the page (spec section 14). A host
+   * calls it after it has held the call and before it reads the page. It
+   * resolves to the refusal to give in place of the page, or to undefined.
+   */
+  check?: () => Promise<Json | undefined>;
+}
+
 /** What the tools need from a host. BoardHost implements it. */
 export interface ToolHost {
   send(agent: string, envelope: unknown): Promise<Json>;
-  inbox(board: string, agent: string, limit?: number): Promise<Json>;
+  /** `wait` is there only when the caller asked to wait. A host may ignore it and answer at once. */
+  inbox(board: string, agent: string, limit?: number, wait?: InboxWait): Promise<Json>;
   ack(board: string, agent: string, epoch: string, through: number): Promise<Json>;
   ready(board: string, agent: string, limit?: number): Promise<Json>;
   getCard(board: string, agent: string, card: string): Promise<Json>;
@@ -82,7 +103,7 @@ export function onlyBoards(host: ToolHost, boards: readonly string[]): ToolHost 
   };
   return {
     send: (agent, envelope) => on(envelopeBoard(envelope), () => host.send(agent, envelope)),
-    inbox: (board, agent, limit) => on(board, () => host.inbox(board, agent, limit)),
+    inbox: (board, agent, limit, wait) => on(board, () => host.inbox(board, agent, limit, wait)),
     ack: (board, agent, epoch, through) => on(board, () => host.ack(board, agent, epoch, through)),
     ready: (board, agent, limit) => on(board, () => host.ready(board, agent, limit)),
     getCard: (board, agent, card) => on(board, () => host.getCard(board, agent, card)),
@@ -203,7 +224,7 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = TOOL_NAMES.map((name)
 
 const KEYS: Record<ToolName, { required: string[]; optional: string[] }> = {
   send: { required: ["envelope"], optional: [] },
-  inbox: { required: ["board"], optional: ["limit"] },
+  inbox: { required: ["board"], optional: ["limit", "wait_ms", "seen"] },
   ack: { required: ["board", "epoch", "through"], optional: [] },
   ready: { required: ["board"], optional: ["limit"] },
   get_card: { required: ["board", "card_id"], optional: [] },
@@ -282,6 +303,9 @@ const isCardId = (v: unknown): v is string => typeof v === "string" && CARD_ID.t
 const CARD_ROLES: readonly unknown[] = tools.$defs.list_cards_input.properties.role.enum;
 const CARD_STATES: readonly unknown[] = common.$defs.card_state.enum;
 
+/** The longest wait an agent may ask `inbox` for, and so the longest a host holds a call. */
+const MAX_WAIT_MS: number = tools.$defs.inbox_input.properties.wait_ms.maximum;
+
 /** Copy only the members that were given: the spec never fills a default. */
 function pick(args: Json, names: string[]): Json {
   const out: Json = {};
@@ -292,13 +316,14 @@ function pick(args: Json, names: string[]): Json {
 /**
  * Run one tool call for an authenticated agent. Refusals come back as
  * `isError` results; a host failure throws HostFailure. Every call is
- * traced and counted through the host's telemetry.
+ * traced and counted through the host's telemetry. `hold` is what the
+ * transport knows of a caller that waits: the host gets it with each wait.
  */
-export function callTool(host: ToolHost, agent: string, name: string, rawArgs: unknown): Promise<ToolResult> {
-  return traceTool(host.telemetry, name, rawArgs, () => runTool(host, agent, name, rawArgs));
+export function callTool(host: ToolHost, agent: string, name: string, rawArgs: unknown, hold?: Pick<InboxWait, "signal" | "check">): Promise<ToolResult> {
+  return traceTool(host.telemetry, name, rawArgs, () => runTool(host, agent, name, rawArgs, hold));
 }
 
-async function runTool(host: ToolHost, agent: string, name: string, rawArgs: unknown): Promise<ToolResult> {
+async function runTool(host: ToolHost, agent: string, name: string, rawArgs: unknown, hold?: Pick<InboxWait, "signal" | "check">): Promise<ToolResult> {
   if (!(TOOL_NAMES as readonly string[]).includes(name)) return badRequest("name", `unknown tool ${name}`);
   const tool = name as ToolName;
   const args = (rawArgs ?? {}) as Json;
@@ -334,8 +359,16 @@ async function runTool(host: ToolHost, agent: string, name: string, rawArgs: unk
   switch (tool) {
     case "send":
       return receiptResult(await host.send(agent, args.envelope));
-    case "inbox":
-      return plain(await host.inbox(board, agent, args.limit as number | undefined));
+    case "inbox": {
+      // Before the host, so that a bad value spends none of the agent's reads.
+      const { wait_ms: ms, seen } = args;
+      if (ms !== undefined && !(isInt(ms) && ms >= 0 && ms <= MAX_WAIT_MS)) {
+        return badRequest("wait_ms", `wait_ms must be an integer from 0 to ${MAX_WAIT_MS}`);
+      }
+      if (seen !== undefined && !(isInt(seen) && seen >= 0)) return badRequest("seen", "seen must be a non-negative integer");
+      const wait: InboxWait | undefined = ms ? { ...hold, ms, ...(seen !== undefined && { seen }) } : undefined;
+      return plain(await host.inbox(board, agent, args.limit as number | undefined, wait));
+    }
     case "ready":
       return plain(await host.ready(board, agent, args.limit as number | undefined));
     case "get_card":

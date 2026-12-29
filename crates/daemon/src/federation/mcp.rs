@@ -78,7 +78,8 @@ fn instructions(agent: &str, board: &str) -> Result<String, String> {
 fn keys(tool: &str) -> (&'static [&'static str], &'static [&'static str]) {
     match tool {
         "send" => (&["envelope"], &[]),
-        "inbox" | "ready" => (&["board"], &["limit"]),
+        "inbox" => (&["board"], &["limit", "wait_ms", "seen"]),
+        "ready" => (&["board"], &["limit"]),
         "get_card" => (&["board", "card_id"], &[]),
         "list_cards" => (&["board"], &["role", "state", "after", "limit"]),
         "whoami" => (&["board"], &[]),
@@ -407,6 +408,9 @@ fn is_int(v: &Value) -> bool {
             .is_some_and(|f| f.fract() == 0.0 && f.abs() <= MAX as f64)
 }
 
+/// The longest wait an agent may ask `inbox` for, as `MAX_WAIT_MS` in `tools.ts`.
+const MAX_WAIT_MS: f64 = 50_000.0;
+
 /// Copy only the members that were given: the spec never fills a default.
 fn pick(args: &Map<String, Value>, names: &[&str]) -> Map<String, Value> {
     names
@@ -545,6 +549,22 @@ impl IrohMcp {
         {
             return bad_request("limit", "limit must be an integer from 1 to 200");
         }
+        if name == "inbox" {
+            if let Some(ms) = args.get("wait_ms")
+                && !(is_int(ms)
+                    && ms
+                        .as_f64()
+                        .is_some_and(|ms| (0.0..=MAX_WAIT_MS).contains(&ms)))
+            {
+                let message = format!("wait_ms must be an integer from 0 to {MAX_WAIT_MS}");
+                return bad_request("wait_ms", message);
+            }
+            if let Some(seen) = args.get("seen")
+                && !(is_int(seen) && seen.as_f64().is_some_and(|s| s >= 0.0))
+            {
+                return bad_request("seen", "seen must be a non-negative integer");
+            }
+        }
         // Checked here too: the home drops a frame that is too long, and would
         // leave this call without its bad_request. Before the board, as the
         // HTTP tools do it.
@@ -590,6 +610,9 @@ impl IrohMcp {
 
         match name {
             "send" => self.send(&args["envelope"]).await,
+            // `wait_ms` and `seen` stay here (section 12.5). The daemon woke
+            // this session, and the agent's next wake starts only when it has
+            // ended, so the call is not held. A home refuses them in a `query`.
             "inbox" => self.inbox(pick(args, &["limit"])).await,
             "ready" => self.query(QueryTool::Ready, pick(args, &["limit"])).await,
             "get_card" => {
@@ -740,6 +763,14 @@ mod tests {
             claim,
             &json!(["board", "message_id", "card_id", "generation"])
         );
+    }
+
+    #[test]
+    fn the_longest_wait_is_the_one_the_schema_allows() {
+        let tools = tool_definitions().as_array().unwrap();
+        let inbox = tools.iter().find(|t| t["name"] == "inbox").unwrap();
+        let wait = &inbox["inputSchema"]["properties"]["wait_ms"];
+        assert_eq!(wait["maximum"].as_f64(), Some(MAX_WAIT_MS));
     }
 
     #[test]

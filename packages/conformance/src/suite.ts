@@ -40,11 +40,15 @@
 //         edges and a list too long for an answer: crates/core/tests/cards.rs
 //   26    cases/cards.ts          list_cards. Passed leases, cards that change
 //         during a walk and the size of a page: crates/core/tests/cards.rs
+//   27    cases/inbox.ts          inbox with wait_ms and seen. A host may always
+//         answer sooner, so that it holds a call is for its own tests. Through
+//         the daemon to an iroh home: crates/daemon/tests/iroh_conformance.rs
 //
 // Beyond section 16: cases/a2a.ts, the outward A2A projection (section 13).
 //
 // A few cases need a hook that a driver may leave out (the optional members
-// of BoardHandle in driver.ts). Without it they are reported as skipped.
+// of BoardHandle in driver.ts), or an argument that a home may lack. Without
+// it they are reported as skipped.
 
 import { describe } from "bun:test";
 import a2a from "./cases/a2a";
@@ -52,6 +56,7 @@ import cards from "./cases/cards";
 import homes from "./cases/homes";
 import idempotency from "./cases/idempotency";
 import identity from "./cases/identity";
+import inbox from "./cases/inbox";
 import leases from "./cases/leases";
 import receipts from "./cases/receipts";
 import replies from "./cases/replies";
@@ -62,7 +67,7 @@ export type { BoardHandle, HostDriver } from "./driver";
 /** A case file: registers its tests; `driver` is valid once tests run. */
 export type Case = (driver: () => HostDriver) => void;
 
-export const CASES: Record<string, Case> = { identity, idempotency, replies, cards, leases, receipts, homes, a2a };
+export const CASES: Record<string, Case> = { identity, idempotency, replies, inbox, cards, leases, receipts, homes, a2a };
 
 export function runConformance(driver: () => HostDriver): void {
   for (const [name, register] of Object.entries(CASES)) describe(name, () => register(driver));
