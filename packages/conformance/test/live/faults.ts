@@ -366,7 +366,7 @@ export const FAULTS: Record<CheckId, Fault> = {
   "23.parties": {
     says: /get_card by the worker \(before the card is ready\): wanted unknown_card, got an answer/,
     answer: (real, { by, tool, args }) =>
-      by === "worker" && tool === "get_card" && real.error ? { error: false, out: { id: args.card_id, state: "submitted", generation: 1, lease_epoch: 0, owner: IDS.lead, title: "d", prerequisites: [] } } : real,
+      by === "worker" && tool === "get_card" && real.error && args.card_id.endsWith(".d") ? { error: false, out: { id: args.card_id, state: "submitted", generation: 1, lease_epoch: 0, owner: IDS.lead, title: "d", prerequisites: [] } } : real,
   },
   "23.hidden": {
     says: /the refusal to the reviewer for a card that is hidden \(a card of others\), beside the one for no card, member message: wanted/,
