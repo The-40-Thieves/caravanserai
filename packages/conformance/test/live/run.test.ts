@@ -193,7 +193,7 @@ describe.skipIf(!built)("a live run", () => {
     expect(report.written.receipts).toBe(receipts.length);
     expect(report.chain).toEqual({ receipts: receipts.length, links: receipts.length - 1, unseen: 0, from_start: true });
     expect(report.run.id).toMatch(/^cvlive\.[a-z2-7]{10}$/);
-    for (const r of receipts) expect(r.message_id as string).toStartWith(`${report.run.id}.m`);
+    for (const r of receipts) expect(r.message_id as string).toStartWith(`${report.run.id}.`);
   });
 });
 

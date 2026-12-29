@@ -151,6 +151,64 @@ describe.skipIf(!built)("the guard", () => {
     await stops(early, /^another run of this command/, { written: 1 });
   });
 
+  test("a run that broke off at its first card does not spoil a good board", async () => {
+    const { board, ...home } = await start();
+    const lead = await home.as("lead");
+    // It never heard of its first receipt, or could not end the card.
+    for (const to of [undefined, "canceled"]) {
+      const fresh = await start();
+      const by = await fresh.as("lead");
+      await send(by, { ...create(fresh, `${OLD}.0.marker`), message_id: `${OLD}.0.marker`, payload: { title: "Conformance run" } });
+      if (to) await good(by, "transition", { board: fresh.board, message_id: `${OLD}.end`, card_id: `${OLD}.0.marker`, generation: 1, to });
+      const { report } = await run(fresh);
+      expect(report.run.ended).toBeNull();
+      const { cards } = await good(by, "list_cards", { board: fresh.board });
+      expect(cards.filter((c: { state: string }) => c.state === "open")).toEqual([]);
+    }
+    // On a board with other receipts it is no proof, and is canceled all the same.
+    await send(lead, message({ ...home, board }, `${OLD}.m`, IDS.worker));
+    await send(lead, { ...create({ ...home, board }, `${OLD}.0.marker`), message_id: `${OLD}.0.marker`, payload: { title: "Conformance run" } });
+    await stops({ ...home, board }, /^this board has other receipts/, { written: 3 });
+    const { cards } = await good(lead, "list_cards", { board });
+    expect(cards.map((c: { state: string }) => c.state)).toEqual(["canceled", "canceled"]);
+  });
+
+  test("a run whose first card was made, but not answered, leaves the board good", async () => {
+    let lost = false;
+    const home = await start({
+      async answer(real, { by, tool }) {
+        if (by === "lead" && tool === "send" && !lost) {
+          lost = true;
+          await Bun.sleep(1_500);
+        }
+        return real;
+      },
+    });
+    const { report } = await run(home, { limits: { callMs: 1_000 } });
+    expect(report.run.ended).toMatch(/no answer in 1 s/);
+    expect(report.written.cards_left_open).toBe(0);
+    expect((await run(home)).report.run.ended).toBeNull();
+  });
+
+  test("of two runs at once neither blames the server", async () => {
+    // Checks with messages, with cards, and with a look at the seq of each receipt.
+    const only: RunOptions["only"] = ["2.no-edge", "2.no-reach", "3.owner", "3.reviewer", "23.hidden", "26.same-cards"];
+    for (const used of [false, true]) {
+      for (const ms of [0, 40, 150, 400, 900]) {
+        const home = await start();
+        if (used) expect((await run(home)).report.run.ended).toBeNull();
+        const both = await Promise.all([run(home, { only }), Bun.sleep(ms).then(() => run(home, { only }))]);
+        const failed = both.flatMap(({ report }) => report.items.flatMap((i) => i.checks.filter((c) => c.status === "failed")));
+        expect({ used, ms, failed }).toEqual({ used, ms, failed: [] });
+        const ended = both.map(({ report }) => report.run.ended).filter((why) => why !== null);
+        expect({ used, ms, ended }).toEqual({ used, ms, ended: ended.map(() => "another run of this command is using this board. Run one at a time") });
+        expect(both.map(({ report }) => report.written.cards_left_open)).toEqual([0, 0]);
+        // And neither spoils the board for the next one.
+        expect((await run(home)).report.run.ended).toBeNull();
+      }
+    }
+  });
+
   test("two tokens for one agent", async () => {
     const home = await start();
     await stops(home, /four different agents/, { tokens: { ...TOKENS, reviewer: TOKENS.restricted } });
@@ -244,9 +302,11 @@ describe.skipIf(!built)("the guard", () => {
     // Pages of one delivery: a server may stop a page early.
     const home = await start({ request: (call) => (call.tool === "inbox" ? { ...call, args: { ...call.args, limit: 1 } } : call) });
     const lead = await home.as("lead");
+    await send(lead, create(home, `${OLD}.0.marker`));
+    await good(lead, "transition", { board: home.board, message_id: `${OLD}.good`, card_id: `${OLD}.0.marker`, generation: 1, to: "rejected" });
     await send(lead, message(home, `${OLD}.m1`, IDS.worker));
     await send(lead, message(home, "foreign", IDS.worker));
-    await stops(home, /the inbox of the worker has mail that is not from this command/);
+    await stops(home, /the inbox of the worker has mail that is not from this command/, { written: 2 });
     const page = await good(await home.as("worker"), "inbox", { board: home.board });
     expect(page.cursor).toBe(1);
     expect(page.items[0].envelope.message_id).toBe("foreign");

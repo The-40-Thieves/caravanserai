@@ -2,7 +2,7 @@
 // checks one after another, tidy up, and report. Nothing here throws: what
 // went wrong is in the report.
 
-import { Agent, HttpRefusal, HttpTrouble, type Role, Seen, TERMINAL } from "./agent";
+import { Agent, type Call, HttpRefusal, HttpTrouble, type Role, Seen, TERMINAL } from "./agent";
 import { otherUrlOf } from "./args";
 import { verifySegment } from "./chain";
 import { COMPANY, Ctx, drain, isOfOther, isOwn, isOwnId, type Item, MOST_PAGES, MOVED, PAGE, PREFIX, read, type Shared, together } from "./context";
@@ -47,12 +47,16 @@ const ROLES: readonly Role[] = ["lead", "worker", "reviewer", "outsider"];
 const LINES = 50;
 /** How long the ends of the four sessions may take together. A server need not answer them. */
 const CLOSE_MS = 3_000;
-/** How long the guard watches a board that has open cards of another run. */
+/** How long the run watches a board that another run may be using. */
 const WATCH_MS = 2_000;
 /** The items whose checks look at all that the run has seen, so they come last. */
 const LAST = [24, 14];
 
-/** The end of the ID of a run's first card. It is `rejected` on a board that was found good, and only then. */
+/**
+ * The end of the ID of a run's first card. It is `rejected` on a board that
+ * was found good, and only then. Its message ID is the same, so a later run
+ * can ask for its receipt when the first one broke off.
+ */
 const MARKER = "0.marker";
 
 /** Ten random characters. A message ID is used up for good, so each run needs its own. */
@@ -81,12 +85,12 @@ class Run {
   readonly shared: Shared;
   /** The results so far. */
   readonly parts = new Map<string, Part>();
-  /** Whether an earlier run has found this board good. */
-  earlier = false;
+  /** Whether the board is for testing: the first card of some run was its first receipt. */
+  #good = false;
   /** The cards of other runs that the guard has seen. */
   readonly #others = new Set<string>();
-  /** The first card of this run, once the board is found good. */
-  #marker: string | undefined;
+  /** Whether a failed check has waited for another run to show itself. */
+  #watched = false;
   #messages = 0;
 
   constructor(readonly o: RunOptions) {
@@ -124,7 +128,7 @@ class Run {
     return answers;
   }
 
-  /** Stop unless the board is the one that was named, has the policy of the test, and shows no use but by this command. It only reads. */
+  /** Stop unless the board is the one that was named, has the policy of the test, and shows no use but by this command. It writes nothing new. */
   async guard(): Promise<void> {
     const { board, policyIsSet } = this.o;
     const answers = await this.connect();
@@ -145,28 +149,47 @@ class Run {
     if (lines.length > 0 && !policyIsSet) throw new Stop("whoami does not list the edges that the test board needs (see README.md). If the policy is right all the same, give --policy-is-set", lines);
 
     let foreign = 0;
-    let isOpen = false;
+    let isBusy = false;
     const known = new Set<string>();
+    const markers = new Set<string>();
     for (const agent of this.all) {
       const { items } = (await read(agent, "inbox", { board, limit: PAGE })) as { items: Item[] };
       foreign += items.filter((item) => !isOwn(item)).length;
+      isBusy ||= items.length > 0;
       for await (const { id, state } of cards(agent, board, {})) {
         if (!isOwnId(id)) known.add(id);
         else {
           this.#others.add(id);
-          isOpen ||= !TERMINAL.includes(state);
-          if (id.endsWith(`.${MARKER}`) && state === "rejected") this.earlier = true;
+          isBusy ||= !TERMINAL.includes(state);
+          if (id.endsWith(`.${MARKER}`)) state === "rejected" ? (this.#good = true) : markers.add(id);
         }
       }
     }
     foreign += known.size;
     // What they are is nobody's business here.
     if (foreign > 0) throw new Stop(`this board has ${foreign} messages or cards that are not from this command, so it is not a test board`);
-    if (!this.earlier && answers.some((a) => a.inbox.cursor > 0)) throw new Stop("these agents have read mail on this board, and not in an earlier run, so it is not a test board");
-    // They are left from a run that broke off, or of one that goes on now.
-    if (!isOpen) return;
+    // A run that broke off could not say that the board was good. The same call gives the receipt that it got.
+    for (const id of this.#good ? [] : markers) {
+      const { error, out } = await this.#first(id);
+      if (!error && out.seq === 1) this.#good = true;
+    }
+    if (!this.#good && answers.some((a) => a.inbox.cursor > 0)) throw new Stop("these agents have read mail on this board, and not in an earlier run, so it is not a test board");
+    // What is open or unread is left from a run that broke off, or of one that goes on now.
+    if (!isBusy) return;
     await this.net.sleep(WATCH_MS);
-    for await (const { id } of cards(this.agents.lead, board, {})) if (!this.#others.has(id)) throw new Stop(COMPANY);
+    if (await this.#hasNewCards()) throw new Stop(COMPANY);
+  }
+
+  /** Create the first card of a run, or ask once more what came of it. */
+  #first(id: string): Promise<Call> {
+    const envelope = { v: 1, board: this.o.board, message_id: id, recipient: "@board", kind: "card.create", card: { id }, payload: { title: "Conformance run" } };
+    return this.agents.lead.call("send", { envelope });
+  }
+
+  /** Whether another run has made a card since the guard looked. */
+  async #hasNewCards(): Promise<boolean> {
+    for await (const { id } of cards(this.agents.lead, this.o.board, {})) if (isOwnId(id) && !id.startsWith(`${this.id}.`) && !this.#others.has(id)) return true;
+    return false;
   }
 
   /** Whether the board has moved since the run began. A home that has moved it need refuse only writes, so it asks for one that commits on no board. */
@@ -184,19 +207,27 @@ class Run {
       const { items } = (await read(agent, "inbox", { board: this.o.board, limit: PAGE })) as { items: Item[] };
       if (items.some((item) => isOfOther(this.id, item))) return true;
     }
-    for await (const { id } of cards(this.agents.lead, this.o.board, {})) if (isOwnId(id) && !id.startsWith(`${this.id}.`) && !this.#others.has(id)) return true;
-    return false;
+    return this.#hasNewCards();
   }
 
-  /** Cancel the open cards whose ID begins with `prefix`. Returns how many stay open. */
-  async cancel(prefix: string): Promise<number> {
+  /** Whether a check may have failed because of another run. One that has gone on since before this one shows itself with its next card. */
+  async #isDisturbed(): Promise<boolean> {
+    if (await this.#hasCompany()) return true;
+    if (this.#watched || this.#others.size === 0) return false;
+    this.#watched = true;
+    await this.net.sleep(WATCH_MS);
+    return this.#hasCompany();
+  }
+
+  /** Cancel the open cards whose ID begins with `prefix`, or only those `of` a set. Returns how many stay open. */
+  async cancel(prefix: string, of?: ReadonlySet<string>): Promise<number> {
     const { board } = this.o;
     let left = 0;
     // The outsider too: a server that is wrong may have let it make one.
     for (const agent of this.all) {
       for await (const card of cards(agent, board, { role: "owner", after: prefix })) {
         if (!card.id.startsWith(prefix)) break;
-        if (isOwnId(card.id) && !TERMINAL.includes(card.state) && !(await this.#cancelOne(agent, card))) left++;
+        if (isOwnId(card.id) && (of?.has(card.id) ?? true) && !TERMINAL.includes(card.state) && !(await this.#cancelOne(agent, card))) left++;
       }
     }
     return left;
@@ -204,7 +235,7 @@ class Run {
 
   /** End one card. Its lease can pass between the reading and the write, so there is a second try. */
   async #cancelOne(agent: Agent, { id, generation, holder }: { id: string; generation: number; holder?: string }): Promise<boolean> {
-    const to = id === this.#marker ? "rejected" : "canceled";
+    const to = this.#good && id === `${this.id}.${MARKER}` ? "rejected" : "canceled";
     const { board } = this.o;
     for (let again = false; ; again = true) {
       // Its own holder has to name the lease too.
@@ -218,29 +249,25 @@ class Run {
     }
   }
 
-  /** Clear away what an earlier run left when it broke off. */
-  async tidyUp(): Promise<void> {
-    if (this.earlier) await this.cancel(PREFIX);
-    for (const agent of this.all) await drain(agent, this.o.board);
-  }
-
   /**
    * The first write: one card, over again at once. On a board with other
-   * receipts, or with another key, it is the last write too. How it ends tells
-   * a later run whether the board was good: a board that was refused once is
-   * refused again.
+   * receipts, or with another key, it is the last write too, but for the cards
+   * that an earlier run left open. How it ends tells a later run whether the
+   * board was good: a board that was refused once is refused again.
    */
   async marker(): Promise<void> {
-    const { lead } = this.agents;
-    const card_id = `${this.id}.${MARKER}`;
-    const envelope = { v: 1, board: this.o.board, message_id: this.shared.mid(), recipient: "@board", kind: "card.create", card: { id: card_id }, payload: { title: "Conformance run" } };
-    const { error, out } = await lead.call("send", { envelope });
+    const id = `${this.id}.${MARKER}`;
+    const { error, out } = await this.#first(id);
     if (error) throw new Stop(`the first card was refused: ${out.error}`);
     this.seen.began = out.seq;
-    if (this.earlier || out.seq === 1) this.#marker = card_id;
-    await this.#cancelOne(lead, { id: card_id, generation: 1 });
-    if (this.#marker === undefined) throw new Stop("this board has other receipts, so it is not a test board");
+    if (out.seq === 1) this.#good = true;
+    // Every other run can now see that this one is here, and only then may it touch what could be theirs.
+    if (await this.#hasNewCards()) throw new Stop(COMPANY);
+    await this.#cancelOne(this.agents.lead, { id, generation: 1 });
+    await this.cancel(PREFIX, this.#others);
+    if (!this.#good) throw new Stop("this board has other receipts, so it is not a test board");
     if (out.key !== this.o.key) throw new Stop("the key of the board is another one than --key or --ticket gives");
+    for (const agent of this.all) await drain(agent, this.o.board);
   }
 
   async checks(): Promise<void> {
@@ -274,7 +301,7 @@ class Run {
         if (e instanceof Stop) stop = e;
         // A board that has moved is not the server's fault, and neither are the writes of another run.
         if ((e instanceof Failed || (e instanceof HttpTrouble && e.status === 409)) && (await this.#hasMoved())) e = stop = new Stop(MOVED);
-        if (e instanceof Failed && (await this.#hasCompany().catch(() => false))) e = stop = new Stop(COMPANY);
+        if (e instanceof Failed && (await this.#isDisturbed().catch(() => false))) e = stop = new Stop(COMPANY);
         if (e instanceof Failed) return { status: "failed", reason: c.short(e.message), spec };
         if (e instanceof NotApplicable) return { status: "not_applicable", reason: e.message };
         if (e instanceof NotChecked) return { status: "not_checked", kind: e.kind, reason: c.short(e.message) };
@@ -354,7 +381,6 @@ export async function runLive(o: RunOptions): Promise<Report> {
   try {
     await run.guard();
     wrote = true;
-    await run.tidyUp();
     await run.marker();
     await run.checks();
   } catch (e) {
