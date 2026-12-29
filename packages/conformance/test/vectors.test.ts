@@ -64,13 +64,31 @@ describe("frames.json", () => {
   }
 });
 
+// README.md, "What has no vector": the core drops these at check 1 too.
+test("a frame whose error has a wrong form fails check 1", async () => {
+  const v = frames.vectors!.find((v) => v.id === "result-error");
+  const { error } = JSON.parse(v.frame).body;
+  // Check 1 comes before the signature, so nothing is signed again here.
+  const got = async (error: unknown) => {
+    const frame = JSON.parse(v.frame);
+    return checkFrame(JSON.stringify({ ...frame, body: { ...frame.body, error } }), v);
+  };
+  expect(await got(error)).toEqual({ ok: true });
+  const { message, ...unsaid } = error;
+  for (const bad of [unsaid, { ...error, details: 2 }, { ...error, details: [] }, { ...error, details: null }, { ...error, note: "x" }]) {
+    expect([bad, await got(bad)]).toEqual([bad, { ok: false, check: 1, message: expect.any(String) }]);
+  }
+});
+
+const schemaNames = ["common", "envelope", "error", "receipt", "tools", "wake-event", "home-record", "federation"];
+const schemas = Object.fromEntries(schemaNames.map((n) => [n, read(`schemas/${n}.schema.json`)]));
+const validator = (name: string) => new AjvJsonSchemaValidator().getValidator({ $defs: schemas, $ref: schemas[name].$id });
+
 // The verifiers look only at what a check names, so they would not see an
 // object of the wrong shape in a vector that is marked valid.
 test("the valid vectors fit the JSON schemas", () => {
-  const names = ["common", "envelope", "error", "receipt", "tools", "wake-event", "home-record", "federation"];
-  const files = Object.fromEntries(names.map((n) => [n, read(`schemas/${n}.schema.json`)]));
   const fit = (name: string, texts: string[]) => {
-    const check = new AjvJsonSchemaValidator().getValidator({ $defs: files, $ref: files[name].$id });
+    const check = validator(name);
     expect(texts.length).toBeGreaterThan(0);
     for (const text of texts) expect([text, check(JSON.parse(text)).errorMessage]).toEqual([text, undefined]);
   };

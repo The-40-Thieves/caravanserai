@@ -103,7 +103,9 @@ type Receipt = Record<string, Value>;
 
 /**
  * Verify receipts 1..n against the trusted board key. With `envelopes`
- * (canonical stored envelopes, same order), check 7 runs too.
+ * (canonical stored envelopes, same order), check 7 runs too. A text that is
+ * not plain JSON (section 3.1) throws and gives no verdict: it comes before
+ * check 1.
  */
 export async function verifyChain(receipts: string[], key: string, envelopes?: string[]): Promise<Verdict> {
   const fail = (check: number, message: string): Verdict => ({ ok: false, check, message });

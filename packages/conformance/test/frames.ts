@@ -50,7 +50,8 @@ const isCount = (v: Value | undefined) => Number.isSafeInteger(v) && (v as numbe
 const has = (v: Obj, ...names: string[]) => Object.keys(v).sort().join() === names.join();
 
 function isError(v: Value | undefined): boolean {
-  return isObject(v) && CODES.includes(v.error as string) && typeof v.message === "string";
+  if (!isObject(v) || !(has(v, "error", "message") || (has(v, "details", "error", "message") && isObject(v.details)))) return false;
+  return CODES.includes(v.error as string) && typeof v.message === "string";
 }
 
 /** The `body` part of check 1. */
