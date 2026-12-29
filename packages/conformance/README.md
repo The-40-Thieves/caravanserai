@@ -2,23 +2,20 @@
 
 Tests a caravanserai server against the 27 items of [section 16 of the spec](https://github.com/The-40-Thieves/caravanserai/blob/main/spec/v1.md#16-conformance). The command needs only the server's address, a board and four tokens, so the server can be written in any language. It reports each item as passed, failed or not checked.
 
-**It writes to the board for good.** A run makes about 340 receipts, and nothing can delete them. It also reads and empties the inboxes of the four agents. Only use a board that is made for this and that nobody else uses.
+**It writes to the board for good.** A run makes about 340 receipts, and nothing can delete them. It also reads and empties the inboxes of the four agents. Only use a board that is made for this and that nobody else uses, and make one run at a time on it.
 
 ## Run it
 
-```bash
-npx @the-40-thieves/caravanserai-conformance --help
-bunx @the-40-thieves/caravanserai-conformance --help
-```
-
-It runs on Node 22.19 or later and on Bun 1.4.4 or later. The package is not on npm yet. Until it is, run the command from a clone of the repository, with Bun:
+The package is not on npm yet. Run the command from a clone of the repository, with [Bun](https://bun.sh) 1.4.4 or later:
 
 ```bash
+git clone https://github.com/The-40-Thieves/caravanserai.git
+cd caravanserai
 bun install --frozen-lockfile --ignore-scripts
 bun packages/conformance/src/main.ts --help
 ```
 
-The rest of this page writes it that way.
+The rest of this page writes it that way. Once the package is published, `npx @the-40-thieves/caravanserai-conformance` and `bunx @the-40-thieves/caravanserai-conformance` run it without a clone, on Node 22.19 or later or on Bun.
 
 ## Set up a board
 
@@ -36,6 +33,8 @@ You need a new board, four tokens for four agents, and a policy with exactly the
 | lead | `card.notify` | reviewer |
 | worker | `card.notify` | lead |
 
+`whoami` must list each of them with `send:` before the action, as in `send:message`, for the agent that asks. That is how the command knows the test board.
+
 The rows that are not there matter as much. The fourth agent, the outsider, has none. The lead must not message the reviewer, the reviewer must not name another agent on a card, and the worker must not hand a card to the reviewer: the checks need those refusals.
 
 The server must also allow this:
@@ -48,7 +47,13 @@ If the policy of your server has no `*`, give the worker a `message` row to the 
 
 ### With the caravanserai command line
 
-This makes such a board on your own machine, to see a run that works. Do it in the clone, after [the build](https://github.com/The-40-Thieves/caravanserai/blob/main/docs/contributing.mdx#build).
+This makes such a board on your own machine, to see a run that works. Do it in the clone. The server needs the wasm core, which takes [Rust](https://github.com/The-40-Thieves/caravanserai/blob/main/docs/contributing.mdx#what-you-need) to build:
+
+```bash
+cargo build --locked -p caravanserai-core-wasm --target wasm32-unknown-unknown --release
+```
+
+Then:
 
 1. Make the board and the tokens:
 
@@ -139,9 +144,9 @@ The caravanserai command line cannot set these up: it makes one board for each s
 | `--ticket <ticket>` | The board's ticket. It has the board key and the address that the home record must name. |
 | `--key <board key>` | The board key alone, `ed25519:...`, in place of the ticket. The home record is then not compared with an address. |
 | `--tokens <directory>` | The directory with the token files. Without it the tokens come from the environment. |
-| `--other-board <board ID>` | The second board, for the restricted token. The command only reads it and sends it three writes that no board can accept. |
-| `--home-url <URL>` | Where the home record is. The default is `/boards/<board ID>/home` beside `--url`. |
-| `--wake-url <URL>` | The wake stream without the agent ID, as an `https` URL. The default is `/boards/<board ID>/partyline/wake` beside `--url`. It must have the host and port of `--url`. |
+| `--other-board <board ID>` | The second board, for the restricted token. The command only reads it and sends it writes that no board can accept. |
+| `--home-url <URL>` | Where the home record is. The default is `/boards/<board ID>/home` beside a `--url` that ends in `/boards/<board ID>/mcp`, and at the root of the host for any other. |
+| `--wake-url <URL>` | The wake stream without the agent ID, as an `https` URL. The default is `/boards/<board ID>/partyline/wake`, in the same place. It must have the host and port of `--url`. |
 | `--policy-is-set` | Run although `whoami` does not list the edges above. Item 25 is then not checked, as only you know the policy. |
 | `--json` | Print the report as JSON. |
 | `-h`, `--help` | Print the help. |
@@ -166,6 +171,8 @@ The report goes to stdout, and warnings and progress go to stderr. It begins wit
 - **FAILED**: at least one part is wrong. The report says what was wanted, what came, and the section of the spec.
 - **not checked**: at least one part was not checked, and none is wrong. The report says how many parts passed and why the others were not checked.
 
+An optional part that does not apply to this server, such as the wait of an `inbox` call where the tool has no `wait_ms`, is **not applicable** (`not_applicable` in the JSON). It does not keep an item from being passed, and the report says how many parts of an item it was.
+
 Not checked is not passed: the run says nothing about those rules. These are the reasons, in the text and in the JSON:
 
 | In the text | In the JSON | Meaning |
@@ -177,7 +184,7 @@ Not checked is not passed: the run says nothing about those rules. These are the
 | the check did not get its answer | `not_reached` | The run ended early, or a limit or a slow network cut the check short. The exit code is 2. |
 | a fault in this command | `runner_error` | Please [report it](https://github.com/The-40-Thieves/caravanserai/issues). The exit code is 2. |
 
-The JSON has the counts in `counts`, the items in `items` with the checks of each, and in `run.ended` why a run ended early, or null.
+The JSON has the counts in `counts`, the items in `items` with the checks of each, and in `run.ended` why a run ended early, or null. `written` says how many receipts and cards the run made. Its `cards_left_open` is null when the cleanup broke off, so that nobody knows.
 
 ## What it cannot check
 
@@ -199,12 +206,14 @@ On a server that is right, with the four tokens and the ticket, these parts stay
 | 24 | `24.other-codes`: refusals that the run did not meet | The report lists them |
 | 25 | `25.incomplete`: a policy that cannot list its edges | Your own tests |
 
+Item 5 asks for the same receipt byte for byte. The command compares receipts in their canonical form (section 3.3 of the spec), which is what the board signs: how the server writes the JSON around it is not checked.
+
 ## What it does on your server
 
 - It asks `whoami`, reads the inboxes and lists the cards first. It stops before the first write if the edges are not those above, or if it finds a message or a card that is not its own.
 - It then writes one card, and stops if the receipt shows that the board has been used before by something else. On a board with an earlier run it cannot see what others did since, if that was read or is hidden. So this is a safety net, not proof that the board is a test board.
-- It takes about 15 seconds with a server on the same machine, and longer over a slow network. After 10 minutes it ends itself.
-- Checks run one after another. At the end, and also after Ctrl+C, it cancels its open cards and empties the four inboxes.
+- It takes about 15 seconds with a server on the same machine. It sends some 1,500 requests, most of them one after another, so the network counts: with 300 ms for each request a run takes 5 to 6 minutes. After 10 minutes it ends itself, which is too soon for a whole run when a request takes 600 ms or more.
+- Checks run one after another, and a second run on the same board makes the first one stop. At the end, and also after Ctrl+C, it cancels its open cards and empties the four inboxes.
 - You can run it again on the same board. The part `14.segment` of item 14 is then not checked, because the run does not see the first receipt of the board.
 - It sends requests only to the host of `--url` and that of `--home-url`. It follows no redirect and no address that the server names, and it sends a token only to the host of `--url`.
 
