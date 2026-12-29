@@ -76,15 +76,20 @@ test("a tool list with a catastrophic pattern does not slow the run", async () =
   expect(performance.now() - start).toBeLessThan(2_000);
 });
 
-test("an endless tool list is not read to its end", async () => {
-  const { url, got } = await mcp(() => ({ tools: [tool("inbox")], nextCursor: "more" }));
+test("a long tool list is read page by page, but not without end", async () => {
+  // The fourth page has the inbox, among more tools than the spec has.
+  const pages = [...Array.from({ length: 3 }, (_, i) => Array.from({ length: 100 }, (_, j) => tool(`t${i}-${j}`))), [tool("inbox", { wait_ms: {} })]];
+  const { url, got } = await mcp(({ params }) => {
+    const n = Number((params as { cursor?: string } | undefined)?.cursor ?? 0);
+    return { tools: pages[n] ?? [], nextCursor: String(n + 1) };
+  });
   const { agent } = await connect(url);
-  const e = await error(agent.takes("inbox", "wait_ms"));
-  expect(e).toBeInstanceOf(Failed);
-  expect(String(e)).toContain("more than one page");
-  expect(got.filter((g) => g.rpc.method === "tools/list")).toHaveLength(1);
-  const many = await mcp(() => ({ tools: Array.from({ length: 201 }, (_, i) => tool(`t${i}`)) }));
-  expect(String(await error((await connect(many.url)).agent.takes("inbox", "wait_ms")))).toContain("201 tools");
+  expect(await agent.takes("inbox", "wait_ms")).toBe(true);
+  expect(await agent.takes("inbox", "seen")).toBe(false);
+  const e = await error(agent.takes("whoami", "agent"));
+  expect(e).toBeInstanceOf(NotChecked);
+  expect(e).toMatchObject({ kind: "not_reached", message: "whoami is not on the first 10 pages of the tool list" });
+  expect(got.filter((g) => g.rpc.method === "tools/list")).toHaveLength(10);
 });
 
 test("an answer that does not fit the spec fails the call, and so does one that is no tool result", async () => {

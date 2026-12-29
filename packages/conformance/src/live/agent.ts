@@ -18,8 +18,8 @@ export type Role = "lead" | "worker" | "reviewer" | "outsider";
 
 /** The states that end a card. */
 export const TERMINAL: readonly unknown[] = ["completed", "failed", "canceled", "rejected"];
-/** The most tools read of a tool list. The spec has eleven. */
-const MOST_TOOLS = 200;
+/** The most pages read of a tool list. The spec has eleven tools, and a server may have more. */
+const TOOL_PAGES = 10;
 /** The least wait before a call that a limit refused is repeated, whatever the server says. */
 const LEAST_PAUSE_MS = 20;
 /** HTTP answers of a host or a proxy in trouble. They say nothing about the rules. */
@@ -114,7 +114,8 @@ export class Agent {
   took = 0;
   readonly #client: Client;
   readonly #transport: StreamableHTTPClientTransport;
-  #tools: Map<string, object> | undefined;
+  /** The arguments of each tool, and whether the list has more pages than were read. */
+  #tools: { found: Map<string, object>; more: boolean } | undefined;
   #raws = 0;
 
   constructor(
@@ -155,12 +156,19 @@ export class Agent {
   /** Whether the server's tool list has the argument (section 15.2). */
   async takes(tool: string, argument: string): Promise<boolean> {
     if (this.#tools === undefined) {
-      const list = await this.#client.listTools(undefined, this.#timeout()).catch((e) => this.#trouble("the tool list", e));
-      if (list.tools.length > MOST_TOOLS) throw new Failed(`the tool list has ${list.tools.length} tools, and section 11 has eleven`);
-      if (list.nextCursor !== undefined) throw new Failed("the tool list has more than one page, and section 11 has eleven tools");
-      this.#tools = new Map(list.tools.map((t) => [t.name, t.inputSchema.properties ?? {}]));
+      const found = new Map<string, object>();
+      let cursor: string | undefined;
+      let page = 0;
+      do {
+        const list = await this.#client.listTools(cursor === undefined ? undefined : { cursor }, this.#timeout()).catch((e) => this.#trouble("the tool list", e));
+        for (const { name, inputSchema } of list.tools) found.set(name, inputSchema.properties ?? {});
+        cursor = list.nextCursor;
+      } while (cursor !== undefined && ++page < TOOL_PAGES);
+      this.#tools = { found, more: cursor !== undefined };
     }
-    return Object.hasOwn(this.#tools.get(tool) ?? {}, argument);
+    const properties = this.#tools.found.get(tool);
+    if (properties === undefined && this.#tools.more) throw new NotChecked("not_reached", `${tool} is not on the first ${TOOL_PAGES} pages of the tool list`);
+    return Object.hasOwn(properties ?? {}, argument);
   }
 
   /** Call a tool. Throws Failed for an answer that does not fit the spec. */
