@@ -1,11 +1,12 @@
 // Every check of the live run fails on the fault that is made for it, and
 // passes without it.
 
-import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { CHECKS, type CheckId } from "../../src/live/items";
 import { exitCode, type Report } from "../../src/live/report";
 import { runLive } from "../../src/live/run";
-import { FAULTS } from "./faults";
+import { EXPECTED, outcome } from "./expected";
+import { accepts, FAULTS } from "./faults";
 import { built, type LiveHome, liveHome } from "./home";
 
 // Each test starts a home of its own, which takes long on a busy machine.
@@ -42,4 +43,28 @@ describe.skipIf(!built)("each check and its fault", () => {
       }
     },
   );
+});
+
+describe.skipIf(!built)("a whole run against a wrong server", () => {
+  let home: LiveHome | undefined;
+  afterEach(() => home?.close());
+
+  test("one fault leaves the other items as they were", async () => {
+    home = await liveHome(FAULTS["10.epoch"]);
+    const report = await runLive(home.options());
+    const { 10: wrong, ...others } = outcome(report);
+    const { 10: _, ...expected } = EXPECTED;
+    expect(others).toEqual(expected);
+    expect(wrong).toMatchObject({ status: "failed" });
+    expect(Object.keys(wrong!.open!)).toEqual(["10.epoch"]);
+    expect(exitCode(report)).toBe(1);
+  });
+
+  test("a server that takes every write fails each item that asks for a refusal", async () => {
+    home = await liveHome(accepts(({ tool }) => ["send", "claim", "heartbeat", "transition", "link"].includes(tool)));
+    const report = await runLive(home.options());
+    expect(report.run.ended).toBeNull();
+    for (const item of [1, 2, 3, 4, 8, 9, 10, 11, 12, 13]) expect([item, report.items[item - 1]!.status]).toEqual([item, "failed"]);
+    expect(exitCode(report)).toBe(1);
+  });
 });

@@ -3,9 +3,8 @@
 
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { CHECKS, ITEMS } from "../../src/live/items";
-import type { Report } from "../../src/live/report";
 import { runLive } from "../../src/live/run";
-import { EXPECTED } from "./expected";
+import { EXPECTED, outcome } from "./expected";
 import { built, type LiveHome, liveHome } from "./home";
 
 // A run waits for real leases.
@@ -15,17 +14,6 @@ const homes: LiveHome[] = [];
 afterEach(async () => {
   for (const home of homes.splice(0)) await home.close();
 });
-
-/** The report in the form of EXPECTED, for the items that are there. */
-const outcome = ({ items }: Report) =>
-  Object.fromEntries(
-    items
-      .filter(({ item }) => EXPECTED[item])
-      .map(({ item, status, checks }) => {
-        const open = checks.filter((c) => c.status !== "passed").map(({ id, kind, status, reason }) => [id, kind ?? `${status}: ${reason}`]);
-        return [item, { status, ...(open.length > 0 && { open: Object.fromEntries(open) }) }];
-      }),
-  );
 
 describe.skipIf(!built)("a whole run against a good home", () => {
   test("gives what expected.ts says, twice on one board, and leaves nothing open", async () => {

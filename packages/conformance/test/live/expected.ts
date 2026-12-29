@@ -3,6 +3,7 @@
 // one place, so that no part can go missing without a word.
 
 import type { ReasonKind, Status } from "../../src/live/outcome";
+import type { Report } from "../../src/live/report";
 
 export const EXPECTED: Readonly<Record<number, { status: Status; open?: Record<string, ReasonKind> }>> = {
   1: { status: "passed" },
@@ -19,3 +20,14 @@ export const EXPECTED: Readonly<Record<number, { status: Status; open?: Record<s
   12: { status: "not_checked", open: { "12.replayed": "needs_hook", "12.stale-epoch": "needs_hook", "12.expiry-alone": "needs_hook" } },
   13: { status: "passed" },
 };
+
+/** The report in the form of EXPECTED, for the items that are there. */
+export const outcome = ({ items }: Report) =>
+  Object.fromEntries(
+    items
+      .filter(({ item }) => EXPECTED[item])
+      .map(({ item, status, checks }) => {
+        const open = checks.filter((c) => c.status !== "passed").map(({ id, kind, status, reason }) => [id, kind ?? `${status}: ${reason}`]);
+        return [item, { status, ...(open.length > 0 && { open: Object.fromEntries(open) }) }];
+      }),
+  );

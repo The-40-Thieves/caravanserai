@@ -211,7 +211,7 @@ export const FAULTS: Record<CheckId, Fault> = {
   },
   "10.epoch": {
     says: /heartbeat by the worker: wanted stale_lease, got a receipt/,
-    ...accepts(({ tool }) => tool === "heartbeat"),
+    ...accepts(({ tool, args }) => tool === "heartbeat" && args.card_id.endsWith(".10.epoch.a")),
   },
   "10.reclaim": {
     says: /transition by the worker \(to completed\): wanted stale_lease, got a receipt/,
