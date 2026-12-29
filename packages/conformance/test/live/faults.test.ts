@@ -1,14 +1,16 @@
 // Every check of the live run fails on the fault that is made for it, and
 // passes without it.
 
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { CHECKS, type CheckId } from "../../src/live/items";
 import { exitCode, type Report } from "../../src/live/report";
 import { runLive } from "../../src/live/run";
 import { FAULTS } from "./faults";
 import { built, type LiveHome, liveHome } from "./home";
 
-const TIMEOUT = 60_000;
+// Each test starts a home of its own, which takes long on a busy machine.
+setDefaultTimeout(60_000);
+
 const part = (report: Report, id: CheckId) => report.items[CHECKS[id].item - 1]!.checks.find((c) => c.id === id)!;
 
 describe.skipIf(!built)("each check and its fault", () => {
@@ -39,6 +41,5 @@ describe.skipIf(!built)("each check and its fault", () => {
         await home.close();
       }
     },
-    TIMEOUT,
   );
 });

@@ -2,12 +2,15 @@
 // that are broken or mean harm. What the guard of the network does by itself
 // is in net.test.ts.
 
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { Agent, HttpRefusal, retryClass, Seen } from "../../src/live/agent";
 import { Net, type NetLimits } from "../../src/live/net";
 import { Failed, NotChecked } from "../../src/live/outcome";
+
+// The usual 5 s are too few on a busy machine.
+setDefaultTimeout(60_000);
 
 type Rpc = { id?: number; method: string; params?: { name?: string; arguments?: Record<string, unknown> } };
 

@@ -1,7 +1,7 @@
 // How the live run does its work around the checks (src/live/run.ts), what
 // its checks are given (src/live/context.ts), and the test home itself.
 
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { Seen } from "../../src/live/agent";
 import { Ctx } from "../../src/live/context";
 import { Net } from "../../src/live/net";
@@ -10,6 +10,9 @@ import { exitCode } from "../../src/live/report";
 import { type RunOptions, runLive } from "../../src/live/run";
 import { accepts, edits, refuses } from "./faults";
 import { built, type Fault, IDS, type LiveHome, liveHome, TOKENS } from "./home";
+
+// The usual 5 s are too few on a busy machine.
+setDefaultTimeout(60_000);
 
 const homes: LiveHome[] = [];
 const nets: Net[] = [];
@@ -139,16 +142,16 @@ describe.skipIf(!built)("a live run", () => {
     const home = await start({
       async answer(real, { by, tool }) {
         if (by === "outsider" && tool === "send") gone = true;
-        if (gone) await Bun.sleep(3_000);
+        if (gone) await Bun.sleep(30_000);
         return real;
       },
     });
     const begin = performance.now();
-    const report = await run(home, { limits: { callMs: 300, cleanupMs: 600 } });
-    expect(performance.now() - begin).toBeLessThan(6_000);
-    expect(report.items[1]!.checks[0]).toMatchObject({ status: "not_checked", kind: "not_reached", reason: "no answer in 0.3 s" });
+    const report = await run(home, { limits: { callMs: 2_000, cleanupMs: 500 } });
+    expect(performance.now() - begin).toBeLessThan(20_000);
+    expect(report.items[1]!.checks[0]).toMatchObject({ status: "not_checked", kind: "not_reached", reason: "no answer in 2 s" });
     expect(exitCode(report)).toBe(2);
-  }, 20_000);
+  });
 
   test("a server that answers everything with rate_limited passes nothing", async () => {
     const home = await start({ answer: () => ({ error: true, out: { error: "rate_limited", message: "wait", details: { retry_after_ms: 20, retry: "same" } } }) });

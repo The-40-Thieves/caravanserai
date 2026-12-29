@@ -2,11 +2,14 @@
 // (src/live/run.ts).
 
 import { createSealKey } from "@caravanserai/core/seal";
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import type { Agent } from "../../src/live/agent";
 import { exitCode, type Report } from "../../src/live/report";
 import { type RunOptions, runLive } from "../../src/live/run";
 import { built, type Fault, IDS, type LiveHome, liveHome, TOKENS } from "./home";
+
+// The usual 5 s are too few on a busy machine.
+setDefaultTimeout(60_000);
 
 const homes: LiveHome[] = [];
 afterEach(async () => {

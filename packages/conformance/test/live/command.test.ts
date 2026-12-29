@@ -2,7 +2,7 @@
 // prints where, its exit codes, and what a hostile server cannot make it
 // print or do.
 
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,6 +10,9 @@ import { HELP } from "../../src/live/args";
 import { main } from "../../src/live/command";
 import { edits, refuses } from "./faults";
 import { built, type Fault, IDS, type LiveHome, liveHome, TOKENS } from "./home";
+
+// The usual 5 s are too few on a busy machine.
+setDefaultTimeout(60_000);
 
 const ends: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
@@ -155,7 +158,7 @@ describe.skipIf(!built)("the command against a home", () => {
     const never = await command(argsFor(home));
     expect(never).toMatchObject({ code: 2, out: "" });
     expect(never.err).toMatch(/stopped: the server (cannot|could not) be reached/);
-  }, 20_000);
+  });
 
   test("the program itself, with token files", async () => {
     const home = await start();
@@ -168,5 +171,5 @@ describe.skipIf(!built)("the command against a home", () => {
     expect([code, JSON.parse(out).run.ended]).toEqual([0, null]);
     for (const token of Object.values(TOKENS)) expect(out + err).not.toContain(token);
     expect(home.receipts().every((r) => Object.values(IDS).includes(r.sender as string))).toBe(true);
-  }, 30_000);
+  });
 });
