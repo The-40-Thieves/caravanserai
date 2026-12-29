@@ -2,7 +2,7 @@
 // says about the next step.
 
 import { type Agent, type Out, retryClass } from "../agent";
-import { type CheckDef, type Ctx, together } from "../context";
+import { type CheckDef, type Ctx, MOST_PAGES, together } from "../context";
 import { Failed, NotChecked } from "../outcome";
 import { compareEdges, edgeDiff, type OwnEdge } from "../setup";
 import { claim, claimAnd, create, LEAST_MS, LONG_MS, move, OVER_MS, ready, waitsOn } from "./steps";
@@ -32,6 +32,21 @@ async function hidden(c: Ctx, by: Agent, name: string, note: string): Promise<vo
 /** One page of `list_cards`, from this check's first card on. */
 const list = async (c: Ctx, by: Agent, args: object = {}): Promise<{ cards: Out[]; next?: string }> =>
   c.ok(await c.call(by, "list_cards", { after: c.card(""), limit: 200, ...args })) as { cards: Out[]; next?: string };
+
+/** This check's cards that `list_cards` shows, from as many pages as have them: a server may end a page early. */
+async function listed(c: Ctx, by: Agent, args: object = {}): Promise<Out[]> {
+  const own = c.card("");
+  const found: Out[] = [];
+  let after = own;
+  for (let page = 0; page < MOST_PAGES; page++) {
+    const { cards, next } = await list(c, by, { after, ...args });
+    const mine = cards.filter(({ id }) => id.startsWith(own));
+    found.push(...mine);
+    if (next === undefined || mine.length < cards.length) break;
+    after = next;
+  }
+  return found;
+}
 
 /** Every state that a card can have (section 6.1). */
 const STATES = ["submitted", "working", "input-required", "completed", "failed", "canceled", "rejected"];
@@ -187,7 +202,6 @@ export const reads = {
       await c.sleep(Math.max(0, over - performance.now()));
 
       const own = c.card("");
-      const isOwn = ({ id }: Out) => id.startsWith(own);
       // Only the lead sees a card that waits or is over, and the outsider may claim none.
       const table: [agent: Agent, seen: string[], roles: Record<string, string[]>][] = [
         [L, every, { owner: every.filter((name) => name !== "workers"), reviewer: [], holder: [], ready: ["open", "passed", "reviewed", "workers"] }],
@@ -196,14 +210,14 @@ export const reads = {
         [O, [], { owner: [], reviewer: [], holder: [], ready: [] }],
       ];
       const look = async ([agent, seen, roles]: (typeof table)[number]) => {
-        const names = async (args?: object) => (await list(c, agent, args)).cards.filter(isOwn).map(({ id }) => id.slice(own.length));
+        const names = async (args?: object) => (await listed(c, agent, args)).map(({ id }) => id.slice(own.length));
         const cards: Out[] = [];
         for (const name of every) {
           const call = await show(c, agent, name);
           if (seen.includes(name)) cards.push(c.ok(call));
           else c.refused(call, "unknown_card");
         }
-        const shown = (await list(c, agent)).cards.filter(isOwn);
+        const shown = await listed(c, agent);
         c.equal(shown.map(({ id }) => id), cards.map(({ id }) => id), `the cards that list_cards shows to the ${agent.role}, beside get_card`);
         for (const [i, card] of cards.entries()) {
           c.equal(shown[i], Object.fromEntries(LISTED.flatMap((member) => (card[member] === undefined ? [] : [[member, card[member]]]))), `card ${card.id} in the list of the ${agent.role}`);

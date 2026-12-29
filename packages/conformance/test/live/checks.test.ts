@@ -514,6 +514,11 @@ describe.skipIf(!built)("item 26", () => {
     expect(await check(passed, "26.same-cards")).toMatchObject({ status: "failed", reason: expect.stringMatching(/by role ready/) });
   });
 
+  test("a server that ends its pages early is not wrong", async () => {
+    const home = await start({ request: (call) => (call.tool === "list_cards" && call.args.limit === 200 ? { ...call, args: { ...call.args, limit: 1 } } : call) });
+    expect(await check(home, "26.same-cards")).toMatchObject({ status: "passed" });
+  });
+
   test("pages that go wrong only where cards of others come between fail", async () => {
     const loses = await start(lists((args) => args.role === undefined && args.limit === 2, ({ id }) => !id.endsWith(".T11")));
     expect(await check(loses, "26.pages")).toMatchObject({ status: "failed", reason: expect.stringMatching(/^the cards on the pages of list_cards so far/) });
