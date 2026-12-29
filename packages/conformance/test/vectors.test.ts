@@ -99,6 +99,14 @@ test("the valid vectors fit the JSON schemas", () => {
   fit("federation", valid(frames).map((v) => v.frame));
 });
 
+test("the schema of a home record refuses each wrong home locator", () => {
+  const check = validator("home-record");
+  const wrong = homes.vectors!.filter((v) => v.reason === "home");
+  expect(wrong.length).toBeGreaterThan(1);
+  // Whether an address names this board is no matter of shape.
+  expect(wrong.filter((v) => check(JSON.parse(v.record)).valid).map((v) => v.id)).toEqual(["home-board-other"]);
+});
+
 test("every check has a vector, and every id is used once", () => {
   const checks = (file: Record<string, any[]>) => [...new Set(file.vectors!.flatMap((v) => v.check ?? []))].sort();
   expect(checks(receipts)).toEqual([1, 2, 3, 4, 5, 6, 7]);
