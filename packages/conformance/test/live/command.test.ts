@@ -64,7 +64,7 @@ describe.skipIf(!built)("the command against a home", () => {
     expect(code).toBe(0);
     expect(out).toMatch(/^\d+ passed, 0 failed, \d+ not checked of 27\n/);
     expect(out).toContain("\npassed        2  ");
-    expect(err).toStartWith(`This writes about 270 receipts to board ${home.board} at ${home.url.host}, for good: `);
+    expect(err).toStartWith(`This writes about 340 receipts to board ${home.board} at ${home.url.host}, for good: `);
     expect(err).toContain("\nItem 2: ");
   });
 

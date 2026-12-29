@@ -27,6 +27,7 @@ describe.skipIf(!built)("a whole run against a good home", () => {
       expect(outcome(report)).toEqual(expected);
       expect(report.counts).toEqual({ passed: 13, failed: 0, not_checked: 14 });
       expect(exitCode(report)).toBe(0);
+      expect(report.items.flatMap(({ checks }) => checks).find(({ id }) => id === "24.other-codes")?.reason).toMatch(/^these codes were not met: unauthenticated, moved, .+\. They need /);
       expect(report.written.cards_left_open).toBe(0);
       // The number that the command and the README name is near enough.
       expect(Math.abs(report.written.receipts - RECEIPTS)).toBeLessThan(15);

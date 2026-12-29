@@ -2,7 +2,7 @@
 
 Tests a caravanserai server against the 27 items of [section 16 of the spec](https://github.com/The-40-Thieves/caravanserai/blob/main/spec/v1.md#16-conformance). The command needs only the server's address, a board and four tokens, so the server can be written in any language. It reports each item as passed, failed or not checked.
 
-**It writes to the board for good.** A run makes about 270 receipts, and nothing can delete them. It also reads and empties the inboxes of the four agents. Only use a board that is made for this and that nobody else uses.
+**It writes to the board for good.** A run makes about 340 receipts, and nothing can delete them. It also reads and empties the inboxes of the four agents. Only use a board that is made for this and that nobody else uses.
 
 ## Run it
 

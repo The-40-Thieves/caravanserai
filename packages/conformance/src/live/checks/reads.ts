@@ -5,7 +5,7 @@ import { type Agent, type Out, retryClass } from "../agent";
 import { type CheckDef, type Ctx, MOST_PAGES, together } from "../context";
 import { Failed, NotChecked } from "../outcome";
 import { compareEdges, edgeDiff, type OwnEdge } from "../setup";
-import { claim, claimAnd, create, LEAST_MS, LONG_MS, move, OVER_MS, ready, waitsOn } from "./steps";
+import { argsOf, claim, claimAnd, create, LEAST_MS, LONG_MS, move, otherStatus, OVER_MS, ready, waitsOn } from "./steps";
 
 /** What `get_card` gives for this check's card `name`. */
 const show = (c: Ctx, by: Agent, name: string, note?: string) => c.call(by, "get_card", { card_id: c.card(name) }, { note });
@@ -134,6 +134,22 @@ export const reads = {
       const result = () => c.envelope("result", L, { status: "completed" }, { reply_to: work.message_id });
       c.ok(await c.send(W, result()));
       c.refused(await c.send(W, result()), "invalid_reply", { reason: "closed" });
+      c.refused(await c.send(L, c.create("a")), "card_exists");
+      const { supported } = c.refused(await c.send(L, c.envelope("message", W, {}, { v: 999 }), { note: "with v 999" }), "unsupported_version").details;
+      if (!Array.isArray(supported) || !supported.includes(1)) throw new Failed(`unsupported_version: details.supported has no 1: ${c.short(JSON.stringify(supported) ?? "nothing")}`);
+      const { epoch, cursor } = c.ok(await c.call(L, "inbox"));
+      c.refused(await c.call(L, "ack", { epoch: "0".repeat(26), through: cursor }, { note: "with another epoch" }), "stale_epoch", { current: epoch });
+      // What stands before the tools may refuse these two by itself, so it has no code then.
+      const wrong: [code: string, note: string, more: object, status: number[]][] = [
+        ["wrong_board", "for a board that does not exist", { board: "0".repeat(26) }, [401, 403, 404]],
+        ["too_large", "with 300,000 characters", { payload: { text: "x".repeat(300_000) } }, [413]],
+      ];
+      for (const [code, note, more, statuses] of wrong) {
+        const { status, call } = await c.raw(L, "send", argsOf(JSON.stringify({ ...c.envelope("message", W), ...more })), note);
+        // A token may be good for the test board alone (section 7, step 1).
+        if (call && !(code === "wrong_board" && call.error && call.out.error === "unauthenticated")) c.refused(call, code);
+        if (!call && !statuses.includes(status)) throw otherStatus(status, `send by the lead (${note}): wanted ${code}, got HTTP ${status} without a tool result`);
+      }
 
       for (const { tool, out } of c.seen.refusals) {
         const got = out.details?.retry;

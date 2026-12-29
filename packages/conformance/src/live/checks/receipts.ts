@@ -7,15 +7,10 @@ import { NO_ANSWER, TROUBLE } from "../agent";
 import { verifySegment } from "../chain";
 import type { CheckDef, Ctx, Envelope } from "../context";
 import { Failed, NotChecked } from "../outcome";
+import { argsOf, otherStatus } from "./steps";
 
 /** `envelope` as JSON text, with `payload` as it is: JSON.stringify would not write these bytes. */
 const textOf = (envelope: Envelope, payload: string): string => JSON.stringify({ ...envelope, payload: 0 }).replace('"payload":0', () => `"payload":${payload}`);
-
-/** The arguments of `send` for an envelope that is text. */
-const argsOf = (envelope: string): string => `{"envelope":${envelope}}`;
-
-/** Fails, or could not tell when the server is in trouble. */
-const otherStatus = (status: number, text: string, trouble = NO_ANSWER): Error => (trouble.includes(status) ? new NotChecked("not_reached", text) : new Failed(text));
 
 export const receipts = {
   "14.segment": {

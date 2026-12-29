@@ -2,8 +2,9 @@
 // makes (section 6.6).
 
 import { canonicalize } from "@caravanserai/jcs";
-import type { Agent, Call, Out } from "../agent";
+import { type Agent, type Call, NO_ANSWER, type Out } from "../agent";
 import type { Ctx, Envelope } from "../context";
+import { Failed, NotChecked } from "../outcome";
 
 /** For a claim whose lease must not end: longer than a run, and less than the 30 minutes that a host may allow at most. */
 export const LONG_MS = 900_000;
@@ -13,6 +14,12 @@ export const SHORT_MS = 5_000;
 export const LEAST_MS = 1_000;
 /** How long after the answer to its claim such a lease is over. */
 export const OVER_MS = 1_300;
+
+/** The arguments of `send` for an envelope that is text. */
+export const argsOf = (envelope: string): string => `{"envelope":${envelope}}`;
+
+/** Fails, or could not tell when the server is in trouble. */
+export const otherStatus = (status: number, text: string, trouble = NO_ANSWER): Error => (trouble.includes(status) ? new NotChecked("not_reached", text) : new Failed(text));
 
 /** Create this check's card `name`. Returns its ID. */
 export async function create(c: Ctx, by: Agent, name: string, payload?: object): Promise<string> {

@@ -549,6 +549,23 @@ describe.skipIf(!built)("item 27", () => {
   });
 });
 
+describe.skipIf(!built)("item 24", () => {
+  test.each(["card_exists", "unsupported_version", "stale_epoch", "wrong_board", "too_large"])("a server with another retry class for %s fails", async (code) => {
+    const home = await start(misnames((_, { out }) => out.error === code, (out) => (out.details.retry = "same")));
+    expect(await check(home, "24.retry")).toMatchObject({ status: "failed", reason: expect.stringContaining(`: ${code} with details.retry: wanted "changed", got "same"`) });
+  });
+
+  test("a large body and another board may be refused before the tools", async () => {
+    const home = await start({
+      body: (text) => (text.length > 200_000 ? new Response("too large", { status: 413 }) : undefined),
+      answer: (real) => (real.out.error === "wrong_board" ? { error: true, out: { error: "unauthenticated", message: "not for this board", details: { retry: "no" } } } : real),
+    });
+    expect(await check(home, "24.retry")).toMatchObject({ status: "passed" });
+    const broken = await start({ body: (text) => (text.length > 200_000 ? new Response("oh no", { status: 500 }) : undefined) });
+    expect(await check(broken, "24.retry")).toMatchObject({ status: "failed", reason: expect.stringMatching(/^send by the lead \(with 300,000 characters\): wanted too_large, got HTTP 500 without a tool result/) });
+  });
+});
+
 describe.skipIf(!built)("item 23", () => {
   const says = (match: (call: ToolCall) => boolean, change: (out: Call["out"]) => void) => misnames((call, { out }) => call.tool === "get_card" && out.error === "unknown_card" && match(call), change);
 

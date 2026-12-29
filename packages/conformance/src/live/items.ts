@@ -40,7 +40,7 @@ export const ITEMS: Readonly<Record<number, string>> = {
 };
 
 /** How many receipts all checks write together, about. */
-export const RECEIPTS = 270;
+export const RECEIPTS = 340;
 /** How long all checks take together, about, with a server on the same machine. Most of it is waiting for real leases. */
 export const SECONDS = 15;
 
@@ -54,11 +54,16 @@ export interface Gap {
   reason: string | ((seen: Seen) => string);
 }
 
+/** The codes that a whole run against a good server may not meet. */
+const RARE = ["unauthenticated", "moved", "home_unreachable", "rate_limited", "approval_denied", "approval_pending", "reentrant_write"];
+
 /** The codes of section 10 that no tool of the run has answered with. */
 function unmet(seen: Seen): string {
   const met = new Set(seen.refusals.map(({ out }) => out.error));
   const codes = Object.keys(retries.codes).filter((code) => !met.has(code));
-  return codes.length === 0 ? "every code was met, but not with every value in its details" : `these codes were not met: ${codes.join(", ")}`;
+  if (codes.length === 0) return "every code was met, but not with every value in its details";
+  const why = codes.every((code) => RARE.includes(code)) ? ". They need more tokens, another policy, a limit, a board that has moved or a fault in the server" : "";
+  return `these codes were not met: ${codes.join(", ")}${why}`;
 }
 
 const FEDERATION = "federation frames are not on this endpoint";
