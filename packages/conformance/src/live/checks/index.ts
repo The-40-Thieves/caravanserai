@@ -3,7 +3,10 @@
 import { cards } from "./cards";
 import { idempotency } from "./idempotency";
 import { identity } from "./identity";
+import { inbox } from "./inbox";
 import { leases } from "./leases";
+import { reads } from "./reads";
+import { receipts } from "./receipts";
 import { replies } from "./replies";
 
 export const CHECKS = {
@@ -12,6 +15,9 @@ export const CHECKS = {
   ...replies,
   ...cards,
   ...leases,
+  ...receipts,
+  ...reads,
+  ...inbox,
 };
 
 export type CheckId = keyof typeof CHECKS;

@@ -3,7 +3,7 @@
 
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { GAPS, ITEMS } from "../../src/live/items";
+import { CHECKS, GAPS, ITEMS } from "../../src/live/items";
 import type { Status } from "../../src/live/outcome";
 import { cleaner, exitCode, type Facts, itemStatus, makeReport, type Part, type PartStatus, reportText } from "../../src/live/report";
 
@@ -53,6 +53,12 @@ test("every gap has the item of its ID, and an ID of its own", () => {
     expect(title).not.toBe("");
   }
   expect(new Set(GAPS.map((g) => g.id)).size).toBe(GAPS.length);
+});
+
+test("every item from 1 to 27 has at least one check or gap", () => {
+  const covered = new Set([...Object.values(CHECKS), ...GAPS].map(({ item }) => item as number));
+  expect([...covered].sort((a, b) => a - b)).toEqual(Array.from({ length: 27 }, (_, i) => i + 1));
+  for (const { id } of GAPS) expect(Object.keys(CHECKS)).not.toContain(id);
 });
 
 test("the report has every item, also those without a result", () => {

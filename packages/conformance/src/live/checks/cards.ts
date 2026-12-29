@@ -1,20 +1,12 @@
 // Items 9, 10, 11 and 13 of section 16: prerequisites, stale writes, ready
 // cards and cascades, and the review. Leases that pass are in leases.ts.
 
-import type { Agent, Out } from "../agent";
 import type { CheckDef, Ctx, Item } from "../context";
 import { Failed } from "../outcome";
-import { cascade, claim, claimAnd, create, LONG_MS, move, SHORT_MS, waitsOn } from "./steps";
+import { cascade, claim, claimAnd, create, LONG_MS, move, ready, SHORT_MS, waitsOn } from "./steps";
 
 /** Add a prerequisite to this check's card `name`. */
 const link = (c: Ctx, name: string, generation: number, prerequisite: string) => c.call(c.L, "link", { card_id: c.card(name), generation, prerequisite: c.card(prerequisite) });
-
-/** The names of this check's cards that `ready` lists to `agent`. */
-async function ready(c: Ctx, agent: Agent): Promise<string[]> {
-  const own = c.card("");
-  const { cards } = c.ok(await c.call(agent, "ready", { limit: 200 }));
-  return cards.flatMap(({ id }: Out) => (id.startsWith(own) ? [id.slice(own.length)] : []));
-}
 
 /** Whether a delivery is a cascade of one of this check's cards. */
 const isCascade = (c: Ctx) => ({ envelope }: Item) => envelope.kind === "card.cascade" && envelope.card.id.startsWith(c.card(""));

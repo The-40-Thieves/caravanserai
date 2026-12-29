@@ -43,7 +43,7 @@ export interface RunOptions {
 }
 
 /** How many receipts a run writes, about. */
-const RECEIPTS = 170;
+const RECEIPTS = 270;
 const ROLES: readonly Role[] = ["lead", "worker", "reviewer", "outsider"];
 /** The items whose checks look at all that the run has seen, so they come last. */
 const LAST = [24, 14];
@@ -121,6 +121,7 @@ class Run {
     for (const [i, agent] of this.all.entries()) {
       if (answers[i]!.board !== board) throw new Stop("the server gives another board than --test-board");
       agent.id = answers[i]!.agent;
+      agent.start = answers[i]!.inbox.cursor;
     }
     if (new Set(this.all.map((a) => a.id)).size < ROLES.length) throw new Stop("the four tokens must be for four different agents");
 

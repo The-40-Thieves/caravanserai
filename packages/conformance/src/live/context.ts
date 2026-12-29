@@ -185,6 +185,13 @@ export class Ctx {
     return call;
   }
 
+  /** Call a tool with arguments that are JSON text, which goes out as it is (Agent.raw). `note` says what is special about it. */
+  async raw(by: Agent, tool: string, text: string, note: string): ReturnType<Agent["raw"]> {
+    const answer = await by.raw(tool, text);
+    if (answer.call) this.#calls.set(answer.call, `${tool} by the ${by.role} (${note})`);
+    return answer;
+  }
+
   #name(id: unknown): string {
     const agent = this.agents.find((a) => a.id === id);
     return agent ? `the ${agent.role}` : String(id);

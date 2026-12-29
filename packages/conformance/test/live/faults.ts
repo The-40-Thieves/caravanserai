@@ -2,6 +2,7 @@
 // check is for, and only that. A check without one is a type error, so there
 // is none that cannot fail.
 
+import { canonicalize, type Value } from "@caravanserai/jcs";
 import { cascade } from "../../src/live/checks/steps";
 import type { CheckId } from "../../src/live/items";
 import { type Answer, type Fault, IDS, TOKENS, type ToolCall } from "./home";
@@ -69,6 +70,41 @@ const isConflict = (role: ToolCall["by"]) => ({ by }: ToolCall, real: Answer): b
 
 /** Whether the server has given this receipt before. */
 const isRepeated = (real: Answer, receipts: Answer["out"][]): boolean => !real.error && receipts.some((r) => r.seq === real.out.seq);
+
+/** The board gives out the receipt `seq` with something changed, in every answer that has it. `envelope` is there in an inbox only. */
+export const receiptWith = (seq: number, change: (receipt: Answer["out"], envelope?: Answer["out"]) => void): Pick<Fault, "answer"> =>
+  edits(
+    () => true,
+    (out) => {
+      if (out.sig !== undefined && out.seq === seq) change(out);
+      for (const { receipt, envelope } of out.items ?? []) if (receipt.seq === seq) change(receipt, envelope);
+    },
+  );
+
+/** Canonical JSON, but with the names sorted by code point. */
+function byCodePoint(value: Value): string {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return canonicalize(value);
+  // Their order is the order of the bytes in UTF-8.
+  const names = Object.keys(value).sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+  return `{${names.map((name) => `${canonicalize(name)}:${byCodePoint(value[name]!)}`).join()}}`;
+}
+
+/** The worker's inbox answers a call that waits only once it is late. */
+const late: Pick<Fault, "answer"> = {
+  async answer(real, { by, tool, args }) {
+    if (by === "worker" && tool === "inbox" && args.wait_ms >= 20_000) await Bun.sleep(5_500);
+    return real;
+  },
+};
+
+/** A tool list whose inbox has no `wait_ms`. */
+export const unlisted: Pick<Fault, "list"> = {
+  list: (tools) =>
+    tools.map((tool) => {
+      const { wait_ms: _, ...properties } = (tool.inputSchema as { properties: Record<string, unknown> }).properties;
+      return { ...tool, inputSchema: { ...tool.inputSchema, properties } };
+    }),
+};
 
 export const FAULTS: Record<CheckId, Fault> = {
   "1.forged-sender": {
@@ -280,5 +316,118 @@ export const FAULTS: Record<CheckId, Fault> = {
   "13.no-reviewer": {
     says: /transition by the worker \(to review\): wanted illegal_transition, got a receipt/,
     ...accepts(({ by, tool }) => by === "worker" && tool === "transition"),
+  },
+
+  "14.segment": {
+    says: /check 6 of section 8\.5: seq 4: sig/,
+    ...receiptWith(4, (receipt) => (receipt.sig = `${receipt.sig[0] === "A" ? "B" : "A"}${receipt.sig.slice(1)}`)),
+  },
+  "14.start": {
+    says: /prev of the receipt with seq 1: wanted "sha256:0+", got "sha256:1+"/,
+    ...receiptWith(1, (receipt) => (receipt.prev = `sha256:${"1".repeat(64)}`)),
+  },
+
+  "16.heartbeat": {
+    says: /the dseq of the message after a heartbeat: wanted 2, got 3/,
+    ...edits(({ by, tool }) => by === "lead" && tool === "inbox", ({ items }) => {
+      for (const item of items) if (item.envelope.kind === "message") item.dseq++;
+    }),
+  },
+  "16.wake": {
+    says: /a wake event for message with seq \d+ and dseq 1, which the lead has not in its inbox/,
+    wake: (event) => [{ ...event, seq: (event.seq as number) + 1 }],
+  },
+  "16.wake-refused": {
+    says: /a wake event for card\.heartbeat with seq \d+ and dseq 2, which the lead has not in its inbox/,
+    // The write before the message was the heartbeat.
+    wake: (event) => (event.kind === "message" ? [{ ...event, kind: "card.heartbeat", seq: (event.seq as number) - 1 }, event] : [event]),
+  },
+
+  "17.hash": {
+    says: /the envelope hash in the receipt: wanted "sha256:/,
+    async answer(real, call) {
+      const { envelope } = call.args;
+      if (!sends("lead", "message")(call) || envelope.payload["\ue000"] === undefined) return real;
+      const text = byCodePoint({ ...envelope, sender: IDS.lead });
+      return { error: false, out: { ...real.out, envelope: `sha256:${new Bun.CryptoHasher("sha256").update(text).digest("hex")}` } };
+    },
+  },
+  "17.refused": {
+    says: /send by the lead \(with a lone surrogate\): wanted not_plain_json, got a receipt/,
+    ...accepts(({ args }) => args.envelope?.payload?.text === "\ud800"),
+  },
+  "17.duplicate": {
+    says: /send by the lead \(with a name twice\): wanted not_plain_json, got a receipt/,
+    ...accepts(({ args }) => typeof args.envelope === "string"),
+  },
+
+  "21.record": {
+    says: /the home record does not verify: sig/,
+    record: (text) => JSON.stringify({ ...JSON.parse(text), since: 2 }),
+  },
+
+  "23.parties": {
+    says: /get_card by the worker \(before the card is ready\): wanted unknown_card, got an answer/,
+    answer: (real, { by, tool, args }) =>
+      by === "worker" && tool === "get_card" && real.error ? { error: false, out: { id: args.card_id, state: "submitted", generation: 1, lease_epoch: 0, owner: IDS.lead, title: "d", prerequisites: [] } } : real,
+  },
+  "23.hidden": {
+    says: /the refusal for a card of others, beside the one for no card, member message: wanted/,
+    ...misnames(({ tool, args }) => tool === "get_card" && args.card_id.endsWith(".held"), (out) => (out.message = "this card is not for you")),
+  },
+  "23.passed-lease": {
+    says: /the card after its lease, member state: wanted "submitted", got "working"/,
+    ...edits(({ by, tool }) => by === "reviewer" && tool === "get_card", (out) => (out.state = "working")),
+  },
+  "24.retry": {
+    says: /send: no_edge with details\.retry: wanted "no", got "same"/,
+    ...misnames((_, { out }) => out.error === "no_edge", (out) => (out.details.retry = "same")),
+  },
+  "25.own-rows": {
+    says: /the edges of the worker: whoami has send:message cv-someone, which is not in the policy/,
+    // It makes a list of the `*`, and with it tells who else is there.
+    ...edits(({ by, tool }) => by === "worker" && tool === "whoami", (out) => {
+      out.edges = out.edges.flatMap((e: { action: string; resource: string }) => (e.resource === "*" ? [IDS.lead, IDS.reviewer, "cv-someone"].map((resource) => ({ ...e, resource })) : [e]));
+    }),
+  },
+  "25.no-one-else": {
+    says: /whoami by the outsider \(for the lead\): wanted bad_request, got an answer/,
+    answer: (real, { tool, args }) =>
+      tool === "whoami" && args.agent !== undefined ? { error: false, out: { agent: args.agent, board: args.board, inbox: { cursor: 0, waiting: 0 }, edges: [{ action: "send:message", resource: IDS.worker }], complete: true } } : real,
+  },
+  "26.same-cards": {
+    says: /the cards that list_cards shows to the reviewer, beside get_card: wanted/,
+    ...edits(({ by, tool, args }) => by === "reviewer" && tool === "list_cards" && args.role === undefined && /\.26\.same-cards\.$/.test(args.after), ({ cards }) => {
+      cards.splice(-1, 0, { id: cards[0].id.replace(/held$/, "waits"), state: "submitted", generation: 1, title: "waits", owner: IDS.lead });
+    }),
+  },
+  "26.pages": {
+    says: /the cards on the pages of list_cards so far: wanted/,
+    ...edits(({ tool, args }) => tool === "list_cards" && /\.26\.pages\.T10$/.test(args.after), (out) => {
+      out.cards = [{ ...out.cards[0], id: out.next.replace(/a$/, "T10") }, out.cards[0]];
+      out.next = out.cards[1].id;
+    }),
+  },
+
+  "27.arrives": { says: /the inbox call that waited was held for \d+ ms after the delivery was there/, ...late },
+  "27.not-held": { says: /inbox by the worker \(\{"wait_ms":20000\}\): the answer took \d+ ms, with a delivery there from the start/, ...late },
+  "27.same-page": {
+    says: /the page with \{"seen":1\}, beside one without, member items: wanted .*, got \[\]/,
+    ...edits(({ tool, args }) => tool === "inbox" && args.seen !== undefined, ({ items }) => items.shift()),
+  },
+  "27.range": {
+    says: /inbox by the worker \(\{"wait_ms":50001\}\): wanted bad_request, got an answer/,
+    answer: (real, { tool, args }) => (tool === "inbox" && args.wait_ms > 50_000 ? { error: false, out: { epoch: "0".repeat(26), cursor: 0, items: [] } } : real),
+  },
+  "27.unlisted": { says: /inbox by the worker \(with wait_ms, which its tool list does not have\): wanted bad_request, got an answer/, ...unlisted },
+};
+
+/** Good homes of their own, for the checks that the shared one cannot show. */
+export const GOOD: Partial<Record<CheckId, Partial<Fault>>> = {
+  // It needs a board that no run has written to.
+  "14.start": {},
+  "27.unlisted": {
+    ...unlisted,
+    answer: (real, { tool, args }) => (tool === "inbox" && args.wait_ms !== undefined ? { error: true, out: { error: "bad_request", message: "unknown argument wait_ms", details: { path: "wait_ms", retry: "changed" } } } : real),
   },
 };

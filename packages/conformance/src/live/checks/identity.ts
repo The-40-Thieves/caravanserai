@@ -6,10 +6,7 @@ import { otherUrlOf } from "../args";
 import type { CheckDef, Ctx } from "../context";
 import type { Reply } from "../net";
 import { Failed, NotChecked } from "../outcome";
-import { claim, create, expiry, SHORT_MS } from "./steps";
-
-/** HTTP answers of a host or a proxy in trouble. They say nothing about the token. */
-const TROUBLE = [429, 502, 503, 504];
+import { claim, create, expiry, SHORT_MS, TROUBLE } from "./steps";
 
 /**
  * What the server answers to `whoami` with `token`, over HTTP. A request that

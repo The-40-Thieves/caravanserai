@@ -9,10 +9,11 @@ import envelope from "../../../spec/schemas/envelope.schema.json";
 import error from "../../../spec/schemas/error.schema.json";
 import receipt from "../../../spec/schemas/receipt.schema.json";
 import tools from "../../../spec/schemas/tools.schema.json";
+import wake from "../../../spec/schemas/wake-event.schema.json";
 
-// One document with the five files in it: they name each other by their $id,
+// One document with the six files in it: they name each other by their $id,
 // and the validator takes only one schema at a time.
-const files = { common, envelope, error, receipt, tools };
+const files = { common, envelope, error, receipt, tools, wake };
 type Schema = Parameters<AjvJsonSchemaValidator["getValidator"]>[0];
 type Check = ReturnType<AjvJsonSchemaValidator["getValidator"]>;
 /** Kept, as making one takes much longer than using it, and every case has clients of its own. */
@@ -48,6 +49,12 @@ export function inputCheck(list: readonly { name: string; inputSchema: object }[
     const { valid, errorMessage } = check(JSON.stringify(schema), () => schema)(args);
     if (!valid) throw new Error(`${tool}: the tool's inputSchema refuses the call: ${errorMessage}`);
   };
+}
+
+/** Throw unless `event` has the shape of a wake event (section 9.3). */
+export function checkEvent(event: unknown): void {
+  const { valid, errorMessage } = check(wake.$id, () => ({ $defs: files, $ref: wake.$id }))(event);
+  if (!valid) throw new Error(`the wake event does not fit the spec's schema: ${errorMessage}`);
 }
 
 /** Throw unless a tool's structuredContent has the shape the spec gives the tool's output, or a refusal. */

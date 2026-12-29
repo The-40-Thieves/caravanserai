@@ -2,12 +2,13 @@
 // servers beyond the one that faults.ts has for each of them.
 
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { homeUrlOf } from "../../src/live/args";
 import { expiry } from "../../src/live/checks/steps";
 import { CHECKS, type CheckId, ITEMS } from "../../src/live/items";
 import type { Report } from "../../src/live/report";
 import { type RunOptions, runLive } from "../../src/live/run";
-import { accepts, edits, letsIn, misnames, refuses } from "./faults";
-import { built, type Fault, type LiveHome, liveHome, TOKENS } from "./home";
+import { accepts, edits, GOOD, letsIn, misnames, refuses } from "./faults";
+import { built, type Fault, IDS, type LiveHome, liveHome, TOKENS } from "./home";
 
 // The usual 5 s are too few on a busy machine.
 setDefaultTimeout(60_000);
@@ -197,5 +198,83 @@ describe.skipIf(!built)("items 9 to 13", () => {
       },
     });
     expect(await check(home, "12.terminal")).toMatchObject({ status: "failed", reason: expect.stringMatching(/^card\.expire for \S+\.12\.terminal\.completed, which is over/) });
+  });
+});
+
+describe.skipIf(!built)("item 16", () => {
+  const upgrade = (req: Request) => req.headers.get("upgrade") === "websocket";
+
+  test("a server without a wake stream does not fail, and one in the wrong place says so", async () => {
+    const home = await start();
+    expect(await check(home, "16.wake", { wakeUrl: undefined })).toMatchObject({ status: "not_checked", kind: "needs_setup" });
+    const elsewhere = new URL("/nowhere", home.url);
+    expect(await check(home, "16.wake", { wakeUrl: elsewhere })).toMatchObject({ status: "not_checked", kind: "not_offered", reason: expect.stringMatching(/^there is no wake stream at \/nowhere \(.+\)\. If it is elsewhere, give --wake-url$/) });
+    const none = await start({ http: (req) => (upgrade(req) ? new Response("no", { status: 404 }) : undefined) });
+    expect(await check(none, "16.wake-refused")).toMatchObject({ status: "not_checked", kind: "not_offered" });
+  });
+
+  test("a lost event is no failure, and neither is one that comes twice", async () => {
+    const lossy = await start({ wake: () => [] });
+    expect(await check(lossy, "16.wake", { limits: { wakeMs: 500 } })).toMatchObject({ status: "not_checked", kind: "not_offered", reason: "the wake event did not come in 0.5 s, and a server may lose one" });
+    const twice = await start({ wake: (event) => [event, event] });
+    for (const id of ["16.wake", "16.wake-refused"] as const) expect(await check(twice, id)).toMatchObject({ status: "passed" });
+  });
+
+  test("an event that does not fit the spec fails, and so does one for another agent", async () => {
+    const loud = await start({ wake: (event) => [{ ...event, payload: { text: "the whole message" } }] });
+    expect(await check(loud, "16.wake")).toMatchObject({ status: "failed", reason: expect.stringMatching(/does not fit the spec's schema/) });
+    const wrong = await start({ wake: (event) => [{ ...event, recipient: IDS.worker }] });
+    expect(await check(wrong, "16.wake")).toMatchObject({ status: "failed", reason: expect.stringMatching(/^a wake event on the stream of the lead, member recipient: /) });
+  });
+});
+
+describe.skipIf(!built)("items 17 and 21", () => {
+  test("a server that takes no envelope as text is not wrong", async () => {
+    const home = await start(refuses(({ args }) => typeof args.envelope === "string", "bad_request", { path: "envelope", retry: "changed" }));
+    expect(await check(home, "17.duplicate")).toMatchObject({ status: "not_checked", kind: "not_offered", reason: "this server takes no envelope as text" });
+  });
+
+  test("a right hash of an envelope that arrives changed fails", async () => {
+    const home = await start(
+      edits(({ by, tool }) => by === "worker" && tool === "inbox", ({ items }) => {
+        for (const { envelope } of items) if (envelope.payload.n === 100) envelope.payload.n = "1.0e2";
+      }),
+    );
+    expect(await check(home, "17.hash")).toMatchObject({ status: "failed", reason: expect.stringMatching(/^the envelope in the inbox of the worker/) });
+  });
+
+  test("a home record that is not there, or has no ticket to compare with, is no failure", async () => {
+    const home = await start();
+    expect(await check(home, "21.record", { homeUrl: new URL("/nowhere", home.url) })).toMatchObject({ status: "not_checked", kind: "not_offered", reason: "there is no home record at /nowhere: give --home-url" });
+    expect(await check(home, "21.record", { home: undefined })).toMatchObject({ status: "not_checked", kind: "needs_setup", reason: expect.stringMatching(/^the record verifies, but /) });
+  });
+
+  test("a home record that names another home, or is for another board, fails", async () => {
+    const home = await start();
+    expect(await check(home, "21.record", { home: `https://other.example/boards/${home.board}` })).toMatchObject({ status: "failed", reason: expect.stringMatching(/^home in the home record: wanted "https:\/\/other\.example/) });
+    expect(await check(home, "21.record", { homeUrl: homeUrlOf(home.url, home.otherBoard) })).toMatchObject({ status: "failed", reason: expect.stringMatching(/^the home record does not verify: /) });
+  });
+});
+
+describe.skipIf(!built)("item 27", () => {
+  const ids = (Object.keys(CHECKS) as CheckId[]).filter((id) => CHECKS[id].item === 27);
+
+  test("a server that never holds a call is not wrong", async () => {
+    // It takes the argument, and answers at once.
+    const home = await start({
+      request(call) {
+        const { wait_ms, ...args } = call.args;
+        return call.tool === "inbox" && Number.isInteger(wait_ms) && wait_ms >= 0 && wait_ms <= 50_000 ? { ...call, args } : call;
+      },
+    });
+    const report = await runLive(home.options({ only: ids }));
+    expect(report.items[26]).toMatchObject({ status: "passed", parts: { passed: ids.length - 1, not_applicable: 1 } });
+  });
+
+  test("a server that does not list wait_ms passes with one check", async () => {
+    const home = await start(GOOD["27.unlisted"]);
+    const report = await runLive(home.options({ only: ids }));
+    expect(report.items[26]).toMatchObject({ status: "passed", parts: { passed: 1, not_applicable: ids.length - 1 } });
+    expect(part(report, "27.arrives").reason).toBe("the server does not list wait_ms");
   });
 });

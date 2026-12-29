@@ -132,6 +132,14 @@ describe.skipIf(!built)("the guard", () => {
     expect(report.items[1]!.checks[0]!.status).toBe("failed");
   });
 
+  test("--policy-is-set goes on and item 25 fails", async () => {
+    const home = await start({ edges: (rows) => [...rows, { subject: IDS.reviewer, action: "send:message", resource: IDS.lead }] });
+    const { report } = await run(home, { only: ["25.own-rows"], policyIsSet: true });
+    expect(report.run.ended).toBeNull();
+    expect(report.items[24]).toMatchObject({ status: "failed", checks: [{ id: "25.own-rows", reason: expect.stringMatching(/^the edges of the reviewer: whoami has send:message cv-lead, which is not in the policy/) }, {}, {}] });
+    expect(exitCode(report)).toBe(1);
+  });
+
   test("a row that makes no difference to a check does not fail it with --policy-is-set", async () => {
     const home = await start({ edges: (rows) => [...rows, { subject: IDS.lead, action: "send:message", resource: "someone-else" }] });
     await stops(home, /whoami does not list the edges/);

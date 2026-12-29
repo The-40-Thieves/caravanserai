@@ -14,6 +14,9 @@ export const LEAST_MS = 1_000;
 /** How long after the answer to its claim such a lease is over. */
 export const OVER_MS = 1_300;
 
+/** HTTP answers of a host or a proxy in trouble. They say nothing about the rules. */
+export const TROUBLE = [429, 502, 503, 504];
+
 /** Create this check's card `name`. Returns its ID. */
 export async function create(c: Ctx, by: Agent, name: string, payload?: object): Promise<string> {
   c.ok(await c.send(by, c.create(name, payload)));
@@ -38,6 +41,13 @@ export function move(c: Ctx, by: Agent, name: string, at: { generation: number; 
 export async function claimAnd(c: Ctx, by: Agent, name: string, generation: number, to: string): Promise<Out> {
   const { card } = await claim(c, by, name, generation);
   return c.ok(await move(c, by, name, card, to));
+}
+
+/** The names of this check's cards that `ready` lists to `agent`. */
+export async function ready(c: Ctx, agent: Agent): Promise<string[]> {
+  const own = c.card("");
+  const { cards } = c.ok(await c.call(agent, "ready", { limit: 200 }));
+  return cards.flatMap(({ id }: Out) => (id.startsWith(own) ? [id.slice(own.length)] : []));
 }
 
 /** `sha(x)` of section 2 for a text. */

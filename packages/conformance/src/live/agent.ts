@@ -100,6 +100,10 @@ export interface CallOptions {
 export class Agent {
   /** The agent ID that `whoami` gives. Set by the run. */
   id = "";
+  /** Its inbox cursor when the run began, as `whoami` gives it. */
+  start = 0;
+  /** What it has read of its inbox, by `dseq`. */
+  readonly deliveries = new Map<number, { seq: number; kind: string }>();
   /** How long the check that runs may still wait for limits, in ms. The run gives each check its own. */
   pace: { left: number };
   readonly #client: Client;
@@ -214,6 +218,7 @@ export class Agent {
     }
     const call: Call = { error, out: result.structuredContent as Out };
     this.seen.take(tool, args, call);
+    if (tool === "inbox" && !error) for (const { dseq, envelope, receipt } of call.out.items) this.deliveries.set(dseq, { seq: receipt.seq, kind: envelope.kind });
     return call;
   }
 

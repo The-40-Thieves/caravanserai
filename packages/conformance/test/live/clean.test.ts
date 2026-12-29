@@ -2,9 +2,10 @@
 // not check less than before (expected.ts).
 
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { CHECKS, ITEMS } from "../../src/live/items";
+import { ITEMS } from "../../src/live/items";
+import { exitCode } from "../../src/live/report";
 import { runLive } from "../../src/live/run";
-import { EXPECTED, outcome } from "./expected";
+import { again, EXPECTED, outcome } from "./expected";
 import { built, type LiveHome, liveHome } from "./home";
 
 // A run waits for real leases.
@@ -19,17 +20,18 @@ describe.skipIf(!built)("a whole run against a good home", () => {
   test("gives what expected.ts says, twice on one board, and leaves nothing open", async () => {
     const home = await liveHome();
     homes.push(home);
-    for (const _ of [1, 2]) {
+    for (const expected of [EXPECTED, again(EXPECTED)]) {
       const said: string[] = [];
       const report = await runLive(home.options({ say: (line) => void said.push(line) }));
       expect(report.run).toMatchObject({ complete: true, ended: null });
-      expect(outcome(report)).toEqual({ ...EXPECTED });
-      expect(report.counts.failed).toBe(0);
+      expect(outcome(report)).toEqual(expected);
+      expect(report.counts).toEqual({ passed: 13, failed: 0, not_checked: 14 });
+      expect(exitCode(report)).toBe(0);
       expect(report.written.cards_left_open).toBe(0);
 
       // The items come in order, but for the two that look back at the whole run.
-      const checked = new Set(Object.values(CHECKS).map((check) => check.item as number));
-      const order = [...Object.keys(ITEMS).map(Number).filter((n) => n !== 24 && n !== 14), 24, 14].filter((n) => checked.has(n));
+      const gapsOnly = [7, 15, 18, 19, 20, 22];
+      const order = [...Object.keys(ITEMS).map(Number).filter((n) => ![24, 14, ...gapsOnly].includes(n)), 24, 14];
       expect(said.flatMap((line) => /^Item (\d+): /.exec(line)?.[1] ?? []).map(Number)).toEqual(order);
 
       for (const role of ["lead", "worker", "reviewer", "outsider"] as const) {
