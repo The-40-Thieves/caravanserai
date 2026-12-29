@@ -56,7 +56,7 @@ describe.skipIf(!built)("the guard", () => {
     for (const _ of [1, 2]) {
       const { report } = await run(home);
       expect(report.run.ended).toBeNull();
-      expect(report.items[1]!.status).toBe("passed");
+      expect(report.items[1]!.checks[0]!.status).toBe("passed");
       expect(report.written.cards_left_open).toBe(0);
     }
   });
@@ -102,7 +102,7 @@ describe.skipIf(!built)("the guard", () => {
 
     const { report } = await run(home);
     expect(report.run.ended).toBeNull();
-    expect(report.items[1]!.status).toBe("passed");
+    expect(report.items[1]!.checks[0]!.status).toBe("passed");
     for (const agent of [lead, worker]) {
       expect((await good(agent, "inbox", { board })).items).toEqual([]);
       const { cards } = await good(agent, "list_cards", { board });
@@ -135,7 +135,7 @@ describe.skipIf(!built)("the guard", () => {
   test("a row that makes no difference to a check does not fail it with --policy-is-set", async () => {
     const home = await start({ edges: (rows) => [...rows, { subject: IDS.lead, action: "send:message", resource: "someone-else" }] });
     await stops(home, /whoami does not list the edges/);
-    expect((await run(home, { policyIsSet: true })).report.items[1]!.status).toBe("passed");
+    expect((await run(home, { policyIsSet: true })).report.items[1]!.checks[0]!.status).toBe("passed");
   });
 
   test("agents that have read mail on a board without an earlier run", async () => {

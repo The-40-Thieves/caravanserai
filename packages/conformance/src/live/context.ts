@@ -26,6 +26,11 @@ export interface Item {
   receipt: Out;
 }
 
+export interface CtxCallOptions extends CallOptions {
+  /** What is special about the call. A failure names it. */
+  note?: string;
+}
+
 /** The start of every message and card ID of this command, in any run. */
 export const PREFIX = "cvlive.";
 
@@ -161,7 +166,7 @@ export class Ctx {
     return this.envelope("card.create", "@board", { title: name, ...payload }, { card: { id: this.card(name) } });
   }
 
-  send(by: Agent, envelope: Envelope, options?: CallOptions): Promise<Call> {
+  send(by: Agent, envelope: Envelope, options?: CtxCallOptions): Promise<Call> {
     return this.call(by, "send", { envelope }, options);
   }
 
@@ -169,11 +174,12 @@ export class Ctx {
    * Call a tool. The board is filled in, and a new message ID for a tool that
    * writes: give both to send the same call again.
    */
-  async call(by: Agent, tool: string, args: Record<string, unknown> = {}, options?: CallOptions): Promise<Call> {
+  async call(by: Agent, tool: string, args: Record<string, unknown> = {}, { note, ...options }: CtxCallOptions = {}): Promise<Call> {
     const all = tool === "send" ? args : { board: this.board, ...(WRITES.includes(tool) && { message_id: this.mid() }), ...args };
     const call = await by.call(tool, all, options);
     const { kind, recipient } = (args.envelope ?? {}) as Out;
-    this.#calls.set(call, kind === undefined ? `${tool} by the ${by.role}` : `${kind} by the ${by.role}${recipient === "@board" ? "" : ` to ${this.#name(recipient)}`}`);
+    const what = kind === undefined ? `${tool} by the ${by.role}` : `${kind} by the ${by.role}${recipient === "@board" ? "" : ` to ${this.#name(recipient)}`}`;
+    this.#calls.set(call, note === undefined ? what : `${what} (${note})`);
     return call;
   }
 
@@ -214,6 +220,31 @@ export class Ctx {
 
   sleep(ms: number): Promise<void> {
     return this.net.sleep(ms);
+  }
+
+  /**
+   * For a lease of `ms` that a claim or a heartbeat is about to ask for: gives
+   * each call back as it is, but throws for a refusal that comes when the
+   * lease may have passed. The server can be right then, and only too slow
+   * for this check.
+   */
+  lease(ms: number): (call: Call) => Call {
+    const end = performance.now() + ms;
+    return (call) => {
+      if (call.error && performance.now() >= end) throw new NotChecked("not_reached", `${this.#calls.get(call)}: the answers took too long for a lease of ${ms} ms`);
+      return call;
+    };
+  }
+
+  /** What comes to `agent` and fits `match`: until `count` are there, or for `ms` at most. */
+  async arrivals(agent: Agent, count: number, match: (item: Item) => boolean, ms = 30_000): Promise<Item[]> {
+    const end = performance.now() + ms;
+    const found: Item[] = [];
+    for (;;) {
+      found.push(...(await this.drain(agent)).filter(match));
+      if (found.length >= count || performance.now() >= end) return found;
+      await this.sleep(100);
+    }
   }
 
   /** Read and acknowledge all that waits for `agent`. Every check begins with four empty inboxes. */

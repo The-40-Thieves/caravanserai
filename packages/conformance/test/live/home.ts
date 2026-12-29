@@ -63,8 +63,8 @@ export interface Fault {
   request?(call: ToolCall): ToolCall;
   /** The server gives another answer than the board's. */
   answer?(real: Answer, call: ToolCall, answered: Answered): Answer | Promise<Answer>;
-  /** The server answers the request itself. */
-  http?(req: Request): Response | undefined;
+  /** The server answers the request itself, or takes it for another one. */
+  http?(req: Request): Response | Request | undefined;
   /** Another tool list. */
   list?(tools: { name: string; inputSchema: object }[]): object[];
   /** Another home record. */
@@ -186,7 +186,8 @@ export async function liveHome(fault: Partial<Fault> = {}): Promise<LiveHome> {
     websocket: wake.websocket,
     async fetch(req, server) {
       const own = fault.http?.(req);
-      if (own) return own;
+      if (own instanceof Response) return own;
+      req = own ?? req;
       const stream = await wake.fetch(req, server);
       if (stream !== undefined) return stream ?? undefined;
       const record = await home(req);

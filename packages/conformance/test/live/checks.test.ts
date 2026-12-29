@@ -1,0 +1,95 @@
+// What single checks (src/live/checks) say when they cannot tell, and wrong
+// servers beyond the one that faults.ts has for each of them.
+
+import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { CHECKS, type CheckId, ITEMS } from "../../src/live/items";
+import type { Report } from "../../src/live/report";
+import { type RunOptions, runLive } from "../../src/live/run";
+import { letsIn } from "./faults";
+import { built, type Fault, type LiveHome, liveHome, TOKENS } from "./home";
+
+// The usual 5 s are too few on a busy machine.
+setDefaultTimeout(60_000);
+
+const homes: LiveHome[] = [];
+afterEach(async () => {
+  for (const home of homes.splice(0)) await home.close();
+});
+async function start(fault?: Partial<Fault>): Promise<LiveHome> {
+  const home = await liveHome(fault);
+  homes.push(home);
+  return home;
+}
+const part = (report: Report, id: CheckId) => report.items[CHECKS[id].item - 1]!.checks.find((c) => c.id === id)!;
+/** The result of one check against `home`. */
+const check = async (home: LiveHome, id: CheckId, more?: Partial<RunOptions>) => part(await runLive(home.options({ only: [id], policyIsSet: true, ...more })), id);
+
+test("every check has the item of its ID, a title of its own and a section", () => {
+  for (const [id, { item, title, spec }] of Object.entries(CHECKS)) {
+    expect(id).toMatch(new RegExp(`^${item}\\.[a-z-]+$`));
+    expect(ITEMS[item]).toBeString();
+    expect(title).not.toBe("");
+    expect(spec).toMatch(/^\d/);
+  }
+  const titles = Object.values(CHECKS).map((check) => check.title);
+  expect(new Set(titles).size).toBe(titles.length);
+});
+
+describe.skipIf(!built)("item 1", () => {
+  const { restricted: _, badSubject: __, failing: ___, ...four } = TOKENS;
+
+  test("without the tokens for them, three checks are not made", async () => {
+    const home = await start();
+    const ids = ["1.restricted", "1.bad-subject", "1.check-unavailable"] as const;
+    const report = await runLive(home.options({ only: ["2.no-edge", ...ids], tokens: four }));
+    for (const id of ids) expect(part(report, id)).toMatchObject({ status: "not_checked", kind: "needs_setup", reason: expect.stringMatching(/^needs /) });
+    expect(await check(home, "1.restricted", { otherBoard: undefined })).toMatchObject({ kind: "needs_setup" });
+  });
+
+  test("a token that is not as the setup says proves nothing", async () => {
+    // One that is good nowhere is refused on the other board too.
+    expect(await check(await start(), "1.restricted", { tokens: { ...TOKENS, restricted: "made-up" } })).toMatchObject({
+      status: "not_checked",
+      kind: "needs_setup",
+      reason: "restricted.token must be good on the test board, and it is not",
+    });
+    const board = "01JF3Q2Z8X5V7W9Y0A1B2C3D4E";
+    expect(await check(await start(), "1.restricted", { otherBoard: board })).toMatchObject({ status: "not_checked" });
+  });
+
+  test("a restricted token that is good at the address of the other board fails", async () => {
+    let other = "";
+    const { http } = letsIn((token) => token === TOKENS.restricted, "worker");
+    const home = await start({ http: (req) => (req.url.includes(other) ? http!(req) : undefined) });
+    other = home.otherBoard;
+    expect(await check(home, "1.restricted")).toMatchObject({ status: "failed", reason: expect.stringMatching(/^whoami on --other-board .* got an answer/) });
+  });
+
+  test("a token may be refused only when a tool is called, but not by the tool", async () => {
+    const none = letsIn((token) => token === undefined, "lead");
+    let begun = 0;
+    // Only the request that begins a session has no protocol version in a header.
+    const late = await start({
+      http(req) {
+        if (req.headers.has("mcp-protocol-version")) return undefined;
+        const taken = none.http!(req);
+        if (taken) begun++;
+        return taken;
+      },
+    });
+    expect(await check(late, "1.no-token")).toMatchObject({ status: "passed" });
+    expect(begun).toBe(1);
+
+    let asked = 0;
+    const refusal = { error: true, out: { error: "unauthenticated", message: "no", details: { retry: "no" } } };
+    // The four agents of the run ask first.
+    const inside = await start({ ...none, answer: (real, { tool }) => (tool === "whoami" && ++asked > 4 ? refusal : real) });
+    expect(await check(inside, "1.no-token")).toMatchObject({ status: "failed", reason: expect.stringContaining("got HTTP 200 from the tool whoami") });
+  });
+
+  test("a 401 with another body fails, and a host in trouble does not", async () => {
+    const answers = (status: number) => ({ http: (req: Request) => (req.method === "POST" && !req.headers.has("authorization") ? new Response("no", { status }) : undefined) });
+    expect(await check(await start(answers(401)), "1.no-token")).toMatchObject({ status: "failed", reason: expect.stringContaining("got HTTP 401 with another body") });
+    expect(await check(await start(answers(502)), "1.no-token")).toMatchObject({ status: "not_checked", kind: "not_reached" });
+  });
+});

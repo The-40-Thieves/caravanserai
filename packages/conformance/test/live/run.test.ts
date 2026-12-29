@@ -192,6 +192,31 @@ describe.skipIf(!built)("the context of a check", () => {
     expect(() => c.refused(stale, "stale_generation", { other: 2 })).toThrow("wanted 2, got nothing");
   });
 
+  test("a refusal that comes after its lease may have passed is not a failure", async () => {
+    const { c } = await context();
+    const { L, W } = c;
+    const inTime = c.lease(300);
+    const good = await c.send(L, c.envelope("message", W));
+    const bad = await c.send(L, c.envelope("message", c.O), { note: "the last one" });
+    expect(inTime(bad)).toBe(bad);
+    await c.sleep(300);
+    expect(inTime(good)).toBe(good);
+    expect(() => inTime(bad)).toThrow(new NotChecked("not_reached", "message by the lead to the outsider (the last one): the answers took too long for a lease of 300 ms"));
+  });
+
+  test("arrivals waits for as many as are asked for, and not without end", async () => {
+    const { c } = await context();
+    const { L, W } = c;
+    const send = async (n: number) => c.ok(await c.send(L, c.envelope("message", W, { n })));
+    await send(1);
+    await send(2);
+    const later = c.sleep(250).then(() => send(3));
+    const got = await c.arrivals(W, 2, ({ envelope }) => envelope.payload.n !== 2);
+    expect(got.map(({ envelope }) => envelope.payload.n)).toEqual([1, 3]);
+    await later;
+    expect(await c.arrivals(W, 1, () => true, 200)).toEqual([]);
+  });
+
   test("a value is compared without regard to the order of its members", async () => {
     const { c } = await context();
     c.equal({ a: 1, b: [2] }, { b: [2], a: 1 }, "x");
