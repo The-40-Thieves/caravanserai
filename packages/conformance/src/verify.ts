@@ -147,7 +147,7 @@ const RECORD_MEMBERS = ["board", "home", "issued_at", "key", "sig", "since", "v"
  * Whether `home` is a home locator (section 12.2) that can be a home of
  * `board`: an https one names the board, an iroh one only a machine.
  */
-function isHomeOf(home: Value | undefined, board: Value | undefined): boolean {
+export function isHomeOf(home: Value | undefined, board: Value | undefined): boolean {
   if (typeof home !== "string") return false;
   if (home.startsWith("iroh:ed25519:")) return b64url(home.slice(13), 32) !== undefined;
   // The host is an IPv6 address in brackets, or printable ASCII without

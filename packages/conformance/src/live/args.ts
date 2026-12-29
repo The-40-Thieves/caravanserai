@@ -3,7 +3,7 @@
 // typed in the wrong place.
 
 import { parseArgs } from "node:util";
-import { b64url, usableKey } from "../verify";
+import { isHomeOf, usableKey } from "../verify";
 
 export const PROGRAM = "caravanserai-conformance";
 
@@ -101,9 +101,7 @@ function readTicket(text: string): { board: string; key: string; home: string } 
   const [key, ...keys] = query.getAll("key");
   const [home, ...homes] = query.getAll("home");
   if (key === undefined || home === undefined || keys.length > 0 || homes.length > 0 || !usableKey(key)) return undefined;
-  // Of the key of a home only the form counts here: nothing is verified with it.
-  const good = home.startsWith("iroh:ed25519:") ? b64url(home.slice(13), 32) !== undefined : /^https:\/\/[^\s/?#@]+\/boards\/([^/]+)$/.exec(home)?.[1] === board;
-  return good ? { board, key, home } : undefined;
+  return isHomeOf(home, board) ? { board, key, home } : undefined;
 }
 
 /** `/boards/{board}/mcp` at the end of a path, and what is before it. */

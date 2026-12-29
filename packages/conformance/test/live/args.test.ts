@@ -131,6 +131,10 @@ test("a ticket is read as section 12.2 says", () => {
   for (const bad of [TICKET.replace("caravanserai:1/", "caravanserai:2/"), `${TICKET}&key=${KEY}`, `caravanserai:1/${BOARD}?key=${KEY}`, `caravanserai:1/${BOARD}?key=${KEY}&home=https://board.example/boards/${OTHER}`, `caravanserai:1/${BOARD}?key=${KEY.slice(0, -1)}Z&home=${HOME}`]) {
     expect(refusal(put(good, "--ticket", bad))).toContain("--ticket is not a board ticket");
   }
+  // No home record could name one of these.
+  for (const host of ["board.example:0", "board.example:70000", "board:x", "[board]", "bo[ard"]) {
+    expect(refusal(put(good, "--ticket", `caravanserai:1/${BOARD}?key=${KEY}&home=https://${host}/boards/${BOARD}`))).toContain("--ticket is not a board ticket");
+  }
 });
 
 test("one of --ticket and --key", () => {
