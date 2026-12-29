@@ -158,8 +158,8 @@ No option takes a token, because other programs can see the arguments of a comma
 | Exit code | When |
 | -- | -- |
 | 0 | No item failed, at least one passed, and every check that began got its answer. |
-| 1 | At least one item failed. |
-| 2 | The arguments or the tokens are wrong, the board is not a test board, or the run could not be made to its end. |
+| 1 | At least one item failed, also when the run ended early or a check got no answer. |
+| 2 | No item failed, but the arguments or the tokens are wrong, the board is not a test board, the run could not be made to its end, a check did not get its answer, or no item passed. |
 
 Exit code 0 does not mean that all items passed. Read the counts.
 
@@ -181,8 +181,8 @@ Not checked is not passed: the run says nothing about those rules. These are the
 | needs more setup | `needs_setup` | The run was not given something, such as a token. |
 | the server does not have it | `not_offered` | An optional part that this server leaves out, or that it did not show. |
 | not a matter of this endpoint | `other_surface` | A rule for federation, or for the program that reads a record. |
-| the check did not get its answer | `not_reached` | The run ended early, or a limit or a slow network cut the check short. The exit code is 2. |
-| a fault in this command | `runner_error` | Please [report it](https://github.com/The-40-Thieves/caravanserai/issues). The exit code is 2. |
+| the check did not get its answer | `not_reached` | The run ended early, or a limit or a slow network cut the check short. The exit code is 2, or 1 when an item failed. |
+| a fault in this command | `runner_error` | Please [report it](https://github.com/The-40-Thieves/caravanserai/issues). The exit code is 2, or 1 when an item failed. |
 
 The JSON has the counts in `counts`, the items in `items` with the checks of each, and in `run.ended` why a run ended early, or null. `written` says how many receipts and cards the run made. Its `cards_left_open` is null when the cleanup broke off, so that nobody knows.
 
@@ -207,6 +207,10 @@ On a server that is right, with the four tokens and the ticket, these parts stay
 | 25 | `25.incomplete`: a policy that cannot list its edges | Your own tests |
 
 Item 5 asks for the same receipt byte for byte. The command compares receipts in their canonical form (section 3.3 of the spec), which is what the board signs: how the server writes the JSON around it is not checked.
+
+Item 27 asks that no call is held while a delivery waits. A hold of less than about 1.5 seconds is not seen, because the command cannot tell it from a slow network.
+
+A server that takes a `board.move` from an agent has moved the test board for good. Item 1 fails then, the run stops, and the next run needs a new board.
 
 ## What it does on your server
 
