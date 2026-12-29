@@ -129,6 +129,8 @@ export class Stream {
     };
     // A refused upgrade gives 1006 too: why it was refused is not told.
     socket.onclose = ({ code }) => this.close(`it closed with ${code}`);
+    // Node 22 tells of a refused upgrade only here.
+    socket.onerror = () => this.close("the connection failed");
     signal.addEventListener("abort", this.#abort, { once: true });
   }
 

@@ -4,7 +4,7 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { Net, type NetLimits, type Stream } from "../../src/live/net";
+import { Net, type NetLimits, Stream } from "../../src/live/net";
 
 // The usual 5 s are too few on a busy machine.
 setDefaultTimeout(60_000);
@@ -87,9 +87,17 @@ describe("a stream that is not to be trusted", () => {
       ends.push(() => server.close());
       const { stream } = open(new URL(`http://127.0.0.1:${(server.address() as AddressInfo).port}/`));
       expect(await stream.next(5_000)).toBeUndefined();
-      expect(stream.ended).toBe("it closed with 1006");
+      expect(stream.ended).toMatch(/^(it closed with 1006|the connection failed)$/);
     }
     expect(asked).toEqual([]);
+  });
+
+  test("an error ends it, as Node 22 tells of a refusal in no other way", async () => {
+    const socket = { close() {} } as WebSocket;
+    const stream = new Stream(socket, new AbortController().signal, 100);
+    socket.onerror?.(new Event("error") as ErrorEvent);
+    expect(await stream.next(1_000)).toBeUndefined();
+    expect(stream.ended).toBe("the connection failed");
   });
 
   test("the end of the run ends it, for the one who waits too", async () => {
