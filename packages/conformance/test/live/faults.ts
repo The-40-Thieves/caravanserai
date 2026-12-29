@@ -250,6 +250,25 @@ export const FAULTS: Record<CheckId, Fault> = {
     }),
   },
 
+  "12.expires": {
+    says: /the card\.expire, member payload, member lease_epoch: wanted 1, got 2/,
+    ...edits(({ tool }) => tool === "inbox", ({ items }) => {
+      for (const { envelope } of items) if (envelope.kind === "card.expire") envelope.payload.lease_epoch++;
+    }),
+  },
+  "12.before-write": {
+    says: /wanted one card\.expire in the inbox of the lead, got 0/,
+    ...edits(({ tool }) => tool === "inbox", (out) => (out.items = out.items.filter(({ envelope }: { envelope: { kind: string } }) => envelope.kind !== "card.expire"))),
+  },
+  "12.waiting": {
+    says: /claim by the reviewer: wanted it to be accepted, got not_ready/,
+    ...refuses(({ by, tool }) => by === "reviewer" && tool === "claim", "not_ready"),
+  },
+  "12.terminal": {
+    says: /holder of the completed card: wanted nothing, got "cv-worker"/,
+    ...edits(({ tool }) => tool === "get_card", (out) => (out.holder = IDS.worker)),
+  },
+
   "13.claim": {
     says: /claim by the reviewer: wanted role_denied, got a receipt/,
     ...accepts(({ by, tool }) => by === "reviewer" && tool === "claim"),

@@ -2,6 +2,7 @@
 // servers beyond the one that faults.ts has for each of them.
 
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { expiry } from "../../src/live/checks/steps";
 import { CHECKS, type CheckId, ITEMS } from "../../src/live/items";
 import type { Report } from "../../src/live/report";
 import { type RunOptions, runLive } from "../../src/live/run";
@@ -159,5 +160,42 @@ describe.skipIf(!built)("items 9 to 13", () => {
   test("a role_denied without a role fails", async () => {
     const home = await start(misnames((_, { out }) => out.error === "role_denied", (out) => delete out.details.role));
     expect(await check(home, "13.claim")).toMatchObject({ status: "failed", reason: expect.stringContaining("role_denied without a role") });
+  });
+
+  test("a lease with another end than the claim asked for fails", async () => {
+    const home = await start(edits(({ tool }) => tool === "get_card", (out) => (out.lease_expires_at += 5_000)));
+    expect(await check(home, "12.expires")).toMatchObject({ status: "failed", reason: expect.stringMatching(/^a lease of 1000 ms from a claim at \d+: lease_expires_at is \d+/) });
+  });
+
+  test("a lease that is over before it can be used is not a failure", async () => {
+    const slow = await start({
+      async answer(real, { tool }) {
+        if (tool !== "get_card" || real.error) return real;
+        await Bun.sleep(1_200);
+        // As the board shows it once the lease has passed.
+        const { holder: _, lease_expires_at: __, ...rest } = real.out;
+        return { error: false, out: { ...rest, state: "submitted" } };
+      },
+    });
+    expect(await check(slow, "12.expires")).toMatchObject({ status: "not_checked", kind: "not_reached" });
+    // A refusal that comes in time is one.
+    const quick = await start(refuses(({ by, tool }) => by === "worker" && tool === "transition", "role_denied", { role: "holder" }));
+    expect(await check(quick, "12.waiting")).toMatchObject({ status: "failed", reason: expect.stringContaining("got role_denied") });
+  });
+
+  test("a card.expire for a card that is over fails", async () => {
+    // The transition of the completed card, turned into an expiry.
+    const home = await start({
+      async answer(real, { by, tool }) {
+        if (by !== "lead" || tool !== "inbox" || real.error) return real;
+        const out = structuredClone(real.out);
+        for (const item of out.items) {
+          const { kind, card, board } = item.envelope;
+          if (kind === "card.transition" && card.id.endsWith(".completed")) item.envelope = await expiry(board, card.id, 1);
+        }
+        return { error: false, out };
+      },
+    });
+    expect(await check(home, "12.terminal")).toMatchObject({ status: "failed", reason: expect.stringMatching(/^card\.expire for \S+\.12\.terminal\.completed, which is over/) });
   });
 });
