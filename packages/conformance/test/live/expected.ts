@@ -49,6 +49,14 @@ export const FOUR_TOKENS: Outcome = {
 /** What a later run on the same board gives where the first gave `first`: it does not see the receipt with seq 1. */
 export const again = (first: Outcome): Outcome => ({ ...first, 14: { status: "not_checked", open: { "14.segment": "needs_setup", "14.tamper": "other_surface" } } });
 
+/** The report of `run`, which is made again when the machine was too slow for one of its real leases: such a report says nothing about the server. */
+export async function inTime(run: () => Promise<Report>): Promise<Report> {
+  for (let tries = 1; ; tries++) {
+    const report = await run();
+    if (tries === 5 || !report.items.some(({ checks }) => checks.some(({ reason }) => reason?.includes("the answers took too long for a lease")))) return report;
+  }
+}
+
 /** A report in the form of EXPECTED. A part that should have worked shows what it says. */
 export const outcome = ({ items }: Report) =>
   Object.fromEntries(

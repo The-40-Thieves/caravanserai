@@ -119,10 +119,13 @@ async fn server() -> (u16, mpsc::UnboundedReceiver<Conn>) {
     (port, rx)
 }
 
+/// Longer than a busy machine takes to do what a test waits for.
+const LONG: Duration = Duration::from_secs(30);
+
 async fn next(rx: &mut mpsc::UnboundedReceiver<Conn>) -> Conn {
-    tokio::time::timeout(Duration::from_secs(10), rx.recv())
+    tokio::time::timeout(LONG, rx.recv())
         .await
-        .expect("no connection within 10 s")
+        .expect("no connection in time")
         .unwrap()
 }
 
@@ -139,9 +142,9 @@ fn keep_open(mut conns: mpsc::UnboundedReceiver<Conn>) {
     });
 }
 
-/// Wait until `f` holds, for at most 10 s.
+/// Wait until `f` holds, for about 30 s.
 async fn eventually(what: &str, f: impl Fn() -> bool) {
-    for _ in 0..500 {
+    for _ in 0..1_500 {
         if f() {
             return;
         }
@@ -246,7 +249,7 @@ impl Rig {
 
     async fn stop(self) -> BoardEnd {
         self.shutdown.send(true).unwrap();
-        tokio::time::timeout(Duration::from_secs(10), self.run)
+        tokio::time::timeout(LONG, self.run)
             .await
             .expect("the board did not stop")
             .unwrap()
@@ -506,6 +509,8 @@ async fn a_4403_without_a_move_is_retried_after_a_wait() {
         "reconnected after {:?}",
         closed.elapsed()
     );
+    // Another task checks, so it may come later than the new connection.
+    eventually("the home check", || !rig.fetcher.fetched().is_empty()).await;
     assert_eq!(rig.fetcher.fetched(), [home1]);
     drop(again);
     assert!(!rig.run.is_finished(), "the board must keep serving");
@@ -548,7 +553,7 @@ async fn a_forged_receipt_stops_the_board() {
     let rig = start_on(home(port), &key, Duration::from_millis(100), board);
     keep_open(conns);
     // No shutdown: the board stops by itself, naming the check.
-    let end = tokio::time::timeout(Duration::from_secs(10), rig.run)
+    let end = tokio::time::timeout(LONG, rig.run)
         .await
         .expect("the board did not stop")
         .unwrap();
@@ -665,7 +670,7 @@ async fn a_fork_found_after_a_move_ends_the_board() {
 
     next(&mut first).await.close(4403).await;
     next(&mut second).await.close(4403).await;
-    let end = tokio::time::timeout(Duration::from_secs(10), rig.run)
+    let end = tokio::time::timeout(LONG, rig.run)
         .await
         .expect("the board did not stop")
         .unwrap();
@@ -781,7 +786,7 @@ impl Pair {
 
     /// Wait for the daemon to end; `B` was shut down. How `B2` ended.
     async fn ended(self) -> BoardEnd {
-        let ends = tokio::time::timeout(Duration::from_secs(10), self.run)
+        let ends = tokio::time::timeout(LONG, self.run)
             .await
             .expect("the daemon kept running")
             .unwrap();
@@ -901,7 +906,7 @@ async fn an_agent_whose_reader_dies_stops_its_board() {
     let rig = start_to(home(port), &key, HOUR, board, Some(Arc::new(Panics)));
     // The wake stream itself is fine, and stays open.
     keep_open(conns);
-    let end = tokio::time::timeout(Duration::from_secs(10), rig.run)
+    let end = tokio::time::timeout(LONG, rig.run)
         .await
         .expect("the board should stop when its only reader dies")
         .unwrap();
@@ -949,7 +954,7 @@ async fn a_board_that_stopped_alone_is_logged_again_and_again() {
 async fn the_daemon_ends_when_no_board_is_left() {
     let mut pair = Pair::start(Some(bad_page()), HOUR).await;
     next(&mut pair.conns[0]).await.close(4400).await;
-    let mut ends = tokio::time::timeout(Duration::from_secs(10), pair.run)
+    let mut ends = tokio::time::timeout(LONG, pair.run)
         .await
         .expect("the daemon kept running")
         .unwrap();

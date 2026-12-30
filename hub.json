@@ -6,7 +6,7 @@
     "measured_on": "2026-12-17"
   },
   "install": {
-    "shell": "git clone https://github.com/The-40-Thieves/caravanserai.git\ncd caravanserai\nbun install --frozen-lockfile --ignore-scripts\nbun run typecheck\nbun test"
+    "shell": "git clone https://github.com/The-40-Thieves/caravanserai.git\ncd caravanserai\nbun install --frozen-lockfile --ignore-scripts\nbun run typecheck\nbun run test"
   },
   "docs_url": "https://docs.the40thieves.dev/caravanserai",
   "listed": true

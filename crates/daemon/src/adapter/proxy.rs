@@ -1702,19 +1702,20 @@ mod tests {
             .await
             .unwrap();
         let mut silent = tokio::net::TcpStream::connect(proxy.addr()).await.unwrap();
-        assert!(closes_in(&mut silent, Duration::from_secs(5)).await);
+        assert!(closes_in(&mut silent, LONG).await);
         let mut partial = tokio::net::TcpStream::connect(proxy.addr()).await.unwrap();
         partial
             .write_all(b"POST /mcp HTTP/1.1\r\nhost: x\r\n")
             .await
             .unwrap();
-        assert!(closes_in(&mut partial, Duration::from_secs(5)).await);
+        assert!(closes_in(&mut partial, LONG).await);
     }
 
     #[tokio::test]
     async fn connections_past_the_limit_wait_for_an_open_one_to_end() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let proxy = McpProxy::listen(2, Duration::from_secs(60)).await.unwrap();
+        // The wait for a header is too long to be what frees a place here.
+        let proxy = McpProxy::listen(2, 10 * LONG).await.unwrap();
         let connect = || tokio::net::TcpStream::connect(proxy.addr());
         let first = connect().await.unwrap();
         let _second = connect().await.unwrap();
@@ -1727,7 +1728,7 @@ mod tests {
         let early = tokio::time::timeout(Duration::from_millis(300), third.read(&mut buf)).await;
         assert!(early.is_err(), "answered past the limit");
         drop(first);
-        tokio::time::timeout(Duration::from_secs(5), third.read_exact(&mut buf))
+        tokio::time::timeout(LONG, third.read_exact(&mut buf))
             .await
             .expect("served once a connection ended")
             .unwrap();
@@ -1929,11 +1930,13 @@ mod tests {
                 route.claiming().held = 30;
             }
             if won == Won::LostAgain {
+                // Ended by the wait for this loss, not by the first one's.
+                let lost = Instant::now();
                 assert!(route.claims_again(30, 30 * SHORT));
-            }
-            assert!(!ends_within(&route, 4 * SHORT).await, "{won:?}");
-            if won == Won::LostAgain {
                 assert!(ends_within(&route, LONG).await);
+                assert!(lost.elapsed() >= 30 * SHORT);
+            } else {
+                assert!(!ends_within(&route, 4 * SHORT).await, "{won:?}");
             }
             claims.abort();
         }

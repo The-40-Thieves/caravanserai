@@ -211,7 +211,8 @@ export async function liveHome(fault: Partial<Fault> = {}): Promise<LiveHome> {
     ticket: `caravanserai:1/${board}?key=${encodeURIComponent(key)}&home=${encodeURIComponent(locator(board))}`,
     otherBoard,
     host,
-    options: (more) => ({ url, board, key, home: locator(board), tokens: TOKENS, otherBoard, homeUrl: homeUrlOf(url, board), wakeUrl: wakeUrlOf(url, board), ...fault.options, ...more }),
+    // The events of this home are not lost, only late when the machine is slow.
+    options: (more) => ({ limits: { wakeMs: 30_000 }, url, board, key, home: locator(board), tokens: TOKENS, otherBoard, homeUrl: homeUrlOf(url, board), wakeUrl: wakeUrlOf(url, board), ...fault.options, ...more }),
     async as(role) {
       const net = new Net([url.origin]);
       nets.push(net);

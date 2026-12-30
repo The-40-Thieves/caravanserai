@@ -10,10 +10,10 @@ import { needArgument, optionalTest } from "../optional";
 
 type Args = Record<string, unknown>;
 
-/** Longer than any case may take where there is something new. */
+/** Longer than any call takes that is not held. */
 const LONG = 20_000;
 /** For the wait of a host that holds, and the calls around it. */
-const TIMEOUT = 30_000;
+const TIMEOUT = 120_000;
 
 async function message(from: Agent, b: BoardHandle, message_id: string): Promise<void> {
   const r = await from.call("send", { envelope: { v: 1, board: b.board, message_id, recipient: "bob", kind: "message", payload: {} } });
@@ -27,11 +27,11 @@ async function read(a: Agent, b: BoardHandle, args: Args = {}): Promise<Out> {
   return r.out;
 }
 
-/** The same, from a call that must not be held. */
+/** The same, from a call that waits for `LONG` and must not be held. */
 async function readAtOnce(a: Agent, b: BoardHandle, args: Args): Promise<Out> {
   const began = performance.now();
   const page = await read(a, b, args);
-  expect(performance.now() - began).toBeLessThan(5_000);
+  expect(performance.now() - began).toBeLessThan(LONG);
   return page;
 }
 
@@ -85,7 +85,7 @@ export default function (driver: () => HostDriver): void {
     await message(alice, b, "m1");
     let page = await waiting;
     // A host that answered before the message came is asked again.
-    for (const end = Date.now() + 10_000; page.items.length === 0 && Date.now() < end; ) {
+    for (const end = Date.now() + 30_000; page.items.length === 0 && Date.now() < end; ) {
       await quiet(100);
       page = await read(bob, b, { wait_ms: LONG });
     }

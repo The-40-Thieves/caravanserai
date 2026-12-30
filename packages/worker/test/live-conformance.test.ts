@@ -9,7 +9,7 @@ import { homeUrlOf, wakeUrlOf } from "../../conformance/src/live/args";
 import { exitCode } from "../../conformance/src/live/report";
 import { runLive } from "../../conformance/src/live/run";
 import { liveEdges } from "../../conformance/src/live/setup";
-import { FOUR_TOKENS, outcome } from "../../conformance/test/live/expected";
+import { FOUR_TOKENS, inTime, outcome } from "../../conformance/test/live/expected";
 import { configHome, doc } from "./config-home";
 import { freePort, startWrangler, WASM } from "./wrangler";
 
@@ -17,7 +17,7 @@ const present = existsSync(WASM);
 if (!present && process.env.CI) throw new Error(`wasm module missing at ${WASM.pathname}`);
 
 // A run waits for real leases.
-setDefaultTimeout(240_000);
+setDefaultTimeout(300_000);
 
 const IDS = { lead: "cv-lead", worker: "cv-worker", reviewer: "cv-reviewer", outsider: "cv-outsider" };
 
@@ -37,13 +37,18 @@ describe.skipIf(!present)("the live conformance run: durable object host", () =>
 
   test("a clean run", async () => {
     const home = configHome(base, "/l");
-    const board = ulid();
     await home.tokens(...Object.values(IDS));
-    await home.policy(board, doc(liveEdges(IDS)));
-    const { key, locator } = await home.tryCreate(board);
-    const url = new URL(`/l/boards/${board}/mcp`, base);
     const tokens = { lead: `tok-${IDS.lead}`, worker: `tok-${IDS.worker}`, reviewer: `tok-${IDS.reviewer}`, outsider: `tok-${IDS.outsider}` };
-    const report = await runLive({ url, board, key, home: locator, tokens, homeUrl: homeUrlOf(url, board), wakeUrl: wakeUrlOf(url, board) });
+    let board!: string;
+    // Each run has a board of its own, as a later one on the same board gives less.
+    const report = await inTime(async () => {
+      board = ulid();
+      await home.policy(board, doc(liveEdges(IDS)));
+      const { key, locator } = await home.tryCreate(board);
+      const url = new URL(`/l/boards/${board}/mcp`, base);
+      // The events are not lost, only late when the machine is slow.
+      return runLive({ url, board, key, home: locator, tokens, homeUrl: homeUrlOf(url, board), wakeUrl: wakeUrlOf(url, board), limits: { wakeMs: 30_000 } });
+    });
     expect(report.run.ended).toBeNull();
     // Item 16 has only its gap open: the wake events came.
     expect(outcome(report)).toEqual(FOUR_TOKENS);

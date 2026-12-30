@@ -60,7 +60,7 @@ describe("staticTokens over a function", () => {
       new Error("staticTokens: the function gave no list within 5 seconds"),
     );
     expect(performance.now() - start).toBeGreaterThan(4_900);
-  }, 20_000);
+  }, 60_000);
 
   test("an entry that expires while the function runs is refused", async () => {
     const now = 1_797_000_000_000;

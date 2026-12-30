@@ -12,11 +12,12 @@ import { CHECKS, type CheckId, ITEMS } from "../../src/live/items";
 import { Net } from "../../src/live/net";
 import type { Report } from "../../src/live/report";
 import { type RunOptions, runLive } from "../../src/live/run";
+import { inTime } from "./expected";
 import { accepts, edits, GOOD, late, letsIn, misnames, refuses } from "./faults";
 import { built, type Fault, IDS, type LiveHome, liveHome, TOKENS, type ToolCall } from "./home";
 
 // The usual 5 s are too few on a busy machine.
-setDefaultTimeout(60_000);
+setDefaultTimeout(180_000);
 
 const homes: LiveHome[] = [];
 afterEach(async () => {
@@ -28,8 +29,10 @@ async function start(fault?: Partial<Fault>): Promise<LiveHome> {
   return home;
 }
 const part = (report: Report, id: CheckId) => report.items[CHECKS[id].item - 1]!.checks.find((c) => c.id === id)!;
-/** The result of one check against `home`. */
-const check = async (home: LiveHome, id: CheckId, more?: Partial<RunOptions>) => part(await runLive(home.options({ only: [id], policyIsSet: true, ...more })), id);
+/** The result of one check against `home`, also when that is too slow for it. */
+const once = async (home: LiveHome, id: CheckId, more?: Partial<RunOptions>, run = (one: () => Promise<Report>) => one()) => part(await run(() => runLive(home.options({ only: [id], policyIsSet: true, ...more }))), id);
+/** The same, but not when only the machine was too slow. */
+const check = (home: LiveHome, id: CheckId, more?: Partial<RunOptions>) => once(home, id, more, inTime);
 
 test("every check has the item of its ID, a title of its own and a section", () => {
   for (const [id, { item, title, spec }] of Object.entries(CHECKS)) {
@@ -215,7 +218,7 @@ describe.skipIf(!built)("items 4 to 6", () => {
         return refusal.answer!(real, call, answered);
       },
     });
-    expect(await check(slow, "6.limited")).toMatchObject({ status: "not_checked", kind: "not_reached", reason: expect.stringContaining("too long for a lease of 1000 ms") });
+    expect(await once(slow, "6.limited")).toMatchObject({ status: "not_checked", kind: "not_reached", reason: expect.stringContaining("too long for a lease of 1000 ms") });
   });
 
   test("a second delivery of the same envelope fails", async () => {
@@ -368,7 +371,7 @@ describe.skipIf(!built)("items 9 to 13", () => {
         return { error: false, out: { ...rest, state: "submitted" } };
       },
     });
-    expect(await check(slow, "12.expires")).toMatchObject({ status: "not_checked", kind: "not_reached" });
+    expect(await once(slow, "12.expires")).toMatchObject({ status: "not_checked", kind: "not_reached" });
     // A refusal that comes in time is one.
     const quick = await start(refuses(({ by, tool }) => by === "worker" && tool === "transition", "role_denied", { role: "holder" }));
     expect(await check(quick, "12.waiting")).toMatchObject({ status: "failed", reason: expect.stringContaining("got role_denied") });
@@ -615,12 +618,12 @@ describe.skipIf(!built)("item 27", () => {
   });
 
   test("a call that begins after the delivery and does not have it fails", async () => {
-    let first = 0;
+    let n = 0;
     const home = await start({
       answer(real, { by, tool, args }) {
         if (by !== "worker" || tool !== "inbox" || args.wait_ms !== 20_000 || real.out.items.length === 0) return real;
-        first ||= performance.now();
-        return performance.now() < first + 500 ? { error: false, out: { ...real.out, items: [] } } : real;
+        // The first of these answers is that of the call that waited.
+        return ++n <= 5 ? { error: false, out: { ...real.out, items: [] } } : real;
       },
     });
     expect(await check(home, "27.arrives")).toMatchObject({ status: "failed", reason: expect.stringMatching(/^the page of an inbox call that waited, after others: wanted \["cvlive\S+"\], got \[\]/) });

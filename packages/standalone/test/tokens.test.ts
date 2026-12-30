@@ -886,7 +886,7 @@ describe("jwtTokens with a revocation list", () => {
     } finally {
       process.off("unhandledRejection", onUnhandled);
     }
-  }, 20_000);
+  }, 60_000);
 
   test("a function that has answered leaves no timer behind", async () => {
     const [set, clear] = [spyOn(globalThis, "setTimeout"), spyOn(globalThis, "clearTimeout")];

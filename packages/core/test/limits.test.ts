@@ -241,7 +241,7 @@ describe.skipIf(!present)("admission limits on the Bun host", () => {
       cardEnv(board, id, "card.transition", { id: "T1", generation: 2, lease_epoch: 1 }, { to: "completed", reason });
     expect(await host.send("bob", end("t0", "x".repeat(5_000)))).toMatchObject(full);
     expect(await host.send("bob", end("t1", "x".repeat(3_000)))).toHaveProperty("ok");
-  }, 60_000);
+  }, 120_000);
 
   test("a recipient with too many unacknowledged deliveries gets no more messages", async () => {
     const { host, board } = await start({ waitingDeliveries: 2 });

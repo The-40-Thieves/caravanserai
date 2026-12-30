@@ -157,7 +157,7 @@ export async function mcpAgent(url: URL, token: string): Promise<Agent> {
 }
 
 /** Retry `check` until it stops throwing, or rethrow its last error after `ms`. */
-export async function eventually<T>(check: () => T | Promise<T>, ms = 10_000): Promise<T> {
+export async function eventually<T>(check: () => T | Promise<T>, ms = 30_000): Promise<T> {
   const end = Date.now() + ms;
   for (;;) {
     try {

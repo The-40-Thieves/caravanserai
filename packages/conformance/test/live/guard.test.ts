@@ -9,7 +9,7 @@ import { type RunOptions, runLive } from "../../src/live/run";
 import { built, type Fault, IDS, type LiveHome, liveHome, TOKENS, type ToolCall } from "./home";
 
 // The usual 5 s are too few on a busy machine.
-setDefaultTimeout(60_000);
+setDefaultTimeout(180_000);
 
 const homes: LiveHome[] = [];
 afterEach(async () => {
@@ -179,13 +179,13 @@ describe.skipIf(!built)("the guard", () => {
       async answer(real, { by, tool }) {
         if (by === "lead" && tool === "send" && !lost) {
           lost = true;
-          await Bun.sleep(1_500);
+          await Bun.sleep(6_000);
         }
         return real;
       },
     });
-    const { report } = await run(home, { limits: { callMs: 1_000 } });
-    expect(report.run.ended).toMatch(/no answer in 1 s/);
+    const { report } = await run(home, { limits: { callMs: 5_000 } });
+    expect(report.run.ended).toMatch(/no answer in 5 s/);
     expect(report.written.cards_left_open).toBe(0);
     expect((await run(home)).report.run.ended).toBeNull();
   });

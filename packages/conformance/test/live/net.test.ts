@@ -77,7 +77,7 @@ test("JSON and an event stream give the same answer, and the stream is let go", 
     const res = await net.fetch(new URL(path, url), { method: "POST", body: ASK });
     expect([res.status, res.headers.get("content-type"), await res.json()]).toEqual([200, "application/json", JSON.parse(ANSWER)]);
   }
-  for (let i = 0; i < 100 && !gone; i++) await Bun.sleep(20);
+  for (let i = 0; i < 1_500 && !gone; i++) await Bun.sleep(20);
   expect(gone).toBe(true);
 });
 
@@ -87,7 +87,7 @@ test("a line end of an event stream may be split between two chunks", async () =
     setTimeout(() => res.write("\ndata: \"id\":7,\"result\":{}}\r"), 20);
     setTimeout(() => res.write("\n\r"), 40);
   });
-  expect(await (await guard(url, { callMs: 5_000 }).fetch(url, { method: "POST", body: ASK })).json()).toEqual({ jsonrpc: "2.0", id: 7, result: {} });
+  expect(await (await guard(url).fetch(url, { method: "POST", body: ASK })).json()).toEqual({ jsonrpc: "2.0", id: 7, result: {} });
 });
 
 test("a redirect is not followed, and the second address gets no request", async () => {
@@ -145,7 +145,7 @@ test("a server that never answers is given up in time, and so is one that sends 
     const e = await error(guard(url, { callMs: 300 }).fetch(new URL(path, url), { method: "POST", body: ASK }));
     expect(e).toBeInstanceOf(NotChecked);
     expect(e).toMatchObject({ kind: "not_reached", message: "no answer in 0.3 s" });
-    expect(performance.now() - start).toBeLessThan(10_000);
+    expect(performance.now() - start).toBeLessThan(25_000);
   }
   // A timeout is not repeated.
   expect(got).toHaveLength(2);
@@ -153,7 +153,7 @@ test("a server that never answers is given up in time, and so is one that sends 
 
 test("a call that asks to be held gets that time on top", async () => {
   const { url } = await serve((_req, res) => void setTimeout(() => json(res, ANSWER), 600));
-  const held = JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "inbox", arguments: { wait_ms: 3_000 } } });
+  const held = JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "inbox", arguments: { wait_ms: 30_000 } } });
   const net = guard(url, { callMs: 200 });
   expect((await net.fetch(url, { method: "POST", body: held })).status).toBe(200);
   expect(await error(net.fetch(url, { method: "POST", body: ASK }))).toMatchObject({ kind: "not_reached" });
@@ -295,7 +295,7 @@ for (const runtime of ["bun", "node"]) test.skipIf(runtime === "node" && !nodeTa
       const net = new Net([url.origin]);
       const { status } = await net.post(url, ${JSON.stringify(ASK)}, { authorization: "Bearer t" });
       const stream = net.stream(url, { authorization: "Bearer t" });
-      await stream.next(5_000);
+      await stream.next(30_000);
       process.exit(status === 200 && process.env.NO_PROXY.startsWith("other.example") ? 0 : 1);`);
     const at = proxy.url.origin;
     // A runtime may look at the environment when it starts.

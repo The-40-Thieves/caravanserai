@@ -108,8 +108,8 @@ export function shown(message: string): string[] {
   return words.slice(2);
 }
 
-/** Wait until `check` holds, or throw after `ms`. */
-export async function becomes(what: string, check: () => boolean | Promise<boolean>, ms = 15_000): Promise<void> {
+/** Wait until `check` holds, or throw after `ms`: by default as long as a start of the command may take. */
+export async function becomes(what: string, check: () => boolean | Promise<boolean>, ms = START_MS): Promise<void> {
   for (const end = performance.now() + ms; !(await check()); await Bun.sleep(50)) {
     if (performance.now() > end) throw new Error(`not so after ${ms} ms: ${what}`);
   }

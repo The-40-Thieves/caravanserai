@@ -3,7 +3,7 @@
 // Bun host whose MCP, A2A and wake handlers share one list. The host part needs
 // the release wasm build.
 
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, setSystemTime, spyOn, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -346,6 +346,7 @@ if (!present && process.env.CI) throw new Error(`wasm module missing at ${WASM.p
 describe.skipIf(!present)("a Bun host on a live list", () => {
   const cleanup: (() => Promise<void> | void)[] = [];
   afterEach(async () => {
+    setSystemTime();
     for (const fn of cleanup.splice(0).reverse()) await fn();
   });
 
@@ -392,7 +393,7 @@ describe.skipIf(!present)("a Bun host on a live list", () => {
       async inbox(board: string, token: string, more: object = {}) {
         const before = waiting;
         const call = post(`${board}/mcp`, token, "tools/call", { name: "inbox", arguments: { board, wait_ms: 50_000, ...more } }).then(async (r) => ((await r.json()) as { result: { structuredContent: object } }).result.structuredContent);
-        for (const end = Date.now() + 5_000; waiting === before; await Bun.sleep(2)) if (Date.now() > end) throw new Error("not held");
+        for (const end = Date.now() + 30_000; waiting === before; await Bun.sleep(2)) if (Date.now() > end) throw new Error("not held");
         return { call };
       },
       /** How many calls the host holds. */
@@ -414,7 +415,7 @@ describe.skipIf(!present)("a Bun host on a live list", () => {
           async alive() {
             const before = frames.length;
             if (open) ws.send("ping");
-            const end = Date.now() + 5_000;
+            const end = Date.now() + 30_000;
             while (open && frames.length === before && Date.now() < end) await Bun.sleep(5);
             return open && frames.length > before;
           },
@@ -462,13 +463,16 @@ describe.skipIf(!present)("a Bun host on a live list", () => {
   });
 
   test("a stream closes at its token's expires_at, and a new expires_at moves that moment", async () => {
-    const soon = Date.now() + 2_000;
+    // The clock stands still until the list has changed, so a slow machine takes none of this second.
+    setSystemTime(new Date());
+    const soon = Date.now() + 1_000;
     const tokens = liveTokens([await entry("alice", "ta", { expires_at: soon }), await entry("bob", "tb", { expires_at: soon }), await entry("carol", "tc")]);
     const s = await serve(tokens.check);
     const board = await s.board();
     const [a, b, c] = [await s.wake(board, "alice", "ta"), await s.wake(board, "bob", "tb"), await s.wake(board, "carol", "tc")];
     // bob's token is good for longer, carol's now ends.
     tokens.replace([await entry("alice", "ta", { expires_at: soon }), await entry("bob", "tb"), await entry("carol", "tc", { expires_at: soon })]);
+    setSystemTime();
     expect(await a.closed).toEqual({ code: 4401, reason: "token expired" });
     expect(await c.closed).toEqual({ code: 4401, reason: "token expired" });
     expect(Date.now()).toBeGreaterThanOrEqual(soon - 1);
@@ -477,7 +481,9 @@ describe.skipIf(!present)("a Bun host on a live list", () => {
   });
 
   test("a new expires_at counts for a stream whose token was checked before it", async () => {
-    const at = Date.now() + 1_500;
+    // The clock stands still until the streams are open, so that the first list lets them in on a slow machine too.
+    setSystemTime(new Date());
+    const at = Date.now() + 500;
     const tokens = liveTokens([await entry("alice", "ta", { expires_at: at }), await entry("bob", "tb", { expires_at: at })]);
     // Hold both connections right after the list accepted their tokens.
     let held = 0;
@@ -495,7 +501,9 @@ describe.skipIf(!present)("a Bun host on a live list", () => {
     tokens.replace([await entry("alice", "ta"), await entry("bob", "tb", { expires_at: at + 60_000 })]);
     go.resolve();
     const [a, b] = await Promise.all(streams);
-    await Bun.sleep(Math.max(0, at - Date.now()) + 50);
+    setSystemTime();
+    // A timer for the old expiry was set before this, and would have fired.
+    await Bun.sleep(600);
     expect([await a!.alive(), await b!.alive()]).toEqual([true, true]);
   });
 
@@ -688,7 +696,7 @@ describe.skipIf(!present)("a Bun host on a live list", () => {
     list = async () => [];
     expect([await s.mcp(board, token), await s.a2a(board, token)]).toEqual([200, 200]);
     expect(await (await s.wake(board, "alice", token)).alive()).toBe(true);
-  }, 20_000);
+  }, 60_000);
 
   test("a list from a function counts for the next call, and closes no stream", async () => {
     const { check, sign } = await newIssuer();
