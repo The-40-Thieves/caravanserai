@@ -59,10 +59,10 @@ Whoever can deploy this Worker, or change its settings at Cloudflare, decides wh
   <Step title="Deploy">
     ```bash
     cd examples/sign-in
-    npx wrangler deploy
-    npx wrangler secret put GITHUB_CLIENT_SECRET
+    bunx wrangler deploy
+    bunx wrangler secret put GITHUB_CLIENT_SECRET
     ```
-    The first deploy also makes the KV namespace that keeps the sign-ins, and writes its ID to `wrangler.jsonc`. If yours does not, run `npx wrangler kv namespace create OAUTH_KV` and add the `id` it prints.
+    The first deploy also makes the KV namespace that keeps the sign-ins, and writes its ID to `wrangler.jsonc`. If yours does not, run `bunx wrangler kv namespace create OAUTH_KV` and add the `id` it prints.
   </Step>
 </Steps>
 
@@ -112,7 +112,7 @@ Then start it, from the root of the clone:
 
 ```bash
 cd examples/sign-in
-npx wrangler dev --ip 127.0.0.1 --host 127.0.0.1:8787
+bunx wrangler dev --ip 127.0.0.1 --host 127.0.0.1:8787
 ```
 
 Connect from another terminal, with your board ID in the address:

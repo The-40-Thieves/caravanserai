@@ -14,6 +14,18 @@
         "yaml": "2.9.1",
       },
     },
+    "examples/fixed-tokens": {
+      "name": "@caravanserai/example-fixed-tokens",
+      "version": "0.1.0",
+      "dependencies": {
+        "@caravanserai/standalone": "workspace:*",
+        "@caravanserai/worker": "workspace:*",
+      },
+      "devDependencies": {
+        "@cloudflare/workers-types": "5.20261210.1",
+        "wrangler": "4.173.1",
+      },
+    },
     "examples/sign-in": {
       "name": "@caravanserai/example-sign-in",
       "version": "0.1.0",
@@ -157,6 +169,8 @@
     "@caravanserai/conformance": ["@caravanserai/conformance@workspace:packages/conformance"],
 
     "@caravanserai/core": ["@caravanserai/core@workspace:packages/core"],
+
+    "@caravanserai/example-fixed-tokens": ["@caravanserai/example-fixed-tokens@workspace:examples/fixed-tokens"],
 
     "@caravanserai/example-sign-in": ["@caravanserai/example-sign-in@workspace:examples/sign-in"],
 

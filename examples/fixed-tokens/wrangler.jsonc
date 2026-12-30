@@ -1,0 +1,48 @@
+{
+  "name": "caravanserai-fixed-tokens",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  // One address only, the one in ORIGIN.
+  "preview_urls": false,
+  // Keep what the Worker writes when something fails, for the dashboard.
+  "observability": { "enabled": true },
+  "durable_objects": { "bindings": [{ "name": "BOARDS", "class_name": "Board" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Board"] }],
+  "vars": {
+    // Where this Worker is served. https, no path, no slash at the end.
+    "ORIGIN": "https://caravanserai-fixed-tokens.<your subdomain>.workers.dev",
+    // The board that `caravanserai init` made. README.md says how.
+    "BOARD_ID": "<your board ID>",
+    // Who may do what: the 26 rows that the conformance command needs. The fourth agent, cv-outsider, has none.
+    "EDGES": [
+      { "subject": "cv-lead", "action": "send:message", "resource": "cv-worker" },
+      { "subject": "cv-worker", "action": "send:message", "resource": "*" },
+      { "subject": "cv-lead", "action": "send:assign", "resource": "cv-worker" },
+      { "subject": "cv-lead", "action": "send:assign", "resource": "cv-reviewer" },
+      { "subject": "cv-reviewer", "action": "send:assign", "resource": "cv-worker" },
+      { "subject": "cv-lead", "action": "send:card.create", "resource": "@board" },
+      { "subject": "cv-lead", "action": "send:card.claim", "resource": "@board" },
+      { "subject": "cv-lead", "action": "send:card.heartbeat", "resource": "@board" },
+      { "subject": "cv-lead", "action": "send:card.transition", "resource": "@board" },
+      { "subject": "cv-lead", "action": "send:card.link", "resource": "@board" },
+      { "subject": "cv-lead", "action": "send:card.handoff", "resource": "@board" },
+      { "subject": "cv-worker", "action": "send:card.create", "resource": "@board" },
+      { "subject": "cv-worker", "action": "send:card.claim", "resource": "@board" },
+      { "subject": "cv-worker", "action": "send:card.heartbeat", "resource": "@board" },
+      { "subject": "cv-worker", "action": "send:card.transition", "resource": "@board" },
+      { "subject": "cv-worker", "action": "send:card.link", "resource": "@board" },
+      { "subject": "cv-worker", "action": "send:card.handoff", "resource": "@board" },
+      { "subject": "cv-reviewer", "action": "send:card.create", "resource": "@board" },
+      { "subject": "cv-reviewer", "action": "send:card.claim", "resource": "@board" },
+      { "subject": "cv-reviewer", "action": "send:card.heartbeat", "resource": "@board" },
+      { "subject": "cv-reviewer", "action": "send:card.transition", "resource": "@board" },
+      { "subject": "cv-reviewer", "action": "send:card.link", "resource": "@board" },
+      { "subject": "cv-reviewer", "action": "send:card.handoff", "resource": "@board" },
+      { "subject": "cv-lead", "action": "send:card.notify", "resource": "cv-worker" },
+      { "subject": "cv-lead", "action": "send:card.notify", "resource": "cv-reviewer" },
+      { "subject": "cv-worker", "action": "send:card.notify", "resource": "cv-lead" }
+    ]
+    // The tokens are not here: bunx wrangler secret put TOKENS
+  }
+}

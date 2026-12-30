@@ -291,7 +291,7 @@ caravanserai:1/<board>?key=<key>&home=https://<host>/boards/<board>
 
 A board object stores nothing until its board is created or prepared for import, so requests for unknown boards leave its storage empty.
 
-There is deliberately no HTTP route for creating boards. Call `createBoard` from code you control, for example an operator route you protect yourself. The test fixture's `POST /test/boards` shows the call; do not deploy a route like it unprotected.
+There is deliberately no HTTP route for creating boards. Call `createBoard` from code you control, for example an operator route you protect yourself. The test fixture's `POST /test/boards` shows the call; do not deploy a route like it unprotected. [`examples/fixed-tokens`](https://github.com/The-40-Thieves/caravanserai/tree/main/examples/fixed-tokens) makes its one board, whose ID is in its settings, at the first request for the home record.
 
 ## `inbox` calls that wait
 
