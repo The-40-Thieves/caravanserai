@@ -50,9 +50,10 @@ export interface Host {
    * Approval gate (section 7 step 7). `limit` (1 to 64 bytes) names the
    * gate's own limit that refused, and reaches the sender as `details.limit`
    * of `approval_denied`: `open_approvals` when too many of the sender's
-   * writes wait for a decision, `held_bytes` when the write is too large to
-   * hold. Give none for a decision about the write itself, such as a
-   * person's. A `limit` that is no such name still denies, without it.
+   * writes wait for a decision, or for the retry that uses it, `held_bytes`
+   * when the write is too large to hold. Give none for a decision about the
+   * write itself, such as a person's. A `limit` that is no such name still
+   * denies, without it.
    */
   approve(stored: unknown): { approval: "allow" } | { approval: "deny"; limit?: string } | { approval: "hold"; ref: string };
   /**

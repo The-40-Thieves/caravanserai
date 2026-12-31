@@ -135,8 +135,8 @@ pub fn message_id() -> String {
 /// * `approval_pending`: the sender retries the identical envelope once a
 ///   human decides;
 /// * `approval_denied` with the limit `open_approvals`: too many writes of
-///   the sender wait for a decision, and the gate may take the identical
-///   envelope once fewer do;
+///   the sender wait for a decision, or for the retry that uses it, and the
+///   gate may take the identical envelope once fewer do;
 /// * `rate_limited`: refused before anything was stored, retried later.
 pub fn retried_as_sent(r: &Refusal) -> bool {
     match r.code.as_str() {
