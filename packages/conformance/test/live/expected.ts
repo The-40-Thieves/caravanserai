@@ -49,11 +49,29 @@ export const FOUR_TOKENS: Outcome = {
 /** What a later run on the same board gives where the first gave `first`: it does not see the receipt with seq 1. */
 export const again = (first: Outcome): Outcome => ({ ...first, 14: { status: "not_checked", open: { "14.segment": "needs_setup", "14.tamper": "other_surface" } } });
 
-/** The report of `run`, which is made again when the machine was too slow for one of its real leases: such a report says nothing about the server. */
+/** Whether the machine was too slow for a real lease of `report`. Such a check says nothing about the server. */
+const isLate = ({ items }: Report): boolean => items.some(({ checks }) => checks.some(({ kind, reason }) => kind === "not_reached" && reason?.includes("the answers took too long for a lease")));
+
+/** The checks of `report` that went wrong, and not for the time they took. An error of HTTP or a receipt that the server left out is no matter of time. */
+const wrong = ({ items }: Report): string[] =>
+  items.flatMap(({ checks }) => checks.flatMap(({ id, status, kind, reason }) => (status === "failed" || kind === "runner_error" || (kind === "not_reached" && /HTTP \d|left them out/.test(reason ?? "")) ? [id] : [])));
+
+/**
+ * The report of `run`, which is made again when the machine was too slow for
+ * one of its real leases. A server that is wrong on purpose fails the same
+ * checks again. A failure that does not come again must not be lost, so the
+ * report that has it is given then.
+ */
 export async function inTime(run: () => Promise<Report>): Promise<Report> {
-  for (let tries = 1; ; tries++) {
+  const late: Report[] = [];
+  for (;;) {
     const report = await run();
-    if (tries === 5 || !report.items.some(({ checks }) => checks.some(({ reason }) => reason?.includes("the answers took too long for a lease")))) return report;
+    if (late.length < 4 && isLate(report)) {
+      late.push(report);
+      continue;
+    }
+    const now = wrong(report);
+    return late.find((earlier) => wrong(earlier).some((id) => !now.includes(id))) ?? report;
   }
 }
 

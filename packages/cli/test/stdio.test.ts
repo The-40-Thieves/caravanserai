@@ -1507,12 +1507,12 @@ describe("the end of the bridge", () => {
 
   // Windows has no signal to send another process: there `kill` ends it at once.
   for (const [name, runtime] of RUNTIMES) {
-    /** Sends a call after the signal. Gives how long the command still lived once it had dropped its calls. */
+    /** Sends a call after the signal. Gives how long the command still lived after that. */
     const signalled = async () => {
-      let dropped: number | undefined;
+      let dropped = false;
       const { url, seen } = fake((s, req) => {
         if (s.message.method === "fail") return new Response("", { status: 500 });
-        req.signal.addEventListener("abort", () => (dropped ??= Date.now()));
+        req.signal.addEventListener("abort", () => (dropped = true));
         return new Promise<Response>(() => {});
       });
       const child = unheard(runtime, url);
@@ -1530,22 +1530,24 @@ describe("the end of the bridge", () => {
       }
       send([request("hangs")]);
       while (seen.length < failing + 1) await Bun.sleep(5);
-      const over = new Promise((r) => child.on("exit", (code) => r(code)));
+      const over = new Promise<{ code: number | null; at: number }>((r) => child.on("exit", (code) => r({ code, at: Date.now() })));
       const from = Date.now();
       child.kill("SIGTERM");
       // The command drops its calls when the signal arrives, and then still waits for stderr.
-      while (dropped === undefined) await Bun.sleep(5);
+      while (!dropped) await Bun.sleep(5);
       send([request("late")]);
-      expect(await over).toBe(0);
-      const lived = Date.now() - dropped;
-      expect(Date.now() - from).toBeGreaterThan(900);
+      const late = Date.now();
+      const { code, at } = await over;
+      expect(code).toBe(0);
+      expect(at - from).toBeGreaterThan(900);
       expect(seen.at(-1)!.message.id).toBe("hangs");
-      return lived;
+      return at - late;
     };
     test.skipIf(process.platform === "win32")(`sends no call after a signal, also while the client does not read stderr, run by ${name}`, async () => {
-      // The command drops its calls at the signal, and not only because it ends. A test that stood still sees both at once: once more, then.
-      let lived = await signalled();
-      if (lived <= 300) lived = await signalled();
+      // The command drops its calls at the signal, and not only because it ends. A test that stood still sees both at once, or sends its call to a command that has ended: again, then.
+      // Also when the command seems to have lived long: a test that stood still after its call may not have seen the call arrive.
+      let lived = 0;
+      for (let tries = 0; (lived <= 300 || lived >= 2_000) && tries < 3; tries++) lived = await signalled();
       expect(lived).toBeGreaterThan(300);
     });
   }

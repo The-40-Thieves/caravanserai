@@ -755,7 +755,8 @@ describe.skipIf(!built)("serve", () => {
   });
 
   test.skipIf(process.platform === "win32")("refuses a token that was removed while the read of another file never ends, says which one, and stops as ever", async () => {
-    for (const held of ["board.json", "server.json"]) {
+    /** Whether the server took the new token list before it gave up on the read of `held`. */
+    const listFirst = async (held: string): Promise<boolean> => {
       const dir = scratch();
       const { board } = ticket((await run(["init", dir, "--url", URL_GIVEN])).out);
       await listTokens(dir);
@@ -771,13 +772,20 @@ describe.skipIf(!built)("serve", () => {
       else expect(await run(["token", "revoke", "alice", dir])).toMatchObject({ code: 0 });
       await becomes("the token is refused", async () => !(await letIn(server.origin, board, ALICE)));
       await becomes("the log says so", () => server.err().includes(`caravanserai: ${path} cannot be read within 5 seconds. `));
-      // The list did not wait for that.
-      expect(server.err()).toMatch(/tokens\.json: the version just read is in force[^]* cannot be read within 5 seconds/);
+      const first = /tokens\.json: the version just read is in force[^]* cannot be read within 5 seconds/.test(server.err());
       const began = performance.now();
       await server.end();
       // The read never ends, so a stop that waited for it would not either. The
       // stop closes the databases too, and a busy disk can take seconds for that.
       expect(performance.now() - began).toBeLessThan(30_000);
+      return first;
+    };
+    for (const held of ["board.json", "server.json"]) {
+      // The list does not wait for that read. The 5 seconds can pass before the list has changed, or before the server
+      // has looked at it, when the test, the command or the server stands still. A list that waits is late each time.
+      let first = false;
+      for (let tries = 0; !first && tries < 3; tries++) first = await listFirst(held);
+      expect(first, `the server gave up on ${held} before it took the token list, each time`).toBe(true);
     }
   });
 

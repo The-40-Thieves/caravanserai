@@ -1420,20 +1420,26 @@ async fn dropping_the_proxy_closes_connections_already_open() {
     stream.write_all(request.as_bytes()).await.unwrap();
     // To the end of the answer, however long it pauses before that.
     let mut first = String::new();
+    let mut closed = false;
+    let end = "\r\n0\r\n\r\n";
     let whole = async {
-        while !first.ends_with("\r\n0\r\n\r\n") {
-            first.push_str(&read_some(&mut stream).await.0);
+        while !closed && !first.ends_with(end) {
+            let (got, c) = read_some(&mut stream).await;
+            first.push_str(&got);
+            closed = c;
         }
     };
     let _ = tokio::time::timeout(LONG, whole).await;
     assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+    assert!(first.ends_with(end), "the answer is not whole: {first}");
+    // Or the close below would not come from the drop.
+    assert!(!closed, "the connection closed before the drop");
 
     drop(proxy);
     settle().await;
     // The kept-alive connection is closed: a second request gets nothing.
     let _ = stream.write_all(request.as_bytes()).await;
     // A pause without a close (a connection left open and silent) fails.
-    let mut closed = false;
     let mut second = String::new();
     let deadline = tokio::time::Instant::now() + LONG;
     while !closed && tokio::time::Instant::now() < deadline {

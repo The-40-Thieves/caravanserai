@@ -304,7 +304,10 @@ export default function (driver: () => HostDriver): void {
       const start = performance.now();
       await claim(b, bob, card, 1, lease);
       const released = await bob.call("transition", { board: b.board, message_id: `rel-${card}`, card_id: card, generation: 2, lease_epoch: 1, to: "submitted" });
-      if (released.error && performance.now() - start >= lease && lease < 20_000) continue;
+      const late = performance.now() - start >= lease;
+      // Section 6.2: the board expires the lease first, and then refuses its
+      // old holder with one of these. Any other refusal is wrong.
+      if (released.error && late && lease < 20_000 && ["not_holder", "role_denied"].includes(released.out.error) && expiries(rows(await b.dump()), card).length === 1) continue;
       expect(released).toMatchObject({ error: false, out: { card: { id: card, generation: 3, lease_epoch: 1 } } });
       await claim(b, carol, card, 3, LEASE);
       // Wait past epoch 1's deadline on the real clock, with timers free to fire.

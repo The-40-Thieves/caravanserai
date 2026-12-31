@@ -618,12 +618,21 @@ describe.skipIf(!built)("item 27", () => {
   });
 
   test("a call that begins after the delivery and does not have it fails", async () => {
+    let isSent = false;
+    const after = new WeakSet<ToolCall>();
     let n = 0;
     const home = await start({
-      answer(real, { by, tool, args }) {
-        if (by !== "worker" || tool !== "inbox" || args.wait_ms !== 20_000 || real.out.items.length === 0) return real;
-        // The first of these answers is that of the call that waited.
-        return ++n <= 5 ? { error: false, out: { ...real.out, items: [] } } : real;
+      request(call) {
+        if (isSent) after.add(call);
+        return call;
+      },
+      answer(real, call) {
+        if (call.by === "lead" && call.tool === "send" && call.args.envelope.kind === "message") isSent = true;
+        if (call.by !== "worker" || call.tool !== "inbox" || call.args.wait_ms !== 20_000 || real.out.items.length === 0) return real;
+        // Only calls that came after the answer to the send count, however long
+        // that took. Several: the first may have left before the lead had it.
+        if (after.has(call)) n++;
+        return n <= 5 ? { error: false, out: { ...real.out, items: [] } } : real;
       },
     });
     expect(await check(home, "27.arrives")).toMatchObject({ status: "failed", reason: expect.stringMatching(/^the page of an inbox call that waited, after others: wanted \["cvlive\S+"\], got \[\]/) });

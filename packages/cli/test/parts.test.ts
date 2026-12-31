@@ -701,16 +701,32 @@ describe("what a server has in force", () => {
   });
 
   test.skipIf(process.platform !== "win32")("is asked for also when a program that reads the file keeps it for a moment, which Windows then does not remove", async () => {
-    const paths = setup();
-    say(paths, "[]");
-    // With no cmdlet: the first one loads a module, and on a busy machine that alone takes longer than the command tries.
-    const hold = "$file = [IO.File]::Open($env:HELD, 'Open', 'Read', 'Read'); [Console]::Out.WriteLine('held'); [Threading.Thread]::Sleep(200); $file.Dispose()";
-    const program = Bun.spawn(["powershell", "-NoProfile", "-NonInteractive", "-Command", hold], { stdin: "ignore", stdout: "pipe", stderr: "ignore", env: { ...process.env, HELD: inForce(paths) } });
-    await program.stdout.getReader().read();
-    const asked = askServer(paths);
-    await program.exited;
-    expect(asked).toEqual({ seen: "unseen", left: true });
-    expect(existsSync(inForce(paths))).toBe(false);
+    const hold = "$file = [IO.File]::Open($env:HELD, 'Open', 'Read', 'Read'); [Console]::Out.WriteLine('held'); [Threading.Thread]::Sleep(60000)";
+    for (let tries = 1; ; tries++) {
+      const paths = setup();
+      say(paths, "[]");
+      const program = Bun.spawn(["powershell", "-NoProfile", "-NonInteractive", "-Command", hold], { stdin: "ignore", stdout: "pipe", stderr: "ignore", env: { ...process.env, HELD: inForce(paths) } });
+      // The command sleeps only once Windows has refused, so the program keeps the file until then, however late this process goes on.
+      const sleep = Bun.sleepSync;
+      const refused = spyOn(Bun, "sleepSync").mockImplementation((ms) => {
+        program.kill();
+        sleep(ms);
+      });
+      try {
+        expect(new TextDecoder().decode((await program.stdout.getReader().read()).value)).toStartWith("held");
+        const asked = askServer(paths);
+        // On a busy machine the program can take longer to end than the command tries, or this process stands still until that time is over.
+        if (asked.failed !== undefined && tries < 3) continue;
+        expect(asked).toEqual({ seen: "unseen", left: true });
+        expect(refused).toHaveBeenCalled();
+        expect(existsSync(inForce(paths))).toBe(false);
+        return;
+      } finally {
+        refused.mockRestore();
+        program.kill();
+        await program.exited;
+      }
+    }
   });
 
   test("is still read once when the command itself stood still for longer than it waits", async () => {

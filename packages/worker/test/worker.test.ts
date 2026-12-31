@@ -32,13 +32,21 @@ setDefaultTimeout(120_000);
 
 type Structured = Record<string, any>;
 
-/** What `run` gives when it takes less than a second. After that long the token of a request is checked again. */
+/**
+ * What `run` gives in a try that takes less than a second: after that long the
+ * token of a request is checked again. Each try repeats the one before.
+ */
 async function quickly<T>(run: () => Promise<T>): Promise<T> {
-  for (;;) {
+  const took: number[] = [];
+  // Give up well before the test runs out of time, also when `run` waits long.
+  for (const end = performance.now() + 30_000; took.length < 5 && performance.now() < end; ) {
     const from = performance.now();
     const got = await run();
-    if (performance.now() - from < 1_000) return got;
+    const ms = performance.now() - from;
+    if (ms < 1_000) return got;
+    took.push(Math.round(ms));
   }
+  throw new Error(`no try took less than a second: ${took.join(", ")} ms`);
 }
 
 describe.skipIf(!present)("Durable Object host in workerd", () => {
