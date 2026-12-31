@@ -48,7 +48,7 @@ boards:
       approval: [card.create]   # kinds held for a human (section 6)
 ```
 
-Boards are hosted on the cave, the machine Reliquary already runs on. A Reliquary host is an ordinary home: `move` in and out works as for the Bun and DO hosts.
+Boards are hosted on the cave, the machine Reliquary already runs on. A Reliquary host is an ordinary home: its board host can `move` a board in and out as the Bun and DO hosts can. Reliquary has no command for a move.
 
 ## 3. Token check: OAuth, JWT and personas
 
@@ -76,13 +76,17 @@ The persona claim is chosen at consent by the user and stored on the grant, so i
 
 Edges are generated, not hand-written. For each hosted board, Reliquary builds `EdgeRule` rows from the personas bound to the board's vault and from that vault's folder ACL, then hands them to `configEvaluator` and `edgePolicy` from the standalone package. The config is read at the start, so a change to it needs a restart.
 
-| ACL on the board's `folder`, for the persona's scopes | Rows for `subject = persona.agent` |
+| Access to the board's `folder`, for the persona's scopes | Rows for `subject = persona.agent` |
 | -- | -- |
-| `write` allowed (`evaluatePathAcl(acl, "write", folder, scopes)`) | `send:*` towards `@board` (every card kind), and `send:message` and `send:card.notify` towards every other agent of the board. |
-| `read` only | None. The agent can read its own inbox and wake stream (not edge-checked), but cannot write. |
-| Denied | None, and the token check refuses it for this board. |
+| Write: the scopes grant `write:notes`, and the ACL allows it (`evaluatePathAcl(acl, "write", folder, scopes)`) | `send:*` towards `@board` (every card kind), and `send:message` and `send:card.notify` towards every other agent of the board. |
+| Only read: the scopes grant `read:notes`, and the ACL allows it | None. The agent can read its own inbox and wake stream (not edge-checked), but cannot write. |
+| Neither | None, and the token check refuses it for this board. |
+
+The ACL has to allow it for the folder itself and for a note in it. If a folder rule asks for more scopes, the persona needs those too.
 
 `send:card.notify` is there because naming an agent on a card, as owner, reviewer or the target of a handoff, needs the same permission as messaging them (spec section 6.4). A persona can narrow both with `board.to: [agent ids]`, the only agents it may message or name on a card. Anything no row allows is denied, as in the standalone policy. No row has `send:assign` towards an agent, so an `assign` is refused with `no_edge`. Peer policy (federation) is not generated: it stays a hand-written `peers` list in the board's config entry.
+
+The rows are the agent's, so they are the same for every token of its persona. A token from Reliquary's authorization server can carry fewer scopes than the persona has, and the table is then applied to the scopes that are left. If that is only read, every send with the token is refused with `no_edge`, and `whoami` lists no edges (spec section 11). If it is neither, the token is refused.
 
 The rules are deliberately coarse. A finer mapping (say, an ACL rule per card label) can replace `configEvaluator` later behind the same `AccessEvaluator` seam.
 
@@ -104,10 +108,11 @@ The core's `approve(stored)` is synchronous and may return `hold` with a referen
 
 Decided (2026-12-17): **a human approves through Reliquary, never the agent.** MCP elicitation is not used: on a board write the calling client is the agent itself.
 
-- `approve(stored)` hashes the stored envelope (the receipt's `envelope` hash). If a decision for that hash exists and has not expired, it returns it. Otherwise, for a kind the board's `approval` list names, it records a pending hold and returns `{ approval: "hold", ref }`, with `ref` the hash. Every other kind is allowed.
+- `approve(stored)` hashes the stored envelope (the receipt's `envelope` hash). If a decision for that hash exists and has not expired, it returns it. Otherwise, for a kind the board's `approval` list names, it records a pending hold, within the limits below, and returns `{ approval: "hold", ref }`, with `ref` the hash. Every other kind is allowed.
 - Where Reliquary's managed review pages run, an operator decides in the browser, at `<issuer>/oauth/review/board`. They need a passkey and an account whose scope bound names `admin:board`.
-- Everywhere else they decide with the `reliquary-tc board` command: `board holds` lists the held writes and `board approve|deny <ref>` decides one. It works in every deployment, and access to the server's files is what allows it.
+- Everywhere else they decide with the `reliquary-tc board` command: `board holds` lists the held writes and `board approve|deny <ref>` decides one. Access to the server's files is what allows it. A managed review deployment refuses the command.
 - A decision is single-use: the retry it answers consumes it. It expires after 24 hours, after which the retry is held again.
+- A sender can have at most 50 writes on a board that wait for a decision or for the retry that uses it, each of at most 64 KiB. A write past a limit is not held: the gate returns `deny`, the sender gets `approval_denied`, and the server log says why. A hold that nobody decides is dropped after 30 days.
 - Holds and decisions live in `auth.db`, and every decision is audited.
 
 ## 7. Anchoring chain heads in git
