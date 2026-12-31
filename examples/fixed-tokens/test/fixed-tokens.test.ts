@@ -62,9 +62,9 @@ describe.skipIf(!built)("the fixed-tokens example in workerd", () => {
   let wrangler: Awaited<ReturnType<typeof startWrangler>>;
 
   /** The example's own config, with values of ours in `vars`. TOKENS is a secret on a deployed Worker, which sees the same text. */
-  function configure(vars: Record<string, unknown> = {}): void {
+  function configure(vars: Record<string, unknown> = {}, name = "wrangler.json"): void {
     const main = fileURLToPath(new URL("../src/index.ts", import.meta.url));
-    writeFileSync(join(folder, "wrangler.json"), JSON.stringify({ ...own, main, vars: { ...own.vars, ORIGIN, BOARD_ID: board, TOKENS: list, ...vars } }));
+    writeFileSync(join(folder, name), JSON.stringify({ ...own, main, vars: { ...own.vars, ORIGIN, BOARD_ID: board, TOKENS: list, ...vars } }));
   }
 
   /** Deploy other `vars`, and wait until `check` sees them. */
@@ -172,6 +172,16 @@ describe.skipIf(!built)("the fixed-tokens example in workerd", () => {
     for (const secret of Object.values(tokens)) for (const form of [secret, btoa(secret)]) expect((out + err).includes(form)).toBe(false);
     // Nothing that the run sent is a fault of the Worker.
     expect(wrangler.log().slice(logged)).not.toMatch(/error| failed/i);
+  });
+
+  test.each([
+    ["with a slash at its end", "slash", `${ORIGIN}/`],
+    ["that nobody filled in", "unset", own.vars.ORIGIN],
+  ])("an ORIGIN %s stops the Worker at its start, and it says why", async (_, name, value) => {
+    // In a server of its own: the Worker's end is the end of the server.
+    configure({ ORIGIN: value }, `${name}.json`);
+    const started = startWrangler(await freePort(), { cwd: folder, config: `${name}.json`, args: ["--persist-to", name] });
+    await expect(started).rejects.toThrow("Uncaught TypeError: ORIGIN must be like");
   });
 
   describe("with other settings", () => {

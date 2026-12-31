@@ -17,6 +17,8 @@ export interface Env {
 }
 
 const { ORIGIN, BOARD_ID, EDGES } = settings as unknown as Env;
+// Every request is compared with it as it is, so a slash at its end would make each answer a 404.
+if (URL.parse(ORIGIN)?.origin !== ORIGIN) throw new TypeError(`ORIGIN must be like https://boards.example.com, in lower case, with no path and no slash at the end, not ${ORIGIN}`);
 const POLICY = parseConfig({ edges: EDGES });
 
 /** The list as `caravanserai agent add` writes it. Without a good one nobody gets in: each request with a token gets 503. */

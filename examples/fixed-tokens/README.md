@@ -23,7 +23,7 @@ bun packages/cli/src/main.ts agent add cv-outsider ../trial --cards none --expir
 
 ## Deploy
 
-1. Put your address in `ORIGIN` and the board ID in `BOARD_ID`, in `examples/fixed-tokens/wrangler.jsonc`. The Cloudflare dashboard shows your subdomain under Workers & Pages. Do not commit this change.
+1. Put your address in `ORIGIN`, in lower case and with no slash at the end, and the board ID in `BOARD_ID`, in `examples/fixed-tokens/wrangler.jsonc`. The Cloudflare dashboard shows your subdomain under Workers & Pages. Do not commit this change.
 2. Deploy, then give the Worker the list of hashes:
 
    ```bash
