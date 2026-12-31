@@ -120,5 +120,5 @@ test("the lists in the guide load, and each of their agents has a person", () =>
 
 test("the guide starts the local trial as the package does", () => {
   const { scripts } = JSON.parse(read("../package.json")) as { scripts: { dev: string } };
-  expect(/^cd examples\/sign-in\nnpx (wrangler dev.*)$/m.exec(read("../../../docs/sign-in.mdx"))?.[1]).toBe(scripts.dev);
+  expect(/^cd examples\/sign-in\nbunx (wrangler dev.*)$/m.exec(read("../../../docs/sign-in.mdx"))?.[1]).toBe(scripts.dev);
 });

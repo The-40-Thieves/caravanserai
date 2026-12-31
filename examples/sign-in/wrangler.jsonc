@@ -22,7 +22,7 @@
     "PEOPLE": [],
     // Who may do what. Anything no row allows is refused, so a new person can do nothing until you add a row.
     "EDGES": [],
-    // From your GitHub OAuth app. The secret is not here: npx wrangler secret put GITHUB_CLIENT_SECRET
+    // From your GitHub OAuth app. The secret is not here: bunx wrangler secret put GITHUB_CLIENT_SECRET
     "GITHUB_CLIENT_ID": "<your GitHub client ID>"
   }
 }

@@ -1,0 +1,19 @@
+{
+  "name": "@caravanserai/example-fixed-tokens",
+  "version": "0.1.0",
+  "description": "A throwaway board Worker whose agents have fixed tokens, for a conformance run against a hosted board",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "deploy": "wrangler deploy"
+  },
+  "dependencies": {
+    "@caravanserai/standalone": "workspace:*",
+    "@caravanserai/worker": "workspace:*"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20261210.1",
+    "wrangler": "4.173.1"
+  }
+}
