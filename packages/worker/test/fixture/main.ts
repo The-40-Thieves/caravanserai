@@ -72,7 +72,8 @@
 // Home B signs its boards' A2A Agent Cards with CARD_KEY, a test-only key
 // that is no board's key (spec section 8.3); home A serves them unsigned.
 // Home B also gives each board a server name of its own, and home S has a
-// `name` function that throws; home A sets no name.
+// `name` function that throws; home A sets no name. Home S has a list of the
+// browser Origins it takes, and the others have the default.
 //
 // An operator call the board object refuses answers 409
 // `{ refused: <refusal>, during }`; any other failure is thrown.
@@ -376,11 +377,12 @@ export const LiveBoard = configBoard(3_000);
 export const SleepyBoard = configBoard(25_000);
 type ConfigBoard = InstanceType<typeof LiveBoard>;
 
-const worker = (boards: (env: Env) => Namespace, origin: string | undefined, signCards = false, name?: ServerNameOption<Env>) =>
+const worker = (boards: (env: Env) => Namespace, origin: string | undefined, signCards = false, name?: ServerNameOption<Env>, allowedOriginHostnames?: string[]) =>
   boardWorker<Env, { broken?: boolean }>({
     boards,
     origin: () => origin,
     ...(name !== undefined && { name }),
+    ...(allowedOriginHostnames && { allowedOriginHostnames }),
     ...(signCards && {
       cardSigner: () => ({ kid: "test-card-key", sign: (message: Uint8Array) => new Uint8Array(sign(null, message, cardKey)) }),
     }),
@@ -465,9 +467,15 @@ const apps = {
   a: worker(HOMES.a.boards, HOMES.a.origin),
   b: worker(HOMES.b.boards, HOMES.b.origin, true, (_env, board) => `b-${board.slice(-8).toLowerCase()}`),
   c: worker(HOMES.c.boards, undefined),
-  s: worker(HOMES.s.boards, HOMES.s.origin, false, () => {
-    throw new Error("no names today");
-  }),
+  s: worker(
+    HOMES.s.boards,
+    HOMES.s.origin,
+    false,
+    () => {
+      throw new Error("no names today");
+    },
+    ["app.example", "moz-extension://*"],
+  ),
   l: configWorker(HOMES.l.boards, HOMES.l.origin),
   h: configWorker(HOMES.h.boards, HOMES.h.origin),
 };

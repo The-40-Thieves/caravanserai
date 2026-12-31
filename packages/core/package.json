@@ -17,6 +17,7 @@
     "./home": "./src/home.ts",
     "./host": "./src/host.ts",
     "./hub": "./src/hub.ts",
+    "./origin": "./src/origin.ts",
     "./tools": "./src/tools.ts",
     "./mcp": "./src/mcp.ts",
     "./metrics": "./src/metrics.ts",

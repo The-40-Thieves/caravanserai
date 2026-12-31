@@ -65,11 +65,11 @@ export async function startWrangler(
 }
 
 /** A partyline client socket that collects frames. */
-export function partyline(url: string, onFrame?: (f: Frame) => void) {
+export function partyline(url: string, onFrame?: (f: Frame) => void, headers: Record<string, string> = {}) {
   const frames: Frame[] = [];
   const raw: string[] = [];
   let closed: { code: number; reason: string } | undefined;
-  const ws = new WebSocket(url);
+  const ws = new WebSocket(url, { headers } as unknown as string[]);
   ws.onmessage = (e) => {
     const text = String(e.data);
     raw.push(text);

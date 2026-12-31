@@ -17,6 +17,7 @@
 // carry neither.
 
 import { canonicalize, type Value } from "@caravanserai/jcs";
+import { LOCAL_ORIGINS, originError, refusedOrigin } from "./origin";
 import { badUrl, MAX_BODY_BYTES, readBody, type TokenResult, tooLarge, type Verified, verified } from "./request";
 
 export type { TokenResult, TokenStanding, Verified } from "./request";
@@ -622,6 +623,13 @@ export interface A2aOptions {
   cardSigner?: (board: string) => CardSigner | undefined;
   /** Agent Card name, description and provider for a board. */
   card?: (board: string) => AgentCardOptions;
+  /**
+   * Hostnames of the browser Origins this endpoint accepts, as the option of
+   * the same name in McpOptions: a list replaces the default (localhost,
+   * 127.0.0.1 and [::1]), and a request without an Origin always passes. The
+   * Agent Card is public: every Origin may read it.
+   */
+  allowedOriginHostnames?: readonly string[];
   /** Called when the token check throws or the host fails. Default: console.error. */
   onError?: (error: unknown, during: "token check" | "call" | "card") => void;
 }
@@ -641,17 +649,19 @@ function unauthenticated(message: string): Response {
  * undefined for any other path, so it composes: `(await a2a(req)) ?? mcp(req)`.
  * A request whose URL does not parse gets 400.
  *
- * Order, as the MCP endpoint: a moved board is answered with 409 `moved`
- * first; a board this host does not have gets 404 `wrong_board`; then the
- * Agent Card is served without a token, and the JSON-RPC endpoint checks it
- * (401, or 503 when the check fails without deciding). Throws, before it
- * serves anything, on a `cardSigner` without a `locator`.
+ * Order, as the MCP endpoint: the JSON-RPC endpoint refuses an Origin that is
+ * not allowed with 403; a moved board is answered with 409 `moved`; a board
+ * this host does not have gets 404 `wrong_board`; then the Agent Card is
+ * served without a token, and the JSON-RPC endpoint checks it (401, or 503
+ * when the check fails without deciding). Throws, before it serves anything,
+ * on a `cardSigner` without a `locator`.
  */
 export function a2aHandler(options: A2aOptions): (req: Request) => Promise<Response | undefined> {
   const { host } = options;
   if (options.cardSigner && !options.locator) {
     throw new Error("cardSigner needs the locator option: a signed Agent Card must not name an address taken from the request");
   }
+  const origins = [...(options.allowedOriginHostnames ?? LOCAL_ORIGINS)];
   const report = (e: unknown, during: "token check" | "call" | "card") => {
     try {
       (options.onError ?? ((err, what) => console.error(`A2A ${what} failed`, err)))(e, during);
@@ -665,6 +675,8 @@ export function a2aHandler(options: A2aOptions): (req: Request) => Promise<Respo
     const m = PATH.exec(url.pathname);
     if (!m) return undefined;
     const board = m[1]!;
+    const refused = m[2] === A2A_PATH ? refusedOrigin(req, origins) : undefined;
+    if (refused !== undefined) return originError(refused);
     const moved = host.moved(board);
     if (moved !== undefined) return movedResponse(board, moved);
     if (!host.has(board)) return notHosted(board);

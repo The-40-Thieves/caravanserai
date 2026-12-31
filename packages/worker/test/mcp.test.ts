@@ -1,6 +1,6 @@
 // The MCP server's view of a failing host: an internal error with a fixed
-// message, whatever text the host's failure carried. And the Bun host's Origin
-// check, which has to answer as the one of the SDK that this host runs.
+// message, whatever text the host's failure carried. And the Origin check of
+// both hosts, which has to answer as the one of the MCP SDK.
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { describe, expect, test } from "bun:test";
@@ -35,7 +35,7 @@ describe("toolServer", () => {
   });
 });
 
-describe("the Origin check of the Bun host", () => {
+describe("the Origin check of an MCP endpoint", () => {
   const ORIGINS = [
     undefined, "", "null", "file://", "no url", "localhost", "http://localhost", "http://localhost:3000", "https://localhost.", "HTTPS://LOCALHOST",
     "https://127.0.0.1:1", "http://127.1", "http://[::1]:9", "https://app.example", "https://app.example:8443", "https://sub.app.example",
