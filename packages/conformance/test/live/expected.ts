@@ -59,8 +59,8 @@ const wrong = ({ items }: Report): string[] =>
 /**
  * The report of `run`, which is made again when the machine was too slow for
  * one of its real leases. A server that is wrong on purpose fails the same
- * checks again. A failure that does not come again must not be lost, so the
- * report that has it is given then.
+ * checks again. A failure that does not come again must not be lost, so its
+ * check stands in the last report in place of the one that went well.
  */
 export async function inTime(run: () => Promise<Report>): Promise<Report> {
   const late: Report[] = [];
@@ -71,7 +71,8 @@ export async function inTime(run: () => Promise<Report>): Promise<Report> {
       continue;
     }
     const now = wrong(report);
-    return late.find((earlier) => wrong(earlier).some((id) => !now.includes(id))) ?? report;
+    const lost = new Map(late.flatMap((earlier) => earlier.items.flatMap(({ checks }) => checks.filter(({ id }) => wrong(earlier).includes(id) && !now.includes(id)).map((check) => [check.id, check] as const))));
+    return { ...report, items: report.items.map((item) => ({ ...item, checks: item.checks.map((check) => lost.get(check.id) ?? check) })) };
   }
 }
 

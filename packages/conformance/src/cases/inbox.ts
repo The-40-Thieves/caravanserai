@@ -42,7 +42,8 @@ async function readAtOnce(a: Agent, b: BoardHandle, args: Args): Promise<Out> {
     const [without, took] = [asked - start, performance.now() - asked];
     // Also when it came late: another try must not hide a wrong page.
     expect(page).toEqual(want);
-    if (took < without + HELD) return page;
+    // A plain call that is slow itself must not excuse one that took the whole wait.
+    if (took < Math.min(without + HELD, LONG)) return page;
     if (tries === TRIES) throw new Error(`inbox with ${JSON.stringify(args)} was held ${TRIES} times in a row: it took ${Math.round(took)} ms, and ${Math.round(without)} ms without a wait`);
   }
 }

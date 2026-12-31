@@ -1547,8 +1547,9 @@ describe("the end of the bridge", () => {
       // The command drops its calls at the signal, and not only because it ends. A test that stood still sees both at once, or sends its call to a command that has ended: again, then.
       // Also when the command seems to have lived long: a test that stood still after its call may not have seen the call arrive.
       let lived = 0;
-      for (let tries = 0; (lived <= 300 || lived >= 2_000) && tries < 3; tries++) lived = await signalled();
+      for (let tries = 0; (lived <= 300 || lived >= 2_000) && tries < 5; tries++) lived = await signalled();
       expect(lived).toBeGreaterThan(300);
+      expect(lived).toBeLessThan(2_000);
     });
   }
 
