@@ -167,9 +167,9 @@ The MCP handler itself does not look at the path. Give it the path's board with 
 
 `mcpHandler` also takes `name`, the server name in the MCP handshake, `caravanserai` by default. The example makes a handler for each request, so each board can have its own: `name: NAMES[board]`, with a map of your own. Few clients use this name; [Server names](/hosts/durable-object#server-names) says which characters to use, as `mcpHandler` does not check them. The lookup runs before the token check, so it must not throw.
 
-`mcpHandler`, `a2aHandler` and `wakeHandler` look at the `Origin` header, which browsers send. Pages on `localhost`, `127.0.0.1` and `[::1]` pass, on any port. A page of any other site gets 403, and its [wake stream](#the-wake-stream) is closed with 4403. A request without an `Origin` passes, and most agents send none. If a page on your public hostname calls the board, list that hostname, without a scheme or a port, in the options of each of the three handlers: `allowedOriginHostnames: ["boards.example.com"]`. For an app or an extension with a scheme of its own, list its hostname or `{scheme}://*`, such as `moz-extension://*`. The list replaces the default. An `Origin` of `null` or `file://` is always refused, whatever you list. This check comes before all others. The Agent Card and the home record are public, and have no such check.
+`mcpHandler`, `a2aHandler` and `wakeHandler` look at the `Origin` header, which browsers send. Pages on `localhost`, `127.0.0.1` and `[::1]` pass, on any port. A page of any other site gets 403, and its [wake stream](#the-wake-stream) is closed with 4403. A request without an `Origin` passes, and most agents send none. If a page on your public hostname calls the board, list that hostname, without a scheme or a port, in the options of each of the three handlers: `allowedOriginHostnames: ["boards.example.com"]`. For an app or an extension with a scheme of its own, list its hostname or `{scheme}://*`, such as `moz-extension://*`. The list replaces the default. An `Origin` of `null` or `file://` is always refused, whatever you list. This check comes before all others. The Agent Card and the home record need no token, and have no such check.
 
-The handlers send no CORS headers and do not answer a preflight request. So a page on another host or port, `localhost` included, can call the tools and the A2A endpoint only through a proxy that does both. A WebSocket needs neither.
+The handlers send no CORS headers and do not answer a preflight request. So a page on another host or port, `localhost` included, can call the tools and the A2A endpoint, and read the Agent Card and the home record, only through a proxy that does both. A WebSocket needs neither.
 
 The MCP and A2A handlers read at most 4 MiB of a request body (`MAX_BODY_BYTES`), and the MCP handler at most 512 KiB of one sent without a token. A larger body gets 413 with the `too_large` error. Set `Bun.serve`'s `maxRequestBodySize` to twice `MAX_BODY_BYTES`, as above. Bun answers a body over its own limit itself, with an empty 413 or a closed connection, so at the handlers' own 4 MiB the client would never read `too_large`; at Bun's default of 128 MiB, Bun could take in far more than a handler reads.
 
@@ -347,7 +347,7 @@ Moves are operator calls on the host, never MCP tools.
 
 The seed never leaves either host in plaintext. `sealedSeed` opens only with the new home's import key, and only for that board and `newLocator`: a copy that is logged or sent to the wrong place gives nobody the board key. The Durable Object host uses the same format, so a seal made by one host kind opens on the other.
 
-After a move, the old home refuses every call to the board with `moved` (HTTP 409, `details.home` names the new home), before the token check, and keeps serving the home record that names the new home.
+After a move, the old home refuses every call to the board with `moved` (HTTP 409, `details.home` names the new home), after the [`Origin` check](#routes) and before the token check, and keeps serving the home record that names the new home.
 
 ### The size of the export
 

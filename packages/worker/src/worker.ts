@@ -117,9 +117,9 @@ export interface BoardWorkerOptions<Env, Props> {
    * Hostnames of the browser Origins the MCP endpoint, the A2A endpoint and
    * the wake stream accept, on any port. `{scheme}://*` stands for every
    * origin of a scheme other than http and https. Requests without an Origin
-   * are always accepted, and the Agent Card is for any. A list replaces the
-   * default: localhost-class Origins, and at a `*.workers.dev` address the
-   * Worker's own hostname.
+   * are always accepted, and the Agent Card has no such check. A list
+   * replaces the default: localhost-class Origins, and at a `*.workers.dev`
+   * address the Worker's own hostname.
    */
   allowedOriginHostnames?: string[];
   /** Scopes a client asks for first (published, not enforced). */

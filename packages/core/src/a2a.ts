@@ -627,7 +627,7 @@ export interface A2aOptions {
    * Hostnames of the browser Origins this endpoint accepts, as the option of
    * the same name in McpOptions: a list replaces the default (localhost,
    * 127.0.0.1 and [::1]), and a request without an Origin always passes. The
-   * Agent Card is public: every Origin may read it.
+   * Agent Card has no such check.
    */
   allowedOriginHostnames?: readonly string[];
   /** Called when the token check throws or the host fails. Default: console.error. */
