@@ -2,7 +2,7 @@
 // shows, its own wrangler.jsonc under `wrangler dev` with test values in
 // `vars`, and a whole conformance run. Needs the release wasm build and Node.
 
-import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -82,6 +82,13 @@ describe.skipIf(!built)("the fixed-tokens example in workerd", () => {
   const everyone = async () => Object.fromEntries(await Promise.all(ROLES.map(async (role) => [role, await whoami(tokens[role])] as const)));
   const homeOf = (id: string) => fetch(`${origin}/boards/${id}/home`);
   const homeIs = (id: string, status: number) => async () => (await homeOf(id)).status === status;
+  /** The OAuth metadata of the board's MCP endpoint. To ask for it makes no board. */
+  const metadataOf = (id: string) => fetch(`${origin}/.well-known/oauth-protected-resource/boards/${id}/mcp`);
+  const cardOf = (id: string) => fetch(`${origin}/boards/${id}/.well-known/agent-card.json`);
+  /** What each address of the board `id` answers, with a good token where one is read. */
+  const answers = async (id: string) => [(await homeOf(id)).status, (await cardOf(id)).status, (await metadataOf(id)).status, (await call(origin, id, { authorization: `Bearer ${tokens.lead}` }))[0]];
+  /** For a test that needs the board, so that it also works when it runs alone. */
+  const made = async () => expect((await homeOf(board)).status).toBe(200);
   /** The list with a change to the entry of one agent. */
   const listWith = (agent: string, change: object) => JSON.stringify((JSON.parse(list) as { agent: string }[]).map((entry) => (entry.agent === agent ? { ...entry, ...change } : entry)));
 
@@ -123,18 +130,20 @@ describe.skipIf(!built)("the fixed-tokens example in workerd", () => {
   }, 60_000);
 
   test("the first request for the home record makes the board", async () => {
-    const before = await fetch(`${origin}/boards/${board}/.well-known/agent-card.json`);
-    expect(before.status).toBe(404);
+    expect((await cardOf(board)).status).toBe(404);
     const answer = await homeOf(board);
     expect(answer.status).toBe(200);
     expect(await answer.json()).toMatchObject({ board, home: `${ORIGIN}/boards/${board}` });
   });
 
-  test("it makes no other board", async () => {
-    expect((await homeOf(OTHER)).status).toBe(404);
+  test("it makes and serves no other board", async () => {
+    await made();
+    expect(await answers(OTHER)).toEqual([404, 404, 404, 404]);
+    expect(await answers(board)).toEqual([200, 200, 200, 200]);
   });
 
   test("each token is its own agent, and a made-up one is nobody", async () => {
+    await made();
     expect(await everyone()).toEqual(Object.fromEntries(ROLES.map((role) => [role, [200, AGENTS[role]]])));
     expect(await whoami("made-up")).toEqual([401]);
   });
@@ -152,7 +161,8 @@ describe.skipIf(!built)("the fixed-tokens example in workerd", () => {
     const args = here(options!).replace('"<ticket>"', ticket).split(" ");
     const logged = wrangler.log().length;
     const { code, out, err } = await child([join(ROOT, main!), ...args], clone);
-    expect([code, err]).toEqual([0, expect.any(String)]);
+    // It says what it writes and which item it is at, and names no trouble.
+    expect({ code, trouble: err.split("\n").filter((line) => !/^(This writes about .*|Item \d+: .*|)$/.test(line)) }).toEqual({ code: 0, trouble: [] });
     const report = JSON.parse(out) as Report;
     expect(report.run.ended).toBeNull();
     // Item 16 has only its gap open: the wake events came.
@@ -165,6 +175,7 @@ describe.skipIf(!built)("the fixed-tokens example in workerd", () => {
   });
 
   describe("with other settings", () => {
+    beforeEach(made);
     // From the good settings each time, so that no test takes the answer to the one before for its own.
     afterEach(() => redeploy({}, async () => (await homeIs(board, 200)()) && (await whoami(tokens.lead))[0] === 200), 60_000);
 
@@ -184,14 +195,16 @@ describe.skipIf(!built)("the fixed-tokens example in workerd", () => {
     });
 
     test("with a wrong ORIGIN nothing is made or signed", async () => {
-      // The board that is there already shows which settings are in force.
       await redeploy({ ORIGIN: "https://other.example", BOARD_ID: OTHER }, homeIs(board, 404));
       expect((await homeOf(OTHER)).status).toBe(404);
-      await redeploy({ BOARD_ID: OTHER }, homeIs(board, 200));
+      // The metadata shows which settings are in force, and makes no board.
+      await redeploy({ BOARD_ID: OTHER }, async () => (await metadataOf(OTHER)).status === 200);
       // The request at the wrong address left no board behind.
-      expect((await fetch(`${origin}/boards/${OTHER}/.well-known/agent-card.json`)).status).toBe(404);
+      expect((await cardOf(OTHER)).status).toBe(404);
       // The first address is permanent, so this is the first.
       expect(await (await homeOf(OTHER)).json()).toMatchObject({ home: `${ORIGIN}/boards/${OTHER}` });
+      // The board of the settings before is still stored, and no longer served.
+      expect(await answers(board)).toEqual([404, 404, 404, 404]);
     });
   });
 });

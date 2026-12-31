@@ -52,7 +52,9 @@ export default {
     const { origin, pathname } = new URL(request.url);
     // The first home record names ORIGIN for good. With a wrong ORIGIN this answers 404, and signs nothing.
     if (origin !== ORIGIN) return new Response("Not Found", { status: 404 });
-    // Anybody may open it, but the board is the one in the settings, and what it says is public.
+    // One board only, the one in the settings: also one that earlier settings made is not served.
+    if (pathname.split("/boards/", 2)[1]?.split("/", 1)[0] !== BOARD_ID) return new Response("Not Found", { status: 404 });
+    // Anybody may open it: what it says is public.
     if (pathname === `/boards/${BOARD_ID}/home`) await ensureBoard(env);
     return boards.fetch!(request, env, ctx);
   },
