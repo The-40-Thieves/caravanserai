@@ -4,7 +4,7 @@
 // packages/worker compare with it too.
 
 import type { ReasonKind, Status } from "../../src/live/outcome";
-import type { Report } from "../../src/live/report";
+import { itemStatus, type PartStatus, type Report } from "../../src/live/report";
 
 type Outcome = Readonly<Record<number, { status: Status; open?: Record<string, ReasonKind | "not_applicable"> }>>;
 
@@ -72,7 +72,15 @@ export async function inTime(run: () => Promise<Report>): Promise<Report> {
     }
     const now = wrong(report);
     const lost = new Map(late.flatMap((earlier) => earlier.items.flatMap(({ checks }) => checks.filter(({ id }) => wrong(earlier).includes(id) && !now.includes(id)).map((check) => [check.id, check] as const))));
-    return { ...report, items: report.items.map((item) => ({ ...item, checks: item.checks.map((check) => lost.get(check.id) ?? check) })) };
+    // The totals follow the checks: the exit code and some tests go by them.
+    const items = report.items.map((item) => {
+      const checks = item.checks.map((check) => lost.get(check.id) ?? check);
+      const count = (status: PartStatus) => checks.filter((check) => check.status === status).length;
+      const parts = { passed: count("passed"), failed: count("failed"), not_checked: count("not_checked"), not_applicable: count("not_applicable") };
+      return { ...item, status: itemStatus(checks.map(({ status }) => status)), parts, checks };
+    });
+    const total = (status: Status) => items.filter((item) => item.status === status).length;
+    return { ...report, items, counts: { passed: total("passed"), failed: total("failed"), not_checked: total("not_checked") } };
   }
 }
 
