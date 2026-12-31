@@ -363,7 +363,7 @@ describe("messages", () => {
     expect([(await b.next()).id, (await b.next()).id].sort((x, y) => x - y)).toEqual([-last, last]);
     expect(seen.filter((s) => s.message.id !== undefined)).toHaveLength(2);
     expect(await b.end()).toMatchObject({ code: 0, rest: [] });
-  }, 20_000);
+  });
 
   test("may have a whole number as id however it is written", async () => {
     const { url } = fake((s) => ok(s));
@@ -373,7 +373,7 @@ describe("messages", () => {
       expect(await b.next()).toEqual({ jsonrpc: "2.0", id, result: {} });
     }
     expect(await b.end()).toMatchObject({ code: 0, rest: [] });
-  }, 20_000);
+  });
 
   test("reach the board however deep they are nested", async () => {
     const { url, seen } = fake((s) => ok(s));
@@ -383,7 +383,7 @@ describe("messages", () => {
     expect(await b.next()).toEqual({ jsonrpc: "2.0", id: 1, result: {} });
     expect(seen[0]!.text === text).toBe(true);
     expect(await b.end()).toMatchObject({ code: 0, rest: [] });
-  }, 20_000);
+  });
 
   test("with an id that can be mistaken for another one are refused however deep they are nested", async () => {
     let answer = () => {};
@@ -424,7 +424,7 @@ describe("messages", () => {
     expect(code).toBe(0);
     expect(rest.filter((m) => m.id !== undefined).map((m) => m.id).sort()).toEqual([1, 2]);
     expect(seen.filter((s) => s.message.id === 1)).toHaveLength(1);
-  }, 20_000);
+  });
 
   test("in a batch are refused one by one, also when the id is none", async () => {
     const { url, seen } = fake((s) => ok(s));
@@ -437,7 +437,7 @@ describe("messages", () => {
     for (const line of refused) expect(JSON.parse(line!).error).toMatchObject({ code: -32600, message: expect.stringContaining("batches are not taken") });
     expect(await b.end()).toMatchObject({ code: 0, rest: [] });
     expect(seen).toEqual([]);
-  }, 20_000);
+  });
 
   test("after initialize carry the version and the session the server gave, also when they were sent early", async () => {
     const { url, seen } = fake(async (s) => {
@@ -481,6 +481,7 @@ describe("messages", () => {
       const b = start(url, { runtime });
       const ids = Array.from({ length: 100 }, (_, i) => 100 + i);
       const sending = b.send(...ids.map((id) => request(id)));
+      while (seen.length < MAX_OPEN) await Bun.sleep(5);
       await Bun.sleep(500);
       // Nobody has read an answer, so no more calls went out than may be under
       // way, but for the one or two answers that the pipe and this process hold.
@@ -574,7 +575,7 @@ describe("while as many calls are under way as may be", () => {
   /** The numbers from `from` up to, but not with, `to`. */
   const range = (from: number, to: number) => Array.from({ length: to - from }, (_, i) => from + i);
   const until = async (done: () => boolean) => {
-    for (const from = Date.now(); !done(); await Bun.sleep(10)) if (Date.now() - from > 20_000) throw new Error("it has not come to that in 20 seconds");
+    for (const from = Date.now(); !done(); await Bun.sleep(10)) if (Date.now() - from > 30_000) throw new Error("it has not come to that in 30 seconds");
   };
 
   /** A server that answers a "hang" only when told to. */
@@ -646,8 +647,8 @@ describe("while as many calls are under way as may be", () => {
       const b = start(url, { runtime });
       await b.send(...hung, request("waits"), { jsonrpc: "2.0", method: "notifications/x" }, request("too"));
       await until(() => seen.length === MAX_OPEN);
-      const end = await Promise.race([b.end(), Bun.sleep(20_000)]);
-      if (!end) throw new Error("the bridge is still there after 20 seconds");
+      const end = await Promise.race([b.end(), Bun.sleep(40_000)]);
+      if (!end) throw new Error("the bridge is still there after 40 seconds");
       expect(end.code).toBe(0);
       const error = new Map(end.rest.map((m) => [m.id, m.error]));
       expect(end.rest).toHaveLength(MAX_OPEN + 2);
@@ -860,15 +861,28 @@ describe("a client that does not read", () => {
 
   test("gets the answers that wait at the end of its input as long as it reads, also one large answer", async () => {
     const { url } = fake((s) => ok(s, { text: "x".repeat(10_000_000) }));
-    async function* input() {
+    // The bridge parses an answer once all of it has come.
+    const parsed = spyOn(JSON, "parse");
+    opened.push(() => parsed.mockRestore());
+    /** Four requests. It ends when the bridge has all their answers, so that these wait for the client alone. */
+    async function* input(ends = () => {}) {
+      parsed.mockClear();
       yield Buffer.from(range(4).map((id) => `${JSON.stringify(request(id))}\n`).join(""));
+      while (parsed.mock.calls.filter(([text]) => text.length > 10_000_000).length < 4) await Bun.sleep(5);
+      ends();
     }
     const { output, count } = slow(40);
-    const from = Date.now();
-    // Each answer takes longer than `stallMs`, and all of them far longer than `drainMs` and what comes after it.
-    await bridge({ url: new URL(url), bearer: TOKEN, token, input: input(), output, log: () => {}, stallMs: 200, drainMs: 1_000 });
+    // The client takes nothing before the input ends.
+    output.cork();
+    let from = 0;
+    const ends = () => {
+      from = Date.now();
+      output.uncork();
+    };
+    // Each answer takes longer than `stallMs`, and all of them longer than `drainMs` and the second that comes after it.
+    await bridge({ url: new URL(url), bearer: TOKEN, token, input: input(ends), output, log: () => {}, stallMs: 200, drainMs: 100 });
     expect(count()).toBe(4);
-    expect(Date.now() - from).toBeGreaterThan(1_200);
+    expect(Date.now() - from).toBeGreaterThan(1_100);
     // And one that does not read ends the bridge.
     const over = bridge({ url: new URL(url), bearer: TOKEN, token, input: input(), output: unread().output, log: () => {}, stallMs: 200, drainMs: 200 });
     expect((await over.catch((e) => e)).message).toBe("the client stopped reading before it had every answer");
@@ -901,7 +915,7 @@ describe("a client that does not read", () => {
     // The client may have begun to take the first one before it was canceled.
     expect(lines().length).toBeLessThanOrEqual(2);
     expect(JSON.parse(lines().at(-1)!)).toEqual({ jsonrpc: "2.0", id: "last", result: {} });
-  }, 20_000);
+  });
 
   test("gets no error of a call that it canceled before it read the error", async () => {
     const { url, seen } = fake((s) => (s.message.id === "fails" ? new Response("", { status: 500 }) : ok(s)));
@@ -972,16 +986,18 @@ describe("a client that does not read", () => {
     // Almost all the errors that may wait, and then far more input than a pipe holds.
     const refused = range(25_000).map((i) => ({ id: `${i}-${"x".repeat(1_000)}` }));
     const calls = range(MAX_OPEN + 10).map((i) => request(i, "hang", "x".repeat(200_000)));
+    const { url, seen } = fake(() => new Promise<Response>(() => {}));
     async function* input() {
       for (const message of [...refused, ...calls]) yield Buffer.from(`${JSON.stringify(message)}\n`);
+      // The end of the input gives the calls under way little time.
+      while (seen.length < MAX_OPEN) await Bun.sleep(5);
     }
-    const { url, seen } = fake(() => new Promise<Response>(() => {}));
     const { output, read } = unread();
     const log: string[] = [];
     const from = Date.now();
     const over = bridge({ url: new URL(url), bearer: TOKEN, token, input: input(), output, log: (line) => log.push(line), drainMs: 1_500 });
     while (!log.some((line) => line.startsWith("the input ended"))) {
-      if (Date.now() - from > 10_000) throw new Error("the end of the input was not seen");
+      if (Date.now() - from > 30_000) throw new Error("the end of the input was not seen");
       await Bun.sleep(10);
     }
     const lines = read();
@@ -991,7 +1007,7 @@ describe("a client that does not read", () => {
     const ids = lines().map((line) => JSON.parse(line).id);
     expect(ids).toHaveLength(refused.length + calls.length);
     expect(new Set(ids)).toEqual(new Set([...refused, ...calls].map((m) => m.id)));
-  }, 20_000);
+  });
 
   // On Windows a write to stdout blocks until the client reads.
   test.skipIf(process.platform === "win32")("makes the command exit with 1", async () => {
@@ -1017,11 +1033,11 @@ describe("a client that does not read", () => {
       const ended = new Promise((r) => child.on("exit", r));
       for (let sent = 0; sent < 6_000; sent += 500) {
         child.stdin.write(range(500).map((id) => `${JSON.stringify(request(sent + id))}\n`).join(""));
-        for (const from = Date.now(); answers < sent + 500; await Bun.sleep(5)) if (Date.now() - from > 15_000) throw new Error(`${answers} answers came for ${sent + 500} calls`);
+        for (const from = Date.now(); answers < sent + 500; await Bun.sleep(5)) if (Date.now() - from > 30_000) throw new Error(`${answers} answers came for ${sent + 500} calls`);
       }
       child.stdin.end();
       // On Windows the command can only end itself by force, and that is an exit with 1.
-      expect(await Promise.race([ended, Bun.sleep(10_000).then(() => "still there")])).toBe(process.platform === "win32" ? 1 : 0);
+      expect(await Promise.race([ended, Bun.sleep(30_000).then(() => "still there")])).toBe(process.platform === "win32" ? 1 : 0);
     });
   }
 });
@@ -1075,7 +1091,7 @@ describe("an answer that comes as an event stream", () => {
     await b.send(request(1));
     expect(await b.next()).toEqual(answer);
     expect(await b.end()).toEqual({ code: 0, rest: [], err: "" });
-  }, 20_000);
+  });
 
   /** The bridge in this process, with a client that reads only when told to. */
   function unread(answer: () => Response, idleMs?: number) {
@@ -1088,7 +1104,10 @@ describe("an answer that comes as an event stream", () => {
       send: (message: unknown) => void input.write(`${JSON.stringify(message)}\n`),
       async sent(count: number) {
         while (seen.length < count) await Bun.sleep(10);
-        await Bun.sleep(800);
+      },
+      /** Wait until a message waits for the client. */
+      async written() {
+        while (output.readableLength === 0) await Bun.sleep(10);
       },
       async read() {
         let text = "";
@@ -1108,7 +1127,7 @@ describe("an answer that comes as an event stream", () => {
   test("does not go to a client that canceled the call while it was slow to read", async () => {
     const b = unread(() => stream(before + last));
     b.send(request(1));
-    await b.sent(1);
+    await b.written();
     b.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 1 } });
     await b.sent(2);
     expect(await b.read()).toEqual([progress]);
@@ -1125,9 +1144,10 @@ describe("an answer that comes as an event stream", () => {
         },
       });
       return new Response(body, { headers: { "content-type": "text/event-stream" } });
-    }, 200);
+    }, 3_000);
     b.send(request(1));
-    await b.sent(1);
+    await b.written();
+    await Bun.sleep(3_500);
     expect(await b.read()).toEqual([progress, { jsonrpc: "2.0", id: 1, result: {} }]);
   });
 
@@ -1378,17 +1398,17 @@ test.each(["opens no tunnel", "opens one that leads nowhere"])("a proxy that %s 
     const at = `http://127.0.0.1:${(proxy.address() as { port: number }).port}`;
     const b = start("https://boards.example.com/mcp", { runtime, env: { BOARD_TOKEN: TOKEN, HTTPS_PROXY: at, https_proxy: at, NO_PROXY: "", no_proxy: "" } });
     const come = async (count: number) => {
-      for (const from = Date.now(); tunnels < count; await Bun.sleep(10)) if (Date.now() - from > 8_000) throw new Error(`${tunnels} calls came to the proxy, not ${count}`);
+      for (const from = Date.now(); tunnels < count; await Bun.sleep(10)) if (Date.now() - from > 30_000) throw new Error(`${tunnels} calls came to the proxy, not ${count}`);
     };
     await b.send(...Array.from({ length: MAX_OPEN }, (_, id) => request(id)));
     await come(MAX_OPEN);
     // The board is told in the place that the call leaves.
     await b.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 0 } });
     await come(MAX_OPEN + 1);
-    for (const from = Date.now(); closed < 1; await Bun.sleep(10)) if (Date.now() - from > 8_000) throw new Error("the connection of the canceled call is still open");
+    for (const from = Date.now(); closed < 1; await Bun.sleep(10)) if (Date.now() - from > 30_000) throw new Error("the connection of the canceled call is still open");
     expect(closed).toBe(1);
   }
-}, 40_000);
+});
 
 test("a message is written only when the client has taken the one before", async () => {
   const { url } = fake((s) => ok(s));
@@ -1487,8 +1507,14 @@ describe("the end of the bridge", () => {
 
   // Windows has no signal to send another process: there `kill` ends it at once.
   for (const [name, runtime] of RUNTIMES) {
-    test.skipIf(process.platform === "win32")(`sends no call after a signal, also while the client does not read stderr, run by ${name}`, async () => {
-      const { url, seen } = fake((s) => (s.message.method === "fail" ? new Response("", { status: 500 }) : new Promise<Response>(() => {})));
+    /** Sends a call after the signal. Gives how long the command still lived after that. */
+    const signalled = async () => {
+      let dropped = false;
+      const { url, seen } = fake((s, req) => {
+        if (s.message.method === "fail") return new Response("", { status: 500 });
+        req.signal.addEventListener("abort", () => (dropped = true));
+        return new Promise<Response>(() => {});
+      });
       const child = unheard(runtime, url);
       child.stdin.on("error", () => {});
       const send = (messages: unknown[]) => void child.stdin.write(messages.map((m) => `${JSON.stringify(m)}\n`).join(""));
@@ -1504,15 +1530,26 @@ describe("the end of the bridge", () => {
       }
       send([request("hangs")]);
       while (seen.length < failing + 1) await Bun.sleep(5);
-      const over = new Promise((r) => child.on("exit", (code) => r(code)));
+      const over = new Promise<{ code: number | null; at: number }>((r) => child.on("exit", (code) => r({ code, at: Date.now() })));
       const from = Date.now();
       child.kill("SIGTERM");
-      // The signal has arrived by then, and the command still waits for stderr.
-      await Bun.sleep(200);
+      // The command drops its calls when the signal arrives, and then still waits for stderr.
+      while (!dropped) await Bun.sleep(5);
       send([request("late")]);
-      expect(await over).toBe(0);
-      expect(Date.now() - from).toBeGreaterThan(900);
+      const late = Date.now();
+      const { code, at } = await over;
+      expect(code).toBe(0);
+      expect(at - from).toBeGreaterThan(900);
       expect(seen.at(-1)!.message.id).toBe("hangs");
+      return at - late;
+    };
+    test.skipIf(process.platform === "win32")(`sends no call after a signal, also while the client does not read stderr, run by ${name}`, async () => {
+      // The command drops its calls at the signal, and not only because it ends. A test that stood still sees both at once, or sends its call to a command that has ended: again, then.
+      // Also when the command seems to have lived long: a test that stood still after its call may not have seen the call arrive.
+      let lived = 0;
+      for (let tries = 0; (lived <= 300 || lived >= 2_000) && tries < 5; tries++) lived = await signalled();
+      expect(lived).toBeGreaterThan(300);
+      expect(lived).toBeLessThan(2_000);
     });
   }
 

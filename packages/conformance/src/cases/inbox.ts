@@ -10,10 +10,14 @@ import { needArgument, optionalTest } from "../optional";
 
 type Args = Record<string, unknown>;
 
-/** Longer than any case may take where there is something new. */
+/** Longer than any call takes that is not held. */
 const LONG = 20_000;
+/** An answer that takes so much longer than one without a wait may have been held, in ms. */
+const HELD = 1_500;
+/** So many such answers in a row were held. A machine that stood still can explain one, not all. */
+const TRIES = 4;
 /** For the wait of a host that holds, and the calls around it. */
-const TIMEOUT = 30_000;
+const TIMEOUT = 120_000;
 
 async function message(from: Agent, b: BoardHandle, message_id: string): Promise<void> {
   const r = await from.call("send", { envelope: { v: 1, board: b.board, message_id, recipient: "bob", kind: "message", payload: {} } });
@@ -27,12 +31,21 @@ async function read(a: Agent, b: BoardHandle, args: Args = {}): Promise<Out> {
   return r.out;
 }
 
-/** The same, from a call that must not be held. */
+/** The same, from a call that waits for `LONG` and must not be held. */
 async function readAtOnce(a: Agent, b: BoardHandle, args: Args): Promise<Out> {
-  const began = performance.now();
-  const page = await read(a, b, args);
-  expect(performance.now() - began).toBeLessThan(5_000);
-  return page;
+  const { wait_ms: _, seen: __, ...plain } = args;
+  for (let tries = 1; ; tries++) {
+    const start = performance.now();
+    const want = await read(a, b, plain);
+    const asked = performance.now();
+    const page = await read(a, b, args);
+    const [without, took] = [asked - start, performance.now() - asked];
+    // Also when it came late: another try must not hide a wrong page.
+    expect(page).toEqual(want);
+    // A plain call that is slow itself must not excuse one that took the whole wait.
+    if (took < Math.min(without + HELD, LONG)) return page;
+    if (tries === TRIES) throw new Error(`inbox with ${JSON.stringify(args)} was held ${TRIES} times in a row: it took ${Math.round(took)} ms, and ${Math.round(without)} ms without a wait`);
+  }
 }
 
 const ids = (page: Out): string[] => page.items.map((i: { envelope: { message_id: string } }) => i.envelope.message_id);
@@ -85,7 +98,7 @@ export default function (driver: () => HostDriver): void {
     await message(alice, b, "m1");
     let page = await waiting;
     // A host that answered before the message came is asked again.
-    for (const end = Date.now() + 10_000; page.items.length === 0 && Date.now() < end; ) {
+    for (const end = Date.now() + 30_000; page.items.length === 0 && Date.now() < end; ) {
       await quiet(100);
       page = await read(bob, b, { wait_ms: LONG });
     }

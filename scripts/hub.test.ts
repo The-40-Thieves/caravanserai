@@ -11,6 +11,6 @@ test("the project page cites both canonical JSON implementations", async () => {
   expect(hub.claim.source).toBe("https://github.com/The-40-Thieves/caravanserai/blob/main/" + path);
   expect(hub.claim.text).toContain("two languages, Rust and TypeScript");
   expect(workflow.jobs.rust?.steps.some(step => step.run === "cargo test --locked")).toBe(true);
-  expect(workflow.jobs.typescript?.steps.some(step => step.run === "bun test")).toBe(true);
+  expect(workflow.jobs.typescript?.steps.some(step => step.run === "bun run test")).toBe(true);
   expect(hub.docs_url).toBe("https://docs.the40thieves.dev/caravanserai");
 });

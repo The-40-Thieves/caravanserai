@@ -389,7 +389,7 @@ mod tests {
     /// macOS, and calling libc needs unsafe code, which this crate forbids.
     async fn wait_for_exit(child: &tokio::process::Child) {
         let pid = child.id().unwrap().to_string();
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
         loop {
             let ps = tokio::process::Command::new("ps")
                 .args(["-o", "stat=", "-p", &pid])
@@ -506,7 +506,7 @@ mod tests {
     async fn assert_closes(mut out: tokio::process::ChildStdout) {
         use tokio::io::AsyncReadExt;
         let mut rest = Vec::new();
-        tokio::time::timeout(Duration::from_secs(10), out.read_to_end(&mut rest))
+        tokio::time::timeout(Duration::from_secs(30), out.read_to_end(&mut rest))
             .await
             .expect("the child of the exited program ended")
             .unwrap();

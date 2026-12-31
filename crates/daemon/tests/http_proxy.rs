@@ -50,7 +50,7 @@ fn a_loopback_call_does_not_go_to_the_environments_proxy() {
         // environment before the clients are built.
         unsafe { std::env::set_var(name, &proxy) };
     }
-    let clients = Clients::new(|b| b.timeout(Duration::from_secs(5))).unwrap();
+    let clients = Clients::new(|b| b.timeout(Duration::from_secs(30))).unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let status = rt
         .block_on(async {
@@ -65,7 +65,7 @@ fn a_loopback_call_does_not_go_to_the_environments_proxy() {
         .status();
     assert_eq!(status, 200);
     let went_home = |what: &str| {
-        let (who, request) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (who, request) = rx.recv_timeout(Duration::from_secs(30)).unwrap();
         assert_eq!(who, "home", "{what}: {request}");
     };
     went_home("a client for the URL");
@@ -124,7 +124,7 @@ fn a_loopback_call_does_not_go_to_the_environments_proxy() {
     // Any other https home still may use the proxy.
     let url = "https://b.example/x";
     let _ = rt.block_on(async { clients.for_url(url).get(url).send().await });
-    let (who, request) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (who, request) = rx.recv_timeout(Duration::from_secs(30)).unwrap();
     assert_eq!(who, "proxy", "{request}");
     assert!(request.starts_with("CONNECT b.example:443"), "{request}");
 }

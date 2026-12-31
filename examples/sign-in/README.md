@@ -14,7 +14,7 @@ To set it up, follow the [guide](https://docs.the40thieves.dev/caravanserai/sign
 | `src/limits.ts` | How much of the store one stranger can use up. |
 | `src/store.ts` | Workers KV as the OAuth library gets it. |
 
-`bun test examples/sign-in` runs the whole of it in local workerd, with stand-ins for GitHub and for the apps. It needs the wasm build and Node. No real app, GitHub account or deployed Worker has been used yet.
+`bun run test examples/sign-in` runs the whole of it in local workerd, with stand-ins for GitHub and for the apps. It needs the wasm build and Node. No real app, GitHub account or deployed Worker has been used yet.
 
 ## What stops which attack
 

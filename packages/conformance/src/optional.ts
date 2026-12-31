@@ -22,7 +22,7 @@ export function needArgument(agent: Agent, tool: string, argument: string): void
 }
 
 /** Register a case that calls `need` or `needArgument`. */
-export function optionalTest(name: string, run: () => Promise<void>, timeout = 10_000): void {
+export function optionalTest(name: string, run: () => Promise<void>, timeout = 60_000): void {
   nodeTest(name, { timeout }, async (t) => {
     try {
       await run();

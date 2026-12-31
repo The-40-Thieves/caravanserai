@@ -57,7 +57,7 @@ export function inboxCall(mcp: URL, board: string, token: string, args: object, 
 
 /** Waits until a board holds `count` calls. `sockets` is its test route of that name. */
 export async function untilHeld(sockets: URL, count = 1): Promise<void> {
-  for (const end = Date.now() + 10_000; ; await Bun.sleep(20)) {
+  for (const end = Date.now() + 30_000; ; await Bun.sleep(20)) {
     const open = (await (await fetch(sockets, { keepalive: false })).json()) as ({ held?: number } | null)[];
     const held = open.filter((s) => s?.held !== undefined).length;
     if (held === count) return;
@@ -143,7 +143,7 @@ export function configHome(base: URL, prefix: "/l" | "/h") {
       const answer = postBody(board, route, token, readable);
       await writer.write(new TextEncoder().encode(text.slice(0, 20)));
       for (const start = Date.now(); (await reads()) === before; await Bun.sleep(20)) {
-        if (Date.now() - start > 10_000) throw new Error("the token was not checked before the body ended");
+        if (Date.now() - start > 30_000) throw new Error("the token was not checked before the body ended");
       }
       const checked = Date.now();
       return {

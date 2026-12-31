@@ -81,7 +81,7 @@ export function partyline(url: string, onFrame?: (f: Frame) => void) {
   ws.onclose = (e) => {
     closed = { code: e.code, reason: e.reason };
   };
-  const until = async (check: () => boolean, what: string, ms = 10_000) => {
+  const until = async (check: () => boolean, what: string, ms = 30_000) => {
     const end = Date.now() + ms;
     while (!check()) {
       if (Date.now() > end) throw new Error(`timed out waiting for ${what}; frames ${JSON.stringify(frames)}; closed ${JSON.stringify(closed)}`);
@@ -106,8 +106,9 @@ export function partyline(url: string, onFrame?: (f: Frame) => void) {
 /**
  * A partyline client on a bare socket, for when the server closes it: a
  * WebSocket client reports a close only once the connection ends, which
- * local workerd leaves for 10 seconds. `opened` settles at the first frame,
- * `closed` when the server's close frame arrives; `frames` grows as they come.
+ * local workerd leaves for 10 seconds. `opened` settles at the first frame, and
+ * rejects when the stream closes before it. `closed` settles when the server's
+ * close frame arrives; `frames` grows as they come.
  */
 export function rawPartyline(url: string) {
   const { hostname, port, pathname, search, host } = new URL(url);
@@ -120,9 +121,13 @@ export function rawPartyline(url: string) {
   const frames: Frame[] = [];
   let data = Buffer.alloc(0);
   let upgraded = false;
-  socket.on("error", closed.reject);
-  // Whoever waits for the close still sees the error. Where nobody does, it
+  socket.on("error", (e) => {
+    opened.reject(e);
+    closed.reject(e);
+  });
+  // Whoever waits for one of them still sees the error. Where nobody does, it
   // must not fail the test file that runs next.
+  opened.promise.catch(() => {});
   closed.promise.catch(() => {});
   socket.on("data", (chunk: Buffer) => {
     data = Buffer.concat([data, chunk]);
@@ -140,8 +145,11 @@ export function rawPartyline(url: string) {
       const end = start + (long ? data.readUInt16BE(2) : data[1]!);
       if (data.length < end) return;
       const body = data.subarray(start, end);
-      if ((data[0]! & 0x0f) === 8) closed.resolve({ code: body.readUInt16BE(0), reason: body.subarray(2).toString(), at: Date.now() });
-      else {
+      if ((data[0]! & 0x0f) === 8) {
+        const [code, reason] = [body.readUInt16BE(0), body.subarray(2).toString()];
+        opened.reject(new Error(`closed with ${code} before the first frame: ${reason}`));
+        closed.resolve({ code, reason, at: Date.now() });
+      } else {
         frames.push(JSON.parse(body.toString()) as Frame);
         opened.resolve();
       }

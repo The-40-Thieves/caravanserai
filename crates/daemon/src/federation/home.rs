@@ -907,16 +907,14 @@ mod tests {
         // One each, and what iroh starts to reach them. Not one per event.
         let started = tasks() - before;
         assert!(started <= 10 * (DEAD + 1), "{started}");
-        // Long before a dial is given up, the other has the newest event for
-        // each agent.
+        // Before a dial is given up, after 30 seconds, the other has the
+        // newest event for each agent.
         let newest = || {
             let got = got.0.lock().unwrap();
             got.iter().filter(|e| e["dseq"] == 100).count()
         };
-        for _ in 0..500 {
-            if newest() == agents.len() {
-                break;
-            }
+        let end = Instant::now() + Duration::from_secs(25);
+        while newest() < agents.len() && Instant::now() < end {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(newest(), agents.len());
@@ -939,7 +937,7 @@ mod tests {
             }
         }
         let has = |dseq| got.0.lock().unwrap().iter().any(|e| e["dseq"] == dseq);
-        for _ in 0..500 {
+        for _ in 0..1_500 {
             if has(102) {
                 break;
             }
@@ -979,7 +977,7 @@ mod tests {
             service.send_event(&home, event.to_string().as_bytes());
         };
         let events = async |count: usize| {
-            for _ in 0..500 {
+            for _ in 0..1_500 {
                 if got.0.lock().unwrap().len() >= count {
                     break;
                 }
@@ -1018,7 +1016,7 @@ mod tests {
         use super::super::Machine;
         use super::super::transport::BindOptions;
         const BOARD: &str = "01JF3Q2Z8X5V7W9Y0A1B2C3D4E";
-        const DIAL: Duration = Duration::from_millis(500);
+        const DIAL: Duration = Duration::from_secs(2);
         let off = BindOptions { relay: false };
         let home = Federation::bind(Arc::new(Machine::from_seed([1; 32])), off)
             .await
@@ -1047,6 +1045,7 @@ mod tests {
             };
             assert_eq!(service.outbox.push(&to, event), i == 0);
         }
+        // A dial for each would take 20 times that.
         let start = Instant::now();
         service.send_to(home, to).await;
         let took = start.elapsed();

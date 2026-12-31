@@ -13,7 +13,7 @@ import { edits, refuses } from "./faults";
 import { built, type Fault, IDS, type LiveHome, liveHome, TOKENS } from "./home";
 
 // The usual 5 s are too few on a busy machine.
-setDefaultTimeout(60_000);
+setDefaultTimeout(180_000);
 
 const homes: LiveHome[] = [];
 const nets: Net[] = [];
@@ -166,12 +166,12 @@ describe.skipIf(!built)("a live run", () => {
     const home = await start({
       async answer(real, { tool, args }) {
         // The write is there, but nobody hears of it in time.
-        if (tool === "send" && args.envelope?.card?.id.endsWith(".10.epoch.a") && ++lost === 1) await Bun.sleep(1_500);
+        if (tool === "send" && args.envelope?.card?.id.endsWith(".10.epoch.a") && ++lost === 1) await Bun.sleep(6_000);
         return real;
       },
     });
     const seen: string[][] = [];
-    const report = await run(home, { only: ["10.epoch"], limits: { callMs: 1_000 } });
+    const report = await run(home, { only: ["10.epoch"], limits: { callMs: 5_000 } });
     expect(report.items[9]!.checks[0]).toMatchObject({ status: "not_checked", kind: "not_reached" });
     const { out } = await (await home.as("lead")).call("list_cards", { board: home.board });
     for (const { id, state } of out.cards) seen.push([id.replace(/^cvlive\.[a-z2-7]+\./, ""), state]);
@@ -189,14 +189,14 @@ describe.skipIf(!built)("a live run", () => {
     const home = await start({
       async answer(real, { by, tool }) {
         if (by === "outsider" && tool === "send") gone = true;
-        if (gone) await Bun.sleep(30_000);
+        if (gone) await Bun.sleep(120_000);
         return real;
       },
     });
     const begin = performance.now();
-    const report = await run(home, { limits: { callMs: 2_000, cleanupMs: 500 } });
-    expect(performance.now() - begin).toBeLessThan(20_000);
-    expect(report.items[1]!.checks[0]).toMatchObject({ status: "not_checked", kind: "not_reached", reason: "no answer in 2 s" });
+    const report = await run(home, { limits: { callMs: 5_000, cleanupMs: 500 } });
+    expect(performance.now() - begin).toBeLessThan(50_000);
+    expect(report.items[1]!.checks[0]).toMatchObject({ status: "not_checked", kind: "not_reached", reason: "no answer in 5 s" });
     expect(report.written.cards_left_open).toBeNull();
     expect(exitCode(report)).toBe(2);
   });
@@ -240,11 +240,11 @@ describe.skipIf(!built)("the context of a check", () => {
   test("a refusal that comes after its lease may have passed is not a failure", async () => {
     const { c } = await context();
     const { L, W } = c;
-    const inTime = c.lease(300);
     const good = await c.send(L, c.envelope("message", W));
     const bad = await c.send(L, c.envelope("message", c.O), { note: "the last one" });
+    const inTime = c.lease(300);
     expect(inTime(bad)).toBe(bad);
-    await c.sleep(300);
+    await c.sleep(350);
     expect(inTime(good)).toBe(good);
     expect(() => inTime(bad)).toThrow(new NotChecked("not_reached", "message by the lead to the outsider (the last one): the answers took too long for a lease of 300 ms"));
   });

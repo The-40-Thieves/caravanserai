@@ -6,7 +6,7 @@
 import { Database } from "bun:sqlite";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, jest, setSystemTime, spyOn, test } from "bun:test";
 import { createSealKey } from "../src/seal";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -47,10 +47,10 @@ function partyline(url: string, init?: { headers: Record<string, string> }) {
   ws.onclose = (e) => {
     closed = { code: e.code, reason: e.reason };
   };
-  const until = async (check: () => boolean, what: string, ms = 10_000) => {
-    const end = Date.now() + ms;
+  const until = async (check: () => boolean, what: string, ms = 30_000) => {
+    const end = performance.now() + ms;
     while (!check()) {
-      if (Date.now() > end) throw new Error(`timed out waiting for ${what}; frames ${JSON.stringify(frames)}; closed ${JSON.stringify(closed)}`);
+      if (performance.now() > end) throw new Error(`timed out waiting for ${what}; frames ${JSON.stringify(frames)}; closed ${JSON.stringify(closed)}`);
       await Bun.sleep(10);
     }
   };
@@ -290,8 +290,9 @@ describe.skipIf(!present)("Bun host: partyline wake stream", () => {
   });
 
   test("a stream closes with 4401 when its token expires, and one without an expiry stays open", async () => {
-    // Counted from the check, so a slow start of the host takes none of it.
-    let life = 2;
+    // The clock stands still until both streams have their event, so a slow machine takes none of the token's life.
+    setSystemTime(new Date());
+    let life = 1;
     let expiresAt = 0;
     const check = (t: string) => (t === "short" ? { agent: "bob", expiresAt: (expiresAt = Date.now() / 1000 + life) } : TOKENS[t]);
     const { host, wakeUrl } = await serve(undefined, check, { admission: new Admission({ wakeConnections: 2 }) });
@@ -302,6 +303,7 @@ describe.skipIf(!present)("Bun host: partyline wake stream", () => {
     expect(await host.send("alice", message(board, "m1"))).toHaveProperty("ok");
     await Promise.all([short, long].map((s) => s.until(() => s.frames.length === 2, "the event")));
 
+    setSystemTime();
     expect(await short.closedWith()).toEqual({ code: 4401, reason: "token expired" });
     expect(Date.now() / 1000).toBeGreaterThanOrEqual(expiresAt);
     expect(await host.send("alice", message(board, "m2"))).toHaveProperty("ok");
@@ -317,7 +319,7 @@ describe.skipIf(!present)("Bun host: partyline wake stream", () => {
     const next = partyline(wakeUrl(board, "bob", "v=1&token=tok-bob"));
     await next.until(() => next.frames.length === 1, "Hello");
     await Promise.all([long.close(), next.close()]);
-  }, 20_000);
+  });
 
   /** An accepted stream on a socket whose client never answers a close, so the handler hears of none. */
   async function silent(host: BoardHost, board: string, expiresAt: number) {
@@ -352,9 +354,12 @@ describe.skipIf(!present)("Bun host: partyline wake stream", () => {
     const { host } = await serve(undefined, undefined, { admission: new Admission({ wakeConnections: 1 }) });
     const { board } = await host.create();
     const socket = { send() {}, close() {} };
+    // The clock stands still until the place has been looked at.
+    setSystemTime(new Date());
     const { closes } = await silent(host, board, Date.now() / 1_000 + 0.3);
     expect(await host.openWake(board, "bob", socket, undefined)).toMatchObject({ error: "rate_limited" });
-    const end = Date.now() + 10_000;
+    setSystemTime();
+    const end = Date.now() + 30_000;
     while (closes.length === 0 && Date.now() < end) await Bun.sleep(10);
     expect(closes).toEqual([4401]);
     expect(await host.openWake(board, "bob", socket, undefined)).toBeUndefined();

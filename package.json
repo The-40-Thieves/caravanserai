@@ -8,7 +8,7 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit && tsc --noEmit -p packages/worker && tsc --noEmit -p examples/sign-in",
-    "test": "bun test",
+    "test": "bun test --timeout 60000",
     "vectors": "bun spec/vectors/generate.ts",
     "vectors:check": "bun spec/vectors/generate.ts --check",
     "pack": "bun scripts/pack.ts",

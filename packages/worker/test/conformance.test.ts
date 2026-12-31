@@ -18,7 +18,7 @@ if (!present && process.env.CI) throw new Error(`wasm module missing at ${WASM.p
 // Bun kills every child process when a test runs out of time, so a case that
 // did would take the shared `wrangler dev` with it and fail each case after
 // it: allow for a slow machine. This sets the limit for this file only.
-setDefaultTimeout(30_000);
+setDefaultTimeout(120_000);
 
 describe.skipIf(!present)("conformance: durable object host", () => {
   let wrangler: { child: ChildProcess; log: () => string } | undefined;

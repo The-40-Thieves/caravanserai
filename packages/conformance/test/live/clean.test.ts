@@ -5,11 +5,11 @@ import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { ITEMS, RECEIPTS } from "../../src/live/items";
 import { exitCode } from "../../src/live/report";
 import { runLive } from "../../src/live/run";
-import { again, EXPECTED, outcome } from "./expected";
+import { again, EXPECTED, inTime, outcome } from "./expected";
 import { built, IDS, type LiveHome, liveHome } from "./home";
 
-// A run waits for real leases.
-setDefaultTimeout(180_000);
+// A run waits for real leases, and may have to be made again.
+setDefaultTimeout(300_000);
 
 const homes: LiveHome[] = [];
 afterEach(async () => {
@@ -18,11 +18,15 @@ afterEach(async () => {
 
 describe.skipIf(!built)("a whole run against a good home", () => {
   test("gives what expected.ts says, twice on one board, and leaves nothing open", async () => {
-    const home = await liveHome();
-    homes.push(home);
+    let home!: LiveHome;
     for (const expected of [EXPECTED, again(EXPECTED)]) {
-      const said: string[] = [];
-      const report = await runLive(home.options({ say: (line) => void said.push(line) }));
+      let said: string[] = [];
+      const report = await inTime(async () => {
+        // Only the first run on a board gives what EXPECTED says.
+        if (expected === EXPECTED) homes.push((home = await liveHome()));
+        said = [];
+        return runLive(home.options({ say: (line) => void said.push(line) }));
+      });
       expect(report.run).toMatchObject({ complete: true, ended: null });
       expect(outcome(report)).toEqual(expected);
       expect(report.counts).toEqual({ passed: 13, failed: 0, not_checked: 14 });

@@ -9,8 +9,8 @@ import { delimiter, join } from "node:path";
 import { parse } from "yaml";
 import { PACKAGES, publishedManifest, publishedName } from "./pack";
 
-type Step = { name?: string; uses?: string; run?: string; env?: Record<string, string>; with?: Record<string, unknown> };
-type Job = { uses?: string; needs?: string[]; environment?: string; permissions?: Record<string, string>; steps?: Step[] };
+type Step = { name?: string; if?: string; uses?: string; run?: string; env?: Record<string, string>; with?: Record<string, unknown> };
+type Job = { strategy?: unknown; "runs-on"?: string; uses?: string; needs?: string[]; environment?: string; permissions?: Record<string, string>; steps?: Step[] };
 
 const workflow = (name: string) => parse(readFileSync(new URL(`../.github/workflows/${name}`, import.meta.url), "utf8"));
 const release = workflow("release-packages.yml");
@@ -29,8 +29,30 @@ test("the jobs that run repository code hold no secret and a read-only token", (
   expect(workflow("canonical-json.yml").on).toHaveProperty("workflow_call");
 });
 
+test("the tests run on all three systems, and a failure on any of them fails the run", () => {
+  const { on, jobs } = workflow("canonical-json.yml");
+  // No filter: a check that `main` requires has to run for every pull request.
+  expect(on.pull_request).toBeNull();
+  expect(Object.keys(jobs)).toEqual(["rust", "typescript"]);
+  for (const job of Object.values<Job>(jobs)) {
+    expect(job.strategy).toEqual({ "fail-fast": false, matrix: { os: ["ubuntu-latest", "macos-latest", "windows-latest"] } });
+    expect(job["runs-on"]).toBe("${{ matrix.os }}");
+    // Nor may a job be skipped: GitHub takes a skipped check as passed.
+    for (const key of ["if", "needs", "name"]) expect(job).not.toHaveProperty(key);
+  }
+  // And the steps that test run on every system.
+  const everywhere = (job: Job) => job.steps!.filter((s) => s.run !== undefined && s.if === undefined).map((s) => s.run);
+  expect(everywhere(jobs.rust)).toEqual(expect.arrayContaining(["cargo clippy --locked --all-targets -- -D warnings", "cargo test --locked"]));
+  expect(everywhere(jobs.typescript)).toEqual(
+    expect.arrayContaining(["bun run typecheck", "bun run test", "cargo test --locked -p caravanserai-daemon --test iroh_conformance"]),
+  );
+  expect(JSON.stringify([jobs, release.jobs])).not.toContain("continue-on-error");
+});
+
 test("the publish job needs the tests and the build, and runs no repository code", () => {
   expect(publish!.needs).toEqual(["test", "build"]);
+  // With a condition of its own it could run after a failed test.
+  expect(publish).not.toHaveProperty("if");
   expect(publish!.environment).toBe("npm");
   expect(publish!.permissions).toEqual({ "id-token": "write" });
   expect(publish!.steps!.filter((s) => s.uses).map((s) => s.uses!.split("@")[0])).toEqual(["actions/download-artifact"]);

@@ -766,17 +766,12 @@ async fn a_session_whose_claim_cannot_be_recorded_is_ended() {
     let adapter = claiming_adapter(&store, token, got.clone()).await;
     let run = adapter.start(&wake_for(Some(CARD))).await.unwrap();
     // The agent never ends the turn, so only the daemon ends the run.
-    tokio::time::timeout(std::time::Duration::from_secs(10), run)
+    tokio::time::timeout(std::time::Duration::from_secs(30), run)
         .await
         .expect("the run went on with a claim the daemon could not record");
     assert_eq!(adapter.sessions(), 0, "the session is not kept");
     // The run may end before the session has read its broken answer.
-    for _ in 0..500 {
-        if !got.lock().unwrap().is_empty() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    eventually(|| !got.lock().unwrap().is_empty()).await;
     assert_eq!(
         *got.lock().unwrap(),
         [None],
@@ -1076,9 +1071,9 @@ fn route_to(proxy: &McpProxy, store: &Store, upstream: String) -> (Registration,
     (reg, file)
 }
 
-/// Whether `done` comes true within ten seconds.
+/// Whether `done` comes true within about 30 seconds.
 async fn eventually(done: impl Fn() -> bool) -> bool {
-    for _ in 0..1000 {
+    for _ in 0..3_000 {
         if done() {
             return true;
         }
@@ -1197,7 +1192,7 @@ async fn a_run_whose_claim_was_lost_before_it_was_recorded_is_stopped() {
         let adapter = claiming_adapter(&store, token, got.clone()).await;
         let mut run = adapter.start(&wake_for(card)).await.unwrap();
         if stopped {
-            tokio::time::timeout(std::time::Duration::from_secs(10), run)
+            tokio::time::timeout(std::time::Duration::from_secs(30), run)
                 .await
                 .expect("the run went on without its lease");
             assert_eq!(adapter.sessions(), 0, "the session is not kept");
@@ -1242,7 +1237,7 @@ async fn a_run_that_repeats_a_claim_whose_lease_is_gone_is_stopped() {
         let mut run = next.start(&wake_for(Some(card))).await.unwrap();
         let what = format!("card {card}, lost {lost}");
         if stopped {
-            tokio::time::timeout(Duration::from_secs(10), run)
+            tokio::time::timeout(Duration::from_secs(30), run)
                 .await
                 .expect("the run went on without its lease");
             assert_eq!(next.sessions(), 0, "{what}");
@@ -1907,7 +1902,7 @@ async fn a_session_that_must_end_does_not_wait_for_its_open_claims() {
     )
     .await;
     let server = Arc::new(Mutex::new(Value::Null));
-    let seen = server.clone();
+    let (seen, claimed) = (server.clone(), asked.clone());
     let agent = prompted_agent(move |server| {
         let asked = asked.clone();
         *seen.lock().unwrap() = server.clone();
@@ -1919,12 +1914,13 @@ async fn a_session_that_must_end_does_not_wait_for_its_open_claims() {
     let (token, _file) = token_file();
     let adapter = acp_adapter(&store, token, upstream, agent).await;
     let mut run = adapter.start(&wake_for(Some(CARD))).await.unwrap();
+    assert!(eventually(|| claimed.load(Ordering::SeqCst) == 1).await);
     // Time for the turn to end.
     let early = tokio::time::timeout(Duration::from_millis(500), &mut run).await;
     assert!(early.is_err(), "the run did not wait for the claim");
     let server = server.lock().unwrap().clone();
     let write = tokio::spawn(call_with(server.clone(), send_call(2, "m-2")));
-    tokio::time::timeout(Duration::from_secs(10), run)
+    tokio::time::timeout(Duration::from_secs(30), run)
         .await
         .expect("the run waited for the claim");
     assert_eq!(adapter.sessions(), 0, "the session is not kept");
@@ -1955,10 +1951,11 @@ async fn a_claim_open_when_its_turn_runs_too_long_is_still_recorded() {
         })
     });
     let (token, _file) = token_file();
-    let limit = Some(Duration::from_secs(2));
+    // Time for the claim to reach the board.
+    let limit = Some(Duration::from_secs(10));
     let adapter = limited_acp_adapter(&store, token, upstream, agent, limit).await;
     let run = adapter.start(&wake_for(Some(CARD))).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(10), run)
+    tokio::time::timeout(Duration::from_secs(30), run)
         .await
         .expect("the run waited for the claim");
     assert_eq!(adapter.sessions(), 0, "the session is not kept");

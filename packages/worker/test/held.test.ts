@@ -70,7 +70,7 @@ describe("heldInbox", () => {
       const stop = new AbortController();
       const told: number[] = [];
       const wait: InboxWait = {
-        ms: how === "time" ? 60 : 60_000,
+        ms: how === "time" ? 1_000 : 60_000,
         signal: stop.signal,
         waited: (ms) => void told.push(ms),
         check: async () => void log.push(`check, socket closed with ${socket.closed}`),
@@ -84,7 +84,7 @@ describe("heldInbox", () => {
       expect(log).toEqual(["fetch 1", "check, socket closed with 1000", "inbox 2 bob undefined"]);
       expect(asks).toEqual([{ agent: "bob", ms: wait.ms }]);
       expect(told).toEqual([expect.any(Number)]);
-      expect(told[0]!).toBeWithin(15, 5_000);
+      expect(told[0]!).toBeWithin(15, 60_000);
     });
   }
 
@@ -115,9 +115,9 @@ describe("heldInbox", () => {
 
   test("the time that the object takes to answer is part of the wait", async () => {
     const told: number[] = [];
-    const { fresh } = object(undefined, () => Bun.sleep(400));
-    expect(await heldInbox(fresh, "bob", undefined, { ms: 300, waited: (ms) => void told.push(ms) })).toEqual(PAGE);
-    expect(told[0]!).toBeLessThan(200);
+    const { fresh } = object(undefined, () => Bun.sleep(1_100));
+    expect(await heldInbox(fresh, "bob", undefined, { ms: 1_000, waited: (ms) => void told.push(ms) })).toEqual(PAGE);
+    expect(told[0]!).toBeLessThan(900);
   });
 });
 

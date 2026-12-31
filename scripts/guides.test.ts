@@ -468,7 +468,7 @@ describe.skipIf(!existsSync(WASM))("the program on the connect page", () => {
           env: { ...process.env, BOARD_URL: `http://127.0.0.1:${server.port}/boards/${board}/mcp`, BOARD: board, BOARD_TOKEN: token },
           stdout: "pipe",
           stderr: "pipe",
-          timeout: 60_000,
+          timeout: 100_000,
         });
         const [exit, out, err] = await Promise.all([agent.exited, new Response(agent.stdout).text(), new Response(agent.stderr).text()]);
         return { code: exit, out, err };
@@ -563,16 +563,22 @@ describe.skipIf(!existsSync(WASM))("the program on the connect page", () => {
   }, 120_000);
 
   test("ends a call after 30 seconds, though the last answer never comes", async () => {
-    let first = 0;
+    let first = true;
     const b = await open({}, ({ tool }, answer) => {
       if (tool !== "inbox") return answer;
-      if (first) return new Promise<Response>(() => {});
-      first = Date.now();
-      return refuse(answer, "rate_limited", { retry_after_ms: 25_000, limit: "reads_per_agent" });
+      if (!first) return new Promise<Response>(() => {});
+      first = false;
+      return refuse(answer, "rate_limited", { retry_after_ms: 22_000, limit: "reads_per_agent" });
     });
-    const { code, err } = await b.run();
-    // The last try starts after 25 seconds, so with 10 of its own it would end after 35.
-    expect(Date.now() - first).toBeLessThan(33_000);
+    // The program says how long it gives each try.
+    const page = example("docs/connect.mdx", "agent.ts");
+    const told = page.replace("answer = await client.callTool(", 'console.error("try", timeout); $&');
+    expect(told).not.toBe(page);
+    const { code, err } = await b.run(undefined, told);
+    // The last try starts after 22 seconds, so with 10 of its own it would end after 32.
+    const tries = [...err.matchAll(/^try (\d+)\r?$/gm)].map((m) => Number(m[1]));
+    expect(tries).toEqual([10_000, expect.any(Number)]);
+    expect(tries[1]!).toBeLessThanOrEqual(8_000);
     expect(code).not.toBe(0);
     expect(err).toContain("inbox failed: no answer");
   }, 120_000);

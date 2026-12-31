@@ -111,8 +111,8 @@ Once version 1 is frozen, vectors may be added, but none is changed.
 | Implementation | Path | Run |
 | -- | -- | -- |
 | Rust, no dependencies (for the board core, daemon and federation) | `crates/jcs` | `cargo test` |
-| TypeScript (for the shells and clients) | `packages/jcs` | `bun test` |
+| TypeScript (for the shells and clients) | `packages/jcs` | `bun run test` |
 | Rust board core: signed objects | `crates/core` | `cargo test` |
-| TypeScript verifier of the conformance suite: signed objects | `packages/conformance` | `bun test` |
+| TypeScript verifier of the conformance suite: signed objects | `packages/conformance` | `bun run test` |
 
 The TypeScript `checkPlain` also covers values that arrive already parsed, such as MCP tool arguments (section 3.2). Those cannot carry duplicate names, but they can carry lone surrogates or non-JSON values.
