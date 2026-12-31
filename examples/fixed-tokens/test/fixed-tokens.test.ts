@@ -179,11 +179,16 @@ describe.skipIf(!built)("the fixed-tokens example in workerd", () => {
   test.each([
     ["with a slash at its end", "slash", `${ORIGIN}/`],
     ["that nobody filled in", "unset", PLACEHOLDER],
+    ["with a password in it", "password", "https://lead:made-up-password@trial.example"],
   ])("an ORIGIN %s stops the Worker at its start, and it says why", async (_, name, value) => {
     // In a server of its own: the Worker's end is the end of the server.
     configure({ ORIGIN: value }, `${name}.json`);
     const started = startWrangler(await freePort(), { cwd: folder, config: `${name}.json`, args: ["--persist-to", name] });
-    await expect(started).rejects.toThrow("Uncaught TypeError: ORIGIN must be like");
+    const { message } = await started.then(() => { throw new Error("it started"); }, (cause: Error) => cause);
+    // Without the value: whatever stands there by mistake does not belong in a log.
+    const said = Bun.stripANSI(message).split("\n").filter((line) => line.includes("Uncaught TypeError: ORIGIN must be like"));
+    expect(said).not.toBeEmpty();
+    expect(said.join("\n")).not.toContain(value);
   });
 
   describe("with other settings", () => {
