@@ -1319,7 +1319,9 @@ fn approval_hold_deny_then_identical_retry() {
             approval: "apr-1".into(),
         },
     );
-    f.host.approvals.insert("m2".into(), Approval::Deny);
+    f.host
+        .approvals
+        .insert("m2".into(), Approval::Deny { limit: None });
     let e = env("m1", B, "message", "", "{}");
     let o = f.send(A, &e);
     assert_eq!(
@@ -1336,6 +1338,55 @@ fn approval_hold_deny_then_identical_retry() {
         f.wake.iter().all(|w| w.seq == 1),
         "refused writes emit no wake events"
     );
+}
+
+#[test]
+fn a_denial_names_the_limit_only_when_the_gate_gave_one() {
+    let mut f = messaging();
+    f.host
+        .approvals
+        .insert("m1".into(), Approval::Deny { limit: None });
+    let o = f.send(A, &env("m1", B, "message", "", "{}"));
+    assert_eq!(o.code(), "approval_denied");
+    assert_eq!(o.refusal().status(), 403);
+    assert!(o.refusal().details.is_empty(), "{o:?}");
+
+    let limit = Some("held_bytes".to_owned());
+    f.host
+        .approvals
+        .insert("m2".into(), Approval::Deny { limit });
+    let o = f.send(A, &env("m2", B, "message", "", "{}"));
+    assert_eq!(o.code(), "approval_denied");
+    assert_eq!(o.refusal().status(), 403);
+    let details = [("limit".to_owned(), Value::String("held_bytes".into()))];
+    assert_eq!(o.refusal().details, details);
+}
+
+#[test]
+fn a_write_denied_by_a_limit_goes_through_the_gate_again() {
+    let mut f = messaging();
+    let e = env("m1", B, "message", "", "{}");
+    let limit = Some("open_approvals".to_owned());
+    f.host
+        .approvals
+        .insert("m1".into(), Approval::Deny { limit });
+    for _ in 0..2 {
+        let o = f.send(A, &e);
+        assert_eq!(
+            (o.code(), text(&o.detail("limit"))),
+            ("approval_denied", "open_approvals")
+        );
+    }
+    // The gate judges it anew: it may hold it, deny it or let it pass.
+    let approval = "apr-1".to_owned();
+    f.host
+        .approvals
+        .insert("m1".into(), Approval::Hold { approval });
+    assert_eq!(f.send(A, &e).code(), "approval_pending");
+    f.host.approvals.remove("m1");
+    f.send(A, &e).receipt();
+    assert_eq!(f.receipts.len(), 1);
+    assert!(f.wake.iter().all(|w| w.seq == 1));
 }
 
 // ---------- section 8: receipt chain [14] ----------

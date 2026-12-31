@@ -368,8 +368,13 @@ impl<S: Signer> Board<S> {
             // 7. approval gate
             match host.approve(&env.stored) {
                 Approval::Allow => {}
-                Approval::Deny => {
-                    return refuse("approval_denied", "the approval gate denied this write");
+                Approval::Deny { limit } => {
+                    let mut refusal =
+                        Refusal::new("approval_denied", "the approval gate denied this write");
+                    if let Some(limit) = limit {
+                        refusal = refusal.detail("limit", limit);
+                    }
+                    return Err(refusal.into());
                 }
                 Approval::Hold { approval } => {
                     return Err(Refusal::new(

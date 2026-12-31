@@ -34,6 +34,7 @@
   },
   "unless": {
     "rate_limited": { "limit": { "lease_ms": "changed", "stored_bytes": "no", "stored_bytes_per_sender": "no" } },
+    "approval_denied": { "limit": { "open_approvals": "same", "held_bytes": "changed" } },
     "invalid_reply": { "reason": { "closed": "no" } },
     "illegal_transition": { "from": { "completed": "no", "failed": "no", "canceled": "no", "rejected": "no" } }
   }

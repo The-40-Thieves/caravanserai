@@ -808,6 +808,17 @@ mod tests {
             let got = retry_class("rate_limited", details.as_object());
             assert_eq!(got, Some("same"), "{details}");
         }
+        for (limit, class) in [
+            (json!("open_approvals"), "same"),
+            (json!("held_bytes"), "changed"),
+            (json!("added_later"), "no"),
+            (json!(7), "no"),
+            (Value::Null, "no"),
+        ] {
+            let details = json!({ "limit": limit });
+            let got = retry_class("approval_denied", details.as_object());
+            assert_eq!(got, Some(class), "{details}");
+        }
         assert_eq!(retry_class("new_code", None), None);
     }
 

@@ -236,6 +236,51 @@ describe.skipIf(!present)("admission answers", () => {
   });
 });
 
+describe.skipIf(!present)("a gate that denies", () => {
+  const cyclic: Json = {};
+  cyclic.self = cyclic;
+
+  test("names its limit, or none, and the identical write is judged anew", () => {
+    let answer: ReturnType<Policy["approve"]> = { approval: "deny" };
+    const { board, count } = setup({ approve: () => answer });
+    const denied = { error: "approval_denied", message: "the approval gate denied this write", status: 403 };
+    expect(board.send("alice", message("m1"))).toStrictEqual(denied);
+    for (const limit of ["open_approvals", "held_bytes", "other", "x".repeat(64)]) {
+      answer = { approval: "deny", limit };
+      expect(board.send("alice", message("m1"))).toStrictEqual({ ...denied, details: { limit } });
+    }
+    expect(count()).toBe(0);
+    answer = { approval: "allow" };
+    expect(board.send("alice", message("m1"))).toMatchObject({ ok: { seq: 1 } });
+  });
+
+  const names: [string, unknown][] = [
+    ["undefined", undefined],
+    ["null", null],
+    ["a number", 7],
+    ["a bigint", 1n],
+    ["a cycle", cyclic],
+    ["a function", () => "open_approvals"],
+    ["an empty name", ""],
+    ["65 bytes", "x".repeat(65)],
+    ["22 characters of 3 bytes", "\u20ac".repeat(22)],
+    ["a lone surrogate", "open\ud800"],
+  ];
+  test.each(names)("still denies with %s for a limit, and names none", (_, limit) => {
+    const { board, count } = setup({ approve: () => ({ approval: "deny", limit: limit as string }) });
+    const answer = board.send("alice", message("m1"));
+    expect(answer).toMatchObject({ error: "approval_denied", status: 403 });
+    expect(answer).not.toHaveProperty("details");
+    expect(count()).toBe(0);
+  });
+
+  test.each([undefined, null, {}, "allow", { limit: "open_approvals" }, { approval: "no", limit: "open_approvals" }])("%p is no answer of a gate, and commits nothing", (answer: unknown) => {
+    const { board, count } = setup({ approve: () => answer as ReturnType<Policy["approve"]> });
+    expect(board.send("alice", message("m1"))).not.toHaveProperty("ok");
+    expect(count()).toBe(0);
+  });
+});
+
 describe.skipIf(!present)("after a core call throws", () => {
   test("the write rolls back, and the next one runs on the same board and key", () => {
     const { board, count, fault } = setup();

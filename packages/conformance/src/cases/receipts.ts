@@ -17,6 +17,7 @@ import {
   type WakeEvent,
 } from "../driver";
 import { need, optionalTest } from "../optional";
+import type { Decision } from "../policy";
 import { verifyChain } from "../verify";
 
 type Obj = Record<string, Value>;
@@ -606,6 +607,35 @@ export default function (driver: () => HostDriver): void {
       wake.close();
       await alice.close();
       await bob.close();
+    }
+  });
+
+  test("15: a denial names the limit of the gate that refused, and only then may the write be sent again", async () => {
+    const b = await driver().board();
+    const alice = await b.agent("alice");
+    try {
+      const env = msg(b, "m1", "bob", "message");
+      const denied = async (decision: Decision) => {
+        await b.knobs({ approvals: { "alice m1": decision } });
+        const { error, out } = await alice.call("send", env);
+        expect([error, out.error]).toEqual([true, "approval_denied"]);
+        return out.details;
+      };
+      expect(await denied("deny")).toEqual({ retry: "no" });
+      expect(await denied({ deny: "held_bytes" })).toEqual({ limit: "held_bytes", retry: "changed" });
+      expect(await denied({ deny: "added_later" })).toEqual({ limit: "added_later", retry: "no" });
+      // No name of 1 to 64 bytes: denied all the same.
+      for (const name of ["", "x".repeat(65)]) expect(await denied({ deny: name })).toEqual({ retry: "no" });
+      const full = { limit: "open_approvals", retry: "same" };
+      for (let i = 0; i < 2; i++) expect(await denied({ deny: "open_approvals" })).toEqual(full);
+      expect((await b.dump()).receipts).toHaveLength(0);
+      // The gate judges the identical envelope anew each time.
+      await b.knobs({ approvals: { "alice m1": "hold" } });
+      expect(await alice.call("send", env)).toMatchObject({ error: true, out: { error: "approval_pending", details: { approval: "ref:m1" } } });
+      await b.knobs({});
+      expect(ok(await alice.call("send", env))).toMatchObject({ seq: 1, message_id: "m1" });
+    } finally {
+      await alice.close();
     }
   });
 

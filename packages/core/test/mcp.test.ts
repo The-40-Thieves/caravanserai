@@ -659,8 +659,13 @@ describe("tool layer", () => {
     expect(await retry("stale_generation", { current: 8 })).toBe("changed");
     expect(await retry("stale_lease", { current: 2 })).toBe("no");
     expect(await retry("rate_limited", { retry_after_ms: 60_000, limit: "stored_bytes" })).toBe("no");
+    expect(await retry("approval_denied", { limit: "open_approvals" })).toBe("same");
+    expect(await retry("approval_denied", { limit: "held_bytes" })).toBe("changed");
     // A host's own policy names the limit: one that every object has a member of is no exception.
-    for (const limit of ["constructor", "toString", "__proto__", 7, null]) expect(await retry("rate_limited", { retry_after_ms: 1, limit })).toBe("same");
+    for (const limit of ["constructor", "toString", "__proto__", 7, null]) {
+      expect(await retry("rate_limited", { retry_after_ms: 1, limit })).toBe("same");
+      expect(await retry("approval_denied", { limit })).toBe("no");
+    }
   });
 
   test("a retry that is there already stays, and nothing else in details changes", async () => {
