@@ -1,6 +1,6 @@
 # Reliquary-TC adapters: hosting boards in Reliquary
 
-Status: **proposed** 2026-12-17 (THE-1925). Written against caravanserai `main` at 85338ec and reliquary-tc `main` at b05427661.
+Status: **proposed** 2026-12-17 (THE-1925). Written against caravanserai `main` at 85338ec and reliquary-tc `main` at b05427661. Brought up to date 2026-12-31 with what Reliquary-TC has built. The board host there is not released yet.
 
 The spec is `spec/v1.md`. The four host interfaces are the ones THE-1924 put in place: the token check (`TokenCheck` in `@caravanserai/standalone/tokens`), the edge policy, the approval gate and the receipt signing key (`Policy`, and `KeyStore` or `Signer`, in `@caravanserai/core`). This document says how Reliquary-TC supplies each one, and what each side has to build.
 
@@ -25,7 +25,16 @@ The scope matches Reliquary's own packages (`@the-40-thieves/reliquary-tc-shared
 
 Reliquary serves one Hono app (`createHttpApp`). The board host mounts into it under `/boards/*` (MCP, A2A, the Agent Card, `/home`, the wake stream), the paths the hosts already serve. It does not share `/mcp`: the board tools are a separate endpoint, as the ticket asks.
 
-Board tokens are audience-bound to their own resource, `<auth.resource>/boards`, added to `allowedResources`. A token minted for the vault endpoint is not a board token, and a board token cannot call vault tools.
+Each board has addresses of its own. They are on the origin of `auth.resource`, whatever its path is, and two of them are resources that a token can be bound to:
+
+| Address | What it is | A token with this audience is good at |
+| -- | -- | -- |
+| `{origin}/boards/{id}` | The board's home locator | The board's MCP endpoint, A2A endpoint and wake stream |
+| `{origin}/boards/{id}/mcp` | The board's MCP endpoint | That endpoint only |
+
+So a program that uses both the MCP endpoint and the wake stream needs a token for the home locator. A token for one board is refused at every other board. A token minted for the vault endpoint is not a board token, and a board token cannot call vault tools.
+
+Where Reliquary publishes OAuth protected resource metadata (RFC 9728), each of the two addresses has its own document, at `/.well-known/oauth-protected-resource/boards/{id}` and `/.well-known/oauth-protected-resource/boards/{id}/mcp`. Its `resource` is that address.
 
 Config (in Reliquary's server schema):
 
@@ -36,7 +45,7 @@ boards:
     - id: 01JF3Q2Z8X5V7W9Y0A1B2C3D4E
       vault: work               # the vault whose personas and ACL decide edges
       folder: boards/build      # the folder in that vault this board stands for
-      approval: [card.cancel]   # kinds held for a human (section 6)
+      approval: [card.create]   # kinds held for a human (section 6)
 ```
 
 Boards are hosted on the cave, the machine Reliquary already runs on. A Reliquary host is an ordinary home: `move` in and out works as for the Bun and DO hosts.
@@ -57,23 +66,23 @@ personas:
 
 The check:
 
-1. Verify the token with Reliquary's verifier. Refuse one whose `aud` is not the boards resource.
+1. Verify the token with Reliquary's verifier. Refuse one whose `aud` does not name the board of the request: at the MCP endpoint its home locator or the endpoint's own address, at the A2A endpoint and the wake stream the home locator only (section 2).
 2. Resolve its `persona` claim with `resolvePersona`. A token with no persona, or a persona with no `agent`, is not a board token.
-3. Return the persona's `agent`. A board token for a board whose vault is not one of the persona's vaults is refused (the token is board-restricted in the sense of `boardRestricted`).
+3. Return the persona's `agent`. A board token for a board whose vault is not one of the persona's vaults is refused.
 
 The persona claim is chosen at consent by the user and stored on the grant, so it is issuer-set: a client cannot pick another agent id.
 
 ## 4. Edge policy: personas and folder ACLs
 
-Edges are generated, not hand-written. For each hosted board, Reliquary builds `EdgeRule` rows from the personas bound to the board's vault and from that vault's folder ACL, then hands them to `configEvaluator` and `edgePolicy` from the standalone package. Rows are rebuilt when the config reloads.
+Edges are generated, not hand-written. For each hosted board, Reliquary builds `EdgeRule` rows from the personas bound to the board's vault and from that vault's folder ACL, then hands them to `configEvaluator` and `edgePolicy` from the standalone package. The config is read at the start, so a change to it needs a restart.
 
 | ACL on the board's `folder`, for the persona's scopes | Rows for `subject = persona.agent` |
 | -- | -- |
-| `write` allowed (`evaluatePathAcl(acl, "write", folder, scopes)`) | `send:*` towards `@board` (every card kind), and `send:message` towards every other agent of the board. |
+| `write` allowed (`evaluatePathAcl(acl, "write", folder, scopes)`) | `send:*` towards `@board` (every card kind), and `send:message` and `send:card.notify` towards every other agent of the board. |
 | `read` only | None. The agent can read its own inbox and wake stream (not edge-checked), but cannot write. |
 | Denied | None, and the token check refuses it for this board. |
 
-A persona can narrow this with `board.to: [agent ids]`, the only agents it may message. Anything no row allows is denied, as in the standalone policy. Peer policy (federation) is not generated: it stays a hand-written `peers` list in the board's config entry.
+`send:card.notify` is there because naming an agent on a card, as owner, reviewer or the target of a handoff, needs the same permission as messaging them (spec section 6.4). A persona can narrow both with `board.to: [agent ids]`, the only agents it may message or name on a card. Anything no row allows is denied, as in the standalone policy. No row has `send:assign` towards an agent, so an `assign` is refused with `no_edge`. Peer policy (federation) is not generated: it stays a hand-written `peers` list in the board's config entry.
 
 The rules are deliberately coarse. A finer mapping (say, an ACL rule per card label) can replace `configEvaluator` later behind the same `AccessEvaluator` seam.
 
@@ -96,25 +105,28 @@ The core's `approve(stored)` is synchronous and may return `hold` with a referen
 Decided (2026-12-17): **a human approves through Reliquary, never the agent.** MCP elicitation is not used: on a board write the calling client is the agent itself.
 
 - `approve(stored)` hashes the stored envelope (the receipt's `envelope` hash). If a decision for that hash exists and has not expired, it returns it. Otherwise, for a kind the board's `approval` list names, it records a pending hold and returns `{ approval: "hold", ref }`, with `ref` the hash. Every other kind is allowed.
-- Pending holds show on Reliquary's review pages and through `reliquary-tc board approve|deny <ref>` (scope `admin:board`, an `execute`-family confirmation like other admin actions).
+- Where Reliquary's managed review pages run, an operator decides in the browser, at `<issuer>/oauth/review/board`. They need a passkey and an account whose scope bound names `admin:board`.
+- Everywhere else they decide with the `reliquary-tc board` command: `board holds` lists the held writes and `board approve|deny <ref>` decides one. It works in every deployment, and access to the server's files is what allows it.
 - A decision is single-use: the retry it answers consumes it. It expires after 24 hours, after which the retry is held again.
-- Holds and decisions live in `auth.db`, next to elicit tokens, and are audited like them.
+- Holds and decisions live in `auth.db`, and every decision is audited.
 
 ## 7. Anchoring chain heads in git
 
-Reliquary has no git ledger: provenance seq ranges can go into commit trailers, but no chain head is ever written to git. Decided (2026-12-17): **a ledger file in the vault, committed through the companion plugin.**
+Reliquary had no git ledger: provenance seq ranges could go into commit trailers, but no chain head was ever written to git. Decided (2026-12-17): **a ledger file in the vault, committed through the companion plugin.**
 
-- `.reliquary/ledger.jsonl` in each vault that hosts a board. One line per anchor: `{ts, chain, head_seq, head_hash, sig}`, where `chain` is `board:<id>` (the board's latest receipt seq and hash, signed by the board key) or `provenance:<vault>` (the provenance head, signed by the provenance key).
-- Anchored every `ledger.interval` (default 15 minutes) when a head moved, and on shutdown. The file is staged and committed with the git bridge (`/git/stage`, `/git/commit`), with the message `reliquary-tc: anchor <chain>@<seq>`.
+- `.reliquary/ledger.jsonl` in each vault that `ledger.vaults` names. Anchoring is off for every other vault, and so for the boards hosted for it. One line per anchor: `{ts, chain, head_seq, head_hash, kid, sig}`, where `kid` names the signing key and `chain` is `board:<id>` (the board's latest receipt seq and hash, signed by the board key) or `provenance:<vault>` (the provenance head, signed by the provenance key).
+- Anchored every `ledger.intervalMinutes` (default 15) when a head moved. The file is staged and committed with the git bridge (`/git/stage`, `/git/commit`), with the message `reliquary-tc: anchor <chain>@<seq>`.
+- A clean stop writes a last anchor once the boards have closed, so it covers their last receipts. The server waits at most 5 seconds for it. An anchor that was not written then is written after the next start.
 - A verifier with the repo and a board's receipts checks that each anchored head is a receipt in the chain, and that the chain never forks from an earlier anchor. That turns a quiet rewrite of board history into a visible change in git history.
 - With no companion plugin, or a vault that is not a git repo, anchoring is off and the server logs it once.
+- In the first release no deployment has both browser decisions (section 6) and git anchors: the managed review pages need a headless vault, and anchoring needs one that is open in Obsidian. Where receipts are anchored, held writes are decided with the command.
 
 ## 8. Work and order
 
 | Ticket | Repo | What |
 | -- | -- | -- |
-| THE-2023 | caravanserai | Build and publish the three packages (section 1). Everything else waits on it. |
-| THE-2024 | reliquary-tc | Mount the board host, the boards resource, the token check and the edge policy (sections 2 to 4). Runs the conformance suite against the Reliquary host. |
+| THE-2023 | caravanserai | Build and publish the four packages (section 1). Everything else waits on it. |
+| THE-2024 | reliquary-tc | Mount the board host, the addresses of each board, the token check and the edge policy (sections 2 to 4). Runs the conformance suite against the Reliquary host. |
 | THE-2025 | reliquary-tc | The board key store (section 5). |
 | THE-2026 | reliquary-tc | Holds, decisions, the CLI and review pages (section 6). |
 | THE-2027 | reliquary-tc | The vault ledger and anchoring (section 7). Also waits on THE-2025. |
@@ -124,4 +136,3 @@ THE-2024 to THE-2026 each depend only on THE-2023. THE-2025 lands before THE-202
 ## 9. Open questions
 
 - Should a persona's `agent` be allowed to differ per board, for one person running the same persona on several boards? Not in this version: one persona, one agent id.
-- Ledger anchoring writes to the vault the user works in. A user who does not want commits from the server can turn it off per vault; whether it should be off by default is left to THE-2027.
