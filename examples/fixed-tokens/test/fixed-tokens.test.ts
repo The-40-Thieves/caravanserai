@@ -22,6 +22,8 @@ const AGENTS = { ...IDS, outsider: "cv-outsider" };
 const ROLES = Object.keys(AGENTS) as (keyof typeof AGENTS)[];
 /** Where the Worker is told that it is served. The tests reach it on this machine. */
 const ORIGIN = "https://trial.example";
+/** The address in the README, and in wrangler.jsonc until somebody fills it in. */
+const PLACEHOLDER = "https://caravanserai-fixed-tokens.<your subdomain>.workers.dev";
 /** A board that nobody made. */
 const OTHER = "01JF3Q2Z8X5V7W9Y0A1B2C3D4F";
 const ROOT = fileURLToPath(new URL("../../..", import.meta.url));
@@ -150,7 +152,7 @@ describe.skipIf(!built)("the fixed-tokens example in workerd", () => {
 
   test("the README's commands print the ticket and give a clean conformance run", async () => {
     // As in the README, with the address on this machine in place of the Worker's.
-    const here = (text: string) => text.replaceAll(own.vars.ORIGIN as string, origin).replaceAll("<board ID>", board);
+    const here = (text: string) => text.replaceAll(PLACEHOLDER, origin).replaceAll("<board ID>", board);
     const [, script, address] = shown(/^bun -e '([^']*)' "([^"]*)"$/);
     const printed = await child(["-e", script!, here(address!)], ROOT);
     expect(printed).toEqual({ code: 0, out: expect.stringMatching(/^caravanserai:1\/\S+\n$/), err: "" });
@@ -176,7 +178,7 @@ describe.skipIf(!built)("the fixed-tokens example in workerd", () => {
 
   test.each([
     ["with a slash at its end", "slash", `${ORIGIN}/`],
-    ["that nobody filled in", "unset", own.vars.ORIGIN],
+    ["that nobody filled in", "unset", PLACEHOLDER],
   ])("an ORIGIN %s stops the Worker at its start, and it says why", async (_, name, value) => {
     // In a server of its own: the Worker's end is the end of the server.
     configure({ ORIGIN: value }, `${name}.json`);
