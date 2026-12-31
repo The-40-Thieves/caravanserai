@@ -83,6 +83,9 @@ impl Adapter for Fake {
     }
 }
 
+/// Longer than a busy machine takes to answer a call.
+const LONG: Duration = Duration::from_secs(30);
+
 async fn settle() {
     for _ in 0..20 {
         tokio::task::yield_now().await;
@@ -143,7 +146,12 @@ async fn a_waiting_wake_that_cannot_start_is_retried_with_later_wakes_for_its_ca
     // D fails to start; a later wake for D arrives while it is retried.
     settle().await;
     slots.wake(wake(&[3], Some("D"))).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    for _ in 0..1_500 {
+        if started(&fake).len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert_eq!(started(&fake), [on("C", &[1]), on("D", &[2, 3])]);
     assert_eq!(slots.busy(), 1, "D's run is going");
     settle().await;
@@ -379,7 +387,7 @@ fn sleeper(timeout: Option<Duration>) -> (CommandAdapter, PathBuf) {
         program: "sh".into(),
         args: vec![
             "-c".into(),
-            format!("sleep 30 & echo $! > '{}'; wait", pidfile.display()),
+            format!("sleep 300 & echo $! > '{}'; wait", pidfile.display()),
         ],
         cwd: None,
         env: vec![],
@@ -391,7 +399,7 @@ fn sleeper(timeout: Option<Duration>) -> (CommandAdapter, PathBuf) {
 /// The pid the sleeper wrote, once it has.
 #[cfg(unix)]
 async fn sleeper_pid(dir: &std::path::Path) -> String {
-    for _ in 0..100 {
+    for _ in 0..1_500 {
         if let Ok(pid) = std::fs::read_to_string(dir.join("pid"))
             && !pid.trim().is_empty()
         {
@@ -402,11 +410,11 @@ async fn sleeper_pid(dir: &std::path::Path) -> String {
     panic!("the sleeper wrote no pid");
 }
 
-/// True once `pid` is gone, waiting up to 2 seconds. A killed process
+/// True once `pid` is gone, waiting up to 30 seconds. A killed process
 /// nobody reaped yet (a zombie) counts as gone.
 #[cfg(unix)]
 async fn gone(pid: &str) -> bool {
-    for _ in 0..40 {
+    for _ in 0..600 {
         let alive = if std::path::Path::new("/proc/self/stat").exists() {
             std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| {
                 !s.rsplit_once(')')
@@ -431,8 +439,13 @@ async fn gone(pid: &str) -> bool {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_timeout_kills_the_processes_the_command_started() {
-    let (adapter, dir) = sleeper(Some(Duration::from_secs(1)));
-    adapter.start(&wake(&[1], None)).await.unwrap().await;
+    // Time for the command to write the pid, on a machine that stalls too.
+    let (adapter, dir) = sleeper(Some(Duration::from_secs(10)));
+    let run = adapter.start(&wake(&[1], None)).await.unwrap();
+    // Well before the sleep ends by itself.
+    tokio::time::timeout(2 * LONG, run)
+        .await
+        .expect("the run was not ended by its timeout");
     let pid = sleeper_pid(&dir).await;
     assert!(
         gone(&pid).await,
@@ -554,7 +567,7 @@ async fn the_a2a_adapter_sends_one_message_per_wake() {
     let adapter = A2aAdapter::new(A2aWake {
         url: format!("{url}/"),
         token: Some(token),
-        timeout: Duration::from_secs(5),
+        timeout: LONG,
     })
     .unwrap();
     adapter
@@ -584,7 +597,7 @@ async fn the_a2a_adapter_sends_one_message_per_wake() {
     let failing = A2aAdapter::new(A2aWake {
         url,
         token: None,
-        timeout: Duration::from_secs(5),
+        timeout: LONG,
     })
     .unwrap();
     let err = failing.start(&wake(&[3], None)).await.err().unwrap();
@@ -598,7 +611,7 @@ async fn the_a2a_adapter_sends_one_message_per_wake() {
     let null_error = A2aAdapter::new(A2aWake {
         url,
         token: None,
-        timeout: Duration::from_secs(5),
+        timeout: LONG,
     })
     .unwrap();
     assert!(null_error.start(&wake(&[4], None)).await.is_ok());
@@ -615,7 +628,7 @@ async fn the_a2a_adapter_sends_one_message_per_wake() {
     let large = A2aAdapter::new(A2aWake {
         url,
         token: None,
-        timeout: Duration::from_secs(10),
+        timeout: LONG,
     })
     .unwrap();
     assert!(large.start(&wake(&[5], None)).await.is_ok());
@@ -632,7 +645,7 @@ async fn the_a2a_adapter_sends_one_message_per_wake() {
     let mismatched = A2aAdapter::new(A2aWake {
         url,
         token: None,
-        timeout: Duration::from_secs(5),
+        timeout: LONG,
     })
     .unwrap();
     let err = mismatched.start(&wake(&[6], None)).await.err().unwrap();
@@ -643,7 +656,7 @@ async fn the_a2a_adapter_sends_one_message_per_wake() {
     let accepted = A2aAdapter::new(A2aWake {
         url,
         token: None,
-        timeout: Duration::from_secs(5),
+        timeout: LONG,
     })
     .unwrap();
     assert!(accepted.start(&wake(&[6], None)).await.is_ok());
@@ -652,7 +665,7 @@ async fn the_a2a_adapter_sends_one_message_per_wake() {
     let empty_ok = A2aAdapter::new(A2aWake {
         url,
         token: None,
-        timeout: Duration::from_secs(5),
+        timeout: LONG,
     })
     .unwrap();
     let err = empty_ok.start(&wake(&[6], None)).await.err().unwrap();
@@ -670,7 +683,7 @@ async fn the_a2a_adapter_sends_one_message_per_wake() {
     let large_other = A2aAdapter::new(A2aWake {
         url,
         token: None,
-        timeout: Duration::from_secs(10),
+        timeout: LONG,
     })
     .unwrap();
     let err = large_other.start(&wake(&[5], None)).await.err().unwrap();
@@ -688,7 +701,7 @@ async fn the_a2a_adapter_sends_one_message_per_wake() {
     let large_error = A2aAdapter::new(A2aWake {
         url,
         token: None,
-        timeout: Duration::from_secs(10),
+        timeout: LONG,
     })
     .unwrap();
     let err = large_error.start(&wake(&[5], None)).await.err().unwrap();
@@ -713,7 +726,7 @@ async fn a2a_errors_show_only_the_endpoint_origin() {
     let adapter = A2aAdapter::new(A2aWake {
         url: format!("{url}/a2a/{secret}?key={query}"),
         token: None,
-        timeout: Duration::from_secs(5),
+        timeout: LONG,
     })
     .unwrap();
     let err = adapter.start(&wake(&[3], None)).await.err().unwrap();
@@ -725,7 +738,7 @@ async fn a2a_errors_show_only_the_endpoint_origin() {
     let adapter = A2aAdapter::new(A2aWake {
         url: format!("{url}/a2a/{secret}?key={query}"),
         token: None,
-        timeout: Duration::from_secs(5),
+        timeout: LONG,
     })
     .unwrap();
     let err = adapter.start(&wake(&[3], None)).await.err().unwrap();
@@ -740,7 +753,7 @@ async fn a2a_errors_show_only_the_endpoint_origin() {
     let adapter = A2aAdapter::new(A2aWake {
         url: format!("http://127.0.0.1:{port}/a2a/{secret}?key={query}"),
         token: None,
-        timeout: Duration::from_secs(5),
+        timeout: LONG,
     })
     .unwrap();
     let err = adapter.start(&wake(&[3], None)).await.err().unwrap();
@@ -768,7 +781,7 @@ async fn an_a2a_error_message_is_logged_at_debug_only() {
     let adapter = A2aAdapter::new(A2aWake {
         url: url.clone(),
         token: None,
-        timeout: Duration::from_secs(5),
+        timeout: LONG,
     })
     .unwrap();
     let err = adapter.start(&wake(&[3], None)).await.err().unwrap();
@@ -826,7 +839,7 @@ fn webhook(url: String, token: Option<TokenSource>, timeout: Duration) -> Webhoo
 async fn the_webhook_adapter_posts_one_json_body_per_wake() {
     let (url, seen) = serve(Arc::new(|_: &Value| (204, Value::Null))).await;
     let (token, guard) = token_file("grok-secret");
-    let adapter = webhook(format!("{url}/hook"), Some(token), Duration::from_secs(5));
+    let adapter = webhook(format!("{url}/hook"), Some(token), LONG);
     let w = wake(&[3, 4], Some("THE-7"));
     adapter.start(&w).await.unwrap().await;
     let requests = seen.requests.lock().unwrap().clone();
@@ -861,7 +874,7 @@ async fn the_webhook_adapter_posts_one_json_body_per_wake() {
 
     // Any 2xx answer reached the receiver, whatever its body.
     let (url, _seen) = serve(Arc::new(|_: &Value| (200, json!({ "anything": 1 })))).await;
-    let ok = webhook(url, None, Duration::from_secs(5));
+    let ok = webhook(url, None, LONG);
     assert!(ok.start(&wake(&[6], None)).await.is_ok());
 }
 
@@ -878,7 +891,7 @@ async fn a_failed_webhook_wake_is_retried_with_the_same_id() {
         }
     }))
     .await;
-    let adapter = webhook(url, None, Duration::from_secs(5));
+    let adapter = webhook(url, None, LONG);
     let w = wake(&[8], Some("THE-9"));
     let err = adapter.start(&w).await.err().unwrap();
     assert!(err.ends_with("HTTP 503 Service Unavailable"), "{err}");
@@ -894,7 +907,7 @@ async fn a_failed_webhook_wake_is_retried_with_the_same_id() {
 
     // A redirect is not followed: the token would go to another URL.
     let (url, seen) = serve(Arc::new(|_: &Value| (307, Value::Null))).await;
-    let err = webhook(url, None, Duration::from_secs(5))
+    let err = webhook(url, None, LONG)
         .start(&wake(&[8], None))
         .await
         .err()
@@ -925,7 +938,7 @@ async fn webhook_errors_and_debug_output_show_only_the_origin() {
     let query = "k3y-in-query";
     let (url, _seen) = serve(Arc::new(|_: &Value| (500, json!({})))).await;
     let full = format!("{url}/hook/{secret}?key={query}");
-    let adapter = webhook(full.clone(), None, Duration::from_secs(5));
+    let adapter = webhook(full.clone(), None, LONG);
     let err = adapter.start(&wake(&[3], None)).await.err().unwrap();
     assert!(err.starts_with(&format!("POST {url}: HTTP 500")), "{err}");
     assert!(!err.contains(secret) && !err.contains(query), "{err}");
@@ -985,10 +998,9 @@ async fn a_loopback_wake_or_board_call_does_not_go_to_the_environments_proxy() {
         )
     }))
     .await;
-    let limit = Duration::from_secs(10);
     let (token, _token) = token_file("t");
     let w = wake(&[1], None);
-    webhook(url.clone(), Some(token.clone()), limit)
+    webhook(url.clone(), Some(token.clone()), LONG)
         .start(&w)
         .await
         .map(drop)
@@ -996,7 +1008,7 @@ async fn a_loopback_wake_or_board_call_does_not_go_to_the_environments_proxy() {
     let a2a = A2aAdapter::new(A2aWake {
         url: url.clone(),
         token: Some(token.clone()),
-        timeout: limit,
+        timeout: LONG,
     })
     .unwrap();
     a2a.start(&w).await.map(drop).unwrap();
@@ -1128,7 +1140,7 @@ fn acp_cfg(mcp_check: bool) -> AcpWake {
         cwd: std::env::temp_dir(),
         env: vec![],
         permission: Permission::Reject,
-        connect_timeout: Duration::from_secs(2),
+        connect_timeout: LONG,
         idle_timeout: Duration::from_secs(60),
         turn_timeout: None,
         mcp_check,
@@ -1248,8 +1260,13 @@ async fn an_acp_session_that_never_reaches_the_board_is_refused() {
     let proxy = McpProxy::start().await.unwrap();
     let log = Arc::new(AgentLog::default());
     let (token, _token) = token_file("t");
+    // The wake waits this out.
+    let cfg = AcpWake {
+        connect_timeout: Duration::from_secs(5),
+        ..acp_cfg(true)
+    };
     let adapter = AcpAdapter::with_spawner(
-        acp_cfg(true),
+        cfg,
         proxy.clone(),
         endpoint.clone(),
         token.clone(),
@@ -1294,8 +1311,14 @@ async fn a_board_that_refuses_initialize_leaves_the_session_unconnected() {
     let proxy = McpProxy::start().await.unwrap();
     let log = Arc::new(AgentLog::default());
     let (token, _token) = token_file("t");
+    // The wake waits this out, and the agent's call to the board has to be
+    // answered in it.
+    let cfg = AcpWake {
+        connect_timeout: Duration::from_secs(10),
+        ..acp_cfg(true)
+    };
     let adapter = AcpAdapter::with_spawner(
-        acp_cfg(true),
+        cfg,
         proxy,
         endpoint,
         token,
@@ -1395,17 +1418,30 @@ async fn dropping_the_proxy_closes_connections_already_open() {
     );
     let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
     stream.write_all(request.as_bytes()).await.unwrap();
-    let (first, _) = read_some(&mut stream).await;
+    // To the end of the answer, however long it pauses before that.
+    let mut first = String::new();
+    let mut closed = false;
+    let end = "\r\n0\r\n\r\n";
+    let whole = async {
+        while !closed && !first.ends_with(end) {
+            let (got, c) = read_some(&mut stream).await;
+            first.push_str(&got);
+            closed = c;
+        }
+    };
+    let _ = tokio::time::timeout(LONG, whole).await;
     assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+    assert!(first.ends_with(end), "the answer is not whole: {first}");
+    // Or the close below would not come from the drop.
+    assert!(!closed, "the connection closed before the drop");
 
     drop(proxy);
     settle().await;
     // The kept-alive connection is closed: a second request gets nothing.
     let _ = stream.write_all(request.as_bytes()).await;
     // A pause without a close (a connection left open and silent) fails.
-    let mut closed = false;
     let mut second = String::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let deadline = tokio::time::Instant::now() + LONG;
     while !closed && tokio::time::Instant::now() < deadline {
         let (got, c) = read_some(&mut stream).await;
         second.push_str(&got);
@@ -1423,7 +1459,7 @@ async fn a_turn_past_turn_timeout_ends_the_session() {
     log.hang.store(true, Ordering::SeqCst);
     let (token, _token) = token_file("board-token-for-codex");
     let cfg = AcpWake {
-        turn_timeout: Some(Duration::from_millis(200)),
+        turn_timeout: Some(Duration::from_secs(1)),
         ..acp_cfg(false)
     };
     let adapter = AcpAdapter::with_spawner(
@@ -1437,7 +1473,7 @@ async fn a_turn_past_turn_timeout_ends_the_session() {
     let run = adapter.start(&wake(&[1], Some("THE-1919"))).await.unwrap();
     assert_eq!(adapter.sessions(), 1);
     // The run ends on its own: without the limit it would wait forever.
-    tokio::time::timeout(Duration::from_secs(5), run)
+    tokio::time::timeout(LONG, run)
         .await
         .expect("the turn was not ended by turn_timeout");
     assert_eq!(adapter.sessions(), 0, "the timed-out session was ended");
@@ -1491,8 +1527,8 @@ async fn a_request_the_agent_does_not_read_ends_at_its_deadline() {
     let (endpoint, _board) = fake_board().await;
     let proxy = McpProxy::start().await.unwrap();
     let (token, _token) = token_file("t");
-    let short = Duration::from_millis(300);
-    let long = Duration::from_secs(60);
+    let short = Duration::from_secs(1);
+    let long = 2 * LONG;
     // (requests answered, connect_timeout, turn_timeout, the request left)
     for (answered, connect, turn, method) in [
         (0, short, None, "initialize"),
@@ -1514,7 +1550,7 @@ async fn a_request_the_agent_does_not_read_ends_at_its_deadline() {
             agent_that_stops_reading(answered),
         );
         let w = wake(&[1], Some("C"));
-        let err = tokio::time::timeout(Duration::from_secs(5), adapter.start(&w))
+        let err = tokio::time::timeout(LONG, adapter.start(&w))
             .await
             .unwrap_or_else(|_| panic!("{method} waited past its deadline"))
             .err()

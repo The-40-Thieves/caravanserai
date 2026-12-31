@@ -70,7 +70,7 @@ fn long_command(dir: &Path) -> CommandWake {
 /// The wakes `long_command` started, once there are `n`.
 async fn commands_started(dir: &Path, n: usize) -> Vec<String> {
     let mut lines = Vec::new();
-    for _ in 0..500 {
+    for _ in 0..1_500 {
         let text = std::fs::read_to_string(dir.join("started.txt")).unwrap_or_default();
         lines = text.lines().map(|l| l.trim().to_owned()).collect();
         if lines.len() >= n {
@@ -185,7 +185,7 @@ impl Daemon {
     /// The `first-highest` of every wake started, once there are `n` and the
     /// store says that the last one started.
     async fn started(&self, n: usize) -> Vec<String> {
-        for _ in 0..500 {
+        for _ in 0..3_000 {
             if self.fake.started.lock().unwrap().len() >= n {
                 break;
             }
@@ -209,7 +209,7 @@ impl Daemon {
     /// Wait until the store says that the wake for `dseq` started.
     async fn stored_start(&self, dseq: i64) {
         let conn = rusqlite::Connection::open(&self.path).unwrap();
-        for _ in 0..500 {
+        for _ in 0..3_000 {
             let sql = "SELECT COUNT(*) FROM started WHERE epoch = ?1 AND dseq >= ?2";
             let n: i64 = conn
                 .query_row(sql, rusqlite::params![EPOCH, dseq], |r| r.get(0))

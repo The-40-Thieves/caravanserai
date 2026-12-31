@@ -176,7 +176,7 @@ describe("PolicyKeeper", () => {
     } finally {
       process.off("unhandledRejection", onUnhandled);
     }
-  }, 20_000);
+  }, 60_000);
 
   test("a report that throws does not reach the caller", async () => {
     const kept = new PolicyKeeper({ read: fail, open: fail, maxAgeMs: 0, stored: () => undefined, report: fail });

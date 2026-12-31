@@ -2,7 +2,7 @@
 // host that holds the call, and the MCP endpoint that asks for the token again
 // after the wait. The host part needs the release wasm build.
 
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -51,6 +51,7 @@ const settled = (promise: Promise<unknown>): Promise<boolean> =>
 
 const cleanup: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
+  setSystemTime();
   for (const fn of cleanup.splice(0).reverse()) await fn();
 });
 
@@ -368,8 +369,8 @@ describe.skipIf(!present)("the MCP endpoint of a Bun host", () => {
     const held = async <T>(make: () => Promise<T>, calls = 1) => {
       const before = s.time.set().length;
       const call = make();
-      for (const end = Date.now() + 5_000; s.time.set().length < before + calls; await Bun.sleep(2)) {
-        if (Date.now() > end) throw new Error("not held");
+      for (const end = performance.now() + 30_000; s.time.set().length < before + calls; await Bun.sleep(2)) {
+        if (performance.now() > end) throw new Error("not held");
       }
       return { call };
     };
@@ -437,10 +438,12 @@ describe.skipIf(!present)("the MCP endpoint of a Bun host", () => {
   });
 
   test("the expiry of the token ends the wait", async () => {
-    // Counted from the check of the call itself, so that a slow start of the server takes nothing from it.
-    let expiresAt: number | undefined;
-    const { waiting, errors } = await serve(undefined, { authenticate: () => ({ agent: "bob", expiresAt: (expiresAt ??= Date.now() / 1_000 + 1) }) });
+    // The clock stands still until the call is held, so a slow machine takes none of the token's life.
+    setSystemTime(new Date());
+    const expiresAt = Date.now() / 1_000 + 0.5;
+    const { waiting, errors } = await serve(undefined, { authenticate: () => ({ agent: "bob", expiresAt }) });
     const { call } = await waiting(1_000);
+    setSystemTime();
     expect(result(await call)).toMatchObject({ isError: true, structuredContent: REFUSED });
     expect(errors).toEqual([]);
   });
@@ -516,7 +519,7 @@ describe.skipIf(!present)("the MCP endpoint of a Bun host", () => {
     reads();
     first.abort();
     expect(await gone).toBe("AbortError");
-    for (const end = Date.now() + 5_000; time.set().length > 0 && Date.now() < end; ) await Bun.sleep(5);
+    for (const end = Date.now() + 30_000; time.set().length > 0 && Date.now() < end; ) await Bun.sleep(5);
     await Bun.sleep(50);
     expect([asked, reads()]).toEqual([1, 0]);
     // It leaves while a check that never ends is asked after the wait.
@@ -525,7 +528,7 @@ describe.skipIf(!present)("the MCP endpoint of a Bun host", () => {
     const left = two.call.catch((e: Error) => e.name);
     reads();
     await send();
-    for (const end = Date.now() + 5_000; asked < 3 && Date.now() < end; ) await Bun.sleep(5);
+    for (const end = Date.now() + 30_000; asked < 3 && Date.now() < end; ) await Bun.sleep(5);
     expect(asked).toBe(3);
     second.abort();
     expect(await left).toBe("AbortError");
@@ -546,7 +549,7 @@ describe.skipIf(!present)("the MCP endpoint of a Bun host", () => {
     const gone = call.catch((e: Error) => e.name);
     left.abort();
     expect(await gone).toBe("AbortError");
-    for (const end = Date.now() + 5_000; time.set().length > 0 && Date.now() < end; ) await Bun.sleep(5);
+    for (const end = Date.now() + 30_000; time.set().length > 0 && Date.now() < end; ) await Bun.sleep(5);
     expect(time.set()).toEqual([]);
   });
 });

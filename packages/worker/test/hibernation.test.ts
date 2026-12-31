@@ -59,17 +59,22 @@ describe.skipIf(!present)("a hibernated board object in workerd", () => {
     await home.tokens("alice", "bob");
     const { board } = await home.create(P1);
     const { instance } = await home.storage(board);
+    // A second board, whose store goes on answering.
+    const { board: plain } = await home.create(P1);
     const start = Date.now();
-    const stream = rawPartyline(home.wakeUrl(board, "bob"));
-    await stream.opened;
+    const [stream, beside] = [rawPartyline(home.wakeUrl(board, "bob")), rawPartyline(home.wakeUrl(plain, "bob"))];
+    const opened = await Promise.all([stream, beside].map((s) => s.opened.then(() => Date.now())));
     await Bun.sleep(IDLE_MS);
     await home.tokens("alice");
     // The object reads its policy when it wakes to close the stream: that must not hold the close up.
     await home.policy(board, "!hang");
-    const closed = await stream.closed;
+    const [closed, other] = await Promise.all([stream.closed, beside.closed]);
     expect(closed).toMatchObject({ code: 1012, reason: "connect again" });
-    expect(closed.at - start).toBeWithin(24_990, 28_000);
+    expect(closed.at - start).toBeGreaterThanOrEqual(24_990);
+    // The read is given up after 5 seconds: a close that waited for it would come that much later than the other one.
+    expect(closed.at - opened[0]! - (other.at - opened[1]!)).toBeLessThan(4_000);
     stream.end();
+    beside.end();
     expect((await home.storage(board)).instance).not.toBe(instance);
     const again = rawPartyline(home.wakeUrl(board, "bob"));
     expect(await again.closed).toMatchObject({ code: 4401, reason: "token refused" });
@@ -90,10 +95,12 @@ describe.skipIf(!present)("a hibernated board object in workerd", () => {
       }
       return { board, ...(await home.storage(board)) };
     };
-    const [changed, badAfterP2, downAfterP1, unread, other, hung, none, hungNone, lease] = await Promise.all([
+    const [changed, badAfterP2, downAfterP1, unread, other, hung, none, hungNone, otherToo, hungToo, lease] = await Promise.all([
       open(P1),
       open(P1, P2),
       open(P2, P1),
+      open(P1),
+      open(P1),
       open(P1),
       open(P1),
       open(P1),
@@ -107,8 +114,10 @@ describe.skipIf(!present)("a hibernated board object in workerd", () => {
     const watch = rawPartyline(home.wakeUrl(lease.board, "alice"));
     await watch.opened;
     expect(await home.call(lease.board, "tok-alice", "send", { envelope: card })).toMatchObject(SENT);
-    const claim = await home.call(lease.board, "tok-bob", "claim", { board: lease.board, message_id: "claim-L", card_id: "L", generation: 1, lease_ms: 18_000 });
+    const claim = await home.call(lease.board, "tok-bob", "claim", { board: lease.board, message_id: "claim-L", card_id: "L", generation: 1, lease_ms: 20_000 });
     expect(claim).toMatchObject({ card: { id: "L" } });
+    // Now, not after the sleep: on a slow machine the lease may be over by then.
+    await home.policy(lease.board, "!throw");
     const expired = () => watch.frames.some((f) => f.t === "event" && f.event.kind === "card.expire" && f.event.card === "L");
     // Two boards have read no document that they could keep.
     await home.row(none.board, "policy", null);
@@ -125,7 +134,7 @@ describe.skipIf(!present)("a hibernated board object in workerd", () => {
     await home.policy(unread.board, "not json");
     await home.policy(hung.board, "!hang");
     await home.policy(hungNone.board, "!hang");
-    await home.policy(lease.board, "!throw");
+    await home.policy(hungToo.board, "!hang");
 
     const sent = async (b: { board: string; instance: string }) => {
       const answer = await home.send(b.board, "after");
@@ -133,10 +142,11 @@ describe.skipIf(!present)("a hibernated board object in workerd", () => {
       expect((await home.storage(b.board)).instance).not.toBe(b.instance);
       return { answer, errors };
     };
+    const inbox = async (b: string) => (await home.post(b, "mcp", "tok-alice", "tools/call", { name: "inbox", arguments: { board: b } })).text();
     const start = Date.now();
+    const hanging = Promise.all([sent(hung).then((r) => ({ ...r, at: Date.now() })), inbox(hungNone.board)]);
     const woken = await Promise.all([changed, badAfterP2, downAfterP1, unread, other].map(sent));
-    // A store that hangs holds up its own board alone.
-    expect(Date.now() - start).toBeLessThan(4_000);
+    const others = Date.now();
     const NO_EDGE = { error: "no_edge" };
     expect(woken).toMatchObject([
       { answer: NO_EDGE, errors: [] },
@@ -148,10 +158,19 @@ describe.skipIf(!present)("a hibernated board object in workerd", () => {
     // The call that wakes a board waits for one read, not for one at the
     // wake and one of its own: also when a read is old after a second, as
     // here, and with no policy in force.
-    const inbox = async (b: string) => (await home.post(b, "mcp", "tok-alice", "tools/call", { name: "inbox", arguments: { board: b } })).text();
-    const waited = Date.now();
-    const [late, unopened] = await Promise.all([sent(hung), inbox(hungNone.board)]);
-    expect(Date.now() - waited).toBeWithin(4_900, 9_000);
+    const [late, unopened] = await hanging;
+    expect(late.at - start).toBeGreaterThanOrEqual(4_900);
+    // A store that hangs holds up its own board alone. A test that stood still
+    // sees all the answers at once: then two boards that still sleep tell.
+    let ahead = late.at - others;
+    if (ahead < 1_000) {
+      const held = sent(hungToo).then(() => Date.now());
+      // Its read has begun when the other one asks.
+      await Bun.sleep(500);
+      const free = await sent(otherToo).then(() => Date.now());
+      ahead = (await held) - free;
+    }
+    expect(ahead).toBeGreaterThanOrEqual(1_000);
     expect(late.answer).toMatchObject(SENT);
     const HUNG = "the policy source gave no document within 5 seconds";
     expect(late.errors).toEqual([{ during: "policy refresh", message: HUNG }]);
@@ -177,7 +196,7 @@ describe.skipIf(!present)("a hibernated board object in workerd", () => {
     expect(await home.send(none.board, "after")).toMatchObject(SENT);
 
     // The lease job wakes its board by itself, and its policy from before lets it work.
-    for (const end = Date.now() + 15_000; !expired() && Date.now() < end; ) await Bun.sleep(50);
+    for (const end = Date.now() + 30_000; !expired() && Date.now() < end; ) await Bun.sleep(50);
     expect(expired()).toBe(true);
     const { errors } = await home.boardErrors(lease.board);
     expect(errors.length).toBeGreaterThan(0);
@@ -214,13 +233,13 @@ describe.skipIf(!present)("a hibernated board object in workerd", () => {
     await home.tokens("alice", "bob");
     await home.send(held.board, "late");
     await home.send(held.board, "carols", "carol");
-    // Well before their time is over: the woken object ends the waits.
+    // Before their time is over: the woken object ends the waits.
     for (const { out, ms } of await Promise.all(calls.map((c) => c.answer))) {
       expect(out).toMatchObject({ items: [{ envelope: { message_id: "late" } }] });
-      expect(ms).toBeLessThan(45_000);
+      expect(ms).toBeLessThan(50_000);
     }
     const { out, text, ms } = await revoked.answer;
-    expect(ms).toBeLessThan(45_000);
+    expect(ms).toBeLessThan(50_000);
     expect(out).toMatchObject({ error: "unauthenticated" });
     expect(text).not.toContain("carols");
     expect((await home.storage(held.board)).instance).not.toBe(held.instance);

@@ -32,7 +32,7 @@ const EPOCH: &str = "01JF3Q2Z8X5V7W9Y0A1B2C3D50";
 const LONG: Duration = Duration::from_secs(60);
 
 async fn pair() -> (Arc<Federation>, Arc<Federation>) {
-    pair_within(Duration::from_secs(5)).await
+    pair_within(LONG).await
 }
 
 /// Two machines that know each other's address and give a frame `timeout`.
@@ -122,12 +122,10 @@ async fn a_query_gets_its_checked_answer_and_a_dropped_one_gets_none() {
     }))
     .unwrap();
     a.event(b.key_id(), BOARD, event).await.unwrap();
-    for _ in 0..50 {
-        if !echo.events.lock().unwrap().is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    until("the event is here", || {
+        !echo.events.lock().unwrap().is_empty()
+    })
+    .await;
     let events = echo.events.lock().unwrap();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].from, a.key_id());
@@ -142,7 +140,7 @@ async fn a_peer_over_its_frame_rate_is_dropped_and_another_is_not() {
     )
     .await
     .unwrap()
-    .with_timeout(Duration::from_secs(5));
+    .with_timeout(LONG);
     c.learn(b.addr());
     let echo = Arc::new(Echo::default());
     let _serve = b.serve(echo.clone());
@@ -225,7 +223,8 @@ async fn a_peer_with_a_full_replay_table_can_still_answer() {
 #[tokio::test]
 async fn unfinished_frames_are_capped_and_time_out() {
     let (_a, b) = pair().await;
-    let b = b.with_timeout(Duration::from_millis(1_500));
+    // Long enough that a machine that stalls still has two frames open below.
+    let b = b.with_timeout(Duration::from_secs(10));
     b.set_frame_rate(FrameRate::new(200.0, 200.0, 2));
     let _serve = b.serve(Arc::new(Echo::default()));
 
@@ -243,14 +242,15 @@ async fn unfinished_frames_are_capped_and_time_out() {
         send.write_all(b"{").await.unwrap();
         open.push((send, recv));
     }
-    // A third is dropped at once, long before the others time out.
+    // A third is dropped at once, while the others are still open.
     let (mut send, mut recv) = conn.open_bi().await.unwrap();
     send.write_all(b"{").await.unwrap();
-    let ended = tokio::time::timeout(Duration::from_millis(700), recv.read_to_end(1)).await;
-    assert_eq!(ended.expect("dropped at once").unwrap(), b"");
+    let ended = tokio::time::timeout(LONG, recv.read_to_end(1)).await;
+    assert_eq!(ended.expect("dropped").unwrap(), b"");
+    assert_eq!(b.stats().unknown_open, 2, "dropped at once");
     // The first two are given up after the timeout, with no answer.
     for (_send, mut recv) in open {
-        let ended = tokio::time::timeout(Duration::from_secs(5), recv.read_to_end(1)).await;
+        let ended = tokio::time::timeout(LONG, recv.read_to_end(1)).await;
         assert_eq!(ended.expect("timed out by the receiver").unwrap(), b"");
     }
     // So there is room again: this one is read, not dropped at once.
@@ -262,7 +262,8 @@ async fn unfinished_frames_are_capped_and_time_out() {
 
 #[tokio::test]
 async fn a_machine_that_is_not_listening_is_unreachable() {
-    let (a, b) = pair().await;
+    // The request waits this out.
+    let (a, b) = pair_within(Duration::from_secs(5)).await;
     let to = b.key_id().to_owned();
     b.close().await;
     let e = a
@@ -551,9 +552,7 @@ async fn events_reach_the_registered_agent_only_from_its_home() {
     home.event(client.key_id(), BOARD, event("bob"))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), wake.notified())
-        .await
-        .unwrap();
+    tokio::time::timeout(LONG, wake.notified()).await.unwrap();
 
     // From a machine that is not the board's home: ignored.
     router.register(BOARD, "bob", "ed25519:someone-else", wake.clone());
@@ -658,7 +657,7 @@ async fn the_daemon_serves_a_board_whose_home_is_an_iroh_machine() {
     let wait_for = |n: usize| {
         let recorder = recorder.clone();
         async move {
-            for _ in 0..250 {
+            for _ in 0..1_500 {
                 if recorder.dseqs().len() >= n {
                     return;
                 }
@@ -680,15 +679,14 @@ async fn the_daemon_serves_a_board_whose_home_is_an_iroh_machine() {
     assert_eq!(recorder.dseqs(), [1, 2, 3]);
 
     stop_tx.send(true).unwrap();
-    let ends = tokio::time::timeout(Duration::from_secs(10), run)
+    // Under the 30 seconds after which the daemon gives up on a reader that
+    // was never told to stop.
+    let ends = tokio::time::timeout(Duration::from_secs(25), run)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(ends, [(BOARD.to_owned(), BoardEnd::Shutdown)]);
-    tokio::time::timeout(Duration::from_secs(5), pump)
-        .await
-        .unwrap()
-        .unwrap();
+    tokio::time::timeout(LONG, pump).await.unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -784,7 +782,7 @@ async fn an_iroh_agent_whose_reader_dies_stops_its_board() {
     let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     // Before the fix the agent kept polling with nobody reading, and the
     // daemon ran on until shutdown.
-    let ends = tokio::time::timeout(Duration::from_secs(10), daemon.run(config.boards, stop_rx))
+    let ends = tokio::time::timeout(LONG, daemon.run(config.boards, stop_rx))
         .await
         .expect("the board should stop when its only reader dies");
     assert_eq!(ends, [(BOARD.to_owned(), BoardEnd::Stopped)]);
@@ -815,7 +813,8 @@ async fn an_acp_session_reaches_an_iroh_home_through_the_proxy() {
     use caravanserai_daemon::adapter::proxy::McpProxy;
     use caravanserai_daemon::federation::mcp::IrohMcp;
 
-    let (client, home) = pair().await;
+    // The call to the home that is gone, at the end, waits this out.
+    let (client, home) = pair_within(Duration::from_secs(15)).await;
     let host = fake_host(host_answer).await;
     let service = Arc::new(HomeService::new(Some(
         HostClient::new(&host.url, host.secret.clone()).unwrap(),
@@ -1354,14 +1353,14 @@ async fn answered(from: &Arc<Federation>, to: &Arc<Federation>, agent: &str) -> 
     .is_ok()
 }
 
+/// Wait for less than the 30 seconds after which iroh gives up a silent peer:
+/// what b has to end must not pass because iroh ended it.
 async fn until(what: &str, mut done: impl FnMut() -> bool) {
-    for _ in 0..250 {
-        if done() {
-            return;
-        }
+    let end = std::time::Instant::now() + Duration::from_secs(25);
+    while !done() {
+        assert!(std::time::Instant::now() < end, "never: {what}");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    panic!("never: {what}");
 }
 
 #[tokio::test]
@@ -1474,7 +1473,8 @@ async fn a_reply_nobody_reads_keeps_its_place_until_it_is_given_up() {
     let (_, b) = pair().await;
     b.set_limits(Limits {
         unknown_open: 1,
-        unknown_frame_timeout: Duration::from_millis(1_500),
+        // Long enough for the two checks below on a machine that stalls.
+        unknown_frame_timeout: Duration::from_secs(10),
         ..Limits::default()
     });
     let _serve = b.serve(Arc::new(OnePeer(String::new())));
@@ -1567,14 +1567,15 @@ async fn however_a_frame_ends_its_place_comes_back() {
 async fn an_idle_connection_is_closed_and_the_next_call_dials_again() {
     let (a, b) = pair().await;
     b.set_limits(Limits {
-        idle: Duration::from_millis(600),
-        unknown_idle: Duration::from_millis(200),
+        // Time for the frame to follow its new connection.
+        idle: Duration::from_millis(1_500),
+        unknown_idle: Duration::from_secs(1),
         ..Limits::default()
     });
     let _serve = b.serve(Arc::new(OnePeer(a.key_id().to_owned())));
     let unknown = raw(43, None).await;
     let conn = unknown.connect(b.addr(), ALPN).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(3), conn.closed())
+    tokio::time::timeout(LONG, conn.closed())
         .await
         .expect("closed");
     for _ in 0..3 {
@@ -1583,7 +1584,7 @@ async fn an_idle_connection_is_closed_and_the_next_call_dials_again() {
         assert!(answered(&a, &b, "bob").await);
         until("it is closed", || b.stats().connections == 0).await;
         let open = called.elapsed();
-        assert!(open >= Duration::from_millis(600), "{open:?}");
+        assert!(open >= Duration::from_millis(1_500), "{open:?}");
     }
 }
 
@@ -1612,6 +1613,8 @@ async fn a_connection_closed_to_make_room_ends_at_once() {
     let (_, b) = pair().await;
     b.set_limits(Limits {
         unknown_connections: 1,
+        // Not what closes it.
+        unknown_idle: 10 * LONG,
         ..Limits::default()
     });
     let _serve = b.serve(Arc::new(OnePeer(String::new())));
@@ -1619,8 +1622,7 @@ async fn a_connection_closed_to_make_room_ends_at_once() {
     let old = first.connect(b.addr(), ALPN).await.unwrap();
     until("the first is counted", || b.stats().connections == 1).await;
     let new = second.connect(b.addr(), ALPN).await.unwrap();
-    // Long before it would be closed as idle.
-    tokio::time::timeout(Duration::from_secs(5), old.closed())
+    tokio::time::timeout(LONG, old.closed())
         .await
         .expect("closed");
     assert!(new.close_reason().is_none());
@@ -1711,7 +1713,7 @@ async fn a_handshake_nobody_finishes_is_given_up_and_holds_up_no_other() {
     b.set_limits(Limits {
         handshakes: 2,
         unvalidated_handshakes: 1,
-        handshake_timeout: Duration::from_millis(1_500),
+        handshake_timeout: Duration::from_secs(5),
         ..Limits::default()
     });
     let _serve = b.serve(Arc::new(OnePeer(a.key_id().to_owned())));
@@ -1845,6 +1847,9 @@ async fn a_handshake_from_an_address_nobody_showed_goes_first() {
     b.set_limits(Limits {
         handshakes: 4,
         unvalidated_handshakes: 1,
+        // Neither of these is what closes the first one.
+        handshake_timeout: 10 * LONG,
+        unknown_idle: 10 * LONG,
         ..Limits::default()
     });
     let _serve = b.serve(Arc::new(OnePeer(a.key_id().to_owned())));
@@ -1863,9 +1868,7 @@ async fn a_handshake_from_an_address_nobody_showed_goes_first() {
             return false;
         };
         // One that was given up closes as soon as it is open.
-        tokio::time::timeout(Duration::from_secs(3), conn.closed())
-            .await
-            .is_err()
+        tokio::time::timeout(LONG, conn.closed()).await.is_err()
     });
     until("the first is in progress", || b.handshakes() == 1).await;
     // The others did, and all come from one address, which holds the most.

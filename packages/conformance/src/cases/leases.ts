@@ -295,24 +295,34 @@ export default function (driver: () => HostDriver): void {
     const alice = await b.agent("alice");
     const bob = await b.agent("bob");
     const carol = await b.agent("carol");
-    await create(b, alice, "T");
-    // A real 1000 ms lease, released at once; carol then holds epoch 2 for LEASE.
-    await claim(b, bob, "T", 1, 1_000);
-    const released = await bob.call("transition", { board: b.board, message_id: "rel-T", card_id: "T", generation: 2, lease_epoch: 1, to: "submitted" });
-    expect(released).toMatchObject({ error: false, out: { card: { id: "T", generation: 3, lease_epoch: 1 } } });
-    await claim(b, carol, "T", 3, LEASE);
-
-    // Wait past epoch 1's deadline on the real clock, with timers free to fire.
-    await quiet(2_500);
-    expect(await carol.call("heartbeat", { board: b.board, message_id: "hb-T", card_id: "T", lease_epoch: 2 })).toMatchObject({
+    // A real lease, released at once; carol then holds epoch 2 for LEASE. Only
+    // when it passed before the answer came, a new card gets a longer one.
+    let card = "";
+    for (const lease of [1_000, 5_000, 20_000]) {
+      card = `T${lease}`;
+      await create(b, alice, card);
+      const start = performance.now();
+      await claim(b, bob, card, 1, lease);
+      const released = await bob.call("transition", { board: b.board, message_id: `rel-${card}`, card_id: card, generation: 2, lease_epoch: 1, to: "submitted" });
+      const late = performance.now() - start >= lease;
+      // Section 6.2: the board expires the lease first, and then refuses its
+      // old holder with one of these. Any other refusal is wrong.
+      if (released.error && late && lease < 20_000 && ["not_holder", "role_denied"].includes(released.out.error) && expiries(rows(await b.dump()), card).length === 1) continue;
+      expect(released).toMatchObject({ error: false, out: { card: { id: card, generation: 3, lease_epoch: 1 } } });
+      await claim(b, carol, card, 3, LEASE);
+      // Wait past epoch 1's deadline on the real clock, with timers free to fire.
+      await quiet(lease + 1_500);
+      break;
+    }
+    expect(await carol.call("heartbeat", { board: b.board, message_id: "hb-T", card_id: card, lease_epoch: 2 })).toMatchObject({
       error: false,
-      out: { card: { id: "T", generation: 4, lease_epoch: 2 } },
+      out: { card: { id: card, generation: 4, lease_epoch: 2 } },
     });
-    expect(expiries(rows(await b.dump()))).toEqual([]);
+    expect(expiries(rows(await b.dump()), card)).toEqual([]);
     await alice.close();
     await bob.close();
     await carol.close();
-  }, 15_000);
+  }, 120_000);
 
   test("12: a host expires a passed lease on its own, once, and wakes the holder", async () => {
     const b = await driver().board();
@@ -327,7 +337,7 @@ export default function (driver: () => HostDriver): void {
       const e = expiries(rows(await b.dump()), "T");
       expect(e.length).toBe(1);
       return e[0]!;
-    }, 15_000);
+    });
     expect(exp.receipt).toMatchObject({ sender: "@board", message_id: expireId("T", 1), card: { id: "T", generation: 3, lease_epoch: 1 } });
     await eventually(() => expect(wake.events.some((e) => e.kind === "card.expire" && e.card === "T" && e.seq === exp.receipt.seq)).toBe(true));
     const inbox = await bob.call("inbox", { board: b.board });
@@ -345,5 +355,5 @@ export default function (driver: () => HostDriver): void {
     wake.close();
     await alice.close();
     await bob.close();
-  }, 30_000);
+  }, 120_000);
 }

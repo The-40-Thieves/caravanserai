@@ -75,7 +75,7 @@ export default program;
     wrangler = await startWrangler(port, { cwd: folder, config: "wrangler.json", args: ["--persist-to", "state"] });
   }, 150_000);
 
-  afterAll(() => stop(wrangler?.child, folder), 30_000);
+  afterAll(() => stop(wrangler?.child, folder), 60_000);
 
   const whoami = (headers: Record<string, string>) => call(origin, shown("BOARD"), headers);
 

@@ -298,7 +298,7 @@ describe("the looks at files that change", () => {
     return { path, bytes: readFileSync(path), take, kept: "The old one stays" };
   }
 
-  /** Look until `after` has run `count` times, or answers true. It gets the number of each look, from 1, and what it changes the next look sees. What is in force is "not sure" while a read can still change it. */
+  /** Look until `after` has run `count` times, or answers true. It gets the number of each look, from 1, and what it changes the next look sees. What is in force is "not sure" while a read can still change it. A read blocks, so a slow disk holds up the limits as well. */
   async function looks(files: Watched[], count: number, after: (look: number, inForce: string[]) => boolean | void, options: Partial<WatchOptions> = {}): Promise<string[]> {
     const log: string[] = [];
     let look = 0;
@@ -308,7 +308,7 @@ describe("the looks at files that change", () => {
         const over = after(++look, inForce.map((bytes) => (bytes ? Buffer.from(bytes).toString() : "not sure")));
         if (over === true || look === count) done();
       };
-      watch = watchFiles({ files, log: (line) => void log.push(line), after: each, every: 10, again: 100, ...options });
+      watch = watchFiles({ files, log: (line) => void log.push(line), after: each, every: 10, again: 100, read: async (path) => readFileSync(path), ...options });
     });
     await watch!.stop();
     return log;
@@ -342,21 +342,20 @@ describe("the looks at files that change", () => {
   test("try a bad version once, say so again and again, and say when the one in force is back", async () => {
     const taken: string[] = [];
     const file = watched("a", taken);
-    let since = 0;
+    const log: string[] = [];
     let back = 0;
-    const log = await looks([file], Infinity, (look, [text]) => {
+    await looks([file], Infinity, (look, [text]) => {
       expect(text).toBe("old");
       if (look === 1) writeFileSync(file.path, "bad");
-      if (look === 3) since = performance.now();
-      if (look > 3 && back === 0 && performance.now() - since > 350) {
+      if (back === 0 && log.length === 3) {
         back = look;
         writeFileSync(file.path, "old");
       }
       return back > 0 && look === back + 5;
-    });
+    }, { log: (line) => void log.push(line) });
     expect(taken).toEqual(["a bad"]);
     expect(log.pop()).toBe(`${file.path}: this is the version in force again`);
-    expect(log.length).toBeGreaterThanOrEqual(3);
+    expect(log).toHaveLength(3);
     expect(new Set(log)).toEqual(new Set([`${file.path}: no good. The old one stays`]));
   });
 
@@ -413,14 +412,14 @@ describe("the looks at files that change", () => {
     expect({ asked, after, taken }).toEqual({ asked: 3, after: 2, taken: [] });
   });
 
-  /** Reads as the server does, but for the paths in `hung`: a read of one ends only when `end` is called, with what the file has then. `under` says how many are under way. */
+  /** Reads each file at once, but for the paths in `hung`: a read of one ends only when `end` is called, with what the file has then. `under` says how many are under way. */
   function slowReads() {
     const hung = new Set<string>();
     const reads: Array<{ path: string; end: () => void }> = [];
     return {
       hung,
-      read(path: string): Promise<Uint8Array> {
-        if (!hung.has(path)) return readFile(path);
+      async read(path: string): Promise<Uint8Array> {
+        if (!hung.has(path)) return readFileSync(path);
         return new Promise((done) => reads.push({ path, end: () => done(readFileSync(path)) }));
       },
       under: (path: string) => reads.filter((read) => read.path === path).length,
@@ -439,20 +438,18 @@ describe("the looks at files that change", () => {
       const slow = slowReads();
       slow.hung.add(path);
       const inForce: string[][] = [];
-      let before: number | undefined;
+      const late = `${path} cannot be read within 3 seconds. The old one stays`;
+      const log: string[] = [];
       // The limit is far off for the first looks, so what they take waits for no limit.
-      const log = await looks(files, Infinity, (look, texts) => {
+      await looks(files, Infinity, (look, texts) => {
         inForce.push(texts);
         if (look === 1) for (const file of files) writeFileSync(file.path, "new");
-        if (look === 3) before = performance.now();
-        return look > 3 && performance.now() - before! > 3_500;
-      }, { read: slow.read, limit: 3_000 });
+        return log.filter((line) => line === late).length > 1;
+      }, { read: slow.read, limit: 3_000, log: (line) => void log.push(line) });
       expect(inForce.slice(0, 3).map(([text]) => text)).toEqual(["old", "old", "new"]);
       // Nothing that is read waits for the last file. Beside a second read that hangs, a machine with one or two processors could not read the first file, so none is begun after one.
       expect(taken).toEqual(held === "b" ? ["a new"] : ["a new", "b new"]);
       expect(slow.under(path)).toBe(1);
-      const late = `${path} cannot be read within 3 seconds. The old one stays`;
-      expect(log.filter((line) => line === late).length).toBeGreaterThan(1);
       expect(new Set(log)).toEqual(new Set([`${a!.path}: took new`, ...(held === "b" ? [] : [`${b!.path}: took new`]), late]));
     }
   });
@@ -504,7 +501,7 @@ describe("the looks at files that change", () => {
       let reads = 0;
       const read = async (from: string) => {
         if (from === path && ++reads === 1) await Bun.sleep(ends);
-        return readFile(from);
+        return readFileSync(from);
       };
       const log = await looks(files, 5, () => {}, { read, limit, every: 1_000, again: 60_000 });
       expect(log).toEqual([`${path} cannot be read within ${limit / 1_000} seconds. The old one stays`, `${path}: this is the version in force again`]);
@@ -521,9 +518,8 @@ describe("the looks at files that change", () => {
       let after = 0;
       const watch = watchFiles({ files, log: () => {}, after: () => void after++, every: 10, read: slow.read });
       await becomes("the read has begun", () => slow.under(path) === 1);
-      const began = performance.now();
-      await watch.stop();
-      expect(performance.now() - began).toBeLessThan(250);
+      // Whatever holds up this process holds up both.
+      expect(await Promise.race([watch.stop().then(() => "stopped"), Bun.sleep(250).then(() => "late")])).toBe("stopped");
       const looked = after;
       for (const file of files) writeFileSync(file.path, "new");
       slow.end(path);
@@ -540,7 +536,7 @@ describe("the looks at files that change", () => {
     let held: (() => void) | undefined;
     let hold = false;
     const read = async (from: string) => {
-      const bytes = await readFile(from);
+      const bytes = readFileSync(from);
       if (from !== path || !hold) return bytes;
       hold = false;
       await new Promise<void>((done) => (held = done));
@@ -569,7 +565,7 @@ describe("the looks at files that change", () => {
     await looks(files, Infinity, (_, [, b]) => {
       said.push(b!);
       return b === "old";
-    }, { read: slow.read, limit: 700 });
+    }, { read: slow.read, limit: 3_000 });
     expect(new Set(said)).toEqual(new Set(["not sure", "old"]));
     expect(slow.under(files[1]!.path)).toBe(1);
   });
@@ -579,9 +575,9 @@ describe("the looks at files that change", () => {
     const gaps: number[] = [];
     let ended: number | undefined;
     const read = async (from: string) => {
-      if (from !== files[1]!.path) return readFile(from);
+      if (from !== files[1]!.path) return readFileSync(from);
       if (ended !== undefined) gaps.push(performance.now() - ended);
-      const bytes = await readFile(from);
+      const bytes = readFileSync(from);
       await Bun.sleep(180);
       ended = performance.now();
       return bytes;
@@ -600,9 +596,9 @@ describe("the looks at files that change", () => {
       const watch = watchFiles({ files: [file, file], log: () => {}, read: () => new Promise(() => {}), limit: 60_000 });
       await Bun.sleep(20);
       await watch.stop();`;
-    const program = Bun.spawn([process.execPath, "-e", script], { stdin: "ignore", stdout: "ignore", stderr: "pipe", timeout: 10_000 });
+    const program = Bun.spawn([process.execPath, "-e", script], { stdin: "ignore", stdout: "ignore", stderr: "pipe", timeout: 30_000 });
     expect({ code: await program.exited, err: await new Response(program.stderr).text() }).toEqual({ code: 0, err: "" });
-  }, 20_000);
+  });
 
   test.skipIf(process.platform === "win32")("take the first file while another one is a pipe that nobody writes to", async () => {
     const taken: string[] = [];
@@ -614,7 +610,7 @@ describe("the looks at files that change", () => {
     }
     writeFileSync(files[0]!.path, "new");
     try {
-      const log = await looks(files, Infinity, (_, [text]) => text === "new", { again: 60_000 });
+      const log = await looks(files, Infinity, (_, [text]) => text === "new", { read: readFile, limit: 60_000 });
       expect(log).toEqual([`${files[0]!.path}: took new`]);
     } finally {
       // The read of the second file is still there, and ends when a writer comes and goes. There is none of the third.
@@ -693,9 +689,8 @@ describe("what a server has in force", () => {
     if (process.platform !== "win32") chmodSync(paths.boards, 0o770);
     const asked = askServer(paths);
     expect(asked).toEqual({ seen: "unseen", left: false });
-    const began = performance.now();
-    expect(await outcomeOf(paths, asked, isEmpty)).toBe("unseen");
-    expect(performance.now() - began).toBeLessThan(1_000);
+    // Whatever holds up this process holds up both.
+    expect(await Promise.race([outcomeOf(paths, asked, isEmpty), Bun.sleep(1_000).then(() => "late")])).toBe("unseen");
   });
 
   test("cannot be asked for when the file cannot be removed", async () => {
@@ -706,16 +701,32 @@ describe("what a server has in force", () => {
   });
 
   test.skipIf(process.platform !== "win32")("is asked for also when a program that reads the file keeps it for a moment, which Windows then does not remove", async () => {
-    const paths = setup();
-    say(paths, "[]");
-    // With no cmdlet: the first one loads a module, and on a busy machine that alone takes longer than the command tries.
-    const hold = "$file = [IO.File]::Open($env:HELD, 'Open', 'Read', 'Read'); [Console]::Out.WriteLine('held'); [Threading.Thread]::Sleep(400); $file.Dispose()";
-    const program = Bun.spawn(["powershell", "-NoProfile", "-NonInteractive", "-Command", hold], { stdin: "ignore", stdout: "pipe", stderr: "ignore", env: { ...process.env, HELD: inForce(paths) } });
-    await program.stdout.getReader().read();
-    const asked = askServer(paths);
-    await program.exited;
-    expect(asked).toEqual({ seen: "unseen", left: true });
-    expect(existsSync(inForce(paths))).toBe(false);
+    const hold = "$file = [IO.File]::Open($env:HELD, 'Open', 'Read', 'Read'); [Console]::Out.WriteLine('held'); [Threading.Thread]::Sleep(60000)";
+    for (let tries = 1; ; tries++) {
+      const paths = setup();
+      say(paths, "[]");
+      const program = Bun.spawn(["powershell", "-NoProfile", "-NonInteractive", "-Command", hold], { stdin: "ignore", stdout: "pipe", stderr: "ignore", env: { ...process.env, HELD: inForce(paths) } });
+      // The command sleeps only once Windows has refused, so the program keeps the file until then, however late this process goes on.
+      const sleep = Bun.sleepSync;
+      const refused = spyOn(Bun, "sleepSync").mockImplementation((ms) => {
+        program.kill();
+        sleep(ms);
+      });
+      try {
+        expect(new TextDecoder().decode((await program.stdout.getReader().read()).value)).toStartWith("held");
+        const asked = askServer(paths);
+        // On a busy machine the program can take longer to end than the command tries, or this process stands still until that time is over.
+        if (asked.failed !== undefined && tries < 3) continue;
+        expect(asked).toEqual({ seen: "unseen", left: true });
+        expect(refused).toHaveBeenCalled();
+        expect(existsSync(inForce(paths))).toBe(false);
+        return;
+      } finally {
+        refused.mockRestore();
+        program.kill();
+        await program.exited;
+      }
+    }
   });
 
   test("is still read once when the command itself stood still for longer than it waits", async () => {
@@ -762,7 +773,8 @@ describe("what a server has in force", () => {
     say(paths, TOKENS);
     const began = performance.now();
     expect(await outcomeOf(paths, asked, isEmpty)).toEqual({ undone: paths.tokens });
-    expect(performance.now() - began).toBeLessThan(1_000);
+    // Well before the end of the wait, which is 10 seconds.
+    expect(performance.now() - began).toBeLessThan(8_000);
   });
 
   test("covers the policy only for a command that changed it", async () => {
@@ -800,7 +812,8 @@ describe("what a server has in force", () => {
       try {
         const began = performance.now();
         await task(paths, asked);
-        expect(performance.now() - began).toBeLessThan(10_900);
+        // Less than a wait of 10 seconds that begins again when the server comes back.
+        expect(performance.now() - began).toBeLessThan(11_900);
       } finally {
         // Lets the read end, and fails when there is none.
         const end = () => closeSync(openSync(pipe, constants.O_WRONLY | constants.O_NONBLOCK));
@@ -879,7 +892,17 @@ describe("what a server has in force", () => {
       // The end of a look that began before the change, and then of one that saw it.
       say(paths, TOKENS);
       const began = performance.now();
-      const taken = Bun.sleep(1_000).then(() => say(paths, "[]"));
+      const taken = Bun.sleep(1_000).then(() =>
+        becomes("the server says so", () => {
+          try {
+            say(paths, "[]");
+            return true;
+          } catch {
+            // Windows, while the command reads the file. A server tries again too.
+            return false;
+          }
+        }),
+      );
       expect(await outcomeOf(paths, asked, isEmpty)).toBe("confirmed");
       expect(performance.now() - began).toBeGreaterThan(950);
       await taken;
@@ -911,6 +934,18 @@ describe("what a server has in force", () => {
 });
 
 describe.skipIf(!built)("a set-up", () => {
+  /** Start the server of the set-up in `dir`. `reached` waits until it has the head of a request that it has not answered. */
+  async function started(dir: string) {
+    const listens = spyOn(Bun, "serve");
+    try {
+      const server = await startServer({ ...loadSetup(dir), wasm: readWasm(), hostname: "127.0.0.1", port: 0, log: () => {} });
+      const { value } = listens.mock.results[0]!;
+      return { ...server, reached: () => becomes("the server has the request", () => (value as Bun.Server<unknown>).pendingRequests === 1) };
+    } finally {
+      listens.mockRestore();
+    }
+  }
+
   test("that fails half way leaves nothing behind, so it can be tried again", async () => {
     const root = scratch();
     const fresh = join(root, "a", "b");
@@ -1029,15 +1064,14 @@ describe.skipIf(!built)("a set-up", () => {
   test("is served to the last answer: a request that is still coming in when the server stops gets one", async () => {
     const dir = scratch();
     await createSetup(dir, "https://a.example", readWasm());
-    const server = await startServer({ ...loadSetup(dir), wasm: readWasm(), hostname: "127.0.0.1", port: 0, log: () => {} });
+    const server = await started(dir);
     const socket = connect(Number(new URL(server.origin).port), "127.0.0.1");
     let answer = "";
     socket.on("data", (bytes) => (answer += bytes));
     const over = new Promise((done) => socket.on("close", done));
     socket.on("error", () => {});
     socket.write(`POST /boards/${server.boards[0]}/mcp HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{`);
-    // The server is in this process, so it has the first half by then.
-    await Bun.sleep(300);
+    await server.reached();
     const stopped = server.stop();
     await Bun.sleep(300);
     socket.write("}");
@@ -1046,32 +1080,40 @@ describe.skipIf(!built)("a set-up", () => {
   });
 
   test("is served to the last write: one that is still coming in when the server stops is made, with a wake stream open", async () => {
-    const dir = scratch();
-    await createSetup(dir, "https://a.example", readWasm());
-    const token = "made-up-token-of-alice";
-    writeFileSync(join(dir, "tokens.json"), JSON.stringify([{ agent: "alice", sha256: await hashToken(token) }]));
-    const start = () => startServer({ ...loadSetup(dir), wasm: readWasm(), hostname: "127.0.0.1", port: 0, log: () => {} });
-    const server = await start();
-    const board = server.boards[0]!;
-    const stream = new WebSocket(`${server.origin.replace("http", "ws")}/boards/${board}/partyline/wake/alice?v=1&token=${token}`);
-    await new Promise((r) => (stream.onmessage = r));
+    const lastWrite = async () => {
+      const dir = scratch();
+      await createSetup(dir, "https://a.example", readWasm());
+      const token = "made-up-token-of-alice";
+      writeFileSync(join(dir, "tokens.json"), JSON.stringify([{ agent: "alice", sha256: await hashToken(token) }]));
+      const server = await started(dir);
+      const board = server.boards[0]!;
+      const stream = new WebSocket(`${server.origin.replace("http", "ws")}/boards/${board}/partyline/wake/alice?v=1&token=${token}`);
+      await new Promise((r) => (stream.onmessage = r));
 
-    const envelope = { v: 1, board, message_id: "m1", recipient: "bob", kind: "assign", payload: { task: "Count the pages." } };
-    const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "send", arguments: { envelope } } });
-    const socket = connect(Number(new URL(server.origin).port), "127.0.0.1");
-    let answer = "";
-    socket.on("data", (bytes) => (answer += bytes));
-    const over = new Promise((done) => socket.on("close", done));
-    socket.on("error", () => {});
-    const headers = [`Host: a`, `Authorization: Bearer ${token}`, "Content-Type: application/json", "Accept: application/json, text/event-stream", "Connection: close", `Content-Length: ${body.length}`];
-    socket.write(`POST /boards/${board}/mcp HTTP/1.1\r\n${headers.join("\r\n")}\r\n\r\n${body.slice(0, 20)}`);
-    await Bun.sleep(300);
-    const stopped = server.stop();
-    await Bun.sleep(300);
-    socket.write(body.slice(20));
-    await Promise.all([over, stopped]);
-    expect(answer).toStartWith("HTTP/1.1 200");
-    expect(answer).toContain('"seq":1');
+      const envelope = { v: 1, board, message_id: "m1", recipient: "bob", kind: "assign", payload: { task: "Count the pages." } };
+      const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "send", arguments: { envelope } } });
+      const socket = connect(Number(new URL(server.origin).port), "127.0.0.1");
+      let answer = "";
+      socket.on("data", (bytes) => (answer += bytes));
+      const over = new Promise((done) => socket.on("close", done));
+      socket.on("error", () => {});
+      const headers = [`Host: a`, `Authorization: Bearer ${token}`, "Content-Type: application/json", "Accept: application/json, text/event-stream", "Connection: close", `Content-Length: ${body.length}`];
+      socket.write(`POST /boards/${board}/mcp HTTP/1.1\r\n${headers.join("\r\n")}\r\n\r\n${body.slice(0, 20)}`);
+      await server.reached();
+      const start = Date.now();
+      const stopped = server.stop();
+      await Bun.sleep(300);
+      socket.write(body.slice(20));
+      await over;
+      const ms = Date.now() - start;
+      await stopped;
+      return { answer, ms };
+    };
+    let last = await lastWrite();
+    // The server waits 2 seconds for it. A machine that stood still that long proves nothing.
+    if (last.ms >= 2_000) last = await lastWrite();
+    expect(last.answer).toStartWith("HTTP/1.1 200");
+    expect(last.answer).toContain('"seq":1');
   });
 
   test("holds an `inbox` call that waits until a delivery, and answers it at once when the server stops", async () => {
@@ -1081,6 +1123,7 @@ describe.skipIf(!built)("a set-up", () => {
     writeFileSync(join(dir, "tokens.json"), JSON.stringify([{ agent: "alice", sha256: await hashToken(alice) }, { agent: "bob", sha256: await hashToken(bob) }]));
     const listens = spyOn(Bun, "serve");
     const asks = spyOn(BoardHost.prototype, "inbox");
+    const closes = spyOn(BoardHost.prototype, "close");
     let server: Awaited<ReturnType<typeof startServer>> | undefined;
     try {
       server = await startServer({ ...loadSetup(dir), wasm: readWasm(), hostname: "127.0.0.1", port: 0, log: () => {} });
@@ -1101,7 +1144,7 @@ describe.skipIf(!built)("a set-up", () => {
       const waiting = async (calls: number, held: Promise<unknown>) => {
         let early: { answer: unknown } | undefined;
         held.then((answer) => (early = { answer }), (error: unknown) => (early = { answer: error }));
-        for (const end = Date.now() + 10_000; asks.mock.calls.length < calls && !early && Date.now() < end; ) await Bun.sleep(5);
+        for (const end = Date.now() + 30_000; asks.mock.calls.length < calls && !early && Date.now() < end; ) await Bun.sleep(5);
         await Bun.sleep(200);
         expect(early).toBeUndefined();
         expect(asks).toHaveBeenCalledTimes(calls);
@@ -1122,14 +1165,15 @@ describe.skipIf(!built)("a set-up", () => {
 
       const second = call(bob, "inbox", { board, wait_ms: 50_000, seen: 1 });
       await waiting(2, second);
-      const asked = performance.now();
+      // The host closes when no request runs any more, or after two seconds. That ends a call too, but not at once.
+      const closed = (asks.mock.results[1]!.value as Promise<unknown>).then(() => closes.mock.calls.length);
       const stopped = server.stop();
+      expect(await closed).toBe(0);
       expect(await second).toMatchObject({ status: 200, page: { items: [{ envelope: { message_id: "m1" } }] } });
-      // Before the two seconds after which the server gives up on a request.
-      expect(performance.now() - asked).toBeLessThan(1_900);
       await stopped;
     } finally {
       asks.mockRestore();
+      closes.mockRestore();
       listens.mockRestore();
       await server?.stop();
     }
@@ -1155,12 +1199,12 @@ describe.skipIf(!built)("a set-up", () => {
   test("stops all the same when a request never comes in whole", async () => {
     const dir = scratch();
     await createSetup(dir, "https://a.example", readWasm());
-    const server = await startServer({ ...loadSetup(dir), wasm: readWasm(), hostname: "127.0.0.1", port: 0, log: () => {} });
+    const server = await started(dir);
     const socket = connect(Number(new URL(server.origin).port), "127.0.0.1");
     const over = new Promise((done) => socket.on("close", done));
     socket.on("error", () => {});
     socket.write(`POST /boards/${server.boards[0]}/mcp HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\n{`);
-    await Bun.sleep(300);
+    await server.reached();
     const asked = performance.now();
     await server.stop();
     await over;

@@ -169,7 +169,7 @@ async fn net() -> Net {
         home: service.clone(),
         events: Arc::new(EventRouter::new()),
     }));
-    let t = Duration::from_secs(10);
+    let t = Duration::from_secs(30);
     Net {
         home: home.with_timeout(t),
         client: client.with_timeout(t),
@@ -721,7 +721,7 @@ async fn conformance_27_a_wait_through_the_daemon_gives_the_homes_page_at_once()
     let began = std::time::Instant::now();
     let waited = ask(json!({ "wait_ms": 50_000, "seen": 1_000_000 })).await;
     assert_eq!(waited, page);
-    assert!(began.elapsed() < Duration::from_secs(10));
+    assert!(began.elapsed() < Duration::from_secs(30));
 }
 
 /// A home without a read tool says so, to a machine peer policy allows only
@@ -801,7 +801,7 @@ async fn a_hosts_wake_event_reaches_the_machine_reading_for_the_agent() {
     // The stream may open only after the first message, so send until one of
     // their events arrives.
     let mut woken = false;
-    for i in 0..20 {
+    for i in 0..60 {
         n.forward(&n.client, "alice", n.message(&format!("e{i}")))
             .await
             .unwrap()

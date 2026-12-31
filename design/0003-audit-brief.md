@@ -74,8 +74,8 @@ Section 7.1 of the threat model tracks every numbered finding. Check it against 
 
 - Rust: `cargo test --workspace`. `rust-toolchain.toml` pins 1.100.1, and rustup installs it, with the wasm target, on first use.
 - The wasm core, which both hosts load: `cargo build --locked -p caravanserai-core-wasm --target wasm32-unknown-unknown --release`. Build it before the TypeScript tests: without `target/wasm32-unknown-unknown/release/caravanserai_core_wasm.wasm`, both hosts' conformance suites are skipped, not failed.
-- TypeScript: `bun install`, then `bun test`. With the wasm build present, the conformance suite runs against both hosts.
-- The daemon against a real Bun host: `cargo build --locked -p caravanserai-daemon`, then `bun test` with `CARAVANSERAI_DAEMON_E2E=1`.
+- TypeScript: `bun install`, then `bun run test`. With the wasm build present, the conformance suite runs against both hosts.
+- The daemon against a real Bun host: `cargo build --locked -p caravanserai-daemon`, then `bun run test` with `CARAVANSERAI_DAEMON_E2E=1`.
 - Federation over iroh, with the wasm build and `bun install` done: `cargo test --locked -p caravanserai-daemon --test iroh_conformance` with `CARAVANSERAI_IROH_E2E=1`. It runs three machines on one, with relays off.
 - Make sure nothing was skipped. `CARAVANSERAI_IROH_E2E=1` fails if bun or the wasm build is missing. `CARAVANSERAI_DAEMON_E2E=1` fails only if the daemon binary is missing; without the wasm build those tests are still skipped. Setting `CI=1` as well makes a missing wasm build fail every TypeScript suite that needs it. The CI workflow (`.github/workflows/canonical-json.yml`) runs with all three.
 - The npm packages as a consumer installs them: `bun run pack:check`, after the wasm build (needs Python 3.11 or later).

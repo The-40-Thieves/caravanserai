@@ -67,7 +67,7 @@ function collect(stream: ReadableStream<Uint8Array>, into: string[]): Promise<vo
   })();
 }
 
-async function until(check: () => boolean, what: string, proc?: Proc, ms = 20_000): Promise<void> {
+async function until(check: () => boolean, what: string, proc?: Proc, ms = 30_000): Promise<void> {
   const end = Date.now() + ms;
   while (!check()) {
     if (Date.now() > end) {
@@ -208,9 +208,10 @@ describe.skipIf(!wasmPresent || !binaryPresent)("the daemon against a Bun host",
     // (d) claim a ready card through the CLI, then list the pickup.
     const created = await host.send("alice", { v: 1, board, message_id: "c1", recipient: "@board", kind: "card.create", card: { id: "THE-1" }, payload: { title: "build" } });
     expect(created).toMatchObject({ ok: expect.anything() });
-    // A 20 s lease, so the pre-push check below waits at most 2 s for the
-    // heartbeat rate limit (a tenth of the lease).
-    const receipt = await cli(["claim", "--board", board, "--agent", "bob", "--card", "THE-1", "--generation", "1", "--session", "sess-1", "--lease-ms", "20000"]);
+    // A 60 s lease: long enough for a slow machine to come to the pre-push
+    // check below, which waits at most 6 s for the heartbeat rate limit (a
+    // tenth of the lease).
+    const receipt = await cli(["claim", "--board", board, "--agent", "bob", "--card", "THE-1", "--generation", "1", "--session", "sess-1", "--lease-ms", "60000"]);
     expect(receipt).toHaveLength(1);
     const r = JSON.parse(receipt[0]!) as { board: string; card: { id: string; lease_epoch: number }; seq: number };
     expect(r).toMatchObject({ board, card: { id: "THE-1", lease_epoch: 1 } });
@@ -283,5 +284,5 @@ describe.skipIf(!wasmPresent || !binaryPresent)("the daemon against a Bun host",
     } finally {
       db.close();
     }
-  }, 90_000);
+  }, 180_000);
 });

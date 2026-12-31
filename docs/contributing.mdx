@@ -27,24 +27,24 @@ The first `cargo build` makes the wasm core, which both hosts load. The second m
 ```bash
 cargo test --locked
 bun run typecheck
-CARAVANSERAI_DAEMON_E2E=1 bun test
+CARAVANSERAI_DAEMON_E2E=1 bun run test
 CARAVANSERAI_IROH_E2E=1 cargo test --locked -p caravanserai-daemon --test iroh_conformance
 ```
 
 In PowerShell, set the variables first, in place of the last two lines:
 
 ```powershell
-$env:CARAVANSERAI_DAEMON_E2E = "1"; bun test
+$env:CARAVANSERAI_DAEMON_E2E = "1"; bun run test
 $env:CARAVANSERAI_IROH_E2E = "1"; cargo test --locked -p caravanserai-daemon --test iroh_conformance
 ```
 
-- `bun test` runs the conformance suite against both hosts, among other tests. `bun test packages/core` runs one directory.
-- `bun test packages/conformance` tests the [conformance command](https://github.com/The-40-Thieves/caravanserai/blob/main/packages/conformance/README.md): against a good board, where nothing may fail, and against servers that each break one rule, where the check for that rule must fail.
+- `bun run test` runs the conformance suite against both hosts, among other tests. `bun run test packages/core` runs one directory. It is `bun test` with a time limit of 60 seconds for each test in place of 5, because a slow disk can hold up a test for longer than that.
+- `bun run test packages/conformance` tests the [conformance command](https://github.com/The-40-Thieves/caravanserai/blob/main/packages/conformance/README.md): against a good board, where nothing may fail, and against servers that each break one rule, where the check for that rule must fail.
 - The daemon's end-to-end tests run the daemon against a real Bun host. When the daemon binary is missing they are skipped. `CARAVANSERAI_DAEMON_E2E=1` makes that a failure.
 - The `iroh_conformance` tests run three machines on one, over iroh with relays off. When Bun or the wasm build is missing they do nothing, and `cargo test` still counts them as passed. `CARAVANSERAI_IROH_E2E=1` makes that a failure.
 
 <Warning>
-Without the wasm build, the tests that need it are skipped, not failed: both hosts' conformance suites, for example. Look at the number of skipped tests at the end of `bun test`. With `CI=1` set, a missing wasm build is a failure instead. `CARAVANSERAI_DAEMON_E2E=1` alone does not catch it.
+Without the wasm build, the tests that need it are skipped, not failed: both hosts' conformance suites, for example. Look at the number of skipped tests at the end of the run. With `CI=1` set, a missing wasm build is a failure instead. `CARAVANSERAI_DAEMON_E2E=1` alone does not catch it.
 </Warning>
 
 On macOS, two tests in `crates/daemon/tests/federation.rs` need the address 127.0.0.2, which macOS does not set up. Add it before `cargo test`. It is gone after a reboot:
@@ -53,7 +53,7 @@ On macOS, two tests in `crates/daemon/tests/federation.rs` need the address 127.
 sudo ifconfig lo0 alias 127.0.0.2
 ```
 
-CI runs on Linux only. Some tests are for Unix only and do not run on Windows, those of owner-only file modes for example.
+CI runs both suites on Linux, macOS and Windows, and a failure on any of them blocks a merge and a release. Some tests are for Unix only and do not run on Windows, those of owner-only file modes for example.
 
 ## The other checks CI runs
 

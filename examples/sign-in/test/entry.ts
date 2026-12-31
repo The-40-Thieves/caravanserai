@@ -91,10 +91,10 @@ export default {
     // KV takes one write per second for each key. The local one does not mind.
     const wait = request.headers.get("x-test-wait");
     const busy = store(env.OAUTH_KV, async (method, key, go) => {
-      // Something else happens between the reading of a grant and its writing. One request cannot wake another in workerd, so it looks.
+      // Something else happens between the reading of a grant and its writing. One request cannot wake another in workerd, so it looks, for longer than the test waits.
       if (wait && method === "put" && key.startsWith("token:")) {
         waiting.set(wait, (waiting.get(wait) ?? 0) + 1);
-        for (const end = Date.now() + 20_000; !released.has(wait) && Date.now() < end; ) await new Promise((resolve) => setTimeout(resolve, 10));
+        for (const end = Date.now() + 60_000; !released.has(wait) && Date.now() < end; ) await new Promise((resolve) => setTimeout(resolve, 10));
       }
       if (method === "put") {
         if (Date.now() - (written.get(key) ?? 0) < 1000) throw new Error("KV PUT failed: 429 Too Many Requests");

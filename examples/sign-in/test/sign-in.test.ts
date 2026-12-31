@@ -18,7 +18,7 @@ const present = existsSync(WASM);
 if (!present && process.env.CI) throw new Error(`wasm module missing at ${WASM.pathname}`);
 
 // Bun kills every child process when a test runs out of time: allow for a slow machine.
-setDefaultTimeout(60_000);
+setDefaultTimeout(120_000);
 
 const TEAM = "01JF3Q2Z8X5V7W9Y0A1B2C3D4E";
 const OTHER = "01JF3Q2Z8X5V7W9Y0A1B2C3D4F";
@@ -95,7 +95,7 @@ describe.skipIf(!present)("the sign-in example in workerd", () => {
     wrangler = await startWrangler(port, { cwd: folder, config: "wrangler.json", args: ["--persist-to", "state"] });
   }, 150_000);
 
-  afterAll(() => stop(wrangler?.child, folder), 30_000);
+  afterAll(() => stop(wrangler?.child, folder), 60_000);
 
   interface Asked {
     app?: string;
@@ -371,7 +371,7 @@ describe.skipIf(!present)("the sign-in example in workerd", () => {
 
   /** Wait until wrangler has printed `text`. */
   async function logged(text: string): Promise<void> {
-    const end = Date.now() + 10_000;
+    const end = Date.now() + 30_000;
     while (!wrangler.log().includes(text)) {
       if (Date.now() > end) throw new Error(`the log never said ${JSON.stringify(text)}:\n${wrangler.log()}`);
       await Bun.sleep(25);
@@ -479,7 +479,7 @@ describe.skipIf(!present)("the sign-in example in workerd", () => {
   async function together(name: string, requests: ((headers: Record<string, string>) => Promise<Response>)[], meanwhile?: () => Promise<void>): Promise<Response[]> {
     const answers = Promise.all(requests.map((request) => request({ "x-test-wait": name })));
     const at = `${origin}/x-test-waiting/${name}`;
-    for (const end = Date.now() + 15_000; (await (await fetch(at)).json()) !== requests.length; await Bun.sleep(10)) {
+    for (const end = Date.now() + 30_000; (await (await fetch(at)).json()) !== requests.length; await Bun.sleep(10)) {
       if (Date.now() > end) throw new Error("the requests never came to their first write");
     }
     await meanwhile?.();

@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { built, cleanUp, home, run, scratch } from "../../../packages/cli/test/run";
 import type { Report } from "../../../packages/conformance/src/live/report";
 import { liveEdges } from "../../../packages/conformance/src/live/setup";
-import { FOUR_TOKENS, outcome } from "../../../packages/conformance/test/live/expected";
+import { again, FOUR_TOKENS, inTime, outcome } from "../../../packages/conformance/test/live/expected";
 import { freePort, startWrangler } from "../../../packages/worker/test/wrangler";
 import { stop, whoami as call } from "../../sign-in/test/local";
 
@@ -162,16 +162,23 @@ describe.skipIf(!built)("the fixed-tokens example in workerd", () => {
     const [, main, options] = shown(/^bun (packages\/conformance\/src\/main\.ts) (.*) > \.\.\/trial-report\.json$/);
     const args = here(options!).replace('"<ticket>"', ticket).split(" ");
     const logged = wrangler.log().length;
-    const { code, out, err } = await child([join(ROOT, main!), ...args], clone);
+    // Made again only when this machine was too slow for a lease of a run.
+    const runs: Awaited<ReturnType<typeof child>>[] = [];
+    const report = await inTime(async () => {
+      const ended = await child([join(ROOT, main!), ...args], clone);
+      runs.push(ended);
+      if (ended.out === "") throw new Error(`no report, and exit code ${ended.code}: ${ended.err}`);
+      return JSON.parse(ended.out) as Report;
+    });
+    const { code, err } = runs.at(-1)!;
     // It says what it writes and which item it is at, and names no trouble.
     expect({ code, trouble: err.split("\n").filter((line) => !/^(This writes about .*|Item \d+: .*|)$/.test(line)) }).toEqual({ code: 0, trouble: [] });
-    const report = JSON.parse(out) as Report;
     expect(report.run.ended).toBeNull();
     // Item 16 has only its gap open: the wake events came.
-    expect(outcome(report)).toEqual(FOUR_TOKENS);
+    expect(outcome(report)).toEqual(runs.length === 1 ? FOUR_TOKENS : again(FOUR_TOKENS));
     expect(report.counts).toEqual({ passed: 12, failed: 0, not_checked: 15 });
     expect(report.written.cards_left_open).toBe(0);
-    for (const secret of Object.values(tokens)) for (const form of [secret, btoa(secret)]) expect((out + err).includes(form)).toBe(false);
+    for (const secret of Object.values(tokens)) for (const form of [secret, btoa(secret)]) for (const { out, err } of runs) expect((out + err).includes(form)).toBe(false);
     // Nothing that the run sent is a fault of the Worker.
     expect(wrangler.log().slice(logged)).not.toMatch(/error| failed/i);
   });
