@@ -11,8 +11,10 @@
 //
 // and outside it, with no token: `/boards/{board}/home`, the board's newest
 // home record (section 12.3), and `/boards/{board}/.well-known/agent-card.json`,
-// the board's A2A Agent Card. A board that has moved (section 12.4) refuses
-// every request under it but `/home` with `moved`, before the token check.
+// the board's A2A Agent Card. The routes that need a token refuse a browser
+// Origin that is not allowed before anything else. A board that has moved
+// (section 12.4) then refuses every request under it but `/home` with `moved`,
+// before the token check.
 //
 // The MCP server is built per request by the agents SDK's createMcpHandler;
 // its tools call the board object over RPC with the authenticated agent id.
@@ -30,6 +32,7 @@ import type { AuthInfo } from "@modelcontextprotocol/server";
 import { createMcpHandler } from "agents/mcp/server";
 import { callerHold, type Verified } from "@caravanserai/core/hold";
 import { CHANNEL, CLOSE } from "@caravanserai/core/hub";
+import { LOCAL_ORIGINS, originError, originRpcError, refusedOrigin } from "@caravanserai/core/origin";
 import { HostFailure } from "@caravanserai/core/tools";
 import { AGENT_HEADER, type BoardRpc, closedSocket, EXPIRES_HEADER, movedRefusal } from "./object";
 import { withBody } from "./body";
@@ -111,11 +114,12 @@ export interface BoardWorkerOptions<Env, Props> {
    */
   identify?: (auth: OAuthResourceAuth, props: Props) => string | undefined;
   /**
-   * Hostnames of the browser Origins the MCP endpoint accepts, on any port.
-   * `{scheme}://*` stands for every origin of a scheme other than http and
-   * https. Requests without an Origin are always accepted. A list replaces the
-   * default: localhost-class Origins, and at a `*.workers.dev` address the
-   * Worker's own hostname.
+   * Hostnames of the browser Origins the MCP endpoint, the A2A endpoint and
+   * the wake stream accept, on any port. `{scheme}://*` stands for every
+   * origin of a scheme other than http and https. Requests without an Origin
+   * are always accepted, and the Agent Card has no such check. A list
+   * replaces the default: localhost-class Origins, and at a `*.workers.dev`
+   * address the Worker's own hostname.
    */
   allowedOriginHostnames?: string[];
   /** Scopes a client asks for first (published, not enforced). */
@@ -194,6 +198,10 @@ export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown
     }
   };
   const servedAt = originOf(options.origin);
+  const listed = options.allowedOriginHostnames && [...options.allowedOriginHostnames];
+  /** The Origins that a request to `hostname` may have. */
+  const originsAt = (hostname: string): readonly string[] =>
+    listed ?? (hostname.endsWith(".workers.dev") ? [...LOCAL_ORIGINS, hostname] : LOCAL_ORIGINS);
 
   /** `GET /boards/{board}/home`: the newest home record, for anyone. */
   async function home(request: Request, env: Env, board: string, at: ServedAt): Promise<Response> {
@@ -323,9 +331,8 @@ export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown
         }, {
           route: "/mcp",
           responseMode: "json",
-          // Requests without an Origin (most agents) always pass; browser
-          // Origins are checked against this list, or the SDK's default.
-          ...(options.allowedOriginHostnames && { allowedOriginHostnames: options.allowedOriginHostnames }),
+          // Checked already, for all routes alike, before the token.
+          allowedOriginHostnames: "*",
         });
         const authInfo: AuthInfo = {
           token: ctx.auth.token,
@@ -426,6 +433,11 @@ export function boardWorker<Env extends object = Cloudflare.Env, Props = unknown
       const at = servedAt(env, url);
       if (path) {
         if (path[2] === "/home") return home(request, env, board, at);
+        const refused = path[2] === AGENT_CARD_PATH ? undefined : refusedOrigin(request, originsAt(url.hostname));
+        if (refused !== undefined) {
+          if (isUpgrade(request)) return closedSocket(CLOSE.forbidden, "origin refused");
+          return path[2] === MCP_PATH ? originRpcError(refused) : originError(refused);
+        }
         const moved = await movedTo(env, board);
         if (moved !== null) {
           // A browser cannot read an upgrade's response: close the socket instead.

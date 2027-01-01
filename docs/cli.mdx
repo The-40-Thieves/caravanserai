@@ -179,7 +179,7 @@ Neither command can see [every server](#agent-add), such as one in WSL or in a c
 - It does not start when a file is wrong. It prints one line for each, with the file and the reason.
 - One server at a time can use a directory. A second one is refused.
 - If the store of one board cannot be read, it signs no first home record for another: the unreadable board may be signed for a different address.
-- The MCP endpoint answers 403 to a browser request from a page of another site. This check does not refuse pages on `localhost`, `127.0.0.1` and `[::1]`, but the endpoint sends no CORS headers. So a page on another port needs [a proxy that adds them](/hosts/bun#routes). To let in pages of other sites, run [a server of your own](/hosts/bun#routes).
+- The MCP endpoint, the A2A endpoint and the wake stream refuse a browser request from a page of another site: 403, or close code 4403 for the wake stream's WebSocket. This check does not refuse pages on `localhost`, `127.0.0.1` and `[::1]`, but the server sends no CORS headers. So a page on another port needs [a proxy that adds them](/hosts/bun#routes). To let in pages of other sites, run [a server of your own](/hosts/bun#routes).
 - With an empty token list it starts, but nobody can connect until you [let an agent in](#agent-add).
 
 <Warning>

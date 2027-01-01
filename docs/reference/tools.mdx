@@ -44,7 +44,7 @@ Each tool also carries MCP annotations. `inbox`, `ready`, `get_card`, `list_card
 | Bun | Wherever you mount `mcpHandler`. The daemon calls `https://{host}/boards/{board}/mcp`. See [Bun host](/hosts/bun#routes). |
 | Durable Object | `https://{host}/boards/{board}/mcp` |
 
-Every call needs `Authorization: Bearer <token>`, and the token decides the sender. The one exception: a moved board answers 409 `moved` before the token is checked.
+Every call needs `Authorization: Bearer <token>`, and the token decides the sender. Two refusals come before the token is checked: 403 for a browser [`Origin` that is not allowed](/hosts/bun#routes), then 409 `moved` for a board that has moved.
 
 ## send
 
