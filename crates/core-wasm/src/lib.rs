@@ -88,6 +88,13 @@ fn field_int(v: &Value, name: &str) -> Option<i64> {
         _ => None,
     }
 }
+/// The name of a limit, in an answer of `admit` or `approve`.
+fn limit_name(v: &Value) -> Option<String> {
+    match v {
+        Value::String(name) if !name.is_empty() && name.len() <= 64 => Some(name.clone()),
+        _ => None,
+    }
+}
 fn to_text(v: &Value) -> String {
     jcs::canonicalize(v)
         .unwrap_or_else(|_| r#"{"host_error":"unserializable response"}"#.to_owned())
@@ -263,10 +270,6 @@ impl<F: FnMut(&str) -> String> Host for JsonHost<F> {
         // with an optional `limit` naming which. Anything else (a refusal
         // whose delay went missing, say) is a broken reply: the call fails
         // (host_error) rather than letting the write through.
-        let name = |v: &Value| match v {
-            Value::String(name) if !name.is_empty() && name.len() <= 64 => Some(name.clone()),
-            _ => None,
-        };
         let known = |names: &[&str]| match &v {
             Value::Object(m) => m.iter().all(|(k, _)| names.contains(&k.as_str())),
             _ => false,
@@ -276,10 +279,12 @@ impl<F: FnMut(&str) -> String> Host for JsonHost<F> {
             (None, Some(_)) if known(&["retry_after_ms", "limit"]) => {
                 match (field_int(&v, "retry_after_ms"), field(&v, "limit")) {
                     (Some(ms), None) if ms >= 0 => Err(Limited::from(ms as u64)),
-                    (Some(ms), Some(limit)) if ms >= 0 && name(limit).is_some() => Err(Limited {
-                        retry_after_ms: ms as u64,
-                        limit: name(limit),
-                    }),
+                    (Some(ms), Some(limit)) if ms >= 0 && limit_name(limit).is_some() => {
+                        Err(Limited {
+                            retry_after_ms: ms as u64,
+                            limit: limit_name(limit),
+                        })
+                    }
                     (Some(ms), _) if ms >= 0 => self.malformed("limit"),
                     _ => self.malformed("retry_after_ms"),
                 }
@@ -295,10 +300,14 @@ impl<F: FnMut(&str) -> String> Host for JsonHost<F> {
                 Some("hold") => Approval::Hold {
                     approval: field_str(&v, "ref").unwrap_or_default().to_owned(),
                 },
-                _ => Approval::Deny,
+                // A name that is not well formed still denies, without it.
+                Some("deny") => Approval::Deny {
+                    limit: field(&v, "limit").and_then(limit_name),
+                },
+                _ => Approval::Deny { limit: None },
             },
             // A broken gate fails closed.
-            Err(_) => Approval::Deny,
+            Err(_) => Approval::Deny { limit: None },
         }
     }
 
@@ -772,6 +781,56 @@ mod tests {
             let (out, failed) = ask(bad);
             assert!(out.is_err(), "{bad}");
             assert!(failed.is_some(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_denial_keeps_a_limit_that_is_well_formed() {
+        let ask = |answer: &str| {
+            let mut h = JsonHost::new(|_: &str| answer.to_owned());
+            let out = Host::approve(&mut h, &Value::Null);
+            (out, h.failed)
+        };
+        let deny = |limit: Option<&str>| {
+            let limit = limit.map(str::to_owned);
+            (Approval::Deny { limit }, None)
+        };
+        assert_eq!(ask(r#"{"approval":"allow"}"#), (Approval::Allow, None));
+        assert_eq!(ask(r#"{"approval":"deny"}"#), deny(None));
+        let longest = "x".repeat(64);
+        for name in ["open_approvals", "x", longest.as_str()] {
+            let answer = format!(r#"{{"approval":"deny","limit":"{name}"}}"#);
+            assert_eq!(ask(&answer), deny(Some(name)));
+        }
+        // The limit is 64 bytes, not characters.
+        for limit in [
+            r#""""#.to_owned(),
+            format!(r#""{longest}x""#),
+            format!(r#""{}""#, "\u{20ac}".repeat(22)),
+            "null".to_owned(),
+            "7".to_owned(),
+            "true".to_owned(),
+            r#"["x"]"#.to_owned(),
+            r#"{"limit":"x"}"#.to_owned(),
+        ] {
+            let answer = format!(r#"{{"approval":"deny","limit":{limit}}}"#);
+            assert_eq!(ask(&answer), deny(None), "{answer}");
+        }
+        // No answer of the gate, so it names no limit either.
+        for bad in [
+            "{}",
+            "null",
+            "[]",
+            r#"{"limit":"x"}"#,
+            r#"{"approval":null,"limit":"x"}"#,
+            r#"{"approval":"no","limit":"x"}"#,
+        ] {
+            assert_eq!(ask(bad), deny(None), "{bad}");
+        }
+        for broken in ["", r#"{"error":"the gate is down","limit":"x"}"#] {
+            let (out, failed) = ask(broken);
+            assert_eq!(out, Approval::Deny { limit: None }, "{broken}");
+            assert!(failed.is_some(), "{broken}");
         }
     }
 

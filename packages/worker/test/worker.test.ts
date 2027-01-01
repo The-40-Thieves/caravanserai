@@ -225,9 +225,74 @@ describe.skipIf(!present)("Durable Object host in workerd", () => {
       const res = await fetch(url, { ...init, headers: { ...init.headers, host: own, "x-test-host": own } });
       expect([origin, res.status, await res.text()]).toEqual([origin, status, expect.stringContaining(status === 200 ? '"tools":[' : "Invalid Origin")]);
     }
-    // Only the order differs: this host looks at the token first.
-    expect((await fetch(...list("https://evil.example"))).status).toBe(401);
+    // Both look at the Origin before the token.
+    expect((await fetch(...list("https://evil.example"))).status).toBe(403);
     expect((await bun(new Request(...list("https://evil.example")))).status).toBe(403);
+  });
+
+  test("the MCP, A2A and wake routes decide alike for an Origin, before the token, and any Origin reads the Agent Card", async () => {
+    const signed = (await newBoard("/s")).board;
+    const OWN = "boards.me.workers.dev";
+    /** The Worker, the hostname it is asked at, an Origin, and whether it passes. */
+    const TABLE: [home: "" | "/s", at: string | undefined, origin: string | undefined, passes: boolean][] = [
+      ["", undefined, undefined, true],
+      ["", undefined, "http://localhost:3000", true],
+      ["", undefined, "https://app.example", false],
+      ["", undefined, "null", false],
+      ["", undefined, "no url", false],
+      ["", undefined, `https://${OWN}`, false],
+      ["", OWN, undefined, true],
+      ["", OWN, "http://localhost:3000", true],
+      ["", OWN, `https://${OWN}`, true],
+      ["", OWN, "https://other.me.workers.dev", false],
+      ["/s", undefined, undefined, true],
+      ["/s", undefined, "https://app.example:8443", true],
+      ["/s", undefined, "moz-extension://4e1c0f5a", true],
+      ["/s", undefined, "http://localhost:3000", false],
+      ["/s", undefined, "https://other.example", false],
+      ["/s", undefined, "null", false],
+      ["/s", OWN, `https://${OWN}`, false],
+    ];
+    for (const [prefix, at, origin, passes] of TABLE) {
+      const row = [prefix, at, origin];
+      const path = `${prefix}/boards/${prefix === "" ? board : signed}`;
+      const from = { ...(origin !== undefined && { origin }), ...(at !== undefined && { host: at, "x-test-host": at }) };
+      const post = (route: string, method: string, token: Record<string, string>) =>
+        fetch(new URL(`${path}/${route}`, base), {
+          method: "POST",
+          headers: { ...from, ...token, "content-type": "application/json", accept: "application/json, text/event-stream", "a2a-version": "1.0" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method }),
+        });
+      const wake = `ws://${base.host}${path}/partyline/wake/alice?v=1`;
+      // Without a token too, which only one that passes is asked for.
+      for (const token of [{ authorization: "Bearer tok-alice" }, {}] as Record<string, string>[]) {
+        const good = token.authorization !== undefined;
+        const mcp = await post("mcp", "tools/list", token);
+        const a2a = await post("a2a", "ListTasks", token);
+        const plain = await fetch(new URL(`${path}/partyline/wake/alice?v=1`, base), { headers: { ...from, ...token } });
+        const expected = !passes ? [403, 403, 403] : good ? [200, 200, 426] : [401, 401, 401];
+        expect([...row, good, mcp.status, a2a.status, plain.status]).toEqual([...row, good, ...expected]);
+        const stream = partyline(wake, undefined, { ...from, ...token });
+        if (passes && good) {
+          await stream.until(() => stream.frames.length > 0, "hello");
+          stream.close();
+          await Promise.all([mcp, a2a, plain].map((r) => r.text()));
+          continue;
+        }
+        expect([...row, good, await stream.closedWith()]).toEqual([
+          ...row,
+          good,
+          passes ? { code: 4401, reason: "token refused" } : { code: 4403, reason: "origin refused" },
+        ]);
+        if (passes) continue;
+        const message = expect.stringMatching(/^Invalid Origin/);
+        expect(await mcp.json()).toEqual({ jsonrpc: "2.0", error: { code: -32000, message }, id: null });
+        for (const res of [a2a, plain]) expect(await res.json()).toEqual({ error: "invalid_origin", message });
+      }
+      const card = await fetch(new URL(`${path}/.well-known/agent-card.json`, base), { headers: from });
+      expect([...row, card.status]).toEqual([...row, 200]);
+      await card.text();
+    }
   });
 
   test("a board has one resource and one home address, whatever hostname a request comes to", async () => {

@@ -46,7 +46,16 @@ export interface Host {
    * nothing: the write fails with a host error.
    */
   admit(request: AdmitRequest): number | Limited | undefined;
-  approve(stored: unknown): { approval: "allow" | "deny" } | { approval: "hold"; ref: string };
+  /**
+   * Approval gate (section 7 step 7). `limit` (1 to 64 bytes) names the
+   * gate's own limit that refused, and reaches the sender as `details.limit`
+   * of `approval_denied`: `open_approvals` when too many of the sender's
+   * writes wait for a decision, or for the retry that uses it, `held_bytes`
+   * when the write is too large to hold. Give none for a decision about the
+   * write itself, such as a person's. A `limit` that is no such name still
+   * denies, without it.
+   */
+  approve(stored: unknown): { approval: "allow" } | { approval: "deny"; limit?: string } | { approval: "hold"; ref: string };
   /**
    * Receipt signer (spec/v1.md section 14). Synchronous: returns the 64-byte
    * Ed25519 signature by the board key over exactly these bytes (the section
@@ -114,6 +123,18 @@ function admitAnswer(out: unknown): Json {
   return { retry_after_ms, limit };
 }
 
+/**
+ * The wire form of an approval answer. A limit that JSON or the core's parser
+ * would not take is left out, so the write is denied and does not fail with a
+ * host error. The core checks the length of the name.
+ */
+function approveAnswer(out: unknown): Json {
+  const answer = out as { approval?: unknown; limit?: unknown } | null | undefined;
+  if (answer?.approval !== "deny") return out as Json;
+  const { limit } = answer;
+  return typeof limit === "string" && !/\p{Surrogate}/u.test(limit) ? { approval: "deny", limit } : { approval: "deny" };
+}
+
 function hostAnswer(host: Host, req: Json): Json {
   if ("sql" in req) return { rows: host.sql(req.sql as string, req.params as SqlValue[]) };
   if ("now" in req) return { now: host.now() };
@@ -132,7 +153,7 @@ function hostAnswer(host: Host, req: Json): Json {
     return { allow: host.peer?.(m, a) === true };
   }
   if ("admit" in req) return admitAnswer(host.admit(req.admit as AdmitRequest));
-  if ("approve" in req) return host.approve(req.approve);
+  if ("approve" in req) return approveAnswer(host.approve(req.approve));
   if ("sign" in req) {
     if (!host.sign) return { error: "host has no receipt signer" };
     return { sig: toB64url(host.sign(fromB64url(req.sign as string))) };

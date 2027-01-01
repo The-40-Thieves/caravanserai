@@ -94,7 +94,7 @@ An entry in `agents` is an exact `agent_id`, or `*@<suffix>`. A suffix pattern m
 
 ### Approval gate
 
-`approval.deny` lists kinds the gate refuses with `approval_denied`. Leave `approval` out to allow every kind. The standalone gate never holds a write for approval.
+`approval.deny` lists kinds the gate refuses with `approval_denied`. Leave `approval` out to allow every kind. The standalone gate never holds a write for approval, and it has no limits of its own, so its refusals have no `limit` in `details`. A policy with its own `approve` function [may do both](/backends#policy-inside-the-transaction).
 
 ### Validation
 

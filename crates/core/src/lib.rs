@@ -115,8 +115,14 @@ impl From<Option<i64>> for Sql {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Approval {
     Allow,
-    Deny,
-    Hold { approval: String },
+    /// `limit` names the gate's own limit that refused, if one did. A
+    /// decision about the write itself, such as a person's, has none.
+    Deny {
+        limit: Option<String>,
+    },
+    Hold {
+        approval: String,
+    },
 }
 
 /// What admission policy (section 7 step 5) sees for one client write: the

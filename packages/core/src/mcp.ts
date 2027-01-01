@@ -8,6 +8,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { type CallerHold, callerHold } from "./hold";
+import { LOCAL_ORIGINS, originRpcError, refusedOrigin } from "./origin";
 import { MAX_BODY_BYTES, readBody, type TokenResult, tooLarge, type Verified, verified } from "./request";
 import { resourceMetadataUrl } from "./resource-metadata";
 import { callTool, envelopeBoard, HostFailure, onlyBoards, serverInstructions, TOOL_DEFINITIONS, type ToolHost } from "./tools";
@@ -81,26 +82,6 @@ export type McpOptions = {
 class TokenCheckFailed extends HostFailure {}
 
 const DEFAULT_INFO = { name: "caravanserai", version: "1" } as const;
-
-const LOCAL_ORIGINS: readonly string[] = ["localhost", "127.0.0.1", "[::1]"];
-
-/**
- * The 403 for a request from a page whose Origin is not in `allowed`, with the
- * body that the Durable Object host gives. A page that got a name of its own to
- * point here (DNS rebinding) sends that name as its Origin, so it is refused too.
- */
-function refusedOrigin(req: Request, allowed: readonly string[]): Response | undefined {
-  const origin = req.headers.get("origin");
-  if (!origin) return undefined;
-  const url = URL.parse(origin);
-  let message = `Invalid Origin header: ${origin}`;
-  if (url && url.hostname !== "") {
-    if (allowed.includes(url.hostname)) return undefined;
-    if (!/^https?:$/.test(url.protocol) && allowed.includes(`${url.protocol}//*`)) return undefined;
-    message = `Invalid Origin: ${url.hostname}`;
-  }
-  return Response.json({ jsonrpc: "2.0", error: { code: -32000, message }, id: null }, { status: 403 });
-}
 
 /** `metadata` is the URL of the endpoint's resource metadata, if it has any (RFC 9728 section 5.1). */
 function unauthenticated(message: string, metadata?: string): Response {
@@ -225,7 +206,7 @@ export function mcpHandler(options: McpOptions): (req: Request) => Promise<Respo
   };
   return async (req) => {
     const refused = refusedOrigin(req, origins);
-    if (refused) return refused;
+    if (refused !== undefined) return originRpcError(refused);
     const token = /^Bearer[ \t]+(\S+)[ \t]*$/i.exec(req.headers.get("authorization") ?? "")?.[1];
     let body: Body | undefined;
     if (req.method === "POST") {

@@ -24,6 +24,7 @@
 import type { ServerWebSocket, WebSocketHandler } from "bun";
 import type { WakeSocket } from "./host";
 import { CHANNEL, CLOSE, type Cursor, expiryMs, parseCursor } from "./hub";
+import { LOCAL_ORIGINS, originError, refusedOrigin } from "./origin";
 import { badUrl, type TokenResult, type TokenStanding, type Verified, verified } from "./request";
 
 export type { TokenResult, TokenStanding, Verified } from "./request";
@@ -60,6 +61,13 @@ export interface WakeOptions {
    * and as soon as the `standing` it gives says the token is no longer good.
    */
   authenticate: (token: string, board: string) => TokenResult | Promise<TokenResult>;
+  /**
+   * Hostnames of the browser Origins this endpoint accepts, as the option of
+   * the same name in McpOptions: a list replaces the default (localhost,
+   * 127.0.0.1 and [::1]), and a request without an Origin always passes. An
+   * upgrade from any other page is accepted, then closed with 4403.
+   */
+  allowedOriginHostnames?: readonly string[];
   /**
    * Called when the stream fails on the server side, and the socket closes
    * with 1011 (or the request gets 503): `authenticate` or the `standing` it
@@ -120,6 +128,7 @@ function unauthenticated(message: string): Response {
 /** The wake stream: a fetch handler for its path and the socket handler behind it. */
 export function wakeHandler(options: WakeOptions): WakeHandler {
   const { host } = options;
+  const origins = [...(options.allowedOriginHostnames ?? LOCAL_ORIGINS)];
   const report = (e: unknown, during: "token check" | "open") => {
     try {
       (options.onError ?? ((err, what) => console.error(`wake stream: ${what} failed`, err)))(e, during);
@@ -142,6 +151,9 @@ export function wakeHandler(options: WakeOptions): WakeHandler {
     // closing with the code. A plain HTTP request gets `http` instead.
     const refuse = (code: number, reason: string, http: () => Response): Response | null =>
       upgrade ? accept({ refuse: { code, reason } }) : http();
+
+    const origin = refusedOrigin(req, origins);
+    if (origin !== undefined) return refuse(CLOSE.forbidden, "origin refused", () => originError(origin));
 
     // Section 10 step 1: a moved board is answered before the token check.
     const moved = host.moved(board);

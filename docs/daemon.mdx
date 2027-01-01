@@ -301,6 +301,7 @@ The `message_id` is a ULID the daemon stores, with the lease, before it calls th
 | -- | -- |
 | `moved`, `home_unreachable` | Sends the same ID and lease. The home may have committed the claim before the forward failed. |
 | `approval_pending` | Sends the same ID and lease, which are what a human approves. |
+| `approval_denied` with the `limit` `open_approvals` | Sends the same ID and lease. The approval gate may take that claim once fewer of the agent's writes wait for a decision, or for the retry that uses it. |
 | `rate_limited` | Sends the same ID, with the lease it names itself. Nothing was committed, and a host may refuse a lease as too long. |
 | `conflict` | Sends the same ID, with the lease it names itself. The board committed the claim with another lease, so repeat it with its original `--lease-ms`. |
 | `unauthenticated`, `wrong_board`, `reentrant_write`, when an earlier run's claim is still unanswered | Sends the same ID and lease. The home refused this call before it looked for the ID, so it may have committed the earlier one. |

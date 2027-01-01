@@ -226,6 +226,8 @@ describe("the schemas follow section 15", () => {
     expect(Object.keys(unless.illegal_transition!.from!)).toEqual(terminal_status.enum);
     const admission = read("packages/core/src/admission.ts");
     for (const limit of Object.keys(unless.rate_limited!.limit!)) expect(admission).toContain(`limit: "${limit}"`);
+    const gate = /^\| Approval gate \|.*$/m.exec(section("14"))![0];
+    expect([...gate.matchAll(/`(\w+_\w+)`/g)].map((m) => m[1]!)).toEqual(Object.keys(unless.approval_denied!.limit!));
   });
 
   test("the error codes are the ones in the core", () => {

@@ -62,7 +62,20 @@ Both hosts run the same core (`crates/core`, compiled to `caravanserai_core_wasm
 
 ### Policy inside the transaction
 
-Edge-kind policy, admission, the approval gate and peer policy run inside the write transaction and must not perform I/O that can yield. An admission policy answers `undefined` to admit, or a refusal with a whole number of milliseconds in `retry_after_ms`; any other answer, a promise included, fails the write with a host error. The token check runs before the transaction, and must fail closed with HTTP 503 when it cannot decide.
+Edge-kind policy, admission, the approval gate and peer policy run inside the write transaction and must not perform I/O that can yield. An admission policy answers `undefined` to admit, or a refusal with a whole number of milliseconds in `retry_after_ms`; any other answer, a promise included, fails the write with a host error.
+
+An approval gate, the `approve` function of a policy, answers one of these:
+
+| Answer | The write |
+| -- | -- |
+| `{ approval: "allow" }` | Goes on to the rules for its kind. |
+| `{ approval: "deny" }` | Is refused with `approval_denied`. Use this for a decision about the write itself, such as a person's: the sender is told not to send it again. |
+| `{ approval: "deny", limit }` | Is refused with `approval_denied` and `limit` in `details`. Use this when a limit of the gate refused the write. |
+| `{ approval: "hold", ref }` | Is refused with `approval_pending` and `ref` as `approval` in `details`. The sender repeats the identical write until the gate decides. |
+
+`limit` is a name of 1 to 64 bytes. Two names tell the sender what to do: `open_approvals`, when too many of its writes on this board wait for a decision, or for the retry that uses it (repeat those writes, then the identical one), and `held_bytes`, when the write is too large to be held (send a shorter one). After any other name the sender does not send the write again. A `limit` that is not such a name is left out, and the write is still denied. An answer that is not in the table commits nothing. A denied write is not stored: if it comes again, the gate is asked again.
+
+The token check runs before the transaction, and must fail closed with HTTP 503 when it cannot decide.
 
 ### A synchronous receipt signer
 
@@ -80,7 +93,7 @@ Passed leases must expire with no request to drive them, and the cascades they q
 | `/boards/{board}/partyline/wake/{agent}` | The wake stream: a partyline v1 WebSocket in log mode, one channel per agent, events stored in the same transaction as the write and sent after commit. |
 | `/boards/{board}/home` | The newest home record, with no token. |
 
-A moved board must refuse every request except `/home` with `moved` before the token check.
+A moved board must refuse every request except `/home` with `moved` before the token check. Both hosts refuse a browser [`Origin` that is not allowed](/hosts/bun#routes) before that.
 
 ### Moves
 
