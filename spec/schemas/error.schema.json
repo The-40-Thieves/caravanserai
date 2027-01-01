@@ -255,6 +255,32 @@
       "if": {
         "properties": {
           "error": {
+            "const": "approval_denied"
+          }
+        },
+        "type": "object"
+      },
+      "then": {
+        "properties": {
+          "details": {
+            "properties": {
+              "limit": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "description": "The approval gate's own limit that refused, if one did: `open_approvals`, `held_bytes` or another name (section 14)."
+              }
+            },
+            "type": "object"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "error": {
             "const": "approval_pending"
           }
         },

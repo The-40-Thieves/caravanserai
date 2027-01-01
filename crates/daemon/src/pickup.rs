@@ -126,20 +126,27 @@ pub fn message_id() -> String {
     ulid::Ulid::new().to_string()
 }
 
-/// Whether a refusal with this code is answered by sending the same write
-/// again later (spec sections 10 and 12.5), so its message ID must be kept:
+/// Whether this refusal is answered by sending the same write again later
+/// (spec sections 10 and 12.5), so its message ID must be kept:
 ///
 /// * `moved`: retried at the new home, which replays a committed write;
 /// * `home_unreachable`: the forward failed, and the home may still have
 ///   committed it;
 /// * `approval_pending`: the sender retries the identical envelope once a
 ///   human decides;
+/// * `approval_denied` with the limit `open_approvals`: too many writes of
+///   the sender wait for a decision, or for the retry that uses it, and the
+///   gate may take the identical envelope once fewer do;
 /// * `rate_limited`: refused before anything was stored, retried later.
-pub fn retried_as_sent(code: &str) -> bool {
-    matches!(
-        code,
-        "moved" | "home_unreachable" | "approval_pending" | "rate_limited"
-    )
+pub fn retried_as_sent(r: &Refusal) -> bool {
+    match r.code.as_str() {
+        "moved" | "home_unreachable" | "approval_pending" | "rate_limited" => true,
+        "approval_denied" => r
+            .details
+            .as_ref()
+            .is_some_and(|d| d["limit"] == "open_approvals"),
+        _ => false,
+    }
 }
 
 /// Claim a card and record the pickup. Returns the receipt and the pickup.
@@ -256,16 +263,18 @@ async fn refused(store: &Store, c: &Claim, e: ApiError, sent_before: bool) -> Cl
     let ApiError::Refused(r) = &e else {
         return ClaimError::Api(e);
     };
-    let (row, code) = (c.clone(), r.code.clone());
+    let (row, refusal) = (c.clone(), r.clone());
     let kept = store
-        .call(move |s| match code.as_str() {
+        .call(move |s| match refusal.code.as_str() {
             "conflict" => s.pending_claim_conflicted(&row),
-            // Both come after the board's duplicate check (spec section 7),
-            // so it holds no claim under this ID. An approval is for one
+            // These come after the board's duplicate check (spec section 7),
+            // so it holds no claim under this ID. The gate judges one
             // envelope; a lease the home's limit refuses may be made shorter.
-            "approval_pending" => s.pending_claim_refused(&row, true),
+            "approval_pending" | "approval_denied" if retried_as_sent(&refusal) => {
+                s.pending_claim_refused(&row, true)
+            }
             "rate_limited" => s.pending_claim_refused(&row, false),
-            code if retried_as_sent(code) => Ok(()),
+            _ if retried_as_sent(&refusal) => Ok(()),
             // These come before the duplicate check and judge the caller or
             // the home, not the envelope, so they say nothing of a claim
             // committed earlier.

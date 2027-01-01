@@ -60,7 +60,8 @@ export const BASE_EDGES: readonly Edge[] = [
   ["bob", "alice", "card.notify"],
 ];
 
-export type Decision = "allow" | "deny" | "hold";
+/** `{ deny: name }` denies with that name as the `limit`. */
+export type Decision = "allow" | "deny" | "hold" | { deny: string };
 
 /** Per-board policy changes. Each `knobs` call replaces the whole set. */
 export interface Knobs {
@@ -96,7 +97,7 @@ export interface TestPolicy {
     list(agent: string): { edges: { action: string; resource: string }[]; complete: boolean };
   };
   admit(request: { sender: string; kind: string }): number | undefined;
-  approve(stored: unknown): { approval: "allow" | "deny" } | { approval: "hold"; ref: string };
+  approve(stored: unknown): { approval: "allow" } | { approval: "deny"; limit?: string } | { approval: "hold"; ref: string };
   /** No limit on reads or wake streams; cascades run unless `hold_cascades` is set. */
   admission: {
     read(board: string, agent: string): undefined;
@@ -129,6 +130,7 @@ export function testPolicy(knobs: () => Knobs | undefined): TestPolicy {
     approve(stored) {
       const s = stored as { sender?: string; message_id?: string };
       const decision = knobs()?.approvals?.[`${s.sender} ${s.message_id}`] ?? "allow";
+      if (typeof decision === "object") return { approval: "deny", limit: decision.deny };
       return decision === "hold" ? { approval: "hold", ref: `ref:${s.message_id}` } : { approval: decision };
     },
     admission: {

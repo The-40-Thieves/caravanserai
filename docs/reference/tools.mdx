@@ -208,7 +208,7 @@ An edge in the list is one that the policy allows now. Whether a call passes is 
 
 1. Some edges are implied and not listed. You may send `progress` and `result` to an agent that may `assign` to you, and `cancel` to one you may `assign`.
 2. To name another agent as a card's owner, reviewer or handoff target you also need `send:card.notify` to that agent. To name yourself you need no edge.
-3. The approval gate may refuse the call or hold it (`approval_denied`, `approval_pending`).
+3. The approval gate may refuse the call or hold it (`approval_denied`, `approval_pending`). When a limit of the gate refused it, `details.limit` [names the limit](/reference/errors#retries).
 4. Limits may refuse it (`rate_limited`).
 5. The card's own rules apply: your role, its state, generation and lease. A reviewer cannot claim the card, for example. Replies have rules too.
 6. A board that has moved refuses everything (`moved`).

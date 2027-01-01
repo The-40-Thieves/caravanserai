@@ -436,6 +436,36 @@ async fn a_claim_held_for_approval_is_retried_with_the_lease_to_approve() {
 }
 
 #[tokio::test]
+async fn a_claim_denied_while_too_many_writes_wait_is_sent_again_as_it_was() {
+    let denied = |details: Option<Value>| {
+        ApiError::Refused(Refusal {
+            code: "approval_denied".into(),
+            message: "denied".into(),
+            details,
+        })
+    };
+    for (details, kept) in [
+        (Some(json!({ "limit": "open_approvals" })), true),
+        (Some(json!({ "limit": "held_bytes" })), false),
+        (Some(json!({ "limit": 7 })), false),
+        (None, false),
+    ] {
+        let store = Store::open_in_memory().unwrap();
+        let core = Core::new();
+        *core.refuse.lock().unwrap() = Some(denied(details.clone()));
+        let e = try_claim(&store, &core, "s", Some(60_000)).await;
+        assert_eq!(e, Err(ClaimError::Api(denied(details.clone()))));
+        let again = try_claim(&store, &core, "s", Some(600_000)).await;
+        assert_eq!(again, Ok(1), "{details:?}");
+        let sent = core.sent();
+        assert_eq!(sent[0] == sent[1], kept, "{details:?}: {sent:?}");
+        assert_eq!(sent[0].0 == sent[1].0, kept, "{details:?}: {sent:?}");
+        // Nothing was committed before, so its receipt is a new one.
+        assert_eq!(*core.heartbeats.lock().unwrap(), 0);
+    }
+}
+
+#[tokio::test]
 async fn a_move_before_the_lease_is_confirmed_is_reported_as_one() {
     let store = Store::open_in_memory().unwrap();
     let core = Core::new();

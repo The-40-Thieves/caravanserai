@@ -94,7 +94,7 @@ expiries and cascades included, carries `wake` events for the shell to send;
 | `{"edges": agent}` | `{"edges": [{"action", "resource"}, ...], "complete": bool}`: the agent's rows of the edge-kind policy, `{"edges": [], "complete": false}` when the policy cannot list them; anything else fails the call with `host_error`. Only `whoami` asks it |
 | `{"peer": [machine, agent]}` | `{"allow": bool}`; only `forward` and `query` ask it, and anything but `true` denies |
 | `{"admit": {board, sender, kind, recipient, card, bytes, lease_ms, waiting, stored_bytes, sender_stored_bytes, renewed_at, held_lease_ms, finishing}}` | `{"admit": true}` to admit, `{"retry_after_ms": n, "limit"?: name}` (whole ms, a name of 1 to 64 bytes) to rate-limit; anything else fails the call with `host_error` |
-| `{"approve": <stored envelope>}` | `{"approval": "allow" \| "deny"}` or `{"approval": "hold", "ref": ...}` |
+| `{"approve": <stored envelope>}` | `{"approval": "allow"}`, `{"approval": "deny", "limit"?: name}` (a name of 1 to 64 bytes; with any other the write is denied without it) or `{"approval": "hold", "ref": ...}`; anything else denies |
 | `{"sign": <base64url message>}` | `{"sig": <base64url of the 64-byte Ed25519 signature>}` |
 
 `sign` is sent only for a board opened with `key`: once per receipt, inside
